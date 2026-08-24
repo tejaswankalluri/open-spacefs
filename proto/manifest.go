@@ -5,6 +5,7 @@
 package proto
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -55,6 +56,36 @@ func NumBlocks(size, blockSize int64) int64 {
 		return 0
 	}
 	return (size + blockSize - 1) / blockSize
+}
+
+// BuildManifest chunks payload into blockSize blocks and returns the manifest
+// plus the exact block payloads keyed by their hex sha256 (the object keys'
+// final element). Callers upload each blob to BlockKey(space, key).
+func BuildManifest(space, uuid, path string, payload []byte, blockSize int64, mtimeUnix int64) (*Manifest, map[string][]byte) {
+	m := &Manifest{
+		Version:   1,
+		FileUUID:  uuid,
+		Space:     space,
+		Path:      path,
+		Size:      int64(len(payload)),
+		BlockSize: blockSize,
+		MtimeUnix: mtimeUnix,
+		Writer:    "proto.BuildManifest",
+	}
+	blobs := make(map[string][]byte)
+	for i := int64(0); i*blockSize < int64(len(payload)) || i == 0; i++ {
+		start := i * blockSize
+		end := start + blockSize
+		if end > int64(len(payload)) {
+			end = int64(len(payload))
+		}
+		chunk := payload[start:end]
+		sum := sha256.Sum256(chunk)
+		key := hex.EncodeToString(sum[:])
+		m.Blocks = append(m.Blocks, Block{Idx: i, Key: key, Len: end - start})
+		blobs[key] = chunk
+	}
+	return m, blobs
 }
 
 // BlockSpan returns the byte range [off, off+len) covered by block idx.
