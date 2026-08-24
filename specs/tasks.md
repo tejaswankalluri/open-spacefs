@@ -1,0 +1,116 @@
+# Tasks
+
+> Ground truth of work state. Update every session — rules in [spec.md](spec.md) §3.
+> States: `- [ ]` todo · `- [ ] (in progress)` · `- [x]` done.
+> Every task lists its verification method. Discovered work → § Discovered Tasks.
+
+**Current milestone: M0**
+
+---
+
+## M0 — Project Scaffold
+
+- [ ] T0-01 Choose license (MIT vs Apache-2.0), add `LICENSE`, reference from README.
+  *Verify: file present, `make lint` unaffected.*
+- [ ] T0-02 Init Go module `github.com/tejaswankalluri/open-spacefs` (Go ≥ 1.23), `.gitignore`.
+  *Verify: `go build ./...` succeeds on empty packages.*
+- [ ] T0-03 Makefile: `build`, `test`, `lint` (gofmt/vet/staticcheck), `dev-up`, `dev-down`,
+  `seed`, `clean`. Binaries land in `bin/`.
+  *Verify: run each target once.*
+- [ ] T0-04 `cmd/ospacefsd` + `cmd/ospacefs` skeletons: `--version`, slog init, config load,
+  graceful shutdown on SIGINT/SIGTERM.
+  *Verify: start/stop both binaries; logs appear.*
+- [ ] T0-05 `internal/logging`: slog setup (JSON/text, level flag).
+  *Verify: unit test for level/format selection.*
+- [ ] T0-06 `internal/config`: YAML loader with defaults, validation, clear errors
+  (storage endpoint/keys/bucket, cache budget/block size, mount opts).
+  *Verify: table-driven unit tests incl. invalid configs.*
+- [ ] T0-07 `deploy/dev/docker-compose.yml` (MinIO) + seed script (bucket, synthetic tree,
+  one ≥10 GB sparse-ish object). *Verify: `make dev-up && make seed` then list via mc.*
+- [ ] T0-08 CI workflow: build + test + lint on push/PR.
+  *Verify: green run on GitHub Actions.*
+- [ ] T0-09 `internal/store.Backend` interface + memory adapter + unit tests
+  (Put/Get range/Delete/List semantics).
+  *Verify: `go test ./internal/store/...`.*
+- [ ] T0-10 S3 adapter (`minio-go`) behind the interface + integration tests
+  (tag `integration`) incl. Range GET correctness and retry classification.
+  *Verify: `make test-integration` against dev MinIO.*
+
+## M1 — Read-Only Virtual Drive
+
+Dependencies: M0 done.
+
+- [ ] T1-01 Manifest types + JSON codec + validation (schema in architecture §4.2),
+  round-trip tests. *Verify: unit tests.*
+- [ ] T1-02 `internal/meta`: migration framework + `files` + `kv` tables CRUD.
+  *Verify: unit tests against temp SQLite file.*
+- [ ] T1-03 `internal/fscore`: inode table, path→inode resolution, attribute policy,
+  backed by an in-memory manifest source. *Verify: unit tests, no FUSE needed.*
+- [ ] T1-04 `internal/vfs`: mount/unmount lifecycle via jacobsa/fuse; Linux `/dev/fuse`
+  + macOS FUSE-T smoke script. *Verify: manual mount on this Mac; Linux instructions doc'd.*
+- [ ] T1-05 getattr/readdir/opendir served from manifests.
+  *Verify: scripted `ls -R` matches seeded tree.*
+- [ ] T1-06 open/read streaming via store Range GETs (no cache yet); errno mapping
+  (EIO/ENOENT/EISDIR…). *Verify: `cmp` mounted file vs original object.*
+- [ ] T1-07 Attribute TTL caching + invalidation on mutating ops.
+  *Verify: unit test TTL expiry; manual sanity.*
+- [ ] T1-08 CI mount integration test (Linux runner with fuse3, gated job).
+  *Verify: green CI run exercising ls/cat through a real mount.*
+- [ ] T1-09 Demo scripts `deploy/dev/demo-read.sh` (seed → mount → read → unmount).
+  *Verify: run end-to-end locally.*
+- [ ] T1-10 **M1 exit demo** executed on macOS + Linux; notes recorded in Session Log.
+  *Verify: roadmap M1 exit criteria met.*
+
+## M2 — Sparse Cache & Streaming Performance
+
+Dependencies: M1 exit demo passed.
+
+- [ ] T2-01 Sparse-file cache engine + presence bitmap in SQLite.
+  *Verify: unit tests incl. partial-block reads.*
+- [ ] T2-02 LRU tracking + background eviction worker (budget, pin open/dirty blocks,
+  hole-punching). *Verify: unit test eviction order; manual budget breach.*
+- [ ] T2-03 singleflight miss dedupe + pooled IO buffers.
+  *Verify: concurrent-miss unit test asserts single fetch.*
+- [ ] T2-04 Adaptive sequential readahead (window 1→8).
+  *Verify: benchmark shows improved cold seq throughput vs T2-03 state.*
+- [ ] T2-05 Cache accounting + status plumbing for CLI/metrics.
+  *Verify: internal status endpoint reports hit rate/budget.*
+- [ ] T2-06 fio benchmark harness + baseline doc (seq 1M / rand 4K / rand 1M).
+  *Verify: report committed under `specs/benchmarks/`.*
+- [ ] T2-07 **M2 exit demo**: 10 GB scrub + replay metrics recorded.
+  *Verify: roadmap M2 exit criteria met.*
+
+## M3 — Write Path & Crash Safety *(outline)*
+
+- [ ] T3-01 Dirty-block staging + bounded parallel flusher
+- [ ] T3-02 Manifest CAS versioning + async GC of superseded blocks
+- [ ] T3-03 Intent journal + recovery sweep on mount
+- [ ] T3-04 create/write/truncate/rename/unlink/fsync semantics
+- [ ] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
+
+## M4 — CLI Polish & Observability *(outline)*
+
+- [ ] T4-01 CLI subcommands: mount/unmount/status/cache clear/config validate
+- [ ] T4-02 Prometheus metrics + pprof admin port
+- [ ] T4-03 Tuning pass (attr TTL, readahead, flusher concurrency); benchmark re-run
+
+## Phase 2 *(deferred — do not start without roadmap amendment)*
+
+Control plane (gRPC/Postgres/Redis), packaging (brew/deb/rpm/launchd/systemd),
+FastCDC + dedup, E2E encryption, Windows backend.
+
+---
+
+## Discovered Tasks
+
+*(append new tasks here with next free ID in their milestone; promote into the milestone
+section when planned)*
+
+---
+
+## Session Log
+
+**2026-08-24 — spec authoring session**
+Authored all specs (spec/architecture/roadmap/tasks/decisions), README; confirmed module
+path `github.com/tejaswankalluri/open-spacefs`; repo initialized at `~/Teja/projects/open-spacefs`.
+Next: T0-01 (license) and T0-02 (go.mod), then the rest of M0. Blockers: none.

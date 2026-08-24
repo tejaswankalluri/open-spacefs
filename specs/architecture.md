@@ -1,0 +1,233 @@
+# Architecture
+
+> Maintainers: update this document whenever code behavior or design changes.
+> Conventions and doc rules live in [spec.md](spec.md).
+
+## 1. Goals & non-goals
+
+**Goals (v1, standalone mode)**
+
+- Mount an S3-compatible bucket/prefix as a native local drive on Linux and macOS
+- Zero-footprint directory listing; byte-range streaming reads for huge files
+- Sparse block cache with LRU eviction and sequential readahead
+- Pipelined writes: chunks upload before close; partial files readable mid-upload ("pre-upload access")
+- Crash-safe write journaling and recovery
+- Single static binaries (`ospacefsd`, `ospacefs`), CGO-free
+
+**Non-goals (v1)**
+
+- Multi-user sync, distributed locks, presence → phase 2 (control plane)
+- Content-defined chunking / dedup (FastCDC) → later; fixed 4 MiB blocks now
+- Windows (WinFsp/ProjFS), FileProvider integration on macOS
+- End-to-end encryption (design keeps a `store` seam where it can be added)
+
+## 2. Stack
+
+| Concern | Choice | Notes |
+|---|---|---|
+| Language | Go ≥ 1.23 | I/O-bound workload; goroutines fit parallel chunk fetch/upload |
+| FUSE binding | `jacobsa/fuse` | Pure Go FUSE protocol impl; battle-tested via gcsfuse v3 |
+| macOS mounting | **FUSE-T** (default) | Kext-less NFS-based FUSE; `brew install macos-fuse-t/homebrew-cask/fuse-t`. macFUSE optional fallback |
+| Linux mounting | `/dev/fuse` directly | No libfuse C dependency |
+| Local metadata | SQLite WAL via `modernc.org/sqlite` | CGO-free → trivial cross-compilation |
+| Object storage | `minio-go` behind internal interface | Covers S3/R2/Wasabi/MinIO; clean Range GET |
+| Dev storage | MinIO in Docker | docker-compose under `deploy/dev/` |
+| Logging / config | `log/slog`, YAML | stdlib-first |
+
+## 3. Component model
+
+```
+ospacefsd
+├── vfs        thin FUSE glue. Platform quirks (FUSE-T/NFS semantics,
+│              mount flags, unmount) are quarantined here. No business logic.
+├── fscore     platform-agnostic filesystem core: inode table, path resolution,
+│              attribute policy, open-handle bookkeeping. Testable without mounts.
+├── meta       SQLite (WAL): file tree + block index + LRU stats + intent journal.
+├── cache      sparse-file data store, block presence bitmap, LRU eviction,
+│              readahead window, singleflight dedupe of concurrent misses.
+├── store      object storage interface + adapters:
+│              s3 (minio-go), memory (tests). Range GET / PUT / delete / list.
+├── pipeline   write path: dirty-block staging, bounded parallel flusher,
+│              manifest versioning (CAS), GC of superseded blocks.
+└── control    gRPC client stub — compiled but inert in v1 (phase 2).
+```
+
+Dependency direction: `vfs → fscore → {meta, cache, pipeline} → store`.
+Nothing imports `vfs`; only `cmd/ospacefsd` wires everything.
+
+## 4. Data model
+
+### 4.1 Object storage layout
+
+```
+s3://bucket/spaces/{space}/files/{file-uuid}.manifest.json
+s3://bucket/spaces/{space}/blocks/{sha256-of-block}
+```
+
+- **Content-addressed blocks**: key = hex sha256 of block bytes. Gives dedup-ready
+  storage, safe concurrent uploads (same content → same key), and idempotent retries.
+- Blocks are immutable. A file edit creates *new* blocks and a new manifest version;
+  old blocks are GC'd asynchronously.
+
+### 4.2 Manifest schema (v1)
+
+```json
+{
+  "version": 7,
+  "file_uuid": "0192f3a4-b5c6-7890-abcd-ef0123456789",
+  "space": "projects",
+  "path": "renders/shot_010.mov",
+  "size": 10737418240,
+  "block_size": 4194304,
+  "mtime_unix": 1779000000,
+  "writer": "ospacefsd@host-a",
+  "blocks": [
+    { "idx": 0, "key": "<hex sha256>", "len": 4194304 },
+    { "idx": 1, "key": "<hex sha256>", "len": 4194304 }
+  ]
+}
+```
+
+Rules:
+
+- The manifest is the **single source of truth** for file size/mtime/content mapping.
+- Updates are atomic by CAS: writer re-reads manifest version before replacing;
+  on conflict, rebase (v1 strategy: last-writer-wins at manifest level; per-file
+  advisory locking arrives with the control plane).
+- Last block may be short (`len < block_size`).
+
+### 4.3 Local SQLite schema (sketch)
+
+```sql
+-- schema_migrations(id INTEGER PRIMARY KEY, version INT)
+
+files(
+  file_uuid TEXT PRIMARY KEY,
+  space     TEXT NOT NULL,
+  path      TEXT NOT NULL,
+  size      INTEGER NOT NULL,
+  mtime     INTEGER NOT NULL,
+  mversion  INTEGER NOT NULL,          -- remote manifest version seen locally
+  UNIQUE(space, path)
+)
+
+blocks_cached(
+  space TEXT, file_uuid TEXT, idx INTEGER,
+  present INTEGER NOT NULL DEFAULT 0, -- bitmap row per logical block
+  last_access INTEGER NOT NULL,       -- unix seconds, LRU input
+  PRIMARY KEY(file_uuid, idx)
+)
+
+journal(                              -- intent journal (crash recovery)
+  id INTEGER PRIMARY KEY,
+  file_uuid TEXT NOT NULL,
+  op TEXT NOT NULL,                   -- 'stage_block' | 'manifest_commit' | ...
+  payload BLOB NOT NULL,              -- op-specific JSON
+  created_at INTEGER NOT NULL
+)
+
+kv(key TEXT PRIMARY KEY, value BLOB)  -- cache totals, schema meta
+```
+
+### 4.4 Local sparse cache
+
+```
+$XDG_CACHE_HOME/open-spacefs/spaces/{space}/data/{file_uuid}.sparse
+```
+
+One OS-sparse file per remote file. Block `i` lives at offset `i × block_size`.
+Presence is tracked in SQLite, not the filesystem, so the sparse files can be
+truncated/regenerated freely.
+
+## 5. Core flows
+
+### 5.1 Read
+
+```
+kernel read(fd, 128K)
+  → vfs maps to logical blocks [b0..bn] (block_size = 4 MiB)
+  → cache lookup (SQLite presence)
+      hit  → serve from sparse file offset
+      miss → singleflight per (file_uuid, idx):
+             GET object bytes=[idx*bs, min(size,(idx+1)*bs)-1]
+             → verify sha256 → write into sparse file → mark present, touch LRU
+  → async readahead: on 2 sequential hits, prefetch next N=3 blocks (bounded queue)
+```
+
+Notes:
+- Kernel reads arrive in ≤128 KiB chunks; we always fetch/serve whole 4 MiB blocks
+  and copy the requested slice out. IO buffers come from a `sync.Pool` to keep GC quiet.
+- Concurrent duplicate misses collapse via `golang.org/x/sync/singleflight`.
+
+### 5.2 Write (pipelined)
+
+```
+write(fd, buf)
+  → dirty-block staging in RAM pool (blocks spill to staging dir when pool is full)
+  → flusher (bounded concurrency ≈ 8) uploads completed dirty blocks as they fill:
+       PUT blocks/{sha256}   (idempotent if retried)
+       journal stage_block
+  → fsync/close:
+       upload remaining tail block(s)
+       compute new block list → new manifest {version+1} → PUT manifest (CAS)
+       journal manifest_commit → clear dirty state
+```
+
+- Readers elsewhere can already read uploaded blocks through their own manifests? No —
+  **pre-upload access** works within one machine's daemon (its own open handle sees staged
+  data); cross-client visibility lands with the control plane. Documented honestly as v1 scope.
+- Truncate: adjust manifest size; dropped-tail blocks GC'd. Extend past EOF writes zero-fill
+  blocks lazily (sparse zeros served without upload until written).
+
+### 5.3 Crash recovery
+
+On mount start:
+
+1. Replay/clean `journal`: any `stage_block` entries whose objects exist are fine
+   (idempotent keys); manifests never half-commit because CAS replace is atomic.
+2. Sweep: staged-but-uncommitted dirty state is discarded (app lost its write; POSIX allows this).
+3. Orphan scan (throttled): cached blocks not referenced by any current manifest are deleted.
+
+### 5.4 Eviction
+
+- Target cache budget from config (bytes). Background evictor wakes on threshold breach:
+  evict lowest `last_access` first, whole blocks, skipping blocks pinned by open handles
+  or dirty staging. Sparse files are punched (`F_PUNCHHOLE`/`fallocate(FALLOC_FL_PUNCH_HOLE)`).
+
+### 5.5 Attribute caching
+
+`getattr` storms are throttled with per-inode TTL (default 1s, config up to 5s).
+Mutating ops invalidate immediately.
+
+## 6. Platform notes
+
+| | Linux | macOS |
+|---|---|---|
+| Driver | `/dev/fuse` via jacobsa/fuse | FUSE-T (NFS-backed userspace server) |
+| Install | `fuse3` pkg (distro) | `brew install macos-fuse-t/homebrew-cask/fuse-t` |
+| Unmount | `fusermount -u` | `diskutil unmount` |
+| Known caveats | tune `max_readahead`/`max_write` mount options | NFS semantics: some edge ops (mmap-heavy, xattrs) differ; vfs layer isolates workarounds |
+
+## 7. Performance engineering notes
+
+- All hot-path buffers pooled (`sync.Pool`); zero-copy slicing between kernel reads and cache.
+- Readahead window adaptive: 1→8 blocks based on observed sequential ratio.
+- Flusher concurrency configurable; default 8 parallel PUTs.
+- Metrics (M4): Prometheus endpoint — cache hit rate, bytes served cold/warm, p50/p99
+  per-op latency, inflight uploads, eviction counts. `pprof` on localhost admin port.
+
+## 8. Testing strategy
+
+- **Unit:** chunk math, manifest codec, LRU, journal replay, fscore tree ops (no I/O).
+- **Integration (tag `integration`):** MinIO via testcontainers-go; store adapter CRUD +
+  range correctness; fscore against memory store.
+- **Manual/FUSE demos:** scripts under `deploy/dev/` seed data and run scripted
+  `ls/cat/dd/mpv` flows on real mounts (macOS + Linux instructions).
+- **Perf harness (M4):** `fio` profiles (seq 1M, rand 4K, rand 1M) recorded in CI artifacts.
+
+## 9. Open questions
+
+- License choice (MIT vs Apache-2.0) — T0-01.
+
+**Resolved:** module path is `github.com/tejaswankalluri/open-spacefs` (repo:
+https://github.com/tejaswankalluri/open-spacefs).
