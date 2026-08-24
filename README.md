@@ -98,4 +98,4 @@ All development is spec-driven so that human or AI contributors can continue wor
 
 ## License
 
-TBD — see [specs/tasks.md](specs/tasks.md) task T0-01.
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

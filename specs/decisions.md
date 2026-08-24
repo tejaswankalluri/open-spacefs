@@ -116,3 +116,23 @@ tests run against it (tag `integration`). Real R2/S3 verified once before releas
 (daemon) and `ospacefs` (CLI); display name "Open-SpaceFS".
 
 **Consequences:** No collision with spacefs.com branding; binary names short and unambiguous.
+
+## ADR-010: License is Apache-2.0
+
+**Status:** Accepted · **Date:** 2026-08-24
+
+**Context:** T0-01 required choosing between permissive licenses. Research findings:
+MIT is silent on patents (no explicit grant, no retaliation clause) — a friction point in
+enterprise OSS intake reviews; Apache-2.0 is the settled default for infrastructure/systems
+software (Kubernetes, Envoy, gcsfuse) and adds an explicit trademark carve-out (§6), which
+matters given the deliberate naming distance from spacefs.com (ADR-009). MIT's only real
+advantages are brevity and GPLv2 compatibility, neither relevant here.
+
+**Decision:** License Open-SpaceFS under Apache-2.0. Ship canonical `LICENSE` text,
+a `NOTICE` file ("The Open-SpaceFS Authors"), no per-file license headers.
+Contributions will use DCO (`Signed-off-by`) rather than a CLA when external
+contributors arrive.
+
+**Consequences:** Downstream gets patent grant protection; redistributors must preserve
+NOTICE and mark changes. Apache-2.0 is GPL v3-compatible but not GPLv2-compatible —
+acceptable; no GPLv2-only embedding anticipated.
