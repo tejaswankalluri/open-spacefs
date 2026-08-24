@@ -20,7 +20,7 @@ Deliverables:
 Exit demo: `make build && ./bin/ospacefsd --version` runs;
 S3 adapter integration test passes against real R2 (ADR-011).
 
-## M1 — Read-Only Virtual Drive ⬜
+## M1 — Read-Only Virtual Drive 🟨
 
 **Goal:** mount a space read-only; directory tree and file reads stream from object storage.
 
@@ -28,7 +28,7 @@ Deliverables:
 - Manifest schema + codec (`proto/`)
 - SQLite meta layer: migrations, file-tree CRUD
 - fscore inode/path resolution, attribute policy
-- vfs mount/unmount lifecycle on Linux and macOS (FUSE-T)
+- vfs mount/unmount lifecycle — macOS via loopback NFS (ADR-012), Linux via FUSE
 - getattr / readdir / open / read wired to store Range GETs (no cache yet)
 - Attribute TTL caching
 - Integration test mounting in CI (Linux) + manual demo scripts

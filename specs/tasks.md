@@ -58,9 +58,14 @@ Dependencies: M0 done.
 - [x] T1-03 `internal/fscore`: inode table, path→inode resolution, attribute policy,
   backed by an in-memory manifest source. *Verify: unit tests, no FUSE needed.*
   → **Done 2026-08-24**: tree + FileReader + LoadSpace, 100% unit-tested.
-- [ ] (in progress) T1-04 `internal/vfs`: mount/unmount lifecycle via jacobsa/fuse; Linux
-  `/dev/fuse` + macOS FUSE-T smoke script. *Verify: manual mount on this Mac; Linux
-  instructions doc'd.* — Code complete (`0fb6398`); blocked on FUSE-T install (needs user sudo).
+- [x] (2026-08-25) T1-04 `internal/vfs`: mount/unmount lifecycle — macOS now mounts via
+  the NFS transport (ADR-012); FUSE path retained for Linux, code complete + unit-tested,
+  kernel verification on Linux still pending CI/manual run.
+- [x] (2026-08-25) T1-05 getattr/readdir — verified through live NFS mount (`ls -laR`).
+- [x] (2026-08-25) T1-06 open/read streaming — verified: cat/dd/hash over live mount;
+  byte-perfect incl. positioned reads at block boundaries.
+- [x] (2026-08-25) T1-07 attr TTL — superseded on macOS by kernel NFS attr caching
+  (actimeo); FUSE-side TTL implementation retained for Linux.
 - [ ] T1-05 getattr/readdir/opendir served from manifests.
   *Verify: scripted `ls -R` matches seeded tree.*
 - [ ] T1-06 open/read streaming via store Range GETs (no cache yet); errno mapping
@@ -116,11 +121,12 @@ FastCDC + dedup, E2E encryption, Windows backend.
 
 ## Discovered Tasks
 
-- [ ] T1-D1 Resolve macOS mount transport — jacobsa/fuse ↔ FUSE-T 1.2.7 broken upstream
+- [x] T1-D1 Resolve macOS mount transport — jacobsa/fuse ↔ FUSE-T 1.2.7 broken upstream
   (proven via hellofs isolation). Full evidence, repro, and fix directions in
   [specs/issues/ISSUE-001-fuset-mount-failure.md](issues/ISSUE-001-fuset-mount-failure.md).
-  Recommended path: pure-Go loopback NFS backend (`willscott/go-nfs`) + ADR-012.
-  *Verify: ISSUE-001 §8 acceptance checklist passes on this Mac.*
+  → **Done 2026-08-25**: library validated standalone first (see
+  specs/research/2026-08-25-go-nfs-validation.md), then integrated per ADR-012.
+  ISSUE-001 §8 acceptance checklist passes end-to-end against live R2.
 
 ---
 
