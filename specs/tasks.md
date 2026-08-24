@@ -116,12 +116,23 @@ FastCDC + dedup, E2E encryption, Windows backend.
 
 ## Discovered Tasks
 
-*(append new tasks here with next free ID in their milestone; promote into the milestone
-section when planned)*
+- [ ] T1-D1 Resolve macOS mount transport — jacobsa/fuse ↔ FUSE-T 1.2.7 broken upstream
+  (proven via hellofs isolation). Full evidence, repro, and fix directions in
+  [specs/issues/ISSUE-001-fuset-mount-failure.md](issues/ISSUE-001-fuset-mount-failure.md).
+  Recommended path: pure-Go loopback NFS backend (`willscott/go-nfs`) + ADR-012.
+  *Verify: ISSUE-001 §8 acceptance checklist passes on this Mac.*
 
 ---
 
 ## Session Log
+
+**2026-08-24 — first mount attempt + ISSUE-001 investigation**
+FUSE-T installed by user; mount attempts failed identically at the kernel boundary.
+Systematic isolation: our code exonerated via jacobsa hellofs repro; non-root NFS mounts
+proven permitted; SMB backend of go-nfsv4 reports false success. Concluded upstream
+closed-source helper defect — documented everything in
+`specs/issues/ISSUE-001-fuset-mount-failure.md` for handoff (T1-D1). Demo space `demo`
+remains seeded in R2 for whichever transport lands. Blockers: macOS mount verification.
 
 **2026-08-24 — M1 core implementation (T1-03…T1-07 code, T1-09 seed)**
 Landed fscore (tree/reader/LoadSpace), vfs FUSE server (read-only M1), daemon `-mount`
