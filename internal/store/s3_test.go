@@ -1,0 +1,130 @@
+//go:build integration
+
+package store
+
+// Integration tests against a real S3-compatible endpoint (Cloudflare R2 in
+// development, ADR-011). Skipped unless SPACEFS_ENDPOINT and SPACEFS_BUCKET
+// are set. Run: make test-integration
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/config"
+)
+
+func openTestBackend(t *testing.T) *S3 {
+	t.Helper()
+	if os.Getenv("SPACEFS_ENDPOINT") == "" || os.Getenv("SPACEFS_BUCKET") == "" {
+		t.Skip("SPACEFS_ENDPOINT / SPACEFS_BUCKET not set; skipping integration test")
+	}
+	cfg := config.Defaults().Storage
+	if _, err := config.LoadDotEnv(".env"); err != nil {
+		t.Fatalf("load .env: %v", err)
+	}
+	cfg.ApplyEnv(os.LookupEnv)
+	b, err := OpenS3(cfg)
+	if err != nil {
+		t.Fatalf("open s3: %v", err)
+	}
+	return b
+}
+
+func itestPrefix(t *testing.T) string {
+	t.Helper()
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("itest/%x-%d", rnd, time.Now().Unix())
+}
+
+func TestS3Integration(t *testing.T) {
+	ctx := t.Context()
+	b := openTestBackend(t)
+	defer b.Close()
+
+	prefix := itestPrefix(t)
+	t.Cleanup(func() {
+		objs, _ := b.List(context.Background(), prefix+"/")
+		var wg sync.WaitGroup
+		for _, o := range objs {
+			wg.Add(1)
+			go func(k string) { defer wg.Done(); _ = b.Delete(context.Background(), k) }(o.Key)
+		}
+		wg.Wait()
+	})
+
+	if err := b.Probe(ctx); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+
+	key := prefix + "/blob"
+	payload := make([]byte, 5<<20) // 5 MiB, exercises multipart-free path
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	readAt := func(off, length int64) []byte {
+		t.Helper()
+		rc, err := b.Get(ctx, key, off, length)
+		if err != nil {
+			t.Fatalf("get(%d,%d): %v", off, length, err)
+		}
+		defer rc.Close()
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("read(%d,%d): %v", off, length, err)
+		}
+		return got
+	}
+
+	size := int64(len(payload))
+	if got := readAt(0, -1); !bytes.Equal(got, payload) {
+		t.Fatal("full object mismatch")
+	}
+	mid := size/2 - 3
+	if got := readAt(mid, 6); !bytes.Equal(got, payload[mid:mid+6]) {
+		t.Fatal("mid-range mismatch")
+	}
+	tail := size - 100
+	if got := readAt(tail, -1); !bytes.Equal(got, payload[tail:]) {
+		t.Fatal("tail mismatch")
+	}
+	if got := readAt(size, 10); len(got) != 0 {
+		t.Fatalf("at-eof got %d bytes", len(got))
+	}
+	if _, err := b.Get(ctx, key, size+1, 5); err == nil {
+		t.Fatal("expected error for offset past EOF")
+	}
+
+	info, err := b.Stat(ctx, key)
+	if err != nil || info.Size != size {
+		t.Fatalf("stat = %+v err=%v", info, err)
+	}
+
+	objs, err := b.List(ctx, prefix+"/")
+	if err != nil || len(objs) != 1 || objs[0].Key != key {
+		t.Fatalf("list = %+v err=%v", objs, err)
+	}
+
+	if err := b.Delete(ctx, key); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := b.Stat(ctx, key); !IsNotFound(err) {
+		t.Fatalf("post-delete stat = %v, want ErrNotFound", err)
+	}
+	if err := b.Delete(ctx, key); err != nil {
+		t.Fatalf("idempotent delete: %v", err)
+	}
+}
