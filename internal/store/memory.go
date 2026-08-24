@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -61,7 +62,7 @@ func (m *Memory) Get(_ context.Context, key string, off, length int64) (io.ReadC
 	// Copy so concurrent writers cannot mutate what the reader sees.
 	snapshot := make([]byte, end-start)
 	copy(snapshot, data[start:end])
-	return io.NopCloser(newBytesReader(snapshot)), nil
+	return io.NopCloser(bytes.NewReader(snapshot)), nil
 }
 
 func (m *Memory) Stat(_ context.Context, key string) (ObjectInfo, error) {
