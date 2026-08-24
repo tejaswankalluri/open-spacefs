@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/vfs"
+	vfsnfs "github.com/tejaswankalluri/open-spacefs/internal/vfs/nfs"
 )
 
 var version = "dev"
@@ -34,6 +36,7 @@ func run() error {
 	configPath := flag.String("config", "", "path to YAML config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	mountPoint := flag.String("mount", "", "mount the space at this directory (M1: read-only)")
+	transport := flag.String("transport", "", "nfs (default on darwin) or fuse")
 	space := flag.String("space", "", "space name to expose (defaults to bucket prefix or 'default')")
 	logLevel := flag.String("log-level", "", "override log level (debug|info|warn|error)")
 	logFormat := flag.String("log-format", "", "override log format (text|json)")
@@ -73,7 +76,14 @@ func run() error {
 	if *mountPoint == "" {
 		return serveIdle(ctx, cfg, logger)
 	}
-	return runMount(ctx, cfg, logger, mountOptions(*mountPoint, *space, cfg))
+	t := strings.ToLower(*transport)
+	if t == "" && runtime.GOOS == "darwin" {
+		t = "nfs" // ADR-012
+	}
+	if t == "" {
+		t = "fuse"
+	}
+	return runMount(ctx, cfg, logger, mountOptions(*mountPoint, *space, cfg), t)
 }
 
 // serveIdle is the no-mount skeleton mode: stay alive until signalled.
@@ -101,7 +111,8 @@ func mountOptions(point, space string, cfg *config.Config) vfs.Options {
 	}
 }
 
-func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts vfs.Options) error {
+func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
+	opts vfs.Options, transport string) error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
 		return errors.New("storage not configured: set SPACEFS_* in .env or a config file")
 	}
@@ -134,31 +145,45 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger, opts
 		return err
 	}
 
-	mounted, err := vfs.Mount(opts, backend, tree)
-	if err != nil {
-		return err
+	var mountDir string
+	var unmount func() error
+
+	switch transport {
+	case "nfs":
+		port, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend)
+		if err != nil {
+			return err
+		}
+		defer stopSrv()
+		if err := vfsnfs.MountAt(port, opts.MountPoint); err != nil {
+			return err
+		}
+		mountDir = opts.MountPoint
+		unmount = func() error { return vfsnfs.UnmountAt(opts.MountPoint) }
+	case "fuse":
+		mounted, err := vfs.Mount(opts, backend, tree)
+		if err != nil {
+			return err
+		}
+		mountDir = mounted.Dir()
+		unmount = mounted.Unmount
+		go func() { _ = mounted.Join(ctx) }()
+	default:
+		return fmt.Errorf("unknown transport %q (nfs|fuse)", transport)
 	}
+
 	logger.Info("mounted",
 		"space", opts.Space,
-		"at", mounted.Dir(),
+		"at", mountDir,
+		"transport", transport,
 		"mode", "read-only",
 		"version", version,
 	)
 
-	go func() {
-		<-ctx.Done()
-		logger.Info("unmounting", "at", mounted.Dir())
-		if err := mounted.Unmount(); err != nil {
-			logger.Error("unmount failed", "err", err)
-		}
-	}()
-
-	err = mounted.Join(ctx)
-	switch {
-	case err == nil:
-	case errors.Is(err, context.Canceled):
-	default:
-		return fmt.Errorf("vfs: join: %w", err)
+	<-ctx.Done()
+	logger.Info("unmounting", "at", mountDir)
+	if err := unmount(); err != nil {
+		logger.Error("unmount failed", "err", err)
 	}
 	logger.Info("ospacefsd stopped")
 	return db.Close()

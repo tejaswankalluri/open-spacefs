@@ -6,6 +6,7 @@ package fscore
 import (
 	"fmt"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -232,4 +233,23 @@ func (t *Tree) Attributes(n *Node) fuseops.InodeAttributes {
 		Uid:    uint32(uid),
 		Gid:    uint32(gid),
 	}
+}
+
+// Resolve walks an absolute slash path from the root.
+func (t *Tree) Resolve(p string) (*Node, error) {
+	p = strings.TrimPrefix(path.Clean("/"+p), "/")
+	if p == "" {
+		return t.Root(), nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	cur := t.Root()
+	for _, seg := range strings.Split(p, "/") {
+		child, ok := cur.Children[seg]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		cur = child
+	}
+	return cur, nil
 }

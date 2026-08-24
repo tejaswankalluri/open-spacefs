@@ -90,3 +90,31 @@ func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return total, nil
 }
+
+// ReadBlock returns the full logical bytes of block idx (final block short).
+// Callers typically memoize this; see internal/vfs/nfs.
+func (r *FileReader) ReadBlock(ctx context.Context, idx int64) ([]byte, error) {
+	if idx < 0 || idx >= int64(len(r.man.Blocks)) {
+		return nil, fmt.Errorf("fscore: block %d out of range", idx)
+	}
+	_, length, ok := r.man.BlockSpan(idx)
+	if !ok {
+		return nil, fmt.Errorf("fscore: block %d span", idx)
+	}
+	rc, err := r.b.Get(ctx, proto.BlockKey(r.space, r.man.Blocks[idx].Key), 0, length)
+	if err != nil {
+		return nil, fmt.Errorf("fscore: fetch block %d: %w", idx, err)
+	}
+	defer rc.Close()
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(rc, buf); err != nil {
+		return nil, fmt.Errorf("fscore: read block %d: %w", idx, err)
+	}
+	return buf, nil
+}
+
+// BlockCount exposes how many blocks cover the file.
+func (r *FileReader) BlockCount() int64 { return int64(len(r.man.Blocks)) }
+
+// BlockSize exposes the manifest block size.
+func (r *FileReader) BlockSize() int64 { return r.man.BlockSize }

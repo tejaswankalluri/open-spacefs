@@ -152,3 +152,45 @@ contributors arrive.
 **Consequences:** Downstream gets patent grant protection; redistributors must preserve
 NOTICE and mark changes. Apache-2.0 is GPL v3-compatible but not GPLv2-compatible —
 acceptable; no GPLv2-only embedding anticipated.
+# ADR-012: macOS transport is loopback NFS via willscott/go-nfs
+
+**Status:** Accepted · **Date:** 2026-08-25
+**Supersedes:** the macOS half of ADR-003 (FUSE-T default); Linux keeps jacobsa/fuse
+
+## Context
+
+ISSUE-001 proved jacobsa/fuse ↔ FUSE-T 1.2.7 (closed-source `go-nfsv4`) cannot mount on
+this machine, with two distinct failure modes (silent death; false-success SMB backend).
+Isolation testing exonerated Open-SpaceFS code. Separately, a full validation of
+`willscott/go-nfs` v0.0.4 passed every check against the macOS kernel NFS client,
+including non-root mounting (`specs/research/2026-08-25-go-nfs-validation.md`).
+
+Because FUSE-T's mechanism *is* an internal NFS bridge, direct loopback NFS removes hops
+rather than adding them: equal-or-better performance is structural, not aspirational.
+
+## Decision
+
+On macOS, `ospacefsd` exposes spaces by serving NFSv3 itself with `willscott/go-nfs`
+over a random loopback TCP port and then invoking `/sbin/mount` with explicit
+`port=`/`mountport=` options (non-root). On Linux, mounting remains FUSE via
+jacobsa (`internal/vfs`, unchanged). Selection: `-transport nfs|fuse`, defaulting to
+`nfs` on darwin and `fuse` on linux.
+
+The FS logic stays in `fscore`; the new `internal/vfs/nfs` package adapts it to
+`billy.Filesystem`. Read-only enforcement moves from mount flags into the adapter
+(NFSv3 has no read-only export flag we control) — mutating methods return EROFS.
+
+## Consequences
+
++ No kexts, no third-party installers, no closed-source binaries in the data path
++ Works today on macOS 15.x; known go-nfs/macOS-26.4 handshake issues (TigerFS #34)
+  must be re-verified when we target 26+
+− NFSv3 semantics: no xattrs (Finder tags absent), TTL-based coherence via client
+  actimeo, locking via locallocks — acceptable for v1 media/AI workloads
+− Mount/unmount lifecycle is now ours to orchestrate (exec + wait + diskutil fallback)
+− Poisoned-mountpoint failure mode documented; scripts/tests must use fresh dirs
+
+## Reversibility
+
+`internal/vfs` keeps both transports behind the daemon wiring; nothing in
+`fscore/meta/cache/pipeline/store` knows which transport is active.
