@@ -33,7 +33,8 @@
   put/get/delete probe object). *Verify: smoke passes against real R2; `.env` gitignored.*
   → **Done 2026-08-24**: probe OK against real bucket; `.env` confirmed gitignored.
 - [ ] T0-08 CI workflow: build + test + lint on push/PR.
-  *Verify: green run on GitHub Actions.*
+  *Verify: green run on GitHub Actions.* — **Deferred by owner 2026-08-24**; revisit
+  before M1 exit demo (mount test in CI was its M1 companion).
 - [ ] T0-09 `internal/store.Backend` interface + memory adapter + unit tests
   (Put/Get range/Delete/List semantics).
   *Verify: `go test ./internal/store/...`.*

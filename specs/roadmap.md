@@ -1,7 +1,7 @@
 # Roadmap
 
 > Status legend: ⬜ not started · 🟨 in progress · ✅ done
-> **Current milestone: M0 — Project Scaffold**
+> **Current milestone: M1 — Read-Only Virtual Drive** (M0 open item: T0-08 CI, deferred)
 
 ---
 
