@@ -48,7 +48,10 @@ func run() error {
 	if *logFormat != "" {
 		cfg.Log.Format = *logFormat
 	}
-	logger, err := logging.New(cfg.Log)
+	logger, err := logging.New(logging.Options{
+		Level:  cfg.Log.Level,
+		Format: cfg.Log.Format,
+	})
 	if err != nil {
 		return err
 	}

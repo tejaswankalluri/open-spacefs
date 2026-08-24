@@ -57,11 +57,11 @@ func checkStorage() error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
 		return fmt.Errorf("storage not configured: set SPACEFS_ENDPOINT and SPACEFS_BUCKET (.env or environment)")
 	}
-	b, cleanup, err := store.OpenS3(cfg.Storage)
+	b, err := store.OpenS3(cfg.Storage)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer b.Close()
 	ctx := context.Background()
 	if err := b.Probe(ctx); err != nil {
 		return fmt.Errorf("probe %s: %w", cfg.Storage.Bucket, err)
