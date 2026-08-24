@@ -13,8 +13,9 @@
 - [x] T0-01 Choose license (MIT vs Apache-2.0), add `LICENSE`, reference from README.
   *Verify: file present, `make lint` unaffected.* → **Done 2026-08-24**: Apache-2.0 chosen
   after research (ADR-010); `LICENSE` + `NOTICE` added; README updated.
-- [ ] T0-02 Init Go module `github.com/tejaswankalluri/open-spacefs` (Go ≥ 1.23), `.gitignore`.
-  *Verify: `go build ./...` succeeds on empty packages.*
+- [x] T0-02 Init Go module `github.com/tejaswankalluri/open-spacefs` (Go ≥ 1.23), `.gitignore`.
+  *Verify: `go build ./...` succeeds on empty packages.* → **Done 2026-08-24**: go.mod
+  created (go 1.26.4 toolchain), `.gitignore` added, `go build ./...` exits clean.
 - [ ] T0-03 Makefile: `build`, `test`, `lint` (gofmt/vet/staticcheck), `dev-up`, `dev-down`,
   `seed`, `clean`. Binaries land in `bin/`.
   *Verify: run each target once.*
