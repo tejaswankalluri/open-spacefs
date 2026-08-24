@@ -22,14 +22,16 @@ import (
 
 func openTestBackend(t *testing.T) *S3 {
 	t.Helper()
-	if os.Getenv("SPACEFS_ENDPOINT") == "" || os.Getenv("SPACEFS_BUCKET") == "" {
-		t.Skip("SPACEFS_ENDPOINT / SPACEFS_BUCKET not set; skipping integration test")
-	}
 	cfg := config.Defaults().Storage
-	if _, err := config.LoadDotEnv(".env"); err != nil {
-		t.Fatalf("load .env: %v", err)
+	for _, p := range []string{".env", "../../.env"} {
+		if _, err := config.LoadDotEnv(p); err != nil {
+			t.Fatalf("load %s: %v", p, err)
+		}
 	}
 	cfg.ApplyEnv(os.LookupEnv)
+	if cfg.Endpoint == "" || cfg.Bucket == "" {
+		t.Skip("SPACEFS_ENDPOINT / SPACEFS_BUCKET not set; skipping integration test")
+	}
 	b, err := OpenS3(cfg)
 	if err != nil {
 		t.Fatalf("open s3: %v", err)

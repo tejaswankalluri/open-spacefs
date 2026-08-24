@@ -5,7 +5,7 @@
 
 ---
 
-## M0 — Project Scaffold ⬜
+## M0 — Project Scaffold 🟨
 
 **Goal:** a buildable, tested, linted skeleton with dev infrastructure ready.
 

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -80,6 +81,9 @@ func (s *S3) Get(ctx context.Context, key string, off, length int64) (io.ReadClo
 	start, end, err := clampRange(key, off, length, info.Size)
 	if err != nil {
 		return nil, err
+	}
+	if start == end { // zero-length window (read exactly at EOF): no network call
+		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 
 	opts := minio.GetObjectOptions{}
