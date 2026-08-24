@@ -69,19 +69,22 @@ open-spacefs/
 │   └── control/          control-plane client stub (phase 2)
 ├── proto/                manifest schema + future control-plane API
 ├── deploy/
-│   └── dev/              docker-compose MinIO + seed scripts
+│   └── dev/              dev helpers (env template, seed/demo scripts)
 └── specs/                project documentation & development protocol
 ```
 
 ## Development
 
-Requirements: Go 1.23+, Docker, [FUSE-T](https://www.fuse-t.org/) (macOS) or fuse3 (Linux).
+Requirements: Go 1.23+, a Cloudflare R2 bucket for dev/test (ADR-011),
+[FUSE-T](https://www.fuse-t.org/) (macOS) or fuse3 (Linux).
 
 ```bash
-make dev-up      # start MinIO + seed test bucket
-make build       # build ospacefsd and ospacefs
-make test        # unit + integration tests
-make lint        # vet + staticcheck
+cp deploy/dev/env.example .env   # add your R2 credentials (gitignored)
+make check-storage               # verify R2 connectivity
+make build                       # build ospacefsd and ospacefs
+make test                        # unit tests (no creds needed)
+make test-integration            # integration tests against real R2
+make lint                        # vet + staticcheck
 ```
 
 ## Documentation

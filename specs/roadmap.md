@@ -12,13 +12,13 @@
 Deliverables:
 - Monorepo scaffold per `architecture.md` §3 (packages compile, no behavior yet)
 - `ospacefsd` / `ospacefs` binaries that start, log via slog, load YAML config, exit cleanly
-- Makefile: `build`, `test`, `lint`, `dev-up`, `dev-down`, `seed`, `clean`
-- Docker-compose MinIO + bucket seeding script
+- Makefile: `build`, `test`, `test-integration`, `lint`, `check-storage`, `clean`
+- `.env`-based R2 credential loading + storage connectivity smoke check
 - CI: build + test + lint on push/PR
 - `store.Backend` interface + memory adapter + S3 adapter (with integration tests)
 
-Exit demo: `make dev-up && make build && ./bin/ospacefsd --version` runs;
-S3 adapter integration test passes against MinIO.
+Exit demo: `make build && ./bin/ospacefsd --version` runs;
+S3 adapter integration test passes against real R2 (ADR-011).
 
 ## M1 — Read-Only Virtual Drive ⬜
 
@@ -33,7 +33,7 @@ Deliverables:
 - Attribute TTL caching
 - Integration test mounting in CI (Linux) + manual demo scripts
 
-Exit demo: seed MinIO with a synthetic tree incl. one ≥10 GB file; `ls -R` instant,
+Exit demo: seed the R2 dev bucket with a synthetic tree incl. one ≥10 GB file; `ls -R` instant,
 `cat`/`dd` reads correct ranges; works on both OSes.
 
 ## M2 — Sparse Cache & Streaming Performance ⬜

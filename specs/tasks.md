@@ -16,8 +16,8 @@
 - [x] T0-02 Init Go module `github.com/tejaswankalluri/open-spacefs` (Go ≥ 1.23), `.gitignore`.
   *Verify: `go build ./...` succeeds on empty packages.* → **Done 2026-08-24**: go.mod
   created (go 1.26.4 toolchain), `.gitignore` added, `go build ./...` exits clean.
-- [ ] T0-03 Makefile: `build`, `test`, `lint` (gofmt/vet/staticcheck), `dev-up`, `dev-down`,
-  `seed`, `clean`. Binaries land in `bin/`.
+- [ ] T0-03 Makefile: `build`, `test`, `test-integration` (tag-gated), `lint`
+  (gofmt/vet/staticcheck), `check-storage`, `clean`. Binaries land in `bin/`.
   *Verify: run each target once.*
 - [ ] T0-04 `cmd/ospacefsd` + `cmd/ospacefs` skeletons: `--version`, slog init, config load,
   graceful shutdown on SIGINT/SIGTERM.
@@ -27,16 +27,18 @@
 - [ ] T0-06 `internal/config`: YAML loader with defaults, validation, clear errors
   (storage endpoint/keys/bucket, cache budget/block size, mount opts).
   *Verify: table-driven unit tests incl. invalid configs.*
-- [ ] T0-07 `deploy/dev/docker-compose.yml` (MinIO) + seed script (bucket, synthetic tree,
-  one ≥10 GB sparse-ish object). *Verify: `make dev-up && make seed` then list via mc.*
+- [ ] T0-07 `deploy/dev/env.example` + `.env` loader for R2 creds (endpoint, access key,
+  secret, bucket, prefix) and `make check-storage` connectivity smoke (head bucket,
+  put/get/delete probe object). *Verify: smoke passes against real R2; `.env` gitignored.*
 - [ ] T0-08 CI workflow: build + test + lint on push/PR.
   *Verify: green run on GitHub Actions.*
 - [ ] T0-09 `internal/store.Backend` interface + memory adapter + unit tests
   (Put/Get range/Delete/List semantics).
   *Verify: `go test ./internal/store/...`.*
 - [ ] T0-10 S3 adapter (`minio-go`) behind the interface + integration tests
-  (tag `integration`) incl. Range GET correctness and retry classification.
-  *Verify: `make test-integration` against dev MinIO.*
+  (tag `integration`, skipped without env creds) incl. Range GET correctness and
+  retry classification. Tests use an isolated key prefix and clean up after themselves.
+  *Verify: `make test-integration` against real R2.*
 
 ## M1 — Read-Only Virtual Drive
 
@@ -111,6 +113,13 @@ section when planned)*
 ---
 
 ## Session Log
+
+**2026-08-24 — T0-01/T0-02 session + backend switch**
+Committed specs (`584fc2b`), adopted Apache-2.0 with LICENSE/NOTICE + ADR-010 (`5813624`),
+init go module + gitignore (`1b5f981`). Environment: Go 1.26.4 OK; Docker declined by user —
+Colima installed then uninstalled on request; dev/test storage switched to real Cloudflare R2
+(ADR-011 supersedes ADR-008; all docs updated). **Next:** awaiting R2 credentials in `.env`
+(see `deploy/dev/env.example`, to be created with T0-07); then T0-03 → T0-10. Blockers: none.
 
 **2026-08-24 — spec authoring session**
 Authored all specs (spec/architecture/roadmap/tasks/decisions), README; confirmed module

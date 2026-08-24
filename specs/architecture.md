@@ -31,7 +31,7 @@
 | Linux mounting | `/dev/fuse` directly | No libfuse C dependency |
 | Local metadata | SQLite WAL via `modernc.org/sqlite` | CGO-free → trivial cross-compilation |
 | Object storage | `minio-go` behind internal interface | Covers S3/R2/Wasabi/MinIO; clean Range GET |
-| Dev storage | MinIO in Docker | docker-compose under `deploy/dev/` |
+| Dev/test storage | Real Cloudflare R2 + memory adapter | Creds via `.env` (gitignored); unit tests never need creds (ADR-011) |
 | Logging / config | `log/slog`, YAML | stdlib-first |
 
 ## 3. Component model
@@ -219,7 +219,7 @@ Mutating ops invalidate immediately.
 ## 8. Testing strategy
 
 - **Unit:** chunk math, manifest codec, LRU, journal replay, fscore tree ops (no I/O).
-- **Integration (tag `integration`):** MinIO via testcontainers-go; store adapter CRUD +
+- **Integration (tag `integration`):** real Cloudflare R2 via env creds (ADR-011); store adapter CRUD +
   range correctness; fscore against memory store.
 - **Manual/FUSE demos:** scripts under `deploy/dev/` seed data and run scripted
   `ls/cat/dd/mpv` flows on real mounts (macOS + Linux instructions).

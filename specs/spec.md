@@ -78,7 +78,7 @@ A task is done when **all** hold:
   outside config/logging.
 - **Error handling:** wrap with `%w`; errors from network/storage layers must be retryable-
   aware (classify transient vs permanent).
-- **Testing layers:** unit (no I/O) · integration (MinIO via testcontainers, build tag
+- **Testing layers:** unit (no I/O) · integration (real R2, gated on env creds, tag
   `integration`) · manual FUSE demos (scripts under `deploy/dev/`). FUSE mounts cannot run
   unprivileged in all CIs — integration tests that mount are gated and documented.
 - **Platform parity:** every feature must work on Linux and macOS (FUSE-T). Platform-specific

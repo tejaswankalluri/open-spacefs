@@ -97,14 +97,30 @@ workloads; WAL + single-writer discipline applies.
 
 ## ADR-008: Dev storage backend is Dockerized MinIO
 
-**Status:** Accepted · **Date:** 2026-08-24
+**Status:** Superseded by [ADR-011](#adr-011-devtest-storage-is-real-cloudflare-r2) · **Date:** 2026-08-24
 
 **Context:** Need S3-API-compatible dev target without cloud costs or creds sprawl.
 
-**Decision:** docker-compose MinIO + seed scripts under `deploy/dev/`; all integration
-tests run against it (tag `integration`). Real R2/S3 verified once before releases via config swap.
+**Decision:** ~~docker-compose MinIO + seed scripts under `deploy/dev/`~~ — see ADR-011.
 
-**Consequences:** Free/fast iteration; identical API surface to prod targets.
+## ADR-011: Dev/test storage is real Cloudflare R2
+
+**Status:** Accepted (supersedes ADR-008) · **Date:** 2026-08-24
+
+**Context:** Docker is not installed on the primary dev machine; user declined a local
+container runtime (Colima) after evaluating options and prefers to provide real
+Cloudflare R2 credentials instead.
+
+**Decision:** Development and integration tests run against a real R2 bucket.
+Credentials come from `.env` (gitignored) loaded by config; unit tests always use the
+in-memory store backend so no creds are needed for `make test`. Integration tests
+(tag `integration`) are gated on env presence and skip cleanly when unset.
+A dedicated dev bucket/prefix is used; tests only touch keys under their own prefix.
+
+**Consequences:** No VM/Docker dependency at all; integration tests exercise the exact
+production API from day one. Costs: R2 has no egress fees; storage for test fixtures is
+negligible but must be cleaned up (tests delete their prefix). Requires network access
+for integration runs; CI needs secrets injected (deferred until repo CI is set up).
 
 ## ADR-009: Naming — repo/module/binaries
 
