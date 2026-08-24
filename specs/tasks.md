@@ -55,10 +55,12 @@ Dependencies: M0 done.
 - [x] T1-02 `internal/meta`: migration framework + `files` + `kv` tables CRUD.
   *Verify: unit tests against temp SQLite file.* → **Done 2026-08-24**: append-only
   migrations, WAL via DSN pragmas + BUSY retry, concurrent-upsert test green.
-- [ ] T1-03 `internal/fscore`: inode table, path→inode resolution, attribute policy,
+- [x] T1-03 `internal/fscore`: inode table, path→inode resolution, attribute policy,
   backed by an in-memory manifest source. *Verify: unit tests, no FUSE needed.*
-- [ ] T1-04 `internal/vfs`: mount/unmount lifecycle via jacobsa/fuse; Linux `/dev/fuse`
-  + macOS FUSE-T smoke script. *Verify: manual mount on this Mac; Linux instructions doc'd.*
+  → **Done 2026-08-24**: tree + FileReader + LoadSpace, 100% unit-tested.
+- [ ] (in progress) T1-04 `internal/vfs`: mount/unmount lifecycle via jacobsa/fuse; Linux
+  `/dev/fuse` + macOS FUSE-T smoke script. *Verify: manual mount on this Mac; Linux
+  instructions doc'd.* — Code complete (`0fb6398`); blocked on FUSE-T install (needs user sudo).
 - [ ] T1-05 getattr/readdir/opendir served from manifests.
   *Verify: scripted `ls -R` matches seeded tree.*
 - [ ] T1-06 open/read streaming via store Range GETs (no cache yet); errno mapping
@@ -120,6 +122,15 @@ section when planned)*
 ---
 
 ## Session Log
+
+**2026-08-24 — M1 core implementation (T1-03…T1-07 code, T1-09 seed)**
+Landed fscore (tree/reader/LoadSpace), vfs FUSE server (read-only M1), daemon `-mount`
+mode, and the R2 seeder. Demo space "demo" (3 files incl 10MiB big.bin) is live in the
+bucket; all unit tests + vet + staticcheck green. **Blocker:** first real mount needs
+FUSE-T installed — cask downloaded but pkg requires sudo; user must run
+`brew install --cask fuse-t` in a terminal that can prompt for the password.
+**Next:** install FUSE-T → mount demo space → verify ls/cat/big-file hash → check off
+T1-04..T1-07, write demo-read script (rest of T1-09).
 
 **2026-08-24 — M1 kickoff (T1-01, T1-02)**
 Manifest wire contract (`proto`) and SQLite metadata layer (`meta`) landed, tested,
