@@ -49,10 +49,12 @@
 
 Dependencies: M0 done.
 
-- [ ] T1-01 Manifest types + JSON codec + validation (schema in architecture §4.2),
-  round-trip tests. *Verify: unit tests.*
-- [ ] T1-02 `internal/meta`: migration framework + `files` + `kv` tables CRUD.
-  *Verify: unit tests against temp SQLite file.*
+- [x] T1-01 Manifest types + JSON codec + validation (schema in architecture §4.2),
+  round-trip tests. *Verify: unit tests.* → **Done 2026-08-24**: `proto` package;
+  invariants enforced at Decode (contiguity, exact size sums, hex sha256 keys).
+- [x] T1-02 `internal/meta`: migration framework + `files` + `kv` tables CRUD.
+  *Verify: unit tests against temp SQLite file.* → **Done 2026-08-24**: append-only
+  migrations, WAL via DSN pragmas + BUSY retry, concurrent-upsert test green.
 - [ ] T1-03 `internal/fscore`: inode table, path→inode resolution, attribute policy,
   backed by an in-memory manifest source. *Verify: unit tests, no FUSE needed.*
 - [ ] T1-04 `internal/vfs`: mount/unmount lifecycle via jacobsa/fuse; Linux `/dev/fuse`
@@ -118,6 +120,14 @@ section when planned)*
 ---
 
 ## Session Log
+
+**2026-08-24 — M1 kickoff (T1-01, T1-02)**
+Manifest wire contract (`proto`) and SQLite metadata layer (`meta`) landed, tested,
+linted. Deferred T0-08 CI by owner decision; roadmap banner moved to M1. Key decisions
+made in-code: pragmas via DSN for per-connection busy_timeout; BUSY retry wrapper on
+writes; manifest validation strict at Decode. **Next:** T1-03 fscore inode/tree layer
+(research jacobsa/fuse op model first since vfs glue depends on its shapes), then
+T1-04 mount lifecycle. Blockers: none.
 
 **2026-08-24 — M0 implementation session (T0-03…T0-10 minus CI)**
 Landed logging/config packages, daemon+CLI skeletons, Makefile, memory store backend,
