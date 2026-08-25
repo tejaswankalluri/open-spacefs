@@ -16,6 +16,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
+	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
@@ -26,6 +27,10 @@ type fixture struct {
 	b        *backend
 	store    store.Backend
 	payloads map[string][]byte // path -> original bytes
+	db       *meta.DB
+	gc       *pipeline.GC
+	staging  *pipeline.Staging
+	flusher  *pipeline.Flusher
 }
 
 func seed(t *testing.T, files map[string][]byte) *fixture {
@@ -89,7 +94,55 @@ func seed(t *testing.T, files map[string][]byte) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{b: newBackend("s", tree, st, blockCache, 4), store: st, payloads: files}
+	b := newBackend("s", tree, st, blockCache, 4)
+
+	// Full write stack with fast timings so sweeper-driven commits land
+	// inside test deadlines.
+	staging, err := pipeline.NewStaging(pipeline.Options{
+		Dir: filepath.Join(t.TempDir(), "staging"), RamPoolBytes: 16 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, s := range staging.Sessions() {
+			_ = s.Release()
+		}
+	})
+	flusher, err := pipeline.NewFlusher(st, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(flusher.Close)
+	gc := pipeline.NewGC(st, 0, nil)
+	t.Cleanup(gc.Close)
+	committer, err := pipeline.NewCommitter(st, flusher, gc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.enableWrites(Deps{
+		DB:         mdb,
+		Staging:    staging,
+		Flusher:    flusher,
+		Committer:  committer,
+		Journal:    nil,
+		GC:         gc,
+		BlockSize:  testBS,
+		CommitIdle: 80 * time.Millisecond,
+		SweepEvery: 15 * time.Millisecond,
+	})
+
+	// Mirror daemon behavior: rows must exist in meta for rename/chtimes.
+	for _, r := range rows {
+		if err := mdb.UpsertFile(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return &fixture{
+		b: b, store: st, payloads: files, db: mdb,
+		gc: gc, staging: staging, flusher: flusher,
+	}
 }
 
 func TestStatAndReadDirShape(t *testing.T) {
@@ -158,32 +211,14 @@ func TestOpenAndPositionedReads(t *testing.T) {
 	}
 }
 
-func TestReadOnlyEnforcement(t *testing.T) {
+// TestTempFileAndSymlinkUnsupported pins the two ops v1 does not serve.
+func TestTempFileAndSymlinkUnsupported(t *testing.T) {
 	fx := seed(t, map[string][]byte{"a.txt": []byte("a")})
-	if _, err := fx.b.Create("/b.txt"); err != errReadOnly {
-		t.Errorf("Create: %v", err)
+	if _, err := fx.b.TempFile("/", "p"); err == nil {
+		t.Error("TempFile should be unsupported")
 	}
-	if _, err := fx.b.OpenFile("/a.txt", os.O_RDWR, 0); err != errReadOnly {
-		t.Errorf("OpenFile RDWR: %v", err)
-	}
-	if err := fx.b.Remove("/a.txt"); err != errReadOnly {
-		t.Errorf("Remove: %v", err)
-	}
-	if err := fx.b.Rename("/a.txt", "/b.txt"); err != errReadOnly {
-		t.Errorf("Rename: %v", err)
-	}
-	if err := fx.b.MkdirAll("/z", 0o755); err != errReadOnly {
-		t.Errorf("MkdirAll: %v", err)
-	}
-	fh, err := fx.b.Open("/a.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fh.Write([]byte("x")); err != errReadOnly {
-		t.Errorf("Write through handle: %v", err)
-	}
-	if err := fh.Truncate(0); err != errReadOnly {
-		t.Errorf("Truncate: %v", err)
+	if err := fx.b.Symlink("/a.txt", "/l"); err == nil {
+		t.Error("Symlink should be unsupported")
 	}
 }
 

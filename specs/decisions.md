@@ -408,3 +408,69 @@ long enough for the next mount to classify leftovers.
 Table and payloads are additive migrations; switching to an object-store journal later
 would only serve cross-client coordination, which is explicitly control-plane scope
 (Phase 2) where this design gets revisited anyway.
+
+---
+
+## ADR-017: NFS write-semantics wiring — path-keyed sessions, sweeper-driven commits, sunk AppleDouble traffic
+
+**Date:** 2026-08-26 · **Status:** accepted
+
+### Context
+
+T3-04 connects the pipeline (ADR-014/015/016) to the transport seams identified by
+the write-op probe. Hard constraints from that research: one billy.File per WRITE
+RPC with no close/fsync signal; go-nfs Lstats a path immediately after CREATE;
+SETATTR-size arrives as OpenFile(O_WRONLY|O_EXCL)+Truncate+Close; chmod/chown/
+utimes need billy.Change or cp/tar fail post-write.
+
+### Decision
+
+1. **All mutable state lives in a path-keyed registry** (`writer.byPath`); rwFile
+   handles are stateless per-RPC views (offset cursor only). The registry is also
+   authoritative for files that have never committed — rename/remove of such files
+   work through it before tree/meta know them.
+2. **Created files become visible instantly**: Create registers tree + meta rows at
+   zero size synchronously. go-nfs Lstats within the CREATE RPC; deferring visibility
+   to the first commit returns EIO to every shell.
+3. **Commits are sweeper-driven**: no close/fsync exists upstream, so a 500 ms sweep
+   commits sessions idle ≥3 s (`CommitIdle`) or dirty ≥5 s (`maxDirtyAge`, keeps
+   pre-upload access fresh under continuous writes). Complete blocks upload via the
+   flusher as soon as they fill (generation-deduped). `Sync()` forces
+   journal-drain + wait-idle + commit for direct callers; the NFS COMMIT op remains an
+   upstream no-op (documented honestly).
+4. **Partial overwrites backfill from committed data**: first touch of a block in an
+   existing file seeds the committed prefix below the session's low-water mark
+   (smallest truncate ever applied), so overwriting [10..13) preserves neighbors
+   instead of dense-zeroing them. Backfilled bytes count as staged length; failures
+   leave the block unstaged and reads self-heal through the committed reader.
+5. **Overlay reads resume at `off+total`** after a partial staged fill followed by
+   ErrNotStaged — restarting at the loop-top `cur` re-reads committed data from the
+   range start (found live: byte at block boundary showed stale content while n/err
+   looked healthy).
+6. **AppleDouble / .DS_Store traffic is accepted and discarded** via sinkFile:
+   macOS xattr probes create+write+remove companions constantly; persisting them
+   would churn manifests and R2 storage. Stat on such paths stays ENOENT.
+7. **billy.Change is implemented with v1 semantics**: Chmod acks without storing
+   (served modes fixed 0644/0755 — unblocks cp/tar/rsync), Chtimes refreshes local
+   meta/tree mtime only (no version churn), Chown/Lchown refuse (EPERM).
+8. **Empty directories are in-memory only** (mkdir works this session; the tree
+   rebuilds from file manifests at mount). Directory rename refuses EPERM; rmdir of
+   non-empty ENOTEMPTY; removing a file prunes emptied parent dirs from the tree.
+9. **Rename replaces targets POSIX-style** (session release + manifest delete +
+   GC enqueue of orphaned blocks) and follows active dirty sessions, including ones
+   never committed. A clean file's stored manifest is rewritten immediately (version
+   bump carrying only Path); dirty ones publish the new path at commit.
+
+### Consequences
+
++ Full echo/cp/dd/mv/rm/truncate flows work through Finder-grade kernel traffic
++ Storage converges under concurrent overwrite/upload races; readers self-heal
+− Sweeper cadence (3 s idle / 5 s max-age) bounds cross-process visibility latency —
+  fsync cannot tighten it because COMMIT never reaches us
+− Empty dirs vanish on remount; modes/owners are not persisted (v1 scope)
+
+### Reversibility
+
+Registry/sweeper parameters are constants local to internal/vfs/nfs; persisting modes
+or real directories later means manifest-schema additions (new migration ADR), not
+structural change.

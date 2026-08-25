@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // ErrNotStaged is returned by Session.ReadAt when a requested range must be
@@ -54,12 +56,31 @@ type Session struct {
 	blockSize int64
 	baseSize  int64 // committed size the overlay falls back against
 
+	// backfill, when set, seeds a freshly-touched block with the committed
+	// bytes it should inherit (partial overwrites inside existing files).
+	// A non-nil error means nothing usable was loaded: the block stays
+	// unstaged so reads fall through to committed data instead of zeros.
+	// lowWater is the smallest size any Truncate ever applied: committed
+	// bytes at or beyond it were logically discarded and must not backfill.
+	backfill atomic.Pointer[func(idx int64, dst []byte) error]
+	lowWater atomic.Int64
+
 	st     *Staging
 	mu     sync.Mutex
 	size   int64
 	blocks map[int64]*block
 	spill  *os.File
 	closed bool
+}
+
+// SetBackfill installs the committed-data seeding hook (NFS layer). Must be
+// called before the first write.
+func (s *Session) SetBackfill(fn func(idx int64, dst []byte) error) {
+	if fn == nil {
+		s.backfill.Store(nil)
+		return
+	}
+	s.backfill.Store(&fn)
 }
 
 // Space returns the session's space name.
@@ -70,6 +91,16 @@ func (s *Session) UUID() string { return s.uuid }
 
 // Path returns the slash path this session publishes the file under.
 func (s *Session) Path() string { return s.path }
+
+// SetPath republishes the session under a new path (rename with an active
+// write). The stored manifest picks the new path up at the next commit; a
+// rename over a clean session rewrites the manifest immediately (see the NFS
+// writer's rename flow).
+func (s *Session) SetPath(p string) {
+	s.mu.Lock()
+	s.path = p
+	s.mu.Unlock()
+}
 
 // BlockSize returns the fixed block size staging was opened with.
 func (s *Session) BlockSize() int64 { return s.blockSize }
@@ -141,6 +172,37 @@ func (s *Session) uploadedKeyIfGen(idx int64, gen uint32) (string, bool) {
 	return b.key, true
 }
 
+// BlockGen exposes a block's mutation generation so callers can dedupe work
+// per generation without touching session internals.
+func (s *Session) BlockGen(idx int64) uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.blocks[idx]
+	if b == nil {
+		return 0
+	}
+	return b.gen
+}
+
+// backfillLen reports how many committed bytes block idx should inherit:
+// the committed extent of the block, clipped to the smallest truncate ever
+// applied (bytes at or beyond a shrink were logically discarded).
+func (s *Session) backfillLen(idx int64) int64 {
+	start := idx * s.blockSize
+	committedEnd := s.baseSize - start // may be negative for blocks past EOF
+	if committedEnd <= 0 {
+		return 0
+	}
+	end := committedEnd
+	if lw := s.lowWater.Load(); lw-start < end {
+		end = lw - start
+	}
+	if end > s.blockSize {
+		end = s.blockSize
+	}
+	return end
+}
+
 // spillPath is where this session's spilled blocks live (ADR-014).
 func (s *Session) spillPath() string {
 	return filepath.Join(s.st.opts.Dir, "spaces", s.space, s.uuid+".staging")
@@ -193,6 +255,25 @@ func (s *Session) blockForWrite(idx int64) (*block, error) {
 	if b == nil {
 		b = &block{resident: true}
 		s.blocks[idx] = b
+		// First touch of this block in an existing file: inherit the
+		// committed bytes below the low-water mark so partial overwrites
+		// preserve their surroundings (dense zeros would clobber them).
+		if fn := s.backfill.Load(); fn != nil {
+			if n := s.backfillLen(idx); n > 0 {
+				buf, err := s.grow(b, n)
+				if err != nil {
+					return nil, err
+				}
+				if ferr := (*fn)(idx, buf); ferr != nil {
+					slog.Warn("pipeline: backfill read failed",
+						"uuid", s.uuid, "idx", idx, "err", ferr)
+				} else {
+					// Seeded bytes are valid staged data: track them so reads,
+					// snapshots and spill see the full inherited prefix.
+					b.length = n
+				}
+			}
+		}
 		return b, nil
 	}
 	if !b.resident {
@@ -398,6 +479,8 @@ func (s *Session) UploadedKey(idx int64) (string, bool) {
 // dropped; a block straddling the boundary is cut and re-dirtied, since any
 // uploaded version of it is no longer current. Extending only moves the EOF:
 // the new span is served as zeros (or committed base data) until written.
+// The low-water mark records the shrink so backfill never resurrects
+// discarded bytes.
 func (s *Session) Truncate(n int64) error {
 	if n < 0 {
 		return fmt.Errorf("pipeline: negative truncate %d", n)
@@ -406,6 +489,12 @@ func (s *Session) Truncate(n int64) error {
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
+	}
+	for {
+		lw := s.lowWater.Load()
+		if n >= lw || s.lowWater.CompareAndSwap(lw, n) {
+			break
+		}
 	}
 	for idx, b := range s.blocks {
 		if idx*s.blockSize >= n {

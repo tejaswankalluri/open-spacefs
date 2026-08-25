@@ -152,7 +152,26 @@ Dependencies: M1 exit demo passed.
   Live smoke on m1demo: sweep logged and reclaimed 12 orphaned blocks of old-session
   debris (~50 MiB free-tier storage); clean SIGTERM. Full suite green incl. -race;
   lint clean. fsync()/vfs wiring of GroupJournal lands with T3-04.
-- [ ] T3-04 create/write/truncate/rename/unlink/fsync semantics
+- [x] T3-04 create/write/truncate/rename/unlink/fsync semantics.
+  *Verify: unit suite (per-RPC handle sequences, O_TRUNC, SETATTR-size flow,
+  overlay staged+committed+zero reads, rename incl. target replacement and
+  active dirty sessions, remove+GC enqueue, `._*` sink, mkdir/rmdir/prune,
+  billy.Change acks, Sync force-commit; `go test -race ./...`); live: real-R2
+  mount battery echo/dd-2MiB-sha/append/mv/truncate/rm all pass, clean unmount.*
+  → **Done 2026-08-26**: `internal/vfs/nfs/writer.go` per ADR-017 — path-keyed
+  registry (handles are stateless views), sweeper-driven commits (idle ≥3 s /
+  dirty ≥5 s), created files visible in tree/meta instantly (go-nfs Lstats
+  inside CREATE), partial overwrites backfill committed prefix below the
+  truncate low-water mark, overlay reads resume at off+total after partial
+  staged fills, AppleDouble sunk via sinkFile, billy.Change (Chmod ack,
+  Chtimes local-only, chown EPERM), rename replaces targets POSIX-style and
+  follows uncommitted sessions. fscore gains Tree.Remove (parent pruning) /
+  AddDir; pipeline gains Sessions()/SetPath()/BlockGen(), Journal.ManifestCommitted,
+  SpaceRefs TTL ref-checker. Daemon wires the full write stack (mode=read-write).
+  Two live-only bugs found by the smoke test and fixed: CREATE→EIO from deferred
+  tree visibility, and overlay fallback re-reading from range start (found via a
+  leg-trace harness; also fixed backfill not extending block length).
+  Cleanup verified: recovery sweep reclaimed smoke-test orphans on remount.
 - [ ] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
 
 ## M4 — CLI Product Surface & Observability *(outline — ADR-013)*
@@ -220,6 +239,31 @@ columns, closure-table hierarchy).
 ---
 
 ## Session Log
+
+**2026-08-26 — T3-04: write semantics wired through the NFS transport**
+Connected pipeline to the seams per ADR-017. Structure: path-keyed writer registry
+(all mutable state; handles stateless), sweeper-driven commits (idle 3 s / dirty-age
+5 s — no close/fsync exists upstream), created files visible instantly (go-nfs
+Lstats inside CREATE; deferring = EIO for every shell), partial-overwrite backfill of
+committed prefix gated by a truncate low-water mark, overlay reads resuming at
+off+total, AppleDouble sunk, billy.Change with v1 semantics, POSIX rename/rename-
+over-target/unlink with GC enqueue and uncommitted-session fallbacks. fscore:
+Tree.Remove with empty-parent pruning + AddDir. Daemon wires staging→flusher→
+committer→journal→GC→SpaceRefs; mode=read-write.
+Testing found four real defects pre-commit: overlay fallback re-read committed data
+from range start (byte at block boundary stale while n/err looked healthy — root
+caused via a leg-trace harness, fixed to resume at off+total); backfill didn't extend
+block length (seeded bytes invisible); Tree.Remove never pruned parents despite its
+doc comment; open-for-write stamped the dirty window causing spurious commits that
+raced SETATTR tests. Delegated the overlay loop-fixing to a subagent which converged
+it autonomously. Live smoke vs real R2 on throwaway space t304smoke: echo → cat,
+2 MiB dd SHA-MATCH through commit→read-back, append OK, mv into new subdir + old
+path gone, truncate 2 MiB→100 B, rm all incl. dir pruning via kernel RMDIR, clean
+SIGTERM. Remount recovery sweep reclaimed 5 orphans + cleared journal — T3-03/04
+integration proven; smoke space left clean (free tier respected). Full suite green
+incl. -race; lint green.
+**Next:** T3-05 exit demo scripts (pre-upload access while reading head; kill -9
+mid-write then remount → clean state) at free-tier-safe sizes. Blockers: none.
 
 **2026-08-25 — T3-03: intent journal + recovery sweep + group-commit batching**
 Landed crash-safety plumbing per ADR-016. Decision first (handoff flagged it): journal

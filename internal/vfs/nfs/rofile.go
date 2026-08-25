@@ -44,6 +44,12 @@ func (rc *readerCache) getOrAdd(p string, add func() (*cache.CachedReader, error
 	return r, nil
 }
 
+// Remove drops one path's reader (commit/invalidation): the LRU evict
+// callback releases it without poisoning.
+func (rc *readerCache) Remove(p string) {
+	rc.lru.Remove(p)
+}
+
 // roFile is a billy.File view over one CachedReader.
 type roFile struct {
 	name string

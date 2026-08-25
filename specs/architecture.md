@@ -239,6 +239,15 @@ Notes (as implemented, T3-01 — details in ADR-014):
   in-flight readers may still hold the old manifest) and a final RefChecker consult so
   content shared across files survives (blocks are content-addressed). A nil RefChecker
   retains everything; orphans and crash debris are backstopped by the T3-03 mount sweep.
+- **Transport wiring (T3-04, ADR-017):** `internal/vfs/nfs` keeps all writable state in
+  a path-keyed registry (`writer`); rwFile handles are stateless per-RPC views because
+  go-nfs opens a fresh handle per WRITE. Created files register in tree/meta instantly
+  (go-nfs Lstats within the CREATE RPC). Commits are sweeper-driven (500 ms tick:
+  idle ≥3 s or dirty ≥5 s); complete blocks upload continuously via the flusher;
+  `Sync()` forces drain+commit for direct callers. Partial overwrites backfill their
+  block's committed prefix below the truncate low-water mark. Overlay reads resume at
+  `off+total` after partial staged fills. AppleDouble/`.DS_Store` traffic is sunk.
+  billy.Change: Chmod acks, Chtimes refreshes local mtime only, chown refuses.
 
 ### 5.3 Crash recovery
 
@@ -281,7 +290,7 @@ Mutating ops invalidate immediately.
 | Driver | `/dev/fuse` via jacobsa/fuse | Loopback NFSv3 served by ospacefsd (`willscott/go-nfs`) |
 | Install | `fuse3` pkg (distro) | none |
 | Mount/unmount | fusermount-style, in-process | `/sbin/mount` + `diskutil unmount`, both non-root |
-| Known caveats | tune `max_readahead`/`max_write` mount options | NFSv3 semantics: no xattrs (no Finder tags), actimeo-governed attr freshness, use `locallocks` for POSIX locks when writing (M3+) |
+| Known caveats | tune `max_readahead`/`max_write` mount options | NFSv3 semantics: no xattrs (no Finder tags — AppleDouble companions are sunk, ADR-017), actimeo-governed attr freshness, use `locallocks` for POSIX locks when writing; modes/owners not persisted (Chmod acks, chown EPERM); empty dirs are session-local |
 
 ## 7. Performance engineering notes
 

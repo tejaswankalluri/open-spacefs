@@ -158,6 +158,96 @@ func Build(rows []meta.FileRow) (*Tree, error) {
 	return t, nil
 }
 
+// AddDir creates an in-memory directory node, creating parents as needed.
+// Directories are otherwise implicit (built from file paths); a directory
+// created this way is not persisted and vanishes on remount unless files land
+// inside it. Re-adding an existing dir is a no-op; a file at that path errors.
+func (t *Tree) AddDir(path string) error {
+	segs := splitPath(path)
+	if len(segs) == 0 {
+		return fmt.Errorf("fscore: invalid dir path %q", path)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur := t.Root()
+	for _, seg := range segs {
+		child, ok := cur.Children[seg]
+		switch {
+		case !ok:
+			child = &Node{
+				Inode:    t.nextID,
+				Name:     seg,
+				Parent:   cur,
+				IsDir:    true,
+				Children: map[string]*Node{},
+			}
+			t.nextID++
+			cur.Children[seg] = child
+			t.nodes[child.Inode] = child
+		case !child.IsDir:
+			return fmt.Errorf("fscore: %q is a file", path)
+		}
+		cur = child
+	}
+	return nil
+}
+
+// Remove deletes the leaf at path — a file or an EMPTY directory — pruning
+// directories that become empty up to the root. ErrNotFound when absent.
+func (t *Tree) Remove(path string) error {
+	segs := splitPath(path)
+	if len(segs) == 0 {
+		return fmt.Errorf("fscore: cannot remove root")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	parent := t.Root()
+	for _, seg := range segs[:len(segs)-1] {
+		child, ok := parent.Children[seg]
+		if !ok || !child.IsDir {
+			return ErrNotFound
+		}
+		parent = child
+	}
+	name := segs[len(segs)-1]
+	victim, ok := parent.Children[name]
+	if !ok {
+		return ErrNotFound
+	}
+	if victim.IsDir && len(victim.Children) > 0 {
+		return fmt.Errorf("fscore: %q is a non-empty directory", path)
+	}
+	delete(parent.Children, name)
+	t.dropNode(victim)
+	// Prune directories that just became empty, up to (not including) root.
+	survivor := parent
+	for p := parent; p != t.Root() && len(p.Children) == 0; p = p.Parent {
+		delete(p.Parent.Children, p.Name)
+		t.dropNode(p)
+		survivor = p.Parent
+	}
+	t.bumpMtimes(survivor)
+	return nil
+}
+
+// dropNode unlinks a subtree from the inode table.
+func (t *Tree) dropNode(n *Node) {
+	delete(t.nodes, n.Inode)
+	for _, c := range n.Children {
+		t.dropNode(c)
+	}
+}
+
+// splitPath normalizes and splits a slash path into segments.
+func splitPath(p string) []string {
+	p = strings.TrimPrefix(path.Clean("/"+p), "/")
+	if p == "" || p == "." {
+		return nil
+	}
+	return strings.Split(p, "/")
+}
+
 // Lookup resolves name within parent.
 func (t *Tree) Lookup(parent fuseops.InodeID, name string) (*Node, error) {
 	t.mu.RLock()

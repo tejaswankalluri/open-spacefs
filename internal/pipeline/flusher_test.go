@@ -76,8 +76,9 @@ func (r *recording) List(ctx context.Context, p string) ([]store.ObjectInfo, err
 func (r *recording) Close() error { return r.inner.Close() }
 
 type memJournal struct {
-	mu     sync.Mutex
-	staged map[string]string // "space/uuid/idx" -> key
+	mu        sync.Mutex
+	staged    map[string]string // "space/uuid/idx" -> key
+	committed map[string]int64  // "space/uuid" -> version
 }
 
 func (m *memJournal) StageBlock(space, uuid string, idx int64, key string) error {
@@ -87,6 +88,16 @@ func (m *memJournal) StageBlock(space, uuid string, idx int64, key string) error
 		m.staged = map[string]string{}
 	}
 	m.staged[fmt.Sprintf("%s/%s/%d", space, uuid, idx)] = key
+	return nil
+}
+
+func (m *memJournal) ManifestCommitted(space, uuid string, version int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.committed == nil {
+		m.committed = map[string]int64{}
+	}
+	m.committed[space+"/"+uuid] = version
 	return nil
 }
 

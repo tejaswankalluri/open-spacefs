@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"sync"
@@ -76,6 +77,8 @@ func (st *Staging) Open(space, uuid, path string, blockSize, baseSize int64) (*S
 		size:      baseSize,
 		blocks:    map[int64]*block{},
 	}
+	// No truncate applied yet: every committed byte is eligible for backfill.
+	s.lowWater.Store(math.MaxInt64)
 	st.sessions[key] = s
 	return s, nil
 }
@@ -92,6 +95,17 @@ func (st *Staging) Lookup(space, uuid string) (*Session, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s, !s.closed
+}
+
+// Sessions returns every live session (shutdown drain, status plumbing).
+func (st *Staging) Sessions() []*Session {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]*Session, 0, len(st.sessions))
+	for _, s := range st.sessions {
+		out = append(out, s)
+	}
+	return out
 }
 
 // Forget drops the registry entry for a released session.

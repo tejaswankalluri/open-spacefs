@@ -1,6 +1,7 @@
 // Package nfs exposes an fscore tree to the macOS kernel as a loopback NFSv3
 // export (ADR-012). It adapts fscore nodes/files onto billy.Filesystem, which
-// willscott/go-nfs serves. All mutating paths return EROFS in v1.
+// willscott/go-nfs serves. Write semantics (create/write/truncate/rename/
+// unlink/fsync-class) live in writer.go and pipeline sessions per ADR-017.
 package nfs
 
 import (
@@ -29,15 +30,17 @@ import (
 
 var errReadOnly = errors.New("ospacefs/nfs: read-only transport")
 
-// Export serves space over a fresh loopback listener and returns the chosen port.
+// Export serves space over a fresh loopback listener and returns the chosen
+// port plus a stop function that drains write sessions before closing.
 func Export(space string, tree *fscore.Tree, backend store.Backend,
-	cacheH *cache.Cache, maxReadahead int,
+	cacheH *cache.Cache, maxReadahead int, d Deps,
 ) (port int, stop func(), err error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, nil, fmt.Errorf("nfs: listen: %w", err)
 	}
 	b := newBackend(space, tree, backend, cacheH, maxReadahead)
+	b.enableWrites(d)
 	handler := nfshelper.NewNullAuthHandler(b)
 	cached := nfshelper.NewCachingHandler(handler, 4096)
 	srvErr := make(chan error, 1)
@@ -45,6 +48,11 @@ func Export(space string, tree *fscore.Tree, backend store.Backend,
 		srvErr <- nfsgo.Serve(listener, cached)
 	}()
 	stopFn := func() {
+		if d.Staging != nil { // writer attached ⇒ drain sessions first
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			b.w.shutdown(ctx)
+		}
 		listener.Close()
 		select {
 		case <-srvErr:
@@ -62,6 +70,8 @@ type backend struct {
 	cacheH   *cache.Cache
 	readers  *readerCache
 	maxAhead int
+
+	w *writer // nil until enableWrites; guards accidental RO regressions
 }
 
 func newBackend(space string, tree *fscore.Tree, be store.Backend, ch *cache.Cache, maxReadahead int) *backend {
@@ -73,6 +83,11 @@ func newBackend(space string, tree *fscore.Tree, be store.Backend, ch *cache.Cac
 		readers:  newReaderCache(512),
 		maxAhead: maxReadahead,
 	}
+}
+
+// enableWrites attaches the write layer (ADR-017).
+func (b *backend) enableWrites(d Deps) {
+	b.w = newWriter(b.space, b, d)
 }
 
 func (b *backend) node(p string) (*fscore.Node, error) {
@@ -116,12 +131,60 @@ func (b *backend) openRO(filename string) (billy.File, error) {
 	return &roFile{name: filename, size: cr.Size(), cr: cr}, nil
 }
 
-func (b *backend) Create(string) (billy.File, error)        { return nil, errReadOnly }
-func (b *backend) Rename(_, _ string) error                 { return errReadOnly }
-func (b *backend) Remove(string) error                      { return errReadOnly }
-func (b *backend) TempFile(_, _ string) (billy.File, error) { return nil, errReadOnly }
-func (b *backend) MkdirAll(string, os.FileMode) error       { return errReadOnly }
-func (b *backend) Symlink(_, _ string) error                { return errReadOnly }
+// --- mutating ops (wired through the write layer; ADR-017) ---
+
+func (b *backend) Create(filename string) (billy.File, error) {
+	if b.w == nil {
+		return nil, errReadOnly
+	}
+	return b.w.create(b.clean(filename))
+}
+
+func (b *backend) Rename(oldpath, newpath string) error {
+	if b.w == nil {
+		return errReadOnly
+	}
+	return b.w.rename(oldpath, newpath)
+}
+
+func (b *backend) Remove(filename string) error {
+	if b.w == nil {
+		return errReadOnly
+	}
+	clean := b.clean(filename)
+	if isMetaNoise(clean) {
+		return nil // companions are transient; removal always "succeeds"
+	}
+	node, nerr := b.tree.Resolve(clean)
+	if nerr != nil {
+		// Absent from the tree — but an uncommitted session file lives only
+		// in the registry; removing it must succeed (POSIX unlink semantics).
+		if ent := b.w.entryFor(clean); ent != nil {
+			return b.w.removeUncommitted(clean, ent)
+		}
+		return fs.ErrNotExist
+	}
+	if node.IsDir {
+		return b.w.removeDir(clean)
+	}
+	return b.w.removeFile(clean, node)
+}
+
+func (b *backend) MkdirAll(filename string, perm os.FileMode) error {
+	_ = perm // served mode is fixed 0755 for dirs
+	if b.w == nil {
+		return errReadOnly
+	}
+	return b.w.mkdirAll(b.clean(filename))
+}
+
+func (b *backend) TempFile(_, _ string) (billy.File, error) {
+	return nil, syscall.EPERM // NFSv3 has no temp-file op; never observed in probes
+}
+
+func (b *backend) Symlink(_, _ string) error {
+	return syscall.EPERM // no symlinks in v1
+}
 
 func (b *backend) Readlink(p string) (string, error) {
 	if _, err := b.node(p); err != nil {
@@ -134,17 +197,62 @@ func (b *backend) Open(p string) (billy.File, error) { return b.openRO(p) }
 
 func (b *backend) OpenFile(p string, flag int, _ os.FileMode) (billy.File, error) {
 	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
-		return nil, errReadOnly
+		if b.w == nil {
+			return nil, errReadOnly
+		}
+		return b.w.openWrite(b.clean(p), flag)
 	}
 	return b.openRO(p)
 }
 
+// --- billy.Change: SETATTR mode/uid/gid/times support ---
+// go-nfs routes chmod/chown/utimes here; without the capability cp/tar fail
+// with fchmod EIO after writing data (write-probe finding #6).
+
+// Chmod acknowledges but does not store modes: served modes are fixed 0644
+// (files) / 0755 (dirs). Acknowledging unblocks cp/tar/rsync flows.
+func (b *backend) Chmod(string, os.FileMode) error { return nil }
+
+// Lchown refuses ownership changes — single-user daemon semantics.
+func (b *backend) Lchown(string, int, int) error { return syscall.EPERM }
+
+// Chown mirrors Lchown.
+func (b *backend) Chown(name string, uid, gid int) error { return b.Lchown(name, uid, gid) }
+
+// Chtimes refreshes local mtime freshness (meta row + tree) without a manifest
+// version bump: utimes is cosmetic per-machine state in v1.
+func (b *backend) Chtimes(name string, atime time.Time, mtime time.Time) error {
+	clean := b.clean(name)
+	node, err := b.tree.Resolve(clean)
+	if err != nil || node.File == nil {
+		return fs.ErrNotExist
+	}
+	row, err := b.w.d.DB.GetFileByPath(b.space, strings.TrimPrefix(clean, "/"))
+	if err != nil {
+		return fs.ErrNotExist
+	}
+	row.Mtime = mtime.Unix()
+	if uerr := b.w.d.DB.UpsertFile(row); uerr != nil {
+		return uerr
+	}
+	return b.tree.AddFile(row)
+}
+
 func (b *backend) Stat(p string) (os.FileInfo, error) {
-	n, err := b.node(p)
+	clean := b.clean(p)
+	node, err := b.tree.Resolve(clean)
 	if err != nil {
 		return nil, fs.ErrNotExist
 	}
-	return newNodeInfo(n), nil
+	info := newNodeInfo(node)
+	// Overlay-aware size/mtime for paths with a live write session: ls and
+	// WCC post-attrs reflect staged progress without waiting for a commit.
+	if b.w != nil && !node.IsDir && node.File != nil {
+		if ent := b.w.entryFor(clean); ent != nil {
+			info.overrideSize(ent.sess.Size())
+		}
+	}
+	return info, nil
 }
 
 func (b *backend) Lstat(p string) (os.FileInfo, error) { return b.Stat(p) }
@@ -182,6 +290,8 @@ type nodeInfo struct {
 	n   *fscore.Node
 	uid uint32
 	gid uint32
+
+	overlaySize *int64 // set when a live write session owns the path
 }
 
 func newNodeInfo(n *fscore.Node) *nodeInfo {
@@ -193,11 +303,17 @@ func (i *nodeInfo) Size() int64 {
 	if i.n.IsDir {
 		return 4096
 	}
+	if i.overlaySize != nil {
+		return *i.overlaySize
+	}
 	if i.n.File != nil {
 		return i.n.File.Size
 	}
 	return 0
 }
+
+// overrideSize marks overlay-staged dimensions for active write sessions.
+func (i *nodeInfo) overrideSize(size int64) { i.overlaySize = &size }
 
 func (i *nodeInfo) Mode() fs.FileMode {
 	if i.n.IsDir {

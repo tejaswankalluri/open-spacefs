@@ -16,11 +16,13 @@ import (
 
 // Journal receives durable-upload notifications so crash recovery can reason
 // about which staged blocks already reached the object store (architecture
-// §5.3). The SQLite intent journal provides this in T3-03; nil is valid and
-// disables recording.
+// §5.3). The SQLite-backed GroupJournal provides the implementation; nil is
+// valid and disables recording.
 type Journal interface {
 	// StageBlock records that block idx of a file exists under key.
 	StageBlock(space, uuid string, idx int64, key string) error
+	// ManifestCommitted records that a file's manifest version was published.
+	ManifestCommitted(space, uuid string, version int64) error
 }
 
 // Stats is a point-in-time snapshot of flusher activity.
