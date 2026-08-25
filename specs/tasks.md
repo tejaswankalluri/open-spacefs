@@ -148,8 +148,10 @@ Dependencies: M1 exit demo passed.
 ## Phase 2 *(deferred — do not start without roadmap amendment)*
 
 Control plane (gRPC/Postgres/Redis), packaging (brew/deb/rpm/launchd/systemd),
-FastCDC + dedup, E2E encryption, Windows backend, metadata-heavy dev-tree workloads
-(npm i / cargo build at 10k+-file scale — see roadmap Phase 2).
+FastCDC + dedup (content-addressed identities, BLAKE3-class), E2E encryption, Windows
+backend, metadata-heavy dev-tree workloads (npm i / cargo build at 10k+-file scale —
+see roadmap Phase 2; incl. snapshot schema upgrades: directory-path table, aggregate
+columns, closure-table hierarchy).
 
 ---
 

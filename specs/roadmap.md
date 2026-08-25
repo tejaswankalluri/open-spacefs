@@ -111,10 +111,15 @@ leaves zero processes and no mount-table residue.
   - per-directory lazy loading for 100k+-file trees; local-snapshot remounts that skip
     the network entirely when epoch is unchanged
   - documented scratch-dir guidance (`cargo target/`, `node_modules/.cache` stay local)
+  - snapshot schema upgrades for large trees (pattern-proven by Spacedrive's library
+    design): dedicated directory-path table instead of per-entry path strings,
+    precomputed aggregate columns (size/count), O(1) hierarchy closure queries
   Success bar: builds running inside a mounted tree complete atomically and survive
   `kill -9`; mounting a 50k-file space takes < ~2 s; metadata throughput within an
   order of magnitude of local NVMe.
-- FastCDC chunking + cross-file dedup; E2E encryption at the store seam; Windows backend.
+- FastCDC chunking + cross-file/cross-space dedup keyed on content-addressed
+  identities (BLAKE3-class hashing of whole files, complementing per-block sha256);
+  E2E encryption at the store seam; Windows backend.
 
 ---
 
