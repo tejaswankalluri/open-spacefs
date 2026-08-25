@@ -5,6 +5,7 @@ package meta
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -65,6 +66,20 @@ var migrations = []string{
 	DROP TABLE files;
 	ALTER TABLE files_new RENAME TO files;
 	CREATE INDEX idx_files_space ON files(space);`,
+	// 4: sparse block cache bookkeeping (one row per cached block;
+	// len enables exact budget accounting since final blocks are short)
+	`CREATE TABLE blocks_cached (
+		space       TEXT NOT NULL,
+		file_uuid   TEXT NOT NULL,
+		idx         INTEGER NOT NULL,
+		len         INTEGER NOT NULL,
+		last_access INTEGER NOT NULL DEFAULT (unixepoch()),
+		mversion    INTEGER NOT NULL,
+		PRIMARY KEY(file_uuid, idx)
+	);
+	CREATE INDEX idx_blocks_lru ON blocks_cached(last_access);`,
+	// 5: remember each row's block size so eviction can compute byte offsets
+	`ALTER TABLE blocks_cached ADD COLUMN block_size INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open creates/opens the database at path and applies pending migrations.
@@ -244,3 +259,136 @@ func (d *DB) KvPut(key string, value []byte) error {
 	}
 	return nil
 }
+
+// --- cache bookkeeping ---
+
+// CachedBlock describes one locally-present block.
+type CachedBlock struct {
+	Space      string
+	FileUUID   string
+	Idx        int64
+	Len        int64
+	LastAccess int64
+	MVersion   int64
+	BlockSize  int64
+}
+
+// IsBlockCached reports whether the block is present in the local cache and
+// matches the expected manifest version. A stale-version file's rows are
+// invalidated lazily here.
+func (d *DB) IsBlockCached(space, uuid string, idx, expectVersion int64) (bool, error) {
+	var mv int64
+	err := d.sql.QueryRow(
+		`SELECT mversion FROM blocks_cached WHERE file_uuid=? AND idx=?`,
+		uuid, idx).Scan(&mv)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("meta: cache lookup: %w", err)
+	}
+	if mv != expectVersion {
+		if _, err := d.InvalidateFileBlocks(space, uuid); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+// MarkBlockCached records presence, length, version, and touches LRU.
+func (d *DB) MarkBlockCached(space, uuid string, idx, blockSize, length, version int64) error {
+	_, err := d.execRetry(`INSERT INTO blocks_cached
+		(space, file_uuid, idx, len, block_size, last_access, mversion)
+		VALUES (?,?,?,?,?,unixepoch(),?)
+		ON CONFLICT(file_uuid, idx) DO UPDATE SET
+			len=excluded.len,
+			block_size=excluded.block_size,
+			last_access=unixepoch(),
+			mversion=excluded.mversion`,
+		space, uuid, idx, length, blockSize, version)
+	if err != nil {
+		return fmt.Errorf("meta: mark cached %s#%d: %w", uuid, idx, err)
+	}
+	return nil
+}
+
+// TouchBlock refreshes LRU for one cached block.
+func (d *DB) TouchBlock(uuid string, idx int64) error {
+	_, err := d.execRetry(
+		`UPDATE blocks_cached SET last_access=unixepoch() WHERE file_uuid=? AND idx=?`,
+		uuid, idx)
+	if err != nil {
+		return fmt.Errorf("meta: touch %s#%d: %w", uuid, idx, err)
+	}
+	return nil
+}
+
+// InvalidateFileBlocks drops all cached-block rows for a file (used when its
+// manifest version changed). Returns number of rows removed.
+func (d *DB) InvalidateFileBlocks(space, uuid string) (int64, error) {
+	res, err := d.execRetry(`DELETE FROM blocks_cached WHERE space=? AND file_uuid=?`, space, uuid)
+	if err != nil {
+		return 0, fmt.Errorf("meta: invalidate %s: %w", uuid, err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// EvictableBlocks returns up to limit blocks oldest-accessed first,
+// excluding any whose file is pinned.
+func (d *DB) EvictableBlocks(limit int, pinned map[string]bool) ([]CachedBlock, error) {
+	rows, err := d.sql.Query(
+		`SELECT space, file_uuid, idx, len, last_access, mversion, block_size
+		 FROM blocks_cached ORDER BY last_access ASC LIMIT ?`, limit*4)
+	if err != nil {
+		return nil, fmt.Errorf("meta: evictable query: %w", err)
+	}
+	defer rows.Close()
+	var out []CachedBlock
+	for rows.Next() && len(out) < limit {
+		var cb CachedBlock
+		if err := rows.Scan(&cb.Space, &cb.FileUUID, &cb.Idx, &cb.Len, &cb.LastAccess, &cb.MVersion, &cb.BlockSize); err != nil {
+			return nil, fmt.Errorf("meta: evictable scan: %w", err)
+		}
+		if pinned[cb.FileUUID] {
+			continue
+		}
+		out = append(out, cb)
+	}
+	return out, rows.Err()
+}
+
+// DropBlock removes one bookkeeping row after its bytes were punched out.
+func (d *DB) DropBlock(space, uuid string, idx int64) error {
+	_, err := d.execRetry(`DELETE FROM blocks_cached WHERE space=? AND file_uuid=? AND idx=?`,
+		space, uuid, idx)
+	if err != nil {
+		return fmt.Errorf("meta: drop block %s#%d: %w", uuid, idx, err)
+	}
+	return nil
+}
+
+// CacheBytesUsed reports total cached bytes tracked in kv.
+func (d *DB) CacheBytesUsed() (int64, error) {
+	v, err := d.KvGet("cache_bytes_used")
+	if errors.Is(err, ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var n int64
+	if _, err := fmt.Sscanf(string(v), "%d", &n); err != nil {
+		return 0, fmt.Errorf("meta: cache_bytes_used parse: %w", err)
+	}
+	return n, nil
+}
+
+// SetCacheBytesUsed stores total cached bytes in kv.
+func (d *DB) SetCacheBytesUsed(n int64) error {
+	return d.KvPut("cache_bytes_used", []byte(fmt.Sprintf("%d", n)))
+}
+
+// SQL exposes the raw handle for cache-tooling queries (tests, GC tools).
+func (d *DB) SQL() *sql.DB { return d.sql }

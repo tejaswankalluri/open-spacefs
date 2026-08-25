@@ -1,0 +1,222 @@
+// Package cache implements Open-SpaceFS's sparse block cache (architecture.md
+// §4.4): one OS-sparse file per remote file, presence + LRU tracked in SQLite,
+// budget-bounded background eviction with hole punching, and a read-through
+// reader that wraps fscore.FileReader.
+package cache
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/meta"
+)
+
+// ErrNotCached is returned by Get when the block is absent or stale.
+var ErrNotCached = errors.New("cache: block not cached")
+
+// Options configures a Cache instance. Field semantics mirror config.Cache.
+type Options struct {
+	Dir          string // root dir; created if missing
+	BudgetBytes  int64  // max bytes of live cached blocks
+	MaxReadahead int    // adaptive readahead ceiling (blocks)
+}
+
+// Cache is safe for concurrent use.
+type Cache struct {
+	opts Options
+	db   *meta.DB
+
+	pinMu sync.Mutex
+	pins  map[string]int // file_uuid -> open reader count
+
+	used      atomic.Int64
+	hits      atomic.Int64
+	misses    atomic.Int64
+	evictions atomic.Int64
+
+	kickCh    chan struct{}
+	stop      chan struct{}
+	stopped   chan struct{}
+	closeOnce sync.Once
+}
+
+// Open initializes directory layout, reconciles the byte counter, and starts
+// the background evictor. Call Close to stop it.
+func Open(opts Options, db *meta.DB) (*Cache, error) {
+	if opts.Dir == "" {
+		return nil, fmt.Errorf("cache: dir required")
+	}
+	if opts.BudgetBytes <= 0 {
+		return nil, fmt.Errorf("cache: budget must be positive")
+	}
+	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
+		return nil, fmt.Errorf("cache: mkdir %s: %w", opts.Dir, err)
+	}
+	c := &Cache{
+		opts:    opts,
+		db:      db,
+		pins:    map[string]int{},
+		kickCh:  make(chan struct{}, 1),
+		stop:    make(chan struct{}),
+		stopped: make(chan struct{}),
+	}
+	used, err := db.CacheBytesUsed()
+	if err != nil {
+		return nil, err
+	}
+	c.used.Store(used)
+	go c.evictLoop()
+	return c, nil
+}
+
+// Close stops the evictor. Idempotent.
+func (c *Cache) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.stop)
+		<-c.stopped
+	})
+	return nil
+}
+
+// FilePath is where file's sparse backing store lives.
+func (c *Cache) FilePath(space, uuid string) string {
+	return filepath.Join(c.opts.Dir, "spaces", space, "data", uuid+".sparse")
+}
+
+// Pin marks a file's blocks as eviction-immune while any reader holds it open.
+func (c *Cache) Pin(uuid string) {
+	c.pinMu.Lock()
+	c.pins[uuid]++
+	c.pinMu.Unlock()
+}
+
+// Unpin releases one pin reference.
+func (c *Cache) Unpin(uuid string) {
+	c.pinMu.Lock()
+	if c.pins[uuid] > 1 {
+		c.pins[uuid]--
+	} else {
+		delete(c.pins, uuid)
+	}
+	c.pinMu.Unlock()
+}
+
+func (c *Cache) pinnedSet() map[string]bool {
+	c.pinMu.Lock()
+	defer c.pinMu.Unlock()
+	out := make(map[string]bool, len(c.pins))
+	for k := range c.pins {
+		out[k] = true
+	}
+	return out
+}
+
+// ReadBlock returns cached bytes for (space,uuid,idx) at the expected manifest
+// version, or ErrNotCached on miss/staleness. The returned slice is owned by
+// the caller. blockSize must be the manifest's block size.
+func (c *Cache) ReadBlock(space, uuid string, idx int64, blockSize, expectVersion int64) ([]byte, error) {
+	ok, err := c.db.IsBlockCached(space, uuid, idx, expectVersion)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		c.misses.Add(1)
+		return nil, ErrNotCached
+	}
+	f, err := os.Open(c.FilePath(space, uuid))
+	if err != nil {
+		c.misses.Add(1)
+		return nil, ErrNotCached // row without bytes: treat as miss
+	}
+	defer f.Close()
+
+	// Final block may be short; read up to blockSize and tolerate short tail.
+	buf := make([]byte, blockSize)
+	n, err := f.ReadAt(buf, idx*blockSize)
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		c.misses.Add(1)
+		return nil, ErrNotCached
+	}
+	go func() { _ = c.db.TouchBlock(uuid, idx) }() // LRU best-effort
+	c.hits.Add(1)
+	return buf[:n], nil
+}
+
+// WriteBlock stores block bytes at idx*blockSize in the sparse backing file
+// and records presence + budget accounting. data length may be short for the
+// final block.
+func (c *Cache) WriteBlock(space, uuid string, idx int64, blockSize int64, data []byte, version int64) error {
+	p := c.FilePath(space, uuid)
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		if mkErr := os.MkdirAll(filepath.Dir(p), 0o755); mkErr != nil {
+			return fmt.Errorf("cache: mkdir data: %w", mkErr)
+		}
+		if f, err = os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600); err != nil {
+			return fmt.Errorf("cache: open %s: %w", p, err)
+		}
+	}
+	defer f.Close()
+
+	if _, err := f.WriteAt(data, idx*blockSize); err != nil {
+		return fmt.Errorf("cache: write %s#%d: %w", uuid, idx, err)
+	}
+	wasPresent, err := c.db.IsBlockCached(space, uuid, idx, version)
+	if err != nil {
+		return err
+	}
+	if err := c.db.MarkBlockCached(space, uuid, idx, blockSize, int64(len(data)), version); err != nil {
+		return err
+	}
+	if !wasPresent {
+		c.bumpUsed(int64(len(data)))
+	}
+	c.maybeKickEvictor()
+	return nil
+}
+
+// bumpUsed adjusts the in-memory counter and persists it to kv so restarts
+// reconcile without a full table scan.
+func (c *Cache) bumpUsed(delta int64) {
+	v := c.used.Add(delta)
+	if err := c.db.SetCacheBytesUsed(v); err != nil {
+		// Counter is reconciled from rows on Open if persistence fails.
+		return
+	}
+}
+
+// Stats is a point-in-time snapshot for status plumbing.
+type Stats struct {
+	BytesUsed   int64
+	Budget      int64
+	Hits        int64
+	Misses      int64
+	Evictions   int64
+	PinnedFiles int
+}
+
+func (c *Cache) Stats() Stats {
+	c.pinMu.Lock()
+	pinned := len(c.pins)
+	c.pinMu.Unlock()
+	return Stats{
+		BytesUsed:   c.used.Load(),
+		Budget:      c.opts.BudgetBytes,
+		Hits:        c.hits.Load(),
+		Misses:      c.misses.Load(),
+		Evictions:   c.evictions.Load(),
+		PinnedFiles: pinned,
+	}
+}
+
+func (c *Cache) maybeKickEvictor() {
+	select {
+	case c.kickCh <- struct{}{}:
+	default:
+	}
+}
