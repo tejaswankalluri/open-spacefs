@@ -25,7 +25,7 @@ Planned (M4):
 `
 
 func main() {
-	cmd := "version"
+	cmd := ""
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
 	}
