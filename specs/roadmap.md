@@ -99,6 +99,21 @@ leaves zero processes and no mount-table residue.
   locks + watch streams; daemon switches manifest source to control plane.
 - **M6 Packaging & distribution:** Homebrew formula/cask, .deb/.rpm, launchd agent +
   systemd user unit, signed binaries.
+- **Metadata-heavy dev-tree workloads:** make `npm i`, `cargo build`, and similar
+  bursty creators of tens of thousands of tiny files (caches, registries, toolchains)
+  first-class citizens. Builds on M3's journal + snapshot foundation:
+  - inline small files (≤64 KiB) directly in packed-index entries — no per-file
+    block/manifest objects for the long tail
+  - batched commit sessions tuned for metadata bursts; atomic multi-op commit records
+    via the journal (directory renames, mass create/unlink never half-land)
+  - in-process presence memo replacing per-RPC SQLite lookups (documented
+    single-daemon-per-space assumption)
+  - per-directory lazy loading for 100k+-file trees; local-snapshot remounts that skip
+    the network entirely when epoch is unchanged
+  - documented scratch-dir guidance (`cargo target/`, `node_modules/.cache` stay local)
+  Success bar: builds running inside a mounted tree complete atomically and survive
+  `kill -9`; mounting a 50k-file space takes < ~2 s; metadata throughput within an
+  order of magnitude of local NVMe.
 - FastCDC chunking + cross-file dedup; E2E encryption at the store seam; Windows backend.
 
 ---
