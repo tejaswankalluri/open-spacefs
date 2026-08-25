@@ -65,17 +65,33 @@ Deliverables:
 Exit demo: copy a 5 GB file into the drive while playing its head locally (pre-upload access);
 `kill -9` mid-write then remount → clean state, no corruption.
 
-## M4 — CLI Polish & Observability ⬜
+## M4 — CLI Product Surface & Observability ⬜
 
-**Goal:** daily-drivable tooling and introspection.
+**Goal:** `ospacefs` is the only tool users touch. It configures storage, discovers
+spaces, and mounts/manages drives by supervising background `ospacefsd` processes —
+users never invoke the daemon directly (ADR-013).
 
 Deliverables:
-- CLI: `mount/unmount/status/cache clear/config validate`
-- Prometheus metrics endpoint, pprof admin port
-- fio benchmark harness + recorded baselines
-- Tuning pass (attr TTLs, readahead, flusher concurrency)
+- Extensible command framework: subcommand registry so new commands plug in without core
+  changes; consistent help/flags, scriptable `--json` output, stable exit codes
+- `ospacefs config` — set/get S3 credentials, endpoint, bucket, cache budget (persisted at
+  `~/.config/open-spacefs/config.yaml`, mode 0600; `SPACEFS_*` env overrides still win);
+  `config verify` connectivity probe (absorbs `check-storage`)
+- `ospacefs spaces list` — enumerate spaces in the configured bucket/prefix
+- `ospacefs mount <space> [--at DIR]` — spawn + supervise a detached ospacefsd, wait until
+  the mount is live; default mountpoint `~/OpenSpaceFS/<space>`; duplicate-mount guard and
+  stale/poisoned-mountpoint recovery; `ospacefs logs [space]` tails the daemon log
+- `ospacefs unmount <space|dir>` — graceful stop, clean unmount, registry cleanup
+- `ospacefs status` — mounted spaces, daemon PID/liveness, cache stats (hits/budget),
+  version; backed by a local status channel on the daemon (localhost HTTP or Unix socket)
+  that also serves Prometheus metrics + pprof admin port
+- `ospacefs cache clear [--space]`
+- Tuning pass (attr TTLs, readahead window, flusher concurrency) + benchmark re-run vs
+  the M2 baseline
 
-Exit demo: `ospacefs status` shows live metrics; benchmark report committed.
+Exit demo: from a clean checkout, using ONLY `ospacefs`: configure creds → list spaces →
+mount `m2bench` → read/hash a seeded file → `status` shows live cache stats → `unmount`
+leaves zero processes and no mount-table residue.
 
 ## Phase 2 (deferred) ⬜
 

@@ -194,3 +194,47 @@ The FS logic stays in `fscore`; the new `internal/vfs/nfs` package adapts it to
 
 `internal/vfs` keeps both transports behind the daemon wiring; nothing in
 `fscore/meta/cache/pipeline/store` knows which transport is active.
+
+---
+
+## ADR-013: CLI-managed daemon — `ospacefs` is the sole user surface
+
+**Date:** 2026-08-25 · **Status:** accepted
+
+### Context
+
+Until M3, driving Open-SpaceFS means hand-running `ospacefsd -mount <dir> -space <s>`
+and managing PIDs, mountpoints, and shutdown manually. That is untenable for daily use,
+unfriendly to non-terminal users, and awkward for M6 packaging (launchd/systemd units
+want a supervised, restartable model). Users think in terms of one tool.
+
+### Decision
+
+`ospacefs` becomes the only documented user interface. The CLI owns:
+
+- configuration storage (`~/.config/open-spacefs/config.yaml`, 0600; env overrides win)
+- space discovery against the configured bucket
+- daemon lifecycle: spawning detached `ospacefsd` children, a local PID/state registry,
+  wait-for-mount readiness, duplicate-mount guards, stale-state recovery, graceful stop
+- introspection via a local status channel on the daemon (localhost HTTP or Unix socket;
+  exact mechanism chosen at implementation), which also serves Prometheus metrics/pprof
+
+The command layer uses an extensible subcommand registry so future commands (cache,
+sync, snapshot, …) plug in without core changes. `ospacefsd` keeps its current flags for
+development/debugging but is no longer documented as user-facing.
+
+### Consequences
+
++ One learning surface; scriptable (`--json`, stable exit codes); natural fit for M6
+  launchd/systemd integration (CLI re-execs/monitors the daemon)
++ Registry enables crash detection and self-healing mounts
+− CLI grows real responsibilities (process supervision, registry hygiene) — new failure
+  modes to test
+− Daemon needs a controlled local status endpoint (authz trivial: loopback + uid)
+− Breaking change for existing docs/scripts that invoke the daemon directly
+
+### Reversibility
+
+Daemon flags and behavior are unchanged; the CLI is a supervision layer over the same
+exec boundary. Reverting means documenting direct daemon use again — no data-format or
+wire changes involved.

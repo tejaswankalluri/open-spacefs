@@ -121,11 +121,18 @@ Dependencies: M1 exit demo passed.
 - [ ] T3-04 create/write/truncate/rename/unlink/fsync semantics
 - [ ] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
 
-## M4 — CLI Polish & Observability *(outline)*
+## M4 — CLI Product Surface & Observability *(outline — ADR-013)*
 
-- [ ] T4-01 CLI subcommands: mount/unmount/status/cache clear/config validate
-- [ ] T4-02 Prometheus metrics + pprof admin port
-- [ ] T4-03 Tuning pass (attr TTL, readahead, flusher concurrency); benchmark re-run
+- [ ] T4-01 Extensible CLI command framework (subcommand registry, help, --json,
+      stable exit codes)
+- [ ] T4-02 `ospacefs config` — creds/endpoint/bucket/cache persisted 0600 with env
+      overrides; `config verify` probe (absorb check-storage)
+- [ ] T4-03 `ospacefs spaces list` — bucket prefix discovery
+- [ ] T4-04 `ospacefs mount/unmount/logs` — spawn+supervise detached ospacefsd,
+      wait-ready, PID/state registry, duplicate guard, poisoned-mountpoint recovery
+- [ ] T4-05 Daemon local status channel; `ospacefs status`; Prometheus + pprof endpoints
+- [ ] T4-06 `ospacefs cache clear/stats` surfacing Cache.Stats()
+- [ ] T4-07 Tuning pass (attr TTL, readahead, flusher concurrency); benchmark re-run
 
 ## Phase 2 *(deferred — do not start without roadmap amendment)*
 
