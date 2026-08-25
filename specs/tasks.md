@@ -94,12 +94,16 @@ Dependencies: M1 exit demo passed.
   *Verify: concurrent-miss unit test asserts single fetch.*
 - [ ] T2-04 Adaptive sequential readahead (window 1→8).
   *Verify: benchmark shows improved cold seq throughput vs T2-03 state.*
-- [ ] T2-05 Cache accounting + status plumbing for CLI/metrics.
-  *Verify: internal status endpoint reports hit rate/budget.*
+- [x] T2-05 Cache accounting + status plumbing for CLI/metrics.
+  *Verify: internal status endpoint reports hit rate/budget.* → **Done 2026-08-25**:
+  Cache.Stats() (bytes/hits/misses/evictions/pins) wired into daemon; user-facing
+  `ospacefs status` surface intentionally lands with M4 CLI polish.
 - [ ] T2-06 fio benchmark harness + baseline doc (seq 1M / rand 4K / rand 1M).
   *Verify: report committed under `specs/benchmarks/`.*
-- [ ] T2-07 **M2 exit demo**: 10 GB scrub + replay metrics recorded.
-  *Verify: roadmap M2 exit criteria met.*
+- [ ] (in progress) T2-07 **M2 exit demo**: scrub + replay metrics recorded.
+  *Verify: roadmap M2 exit criteria met.* → 10 MiB live baseline captured
+  (specs/benchmarks/M2-baseline.md): cold random scrub 8.14s vs replay 0.019s
+  (~430×). Outstanding: 10 GiB-scale run in a network-friendly window.
 
 ## M3 — Write Path & Crash Safety *(outline)*
 
