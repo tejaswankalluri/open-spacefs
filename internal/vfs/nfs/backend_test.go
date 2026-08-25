@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	nfsfile "github.com/willscott/go-nfs/file"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -30,6 +32,19 @@ func seed(t *testing.T, files map[string][]byte) *fixture {
 	t.Helper()
 	st := store.NewMemory()
 	t.Cleanup(func() { st.Close() })
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	mdb, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mdb.Close() })
+	blockCache, err := cache.Open(cache.Options{
+		Dir: cacheDir, BudgetBytes: 64 << 20, MaxReadahead: 4,
+	}, mdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { blockCache.Close() })
 
 	// Tree is built directly from rows; meta DB integration lives in fscore tests.
 	var rows []meta.FileRow
@@ -72,7 +87,7 @@ func seed(t *testing.T, files map[string][]byte) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{b: newBackend("s", tree, st), store: st, payloads: files}
+	return &fixture{b: newBackend("s", tree, st, blockCache, 4), store: st, payloads: files}
 }
 
 func TestStatAndReadDirShape(t *testing.T) {

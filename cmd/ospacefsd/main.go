@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/logging"
@@ -150,11 +151,26 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 
 	switch transport {
 	case "nfs":
-		port, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend)
+		cacheOpts := cache.Options{
+			Dir:          cfg.Cache.Dir,
+			BudgetBytes:  cfg.Cache.BudgetBytes,
+			MaxReadahead: cfg.Cache.Readahead,
+		}
+		blockCache, err := cache.Open(cacheOpts, db)
+		if err != nil {
+			return err
+		}
+		defer blockCache.Close()
+		port, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend,
+			blockCache, cfg.Cache.Readahead)
 		if err != nil {
 			return err
 		}
 		defer stopSrv()
+		logger.Info("cache ready",
+			"dir", cacheOpts.Dir,
+			"budget_bytes", cacheOpts.BudgetBytes,
+			"readahead", cfg.Cache.Readahead)
 		if err := vfsnfs.MountAt(port, opts.MountPoint); err != nil {
 			return err
 		}

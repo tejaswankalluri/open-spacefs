@@ -4,9 +4,9 @@
 package nfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -21,6 +21,7 @@ import (
 	nfsfile "github.com/willscott/go-nfs/file"
 	nfshelper "github.com/willscott/go-nfs/helpers"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -28,12 +29,13 @@ import (
 var errReadOnly = errors.New("ospacefs/nfs: read-only transport")
 
 // Export serves space over a fresh loopback listener and returns the chosen port.
-func Export(space string, tree *fscore.Tree, backend store.Backend) (port int, stop func(), err error) {
+func Export(space string, tree *fscore.Tree, backend store.Backend,
+	cacheH *cache.Cache, maxReadahead int) (port int, stop func(), err error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, nil, fmt.Errorf("nfs: listen: %w", err)
 	}
-	b := newBackend(space, tree, backend)
+	b := newBackend(space, tree, backend, cacheH, maxReadahead)
 	handler := nfshelper.NewNullAuthHandler(b)
 	cached := nfshelper.NewCachingHandler(handler, 4096)
 	srvErr := make(chan error, 1)
@@ -52,19 +54,24 @@ func Export(space string, tree *fscore.Tree, backend store.Backend) (port int, s
 
 // backend implements billy.Filesystem over the fscore tree.
 type backend struct {
-	space   string
-	tree    *fscore.Tree
-	backend store.Backend
-	caches  *caches
+	space    string
+	tree     *fscore.Tree
+	backend  store.Backend
+	cacheH   *cache.Cache
+	readers  *readerCache
+	maxAhead int
 }
 
-func newBackend(space string, tree *fscore.Tree, be store.Backend) *backend {
-	return &backend{space: space, tree: tree, backend: be, caches: newCaches()}
+func newBackend(space string, tree *fscore.Tree, be store.Backend, ch *cache.Cache, maxReadahead int) *backend {
+	return &backend{
+		space:    space,
+		tree:     tree,
+		backend:  be,
+		cacheH:   ch,
+		readers:  newReaderCache(512),
+		maxAhead: maxReadahead,
+	}
 }
-
-// blockSizeOf reads the block size from a reader's manifest via a probe read;
-// readers memoize manifests so this stays cheap.
-func blockSizeOf(r *fscore.FileReader) int64 { return r.BlockSize() }
 
 func (b *backend) node(p string) (*fscore.Node, error) {
 	n, err := b.tree.Resolve(b.clean(p))
@@ -84,14 +91,26 @@ func (b *backend) clean(p string) string {
 }
 
 func (b *backend) openRO(filename string) (billy.File, error) {
-	r, err := b.cachedReader(filename)
+	n, err := b.node(filename)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EISDIR) {
-			return nil, err
+		return nil, fs.ErrNotExist
+	}
+	if n.IsDir || n.File == nil {
+		return nil, syscall.EISDIR
+	}
+	cr, err := b.readers.getOrAdd(filename, func() (*cache.CachedReader, error) {
+		r, rerr := fscore.OpenReader(context.Background(), b.backend, n.File)
+		if rerr != nil {
+			return nil, rerr
 		}
+		return cache.NewCachedReader(b.cacheH, r,
+			n.File.Space, n.File.UUID, n.File.Version,
+			cache.ReaderOpts{MaxReadahead: b.maxAhead})
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &roFile{name: filename, size: r.Size(), be: b}, nil
+	return &roFile{name: filename, size: cr.Size(), cr: cr}, nil
 }
 
 func (b *backend) Create(string) (billy.File, error)        { return nil, errReadOnly }
@@ -153,48 +172,6 @@ func (b *backend) Chroot(p string) (billy.Filesystem, error) { return b, nil }
 func (b *backend) Root() string                              { return "/" }
 
 var _ billy.Filesystem = (*backend)(nil)
-
-// --- file ---
-
-type roFile struct {
-	name string
-	size int64
-	be   *backend
-}
-
-func (f *roFile) Name() string { return f.name }
-func (f *roFile) Read(p []byte) (int, error) {
-	return f.ReadAt(p, 0)
-}
-func (f *roFile) ReadAt(p []byte, off int64) (int, error) {
-	n, err := f.be.readThrough(f.name, p, off)
-	if n < len(p) && err == nil {
-		err = io.EOF
-	}
-	if err == io.EOF && n > 0 {
-		err = nil
-	}
-	return n, err
-}
-func (f *roFile) Seek(offset int64, whence int) (int64, error) {
-	switch whence {
-	case io.SeekEnd:
-		offset += f.size
-	case io.SeekCurrent:
-		// stateless adapter: absolute positioning only is supported
-	}
-	if offset < 0 || offset > f.size {
-		return 0, fmt.Errorf("nfs: seek out of range")
-	}
-	return offset, nil
-}
-func (f *roFile) Write([]byte) (int, error) { return 0, errReadOnly }
-func (f *roFile) Close() error              { return nil }
-func (f *roFile) Lock() error               { return nil }
-func (f *roFile) Unlock() error             { return nil }
-func (f *roFile) Truncate(int64) error      { return errReadOnly }
-
-var _ billy.File = (*roFile)(nil)
 
 // --- info ---
 
