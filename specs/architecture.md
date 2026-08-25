@@ -226,6 +226,18 @@ Notes (as implemented, T3-01 — details in ADR-014):
   interface; T3-03 provides the SQLite implementation.
 - COMMIT (NFS fsync) is a protocol no-op in go-nfs v0.0.4 — durability is driven by the
   flusher cadence plus the commit policy, never by client fsync.
+- **Manifest commit (T3-02, ADR-015):** `Committer.Commit` freezes a consistent view of
+  the session, composes each logical block from uploaded keys / staged bytes merged with
+  their committed remainder / untouched base blocks (truncate-shrink materializes cut
+  straddling blocks; extension holes become dense zero blocks), validates, and PUTs
+  manifest version+1 with an optimistic read-confirm-rebase CAS loop. Sessions stay live:
+  writes after the freeze belong to the next commit, and committed blocks flip to
+  uploaded state so idle re-commits are no-ops.
+- **Superseded-block GC (T3-02):** keys dropped by a commit go to `pipeline.GC`, which
+  deletes asynchronously after a grace window (`cache.gc_grace_seconds`, default 300 s —
+  in-flight readers may still hold the old manifest) and a final RefChecker consult so
+  content shared across files survives (blocks are content-addressed). A nil RefChecker
+  retains everything; orphans and crash debris are backstopped by the T3-03 mount sweep.
 
 ### 5.3 Crash recovery
 
@@ -235,6 +247,10 @@ On mount start:
    (idempotent keys); manifests never half-commit because CAS replace is atomic.
 2. Sweep: staged-but-uncommitted dirty state is discarded (app lost its write; POSIX allows this).
 3. Orphan scan (throttled): cached blocks not referenced by any current manifest are deleted.
+
+Note (T3-02): between commits, the runtime GC (grace window + RefChecker, ADR-015)
+reclaims superseded blocks; the mount-time orphan scan above is the backstop for
+crash debris and anything the runtime GC deferred or leaked.
 
 ### 5.4 Eviction
 

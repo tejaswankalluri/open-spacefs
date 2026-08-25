@@ -182,17 +182,7 @@ func (f *Flusher) process(j job) {
 	if !ok {
 		return // dropped/truncated before we ran
 	}
-	key := hashKey(data)
-	objKey := proto.BlockKey(j.ses.Space(), key)
-
-	var err error
-	for attempt := 0; attempt < maxPutAttempts; attempt++ {
-		err = f.b.Put(context.Background(), objKey, bytes.NewReader(data), int64(len(data)))
-		if err == nil || !store.IsTransient(err) {
-			break
-		}
-		time.Sleep(backoffSteps[min(attempt, len(backoffSteps)-1)])
-	}
+	key, err := f.PutBlock(context.Background(), j.ses.Space(), data)
 	if err != nil {
 		f.mu.Lock()
 		f.failures++
@@ -221,6 +211,27 @@ func (f *Flusher) process(j job) {
 				"space", j.ses.Space(), "uuid", j.ses.UUID(), "idx", j.idx, "err", jerr)
 		}
 	}
+}
+
+// PutBlock uploads one block payload synchronously under the transient-retry
+// policy and returns its content key. Shared by background jobs and by
+// Committer's merged/tail/zero-block composition. It does not touch session
+// state or the journal — callers own both.
+func (f *Flusher) PutBlock(ctx context.Context, space string, data []byte) (string, error) {
+	key := hashKey(data)
+	objKey := proto.BlockKey(space, key)
+	var err error
+	for attempt := 0; attempt < maxPutAttempts; attempt++ {
+		err = f.b.Put(ctx, objKey, bytes.NewReader(data), int64(len(data)))
+		if err == nil || !store.IsTransient(err) {
+			break
+		}
+		sleepBackoff(attempt)
+	}
+	if err != nil {
+		return "", fmt.Errorf("pipeline: put %s: %w", objKey, err)
+	}
+	return key, nil
 }
 
 func (f *Flusher) trackInflight(delta int) {
@@ -256,4 +267,8 @@ func (f *Flusher) Close() {
 func hashKey(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func sleepBackoff(attempt int) {
+	time.Sleep(backoffSteps[min(attempt, len(backoffSteps)-1)])
 }

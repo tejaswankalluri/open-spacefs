@@ -42,10 +42,14 @@ func NewStaging(opts Options) (*Staging, error) {
 }
 
 // Open returns the writable session for (space, uuid), creating it if needed.
-// baseSize is the file's committed size; writes past it extend with holes.
-func (st *Staging) Open(space, uuid string, blockSize, baseSize int64) (*Session, error) {
+// path is the slash path commits publish the file under; baseSize is the
+// file's committed size — writes past it extend with holes.
+func (st *Staging) Open(space, uuid, path string, blockSize, baseSize int64) (*Session, error) {
 	if space == "" || uuid == "" {
 		return nil, fmt.Errorf("pipeline: space and uuid required")
+	}
+	if path == "" {
+		return nil, fmt.Errorf("pipeline: path required")
 	}
 	if blockSize <= 0 {
 		return nil, fmt.Errorf("pipeline: blockSize %d must be positive", blockSize)
@@ -65,6 +69,7 @@ func (st *Staging) Open(space, uuid string, blockSize, baseSize int64) (*Session
 	s := &Session{
 		space:     space,
 		uuid:      uuid,
+		path:      path,
 		blockSize: blockSize,
 		baseSize:  baseSize,
 		st:        st,

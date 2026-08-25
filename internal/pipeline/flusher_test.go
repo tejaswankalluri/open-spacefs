@@ -110,7 +110,7 @@ func TestFlushAllUploadsContentAddressed(t *testing.T) {
 	defer f.Close()
 
 	st := newTestStaging(t, 1<<20)
-	s, _ := st.Open("demo", "f1", testBlockSize, 0)
+	s, _ := st.Open("demo", "f1", "media/f1.bin", testBlockSize, 0)
 	b0 := blockPayload(t, 10, testBlockSize)
 	b1 := blockPayload(t, 20, testBlockSize)
 	if _, err := s.WriteAt(b0, 0); err != nil {
@@ -165,7 +165,7 @@ func TestTransientRetriesThenSucceeds(t *testing.T) {
 	defer f.Close()
 
 	st := newTestStaging(t, 1<<20)
-	s, _ := st.Open("sp", "retry", testBlockSize, 0)
+	s, _ := st.Open("sp", "retry", "retry.bin", testBlockSize, 0)
 	payload := blockPayload(t, 3, testBlockSize)
 	if _, err := s.WriteAt(payload, 0); err != nil {
 		t.Fatal(err)
@@ -191,7 +191,7 @@ func TestPermanentFailureKeepsDirtyAndReports(t *testing.T) {
 	defer f.Close()
 
 	st := newTestStaging(t, 1<<20)
-	s, _ := st.Open("sp", "permfail", testBlockSize, 0)
+	s, _ := st.Open("sp", "permfail", "permfail.bin", testBlockSize, 0)
 	payload := blockPayload(t, 4, testBlockSize)
 	if _, err := s.WriteAt(payload, 0); err != nil {
 		t.Fatal(err)
@@ -217,7 +217,7 @@ func TestBoundedConcurrency(t *testing.T) {
 	defer f.Close()
 
 	st := newTestStaging(t, 1<<22)
-	s, _ := st.Open("sp", "bounded", testBlockSize, 0)
+	s, _ := st.Open("sp", "bounded", "bounded.bin", testBlockSize, 0)
 	for i := 0; i < 8; i++ {
 		if _, err := s.WriteAt(blockPayload(t, byte(i), testBlockSize), int64(i*testBlockSize)); err != nil {
 			t.Fatal(err)
@@ -251,7 +251,7 @@ func TestOverwriteDuringUploadConverges(t *testing.T) {
 	defer f.Close()
 
 	st := newTestStaging(t, 1<<20)
-	s, _ := st.Open("sp", "racey", testBlockSize, 0)
+	s, _ := st.Open("sp", "racey", "racey.bin", testBlockSize, 0)
 	v1 := blockPayload(t, 100, testBlockSize)
 	v2 := append([]byte{}, v1...)
 	v2[7] = 0xEE
@@ -308,7 +308,7 @@ func TestTailBlockNotAutoFlushed(t *testing.T) {
 	defer f.Close()
 
 	st := newTestStaging(t, 1<<20)
-	s, _ := st.Open("sp", "tail", testBlockSize, 0)
+	s, _ := st.Open("sp", "tail", "tail.bin", testBlockSize, 0)
 	if _, err := s.WriteAt(blockPayload(t, 1, 512), 0); err != nil {
 		t.Fatal(err)
 	}

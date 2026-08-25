@@ -50,6 +50,7 @@ type block struct {
 type Session struct {
 	space     string
 	uuid      string
+	path      string // slash path in the space; immutable for the session
 	blockSize int64
 	baseSize  int64 // committed size the overlay falls back against
 
@@ -67,6 +68,9 @@ func (s *Session) Space() string { return s.space }
 // UUID returns the session's file UUID.
 func (s *Session) UUID() string { return s.uuid }
 
+// Path returns the slash path this session publishes the file under.
+func (s *Session) Path() string { return s.path }
+
 // BlockSize returns the fixed block size staging was opened with.
 func (s *Session) BlockSize() int64 { return s.blockSize }
 
@@ -76,6 +80,65 @@ func (s *Session) Size() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.size
+}
+
+// FrozenBlock is the commit-time view of one staged block.
+type FrozenBlock struct {
+	Length int64
+	Gen    uint32
+	Key    string // uploaded content key; "" while dirty
+}
+
+// FrozenView is a point-in-time snapshot of session state taken by
+// Committer.Commit. Writes landing after the freeze belong to the next
+// commit; block bytes composed during this commit are clamped to Size.
+type FrozenView struct {
+	Size     int64
+	BaseSize int64
+	Blocks   map[int64]FrozenBlock
+}
+
+// DirtyCount reports how many blocks in the view hold uncommitted bytes.
+func (fv *FrozenView) DirtyCount() int {
+	n := 0
+	for _, fb := range fv.Blocks {
+		if fb.Key == "" {
+			n++
+		}
+	}
+	return n
+}
+
+// freeze captures a consistent view under the session lock. It never fails:
+// a closed session yields an empty view (Commit rejects that beforehand).
+func (s *Session) freeze() *FrozenView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fv := &FrozenView{
+		Size:     s.size,
+		BaseSize: s.baseSize,
+		Blocks:   make(map[int64]FrozenBlock, len(s.blocks)),
+	}
+	for idx, b := range s.blocks {
+		fb := FrozenBlock{Length: b.length, Gen: b.gen}
+		if b.state == blockUploaded {
+			fb.Key = b.key
+		}
+		fv.Blocks[idx] = fb
+	}
+	return fv
+}
+
+// uploadedKeyIfGen returns the block's uploaded key only if it is still the
+// upload made at generation gen — i.e., no rewrite/truncate touched it since.
+func (s *Session) uploadedKeyIfGen(idx int64, gen uint32) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.blocks[idx]
+	if b == nil || b.state != blockUploaded || b.upGen != gen {
+		return "", false
+	}
+	return b.key, true
 }
 
 // spillPath is where this session's spilled blocks live (ADR-014).

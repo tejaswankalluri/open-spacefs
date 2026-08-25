@@ -125,7 +125,19 @@ Dependencies: M1 exit demo passed.
   no close/fsync signal. RAM pool + spill layout, generation-guarded uploads,
   Journal seam stubbed for T3-03. Full suite green incl. -race; lint clean.
   Daemon wiring + config knobs land with T3-04.
-- [ ] T3-02 Manifest CAS versioning + async GC of superseded blocks
+- [x] T3-02 Manifest CAS versioning + async GC of superseded blocks.
+  *Verify: unit tests — new-file commit, edit reusing untouched blocks, staged-prefix/
+  committed-suffix merge, truncate-shrink GC, zero-extension materialization, no-op
+  commit, CAS conflict rebase over a competing writer, RefChecker retention of shared
+  blocks, freeze-vs-concurrent-write clamp, empty-file manifest
+  (`go test -race ./internal/pipeline/`).*
+  → **Done 2026-08-25**: `pipeline.Committer` (freeze-snapshot commits per ADR-015;
+  optimistic read-confirm-rebase CAS bounded at 3 attempts; no-op detection) +
+  `pipeline.GC` (grace window `cache.gc_grace_seconds`, default 300 s, plus RefChecker
+  seam wired by T3-04; nil retains everything). Sessions stay live through commits and
+  committed blocks flip to uploaded state. Config gains gc_grace_seconds with validation;
+  Session.Open now carries the publish path. Full suite green incl. -race; lint clean.
+  Daemon wiring (tree refresh on commit, fscore-backed RefChecker) lands with T3-04.
 - [ ] T3-03 Intent journal + recovery sweep on mount; **group-commit batching**
       (ring buffer flushed every ~5 ms / 64 KiB, forced flush on fsync();
       metadata ops ack from RAM per POSIX durability contract)
@@ -197,6 +209,33 @@ columns, closure-table hierarchy).
 ---
 
 ## Session Log
+
+**2026-08-25 — T3-02: manifest CAS commit + async GC of superseded blocks**
+Built the commit layer on T3-01's seams per ADR-015. Committer.Commit freezes a
+consistent session view (FrozenView: size + per-block gen/key), then composes each
+logical block from three sources — still-current uploaded keys, staged bytes merged
+with whatever range of the committed block they don't cover (this merge initially got
+lost and was caught by the merge test), untouched base blocks reused verbatim — then
+PUTs manifest version+1 with an optimistic read→compose→PUT→confirm CAS that rebases
+onto a competing writer's version when drift is detected (bounded 3; honest limitation:
+a race landing between our PUT and confirm-read is undetectable without conditional
+PUTs — accepted under single-daemon-per-space, upgrade path = ETag If-Match). No-op
+commits (composition == stored manifest) skip the PUT entirely. Sessions deliberately
+stay live after commit (no close signal exists); committed blocks flip to uploaded so
+idle re-commits are free. GC runs async behind two valves: grace window (new config
+`cache.gc_grace_seconds`, default 300 s) protects in-flight readers of the old manifest,
+and a RefChecker consult keeps content shared across files alive (nil checker retains
+everything — leak beats loss; mount-time sweep backstops). Tests cover new-file, edit-
+with-reuse+GC, prefix/suffix merge, shrink (straddle materialization + tail GC),
+zero-extension, no-op, CAS rebase over a simulated competitor (conflictBackend hook),
+RefChecker retention, freeze-vs-concurrent-write clamping, empty-file manifests.
+Manifest-validating tests use the real 512 KiB minimum block size (proto.Validate).
+Full suite green incl. -race; lint clean. Docs shipped same commit (ADR-015,
+architecture §5.2/§5.3).
+**Next:** T3-03 intent journal (SQLite `journal` table, migration v6) + recovery sweep
+on mount + group-commit batching note in task text; then T3-04 wires everything through
+the NFS backend (Create/OpenFile-write/Rename/Remove/Truncate semantics, billy.Change,
+`._*` filtering). Blockers: none.
 
 **2026-08-25 — M3 kickoff: go-nfs write probe + T3-01 (staging & flusher)**
 Ran the write-op lifecycle spike first (mirror of the read-lifecycle pattern): a

@@ -293,3 +293,64 @@ memory, and safety against rewrites racing uploads.
 
 Session API is internal; spill layout is disposable by design. Changing pool policy or
 upload triggers touches only `internal/pipeline`.
+
+---
+
+## ADR-015: Manifest commit protocol — freeze-snapshot, optimistic version CAS, grace-window GC
+
+**Date:** 2026-08-25 · **Status:** accepted
+
+### Context
+
+With staging landed (ADR-014), staged bytes must become visible as manifest
+versions (architecture §4.2), and blocks a new version no longer references must
+be reclaimed. Two constraints shape the design: object storage exposes no
+conditional PUT through our `Backend` interface, and go-nfs gives the daemon no
+close/fsync signal — applications may keep writing through a "commit".
+
+### Decision
+
+1. **Freeze-snapshot commits.** `Committer.Commit` captures a consistent
+   FrozenView (size + per-block generation/key state) under the session lock,
+   then composes against it. Writes landing after the freeze belong to the next
+   commit; block bytes are clamped to the frozen extent (a concurrent append may
+   leak into a block's bytes but never past its committed length). Sessions stay
+   live across commits.
+2. **Composition merges three sources per logical block:** uploaded keys still
+   current at their frozen generation; staged bytes merged with whatever range
+   of the *committed* block they do not cover; untouched blocks reused verbatim
+   from the base manifest when lengths match. Truncate-shrink materializes cut
+   straddling blocks from their committed prefix; extension holes materialize
+   dense zero-filled blocks (content addressing dedupes repeated zeros).
+3. **Optimistic CAS with rebase:** read remote → compose → PUT → confirm-read;
+   on detected drift the loop rebases onto the newer remote (bounded 3 attempts).
+   This is last-writer-wins at file level exactly as §4.2 prescribes for v1;
+   it cannot detect a race that lands between our PUT and the confirm read —
+   accepted under the single-daemon-per-space assumption. Upgrade path: ETag
+   If-Match conditional PUT once Backend grows it.
+4. **No-op commits are free:** if composition matches the stored manifest
+   byte-for-byte at the block level, nothing is PUT and the version stands.
+5. **Async GC with two safety valves** (`pipeline.GC`): superseded keys wait out
+   a configurable grace window (default 300 s, `cache.gc_grace_seconds`) so
+   in-flight readers holding the old manifest finish, then a final RefChecker
+   consult skips deletion while any other file references the content
+   (cross-file dedup is real since blocks are content-addressed). Nil RefChecker
+   retains everything — leaking beats data loss; T3-03's mount-time orphan scan
+   remains the backstop for both leaks and crash debris.
+
+### Consequences
+
++ Commits are correct under continuous writes and never destroy concurrent
+  writers' work when conflicts are detected
++ Shared content survives file edits; readers never race deletions
+− Optimistic CAS has an undetectable clobber window without conditional PUTs
+− Blocks orphaned by mid-commit rewrites are invisible to diff-based GC until
+  the T3-03 mount sweep
+− Zero-extension files pay one upload per distinct zero-run length (deduped by
+  content hashing thereafter)
+
+### Reversibility
+
+Commit/GC logic is confined to `internal/pipeline`; manifests remain plain v1
+documents. Swapping optimistic CAS for conditional PUTs later changes only the
+committer's write step.

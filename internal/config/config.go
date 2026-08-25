@@ -18,6 +18,7 @@ const (
 	DefaultAttrTTLSeconds = 1
 	DefaultStagingPool    = int64(256) << 20 // dirty-block RAM pool
 	DefaultFlushWorkers   = 8                // parallel block uploads (architecture §7)
+	DefaultGcGraceSeconds = 300              // superseded-block deletion delay
 )
 
 type Log struct {
@@ -42,6 +43,7 @@ type Cache struct {
 
 	StagingPoolBytes int64 `yaml:"staging_pool_bytes"` // RAM cap for dirty blocks (ADR-014)
 	FlushConcurrency int   `yaml:"flush_concurrency"`  // parallel block uploads (ADR-014)
+	GcGraceSeconds   int   `yaml:"gc_grace_seconds"`   // delay before superseded blocks are deleted (ADR-015)
 }
 
 type Mount struct {
@@ -65,6 +67,7 @@ func Defaults() Config {
 			Readahead:        DefaultReadahead,
 			StagingPoolBytes: DefaultStagingPool,
 			FlushConcurrency: DefaultFlushWorkers,
+			GcGraceSeconds:   DefaultGcGraceSeconds,
 		},
 		Mount: Mount{AttrTTLSeconds: DefaultAttrTTLSeconds},
 	}
@@ -165,6 +168,9 @@ func (c *Cache) validate() error {
 	}
 	if c.FlushConcurrency < 1 || c.FlushConcurrency > 64 {
 		return fmt.Errorf("cache.flush_concurrency %d out of range 1..64", c.FlushConcurrency)
+	}
+	if c.GcGraceSeconds < 0 || c.GcGraceSeconds > 86400 {
+		return fmt.Errorf("cache.gc_grace_seconds %d out of range 0..86400", c.GcGraceSeconds)
 	}
 	return nil
 }

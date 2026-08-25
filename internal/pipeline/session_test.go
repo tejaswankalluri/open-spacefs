@@ -26,7 +26,7 @@ func newTestStaging(t *testing.T, pool int64) *Staging {
 
 func mustOpen(t *testing.T, st *Staging, baseSize int64) *Session {
 	t.Helper()
-	s, err := st.Open("sp", "u1", testBlockSize, baseSize)
+	s, err := st.Open("sp", "u1", "u1.bin", testBlockSize, baseSize)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestSessionRegistryLookupAndForget(t *testing.T) {
 		t.Error("released session still lookup-able")
 	}
 	// Re-open after release starts fresh state.
-	s2, err := st.Open("sp", "u1", testBlockSize, 42)
+	s2, err := st.Open("sp", "u1", "u1.bin", testBlockSize, 42)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
