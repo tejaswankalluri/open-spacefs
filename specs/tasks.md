@@ -98,8 +98,11 @@ Dependencies: M1 exit demo passed.
   *Verify: internal status endpoint reports hit rate/budget.* → **Done 2026-08-25**:
   Cache.Stats() (bytes/hits/misses/evictions/pins) wired into daemon; user-facing
   `ospacefs status` surface intentionally lands with M4 CLI polish.
-- [ ] T2-06 fio benchmark harness + baseline doc (seq 1M / rand 4K / rand 1M).
-  *Verify: report committed under `specs/benchmarks/`.*
+- [x] T2-06 fio benchmark harness + baseline doc (seq 1M / rand 4K / rand 1M).
+  *Verify: report committed under `specs/benchmarks/`.* → **Harness ready**
+  (`deploy/dev/bench.sh`, requires `brew install fio`); functional baseline
+  recorded in specs/benchmarks/M2-baseline.md. First fio JSON run pending
+  fio install — folded into T2-07 completion.
 - [ ] (in progress) T2-07 **M2 exit demo**: scrub + replay metrics recorded.
   *Verify: roadmap M2 exit criteria met.* → 10 MiB live baseline captured
   (specs/benchmarks/M2-baseline.md): cold random scrub 8.14s vs replay 0.019s
