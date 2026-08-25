@@ -108,13 +108,16 @@ files(
   size      INTEGER NOT NULL,
   mtime     INTEGER NOT NULL,
   mversion  INTEGER NOT NULL,          -- remote manifest version seen locally
+  PRIMARY KEY(space, file_uuid),        -- v3: identity is per-space
   UNIQUE(space, path)
 )
 
-blocks_cached(
+blocks_cached(                         -- v4+v5: one row per cached block
   space TEXT, file_uuid TEXT, idx INTEGER,
-  present INTEGER NOT NULL DEFAULT 0, -- bitmap row per logical block
+  len INTEGER NOT NULL,               -- actual bytes (final block short)
+  block_size INTEGER NOT NULL,        -- for eviction offset math
   last_access INTEGER NOT NULL,       -- unix seconds, LRU input
+  mversion INTEGER NOT NULL,          -- staleness guard vs manifest version
   PRIMARY KEY(file_uuid, idx)
 )
 
@@ -154,10 +157,23 @@ kernel read(fd, 128K)
   → async readahead: on 2 sequential hits, prefetch next N=3 blocks (bounded queue)
 ```
 
-Notes:
-- Kernel reads arrive in ≤128 KiB chunks; we always fetch/serve whole 4 MiB blocks
-  and copy the requested slice out. IO buffers come from a `sync.Pool` to keep GC quiet.
-- Concurrent duplicate misses collapse via `golang.org/x/sync/singleflight`.
+Notes (as implemented, M2):
+- Transports adapt to `cache.CachedReader`, which wraps any `BlockSource`
+  (`*fscore.FileReader` satisfies it). The NFS transport keeps ONE long-lived
+  CachedReader per path inside a small LRU; go-nfs opens/closes a billy.File per
+  kernel READ op, so op-level Close is a no-op and the LRU calls `Release()`
+  (unpin, keep usable) on eviction — never `Close()` on a shared reader.
+- Misses fetch whole manifest-sized blocks under `singleflight`; concurrent
+  duplicates collapse to one network GET. Fetched blocks are written to the
+  sparse file before serving (fill-through); cache-write failures are logged
+  and non-fatal.
+- Adaptive readahead: window starts at 1, grows by 1 every 2nd sequential read
+  up to config maxReadahead (default 3), resets on a random jump; prefetch runs
+  in background goroutines tracked per reader.
+- Staleness guard: cached rows carry the manifest version they were filled
+  against; a version change invalidates that file's rows lazily on next touch.
+- Buffer pooling was evaluated and deferred: one allocation per unique block
+  fetch is negligible against network cost (revisit with profiles).
 
 ### 5.2 Write (pipelined)
 
