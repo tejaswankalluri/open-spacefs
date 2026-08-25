@@ -67,7 +67,7 @@ func (f *fakeSrc) fetchCount(idx int64) int {
 
 // --- helpers ---
 
-func openTestCache(t *testing.T, budget int64, maxReadahead int) (*Cache, *meta.DB) {
+func openTestCache(t testing.TB, budget int64, maxReadahead int) (*Cache, *meta.DB) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "cache")
 	db, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
@@ -111,6 +111,63 @@ func TestWriteReadBlockRoundTrip(t *testing.T) {
 	}
 	if s := c.Stats(); s.Hits != 1 || s.Misses != 0 {
 		t.Errorf("stats = %+v", s)
+	}
+}
+
+// T2-D1: sub-block reads must be served from the disk cache without
+// materializing whole blocks and without any network fetch.
+func TestSubBlockCachedReadsServeExactRanges(t *testing.T) {
+	c, _ := openTestCache(t, 8<<20, 4)
+	src := newFakeSrc(3 * bs) // three full blocks of patterned data
+
+	// Pre-fill every block so the reader never needs the network.
+	for idx := int64(0); idx < 3; idx++ {
+		b, err := src.ReadBlock(context.Background(), idx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WriteBlock("sp", "uuid-1", idx, bs, b, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := newReader(c, src)
+	src.mu.Lock()
+	src.fetches = map[int64]int{} // discount pre-fill; assert zero from here
+	src.mu.Unlock()
+	buf := make([]byte, 100)
+
+	// Odd-offset window inside one block.
+	off := bs + 123
+	if _, err := r.ReadAt(buf, off); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, src.data[off:off+int64(len(buf))]) {
+		t.Fatal("intra-block range mismatch")
+	}
+
+	// Window crossing a block boundary in a single ReadAt.
+	off = 2*bs - 60
+	if _, err := r.ReadAt(buf, off); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, src.data[off:off+int64(len(buf))]) {
+		t.Fatal("cross-block range mismatch")
+	}
+
+	// Short tail: read past EOF clamps to file size with io.EOF.
+	tail := make([]byte, 2*bs)
+	n, err := r.ReadAt(tail, 3*bs-bs/2) // 1.5 blocks from end of a 3-block file
+	if n != int(bs/2) || err != io.EOF {
+		t.Fatalf("tail: got n=%d err=%v, want n=%d io.EOF", n, err, bs/2)
+	}
+	if !bytes.Equal(tail[:n], src.data[3*bs-bs/2:]) {
+		t.Fatal("tail content mismatch")
+	}
+
+	// The entire test must have been served from cache only.
+	if len(src.fetches) != 0 {
+		t.Errorf("unexpected network fetches: %v", src.fetches)
 	}
 }
 

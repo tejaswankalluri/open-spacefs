@@ -109,11 +109,11 @@ func (cr *CachedReader) ReadAt(p []byte, off int64) (int, error) {
 		if rem := end - cur; want > rem {
 			want = rem
 		}
-		data, err := cr.block(idx)
+		data, err := cr.block(idx, blockOff, want)
 		if err != nil {
 			return total, fmt.Errorf("cache: block %d: %w", idx, err)
 		}
-		n := copy(p[total:], data[blockOff:blockOff+want])
+		n := copy(p[total:], data)
 		total += n
 		cur += int64(n)
 		if n == 0 {
@@ -147,10 +147,12 @@ func (cr *CachedReader) Release() error {
 	return nil
 }
 
-// block serves one whole block from cache or network (fill-through).
-func (cr *CachedReader) block(idx int64) ([]byte, error) {
+// block serves [off, off+n) of one block: exact range from the disk cache on
+// hit (small RPCs must not pay whole-block reads), or a full-block network
+// fetch under singleflight with the requested window sliced out on fill.
+func (cr *CachedReader) block(idx, off, n int64) ([]byte, error) {
 	bs := cr.src.BlockSize()
-	if data, err := cr.c.ReadBlock(cr.space, cr.uuid, idx, bs, cr.version); err == nil {
+	if data, err := cr.c.ReadRange(cr.space, cr.uuid, idx, bs, off, n, cr.version); err == nil {
 		return data, nil
 	} else if !errors.Is(err, ErrNotCached) {
 		return nil, err
@@ -178,7 +180,12 @@ func (cr *CachedReader) block(idx int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return v.([]byte), nil
+	data := v.([]byte)
+	if off >= int64(len(data)) {
+		return nil, ErrNotCached // short final block: caller clamps via size
+	}
+	endIdx := min64(off+n, int64(len(data)))
+	return data[off:endIdx], nil
 }
 
 // trackAndPrefetch grows the window while reads are sequential and kicks off
@@ -201,15 +208,25 @@ func (cr *CachedReader) trackAndPrefetch(off, end int64, totalRead int) {
 		return
 	}
 	startIdx := end / cr.src.BlockSize()
+	bs := cr.src.BlockSize()
+	lo := startIdx
+	hi := startIdx + cr.window
+	if hi*bs > cr.src.Size() {
+		hi = (cr.src.Size() + bs - 1) / bs // clamp to last block index+1
+	}
+	present := cr.c.HasCachedRange(cr.uuid, cr.version, lo, hi)
 	for i := int64(0); i < cr.window; i++ {
 		idx := startIdx + i
-		if (idx+1)*cr.src.BlockSize() > cr.src.Size() && idx*cr.src.BlockSize() >= cr.src.Size() {
+		if (idx+1)*bs > cr.src.Size() && idx*bs >= cr.src.Size() {
 			break
+		}
+		if present != nil && present[idx] {
+			continue // already resident: prefetch must not re-read 4MiB for it
 		}
 		cr.prefwg.Add(1)
 		go func(idx int64) {
 			defer cr.prefwg.Done()
-			_, _ = cr.block(idx) // fill-through; errors ignored (best-effort)
+			_, _ = cr.block(idx, 0, bs) // fill-through; errors ignored (best-effort)
 		}(idx)
 	}
 }

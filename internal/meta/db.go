@@ -29,6 +29,10 @@ type FileRow struct {
 // DB wraps the SQLite handle.
 type DB struct {
 	sql *sql.DB
+	// stmtIsCached is the hot served-path query (one per RPC hit/probe).
+	// Prepared once: pure-Go SQLite re-parses SQL text on every raw Exec,
+	// which profiling showed costing more than the query itself.
+	stmtIsCached *sql.Stmt
 }
 
 // migrations must stay append-only; never edit an applied entry (ADR discipline).
@@ -91,10 +95,22 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("meta: open %s: %w", path, err)
 	}
+	// One connection total: SQLite serializes writers anyway, and a multi-conn
+	// pool makes every burst of concurrent readers re-acquire POSIX locks
+	// (fcntl) and pragmas per fresh connection — profiling showed that churn
+	// dominating served-path latency. Our queries are µs-scale, so serializing
+	// them costs nothing and removes the storm.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	d := &DB{sql: db}
 	if err := d.migrate(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if d.stmtIsCached, err = db.Prepare(
+		`SELECT mversion FROM blocks_cached WHERE file_uuid=? AND idx=?`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("meta: prepare is-cached: %w", err)
 	}
 	return d, nil
 }
@@ -155,7 +171,12 @@ func (d *DB) migrate() error {
 	return nil
 }
 
-func (d *DB) Close() error { return d.sql.Close() }
+func (d *DB) Close() error {
+	if d.stmtIsCached != nil {
+		_ = d.stmtIsCached.Close()
+	}
+	return d.sql.Close()
+}
 
 // UpsertFile inserts or replaces the row identified by (space, path).
 // A uuid reappearing at a new path within the space moves the row.
@@ -278,9 +299,7 @@ type CachedBlock struct {
 // invalidated lazily here.
 func (d *DB) IsBlockCached(space, uuid string, idx, expectVersion int64) (bool, error) {
 	var mv int64
-	err := d.sql.QueryRow(
-		`SELECT mversion FROM blocks_cached WHERE file_uuid=? AND idx=?`,
-		uuid, idx).Scan(&mv)
+	err := d.stmtIsCached.QueryRow(uuid, idx).Scan(&mv)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -313,15 +332,40 @@ func (d *DB) MarkBlockCached(space, uuid string, idx, blockSize, length, version
 	return nil
 }
 
-// TouchBlock refreshes LRU for one cached block.
-func (d *DB) TouchBlock(uuid string, idx int64) error {
+// TouchAllStale refreshes last_access for every cached row older than 30s in
+// one batched statement. Called at most once per gate interval from Cache (a
+// per-RPC touch would serialize a write transaction behind every served READ,
+// which profiling showed costing more than the read itself). 30s LRU
+// granularity is ample for eviction ordering.
+func (d *DB) TouchAllStale() error {
 	_, err := d.execRetry(
-		`UPDATE blocks_cached SET last_access=unixepoch() WHERE file_uuid=? AND idx=?`,
-		uuid, idx)
+		`UPDATE blocks_cached SET last_access=unixepoch() WHERE last_access <= unixepoch() - 30`)
 	if err != nil {
-		return fmt.Errorf("meta: touch %s#%d: %w", uuid, idx, err)
+		return fmt.Errorf("meta: touch stale: %w", err)
 	}
 	return nil
+}
+
+// CachedIdxRange returns which of idx∈[lo,hi) are present for uuid at
+// expectVersion, in one query. Prefetch probing uses this instead of N
+// single-row lookups.
+func (d *DB) CachedIdxRange(uuid string, expectVersion, lo, hi int64) (map[int64]bool, error) {
+	rows, err := d.sql.Query(
+		`SELECT idx FROM blocks_cached WHERE file_uuid=? AND mversion=? AND idx>=? AND idx<?`,
+		uuid, expectVersion, lo, hi)
+	if err != nil {
+		return nil, fmt.Errorf("meta: cached-idx-range: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]bool, hi-lo)
+	for rows.Next() {
+		var idx int64
+		if err := rows.Scan(&idx); err != nil {
+			return nil, fmt.Errorf("meta: cached-idx-range scan: %w", err)
+		}
+		out[idx] = true
+	}
+	return out, rows.Err()
 }
 
 // InvalidateFileBlocks drops all cached-block rows for a file (used when its

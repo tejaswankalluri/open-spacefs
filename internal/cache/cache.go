@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 )
@@ -38,6 +39,8 @@ type Cache struct {
 	hits      atomic.Int64
 	misses    atomic.Int64
 	evictions atomic.Int64
+
+	lastTouchAll atomic.Int64 // unix sec of last batched LRU sweep
 
 	kickCh    chan struct{}
 	stop      chan struct{}
@@ -116,10 +119,51 @@ func (c *Cache) pinnedSet() map[string]bool {
 	return out
 }
 
+// HasCached reports whether (space,uuid,idx) is present at expectVersion,
+// without reading any bytes. Prefer HasCachedRange for prefetch probing of
+// several consecutive indexes.
+func (c *Cache) HasCached(space, uuid string, idx int64, expectVersion int64) bool {
+	ok, err := c.db.IsBlockCached(space, uuid, idx, expectVersion)
+	return err == nil && ok
+}
+
+// HasCachedRange returns which of the consecutive indexes [lo,hi) are present
+// at expectVersion, in a single query.
+func (c *Cache) HasCachedRange(uuid string, expectVersion, lo, hi int64) map[int64]bool {
+	present, err := c.db.CachedIdxRange(uuid, expectVersion, lo, hi)
+	if err != nil {
+		return nil // treat probes as absent on error; fill path self-corrects
+	}
+	return present
+}
+
+// lruTouchGate bounds LRU bookkeeping to one batched DB sweep per interval.
+var lruTouchInterval = int64(30)
+
+func (c *Cache) maybeTouchLRU() {
+	now := time.Now().Unix()
+	last := c.lastTouchAll.Load()
+	if now-last < lruTouchInterval || !c.lastTouchAll.CompareAndSwap(last, now) {
+		return
+	}
+	go func() { _ = c.db.TouchAllStale() }() // best-effort, off the read path
+}
+
 // ReadBlock returns cached bytes for (space,uuid,idx) at the expected manifest
 // version, or ErrNotCached on miss/staleness. The returned slice is owned by
 // the caller. blockSize must be the manifest's block size.
 func (c *Cache) ReadBlock(space, uuid string, idx int64, blockSize, expectVersion int64) ([]byte, error) {
+	return c.ReadRange(space, uuid, idx, blockSize, 0, blockSize, expectVersion)
+}
+
+// ReadRange serves [off, off+n) within one cached block without materializing
+// the rest of it. NFS transports deliver small READ RPCs (macOS negotiates
+// rsize=32KiB); reading whole multi-MiB blocks per RPC dominated served-path
+// latency until this existed. Staleness semantics match ReadBlock.
+func (c *Cache) ReadRange(space, uuid string, idx int64, blockSize, off, n, expectVersion int64) ([]byte, error) {
+	if off < 0 || n < 0 || off+n > blockSize {
+		return nil, fmt.Errorf("cache: range [%d,%d) outside block %d", off, off+n, blockSize)
+	}
 	ok, err := c.db.IsBlockCached(space, uuid, idx, expectVersion)
 	if err != nil {
 		return nil, err
@@ -135,16 +179,16 @@ func (c *Cache) ReadBlock(space, uuid string, idx int64, blockSize, expectVersio
 	}
 	defer f.Close()
 
-	// Final block may be short; read up to blockSize and tolerate short tail.
-	buf := make([]byte, blockSize)
-	n, err := f.ReadAt(buf, idx*blockSize)
-	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
+	// Final block may be short; read up to n and tolerate a short tail.
+	buf := make([]byte, n)
+	rn, err := f.ReadAt(buf, idx*blockSize+off)
+	if rn == 0 || (err != nil && !errors.Is(err, io.EOF)) {
 		c.misses.Add(1)
 		return nil, ErrNotCached
 	}
-	go func() { _ = c.db.TouchBlock(uuid, idx) }() // LRU best-effort
+	c.maybeTouchLRU() // LRU best-effort, off the hot path
 	c.hits.Add(1)
-	return buf[:n], nil
+	return buf[:rn], nil
 }
 
 // WriteBlock stores block bytes at idx*blockSize in the sparse backing file
