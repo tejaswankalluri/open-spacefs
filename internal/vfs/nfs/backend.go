@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net"
 	"os"
 	"path"
@@ -101,6 +102,7 @@ func (b *backend) openRO(filename string) (billy.File, error) {
 	cr, err := b.readers.getOrAdd(filename, func() (*cache.CachedReader, error) {
 		r, rerr := fscore.OpenReader(context.Background(), b.backend, n.File)
 		if rerr != nil {
+			slog.Error("ospacefs-nfs: open reader", "path", filename, "err", rerr)
 			return nil, rerr
 		}
 		return cache.NewCachedReader(b.cacheH, r,

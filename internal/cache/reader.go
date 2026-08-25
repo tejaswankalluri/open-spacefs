@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 
@@ -127,12 +128,22 @@ func (cr *CachedReader) ReadAt(p []byte, off int64) (int, error) {
 	return total, nil
 }
 
-// Close marks the reader done, waits for prefetches, and unpins.
+// Close marks the reader unusable, waits for prefetches, and unpins.
+// Only call when the reader will never be served again (e.g., final teardown).
 func (cr *CachedReader) Close() error {
 	if cr.closed.CompareAndSwap(false, true) {
 		cr.prefwg.Wait()
 		cr.c.Unpin(cr.uuid)
 	}
+	return nil
+}
+
+// Release unpins without poisoning the reader: it may still be shared by
+// in-flight handles (go-nfs opens/closes per READ op while the adapter keeps
+// one long-lived reader per path).
+func (cr *CachedReader) Release() error {
+	cr.prefwg.Wait()
+	cr.c.Unpin(cr.uuid)
 	return nil
 }
 
@@ -154,10 +165,12 @@ func (cr *CachedReader) block(idx int64) ([]byte, error) {
 		}
 		data, err := cr.src.ReadBlock(context.Background(), idx)
 		if err != nil {
+			slog.Error("cache: fetch failed", "uuid", cr.uuid, "idx", idx, "err", err)
 			return nil, err
 		}
 		if werr := cr.c.WriteBlock(cr.space, cr.uuid, idx, bs, data, cr.version); werr != nil {
 			// Serve anyway: cache write failures are non-fatal.
+			slog.Warn("cache: fill failed", "uuid", cr.uuid, "idx", idx, "err", werr)
 			return data, nil
 		}
 		return data, nil

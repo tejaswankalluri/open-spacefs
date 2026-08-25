@@ -1,9 +1,11 @@
 package nfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 
@@ -24,7 +26,7 @@ func newReaderCache(size int) *readerCache {
 	rc := &readerCache{}
 	rc.lru, _ = lru.NewWithEvict[string, *cache.CachedReader](size, func(_ string, r *cache.CachedReader) {
 		if r != nil {
-			_ = r.Close()
+			_ = r.Release()
 		}
 	})
 	return rc
@@ -53,13 +55,33 @@ func (f *roFile) Name() string { return f.name }
 
 func (f *roFile) Read(p []byte) (int, error) { return f.ReadAt(p, 0) }
 
-func (f *roFile) ReadAt(p []byte, off int64) (int, error) {
-	n, err := f.cr.ReadAt(p, off)
+func (f *roFile) ReadAt(p []byte, off int64) (n int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("ospacefs-nfs: PANIC in ReadAt", "name", f.name, "off", off,
+				"want", len(p), "panic", r)
+			err = fmt.Errorf("panic: %v", r)
+		}
+		tail := off+int64(n) >= f.size
+		if err != nil || (n < len(p) && !tail) {
+			lvl := slog.LevelWarn
+			if err != nil && n == 0 && off < f.size && !tail {
+				lvl = slog.LevelError
+			}
+			slog.Log(context.Background(), lvl, "ospacefs-nfs: short/err read",
+				"name", f.name, "off", off, "want", len(p), "got", n,
+				"err", err, "size", f.size)
+		}
+	}()
+	n, err = f.cr.ReadAt(p, off)
 	if n < len(p) && errors.Is(err, io.EOF) {
 		err = nil // short tail at EOF is a normal result here
 	}
 	if err == io.EOF && n > 0 {
 		err = nil
+	}
+	if n == 0 && err == nil && len(p) > 0 && off < f.size {
+		err = fmt.Errorf("zero-progress read")
 	}
 	return n, err
 }
@@ -78,10 +100,14 @@ func (f *roFile) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (f *roFile) Write([]byte) (int, error) { return 0, errReadOnly }
-func (f *roFile) Close() error              { return f.cr.Close() }
-func (f *roFile) Lock() error               { return nil }
-func (f *roFile) Unlock() error             { return nil }
-func (f *roFile) Truncate(int64) error      { return errReadOnly }
+
+// Close is per-op bookkeeping only: go-nfs opens/closes per kernel READ.
+// The shared CachedReader's lifetime is owned by readerCache (Release on
+// eviction), so we must not poison it here.
+func (f *roFile) Close() error         { return nil }
+func (f *roFile) Lock() error          { return nil }
+func (f *roFile) Unlock() error        { return nil }
+func (f *roFile) Truncate(int64) error { return errReadOnly }
 
 var (
 	_ = path.Clean
