@@ -138,9 +138,20 @@ Dependencies: M1 exit demo passed.
   committed blocks flip to uploaded state. Config gains gc_grace_seconds with validation;
   Session.Open now carries the publish path. Full suite green incl. -race; lint clean.
   Daemon wiring (tree refresh on commit, fscore-backed RefChecker) lands with T3-04.
-- [ ] T3-03 Intent journal + recovery sweep on mount; **group-commit batching**
-      (ring buffer flushed every ~5 ms / 64 KiB, forced flush on fsync();
-      metadata ops ack from RAM per POSIX durability contract)
+- [x] T3-03 Intent journal + recovery sweep on mount; **group-commit batching**.
+  *Verify: unit tests — journal CRUD/reopen, batch+threshold+forced flush,
+  interrupted-vs-completed classification, orphan bound, staging wipe,
+  flusher→journal round trip (`go test -race ./internal/{meta,pipeline}/`);
+  live: real-R2 mount logs `recovery sweep complete` and reads work after.*
+  → **Done 2026-08-25**: `meta` migration v6 (journal table, append-only) + CRUD;
+  `pipeline.GroupJournal` (RAM-acked entries, one-txn drain every ~5 ms / 64 KiB,
+  Flush() = fsync seam) implementing the Journal interface; `pipeline.Recover`
+  (classify journal → wipe stale staging spill files → bounded orphan scan,
+  default 1000 deletes/mount) wired into ospacefsd before space load per ADR-016
+  (local SQLite journal, never object-store; recovery classifies, never replays).
+  Live smoke on m1demo: sweep logged and reclaimed 12 orphaned blocks of old-session
+  debris (~50 MiB free-tier storage); clean SIGTERM. Full suite green incl. -race;
+  lint clean. fsync()/vfs wiring of GroupJournal lands with T3-04.
 - [ ] T3-04 create/write/truncate/rename/unlink/fsync semantics
 - [ ] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
 
@@ -209,6 +220,30 @@ columns, closure-table hierarchy).
 ---
 
 ## Session Log
+
+**2026-08-25 — T3-03: intent journal + recovery sweep + group-commit batching**
+Landed crash-safety plumbing per ADR-016. Decision first (handoff flagged it): journal
+lives in LOCAL SQLite, never the object store — it is daemon-private scratch; other
+machines reconcile through manifests alone, and object-store journaling would tax every
+upload batch plus churn free-tier storage. Migration v6 adds `journal` (space-aware,
+per v3 identity lesson) with CRUD incl. one-txn batch insert. `GroupJournal` implements
+the pipeline Journal interface exactly per the task text: entries acked from RAM
+(POSIX contract — write() never promised journal durability), drained in a single
+transaction every ~5 ms / 64 KiB, Flush() forces synchronous drain for the fsync seam;
+lost unflushed entries on kill -9 only defer orphan detection. `pipeline.Recover`
+runs on mount before space load: classify (stage_block newer than manifest_commit ⇒
+interrupted write) → clear entries → wipe all staging spill files wholesale (no sessions
+exist at mount, so every spill is debris) → bounded orphan scan (1000 deletes default).
+Daemon warns-and-continues if the sweep fails. Live smoke against real R2 (m1demo):
+sweep logged with stats and reclaimed 12 orphaned blocks of old-session debris — actual
+free-tier storage back; reads verified through a fresh mount; clean SIGTERM.
+Full suite green incl. -race; lint green. Notable near-bug caught pre-commit:
+RunBatched-over-single-connection would have deadlocked (tx holds the only conn);
+replaced with meta.JournalAppendBatch riding an explicit tx.
+**Next:** T3-04 wires writes through the NFS backend seams (Create/OpenFile-write/
+Truncate/Rename/Remove semantics, path-keyed session lookup, GroupJournal into Flusher
++ Committer, fsync→Flush(), billy.Change for chmod/chtimes, `._*` filtering), then
+T3-05 exit demo scripts. Blockers: none.
 
 **2026-08-25 — T3-02: manifest CAS commit + async GC of superseded blocks**
 Built the commit layer on T3-01's seams per ADR-015. Committer.Commit freezes a

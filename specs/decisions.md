@@ -354,3 +354,57 @@ close/fsync signal — applications may keep writing through a "commit".
 Commit/GC logic is confined to `internal/pipeline`; manifests remain plain v1
 documents. Swapping optimistic CAS for conditional PUTs later changes only the
 committer's write step.
+
+---
+
+## ADR-016: Intent journal lives in local SQLite; RAM-acked group commit; mount-time recovery policy
+
+**Date:** 2026-08-25 · **Status:** accepted
+
+### Context
+
+T3-03 needs crash safety for in-flight writes (architecture §5.3). The handoff
+question was where the journal lives — local staging dir or object store — and how
+entries reach it without taxing the hot write path. Constraints: object PUTs and
+manifest commits are already atomic, so journaling can never be what prevents
+corruption; its job is to make recovery *precise* and cheap, and to survive only
+long enough for the next mount to classify leftovers.
+
+### Decision
+
+1. **Location: local SQLite** (`journal` table, migration v6), not the object store.
+   The journal is daemon-private scratch, not cross-client state: other machines must
+   never replay our intents (they reconcile through manifests alone). Object-store
+   journaling would add a PUT before every upload batch and churn R2 free-tier storage;
+   SQLite rides infrastructure that exists (ADR-007) and dies with the machine exactly
+   when its usefulness does. Schema adds `space` alongside §4.3's sketch because file
+   identity is per-space since migration v3.
+2. **Group-commit batching** (`pipeline.GroupJournal`): entries are acked from RAM —
+   per the POSIX contract, write()/fsync() acknowledgment does not promise journal
+   durability — and drained as one SQLite transaction every ~5 ms or 64 KiB, whichever
+   first. `Flush()` forces synchronous drain for fsync-class seams (T3-04). Losing
+   unflushed entries on kill -9 can only defer orphan detection to the next sweep.
+3. **Recovery is classification + cleanup, never replay**: stage_block entries newer
+   than their file's manifest_commit ⇒ interrupted write (discard evidence, spill files
+   die, idempotent block PUTs become orphans); otherwise completed. All processed
+   entries are cleared. Staging spill files are wiped wholesale at mount because no
+   sessions exist while the daemon starts. Orphan scan deletes unreferenced block
+   objects bounded per sweep (default 1000) so a pathological bucket cannot hang the
+   mount; leftovers wait for the next one.
+4. **Journal ops are versioned strings with JSON payloads** (`stage_block {idx,key}`,
+   `manifest_commit {version}`). Payload shape is advisory — op presence and ordering
+   drive recovery — so adding fields never breaks older daemons.
+
+### Consequences
+
++ Zero added latency on the write path; batching makes journaling ~free
++ Recovery is deterministic, bounded, and logged with counts (observability)
+− Unflushed entries can be lost on crash (accepted: consequences are orphans only)
+− Orphan cleanup may take multiple mounts under the deletion bound (acceptable;
+  free-tier pressure makes runaway orphans implausible)
+
+### Reversibility
+
+Table and payloads are additive migrations; switching to an object-store journal later
+would only serve cross-client coordination, which is explicitly control-plane scope
+(Phase 2) where this design gets revisited anyway.

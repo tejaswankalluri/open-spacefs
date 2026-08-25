@@ -123,8 +123,9 @@ blocks_cached(                         -- v4+v5: one row per cached block
 
 journal(                              -- intent journal (crash recovery)
   id INTEGER PRIMARY KEY,
+  space TEXT NOT NULL,                -- file identity is per-space (v3)
   file_uuid TEXT NOT NULL,
-  op TEXT NOT NULL,                   -- 'stage_block' | 'manifest_commit' | ...
+  op TEXT NOT NULL,                   -- 'stage_block' | 'manifest_commit'
   payload BLOB NOT NULL,              -- op-specific JSON
   created_at INTEGER NOT NULL
 )
@@ -241,16 +242,26 @@ Notes (as implemented, T3-01 — details in ADR-014):
 
 ### 5.3 Crash recovery
 
-On mount start:
+On mount start (implemented T3-03, ADR-016 — `pipeline.Recover`, wired into
+`ospacefsd` before space load):
 
-1. Replay/clean `journal`: any `stage_block` entries whose objects exist are fine
-   (idempotent keys); manifests never half-commit because CAS replace is atomic.
-2. Sweep: staged-but-uncommitted dirty state is discarded (app lost its write; POSIX allows this).
-3. Orphan scan (throttled): cached blocks not referenced by any current manifest are deleted.
+1. Journal replay/clean: stage_block entries newer than their file's last
+   manifest_commit count as interrupted writes; all processed entries are cleared.
+   Nothing is ever *replayed* — block PUTs are idempotent and manifest commits atomic,
+   so recovery only classifies evidence and discards it.
+2. Sweep: every staging spill file under `staging/spaces/<space>` is stale at mount
+   time (no sessions exist while the daemon starts) and is removed wholesale.
+3. Orphan scan (throttled): block objects not referenced by any current manifest are
+   deleted, bounded per sweep (`MaxOrphanDeletes`, default 1000) with leftovers deferred
+   to the next mount.
 
-Note (T3-02): between commits, the runtime GC (grace window + RefChecker, ADR-015)
-reclaims superseded blocks; the mount-time orphan scan above is the backstop for
-crash debris and anything the runtime GC deferred or leaked.
+The runtime journal is fed by the flusher through `GroupJournal`: entries are acked
+from RAM (POSIX durability contract) and drained to SQLite in one transaction every
+~5 ms / 64 KiB; `Flush()` forces a synchronous drain for fsync-class callers. Losing
+unflushed entries on a crash only defers orphan detection to the next sweep. Between
+mounts, the runtime GC (grace window + RefChecker, ADR-015) reclaims superseded blocks;
+the mount-time orphan scan is the backstop for crash debris and anything the runtime
+GC deferred or leaked.
 
 ### 5.4 Eviction
 

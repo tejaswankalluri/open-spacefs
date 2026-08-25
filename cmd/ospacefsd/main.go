@@ -19,6 +19,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/logging"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
+	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/vfs"
 	vfsnfs "github.com/tejaswankalluri/open-spacefs/internal/vfs/nfs"
@@ -140,6 +141,16 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 		return err
 	}
 	defer db.Close()
+
+	// Mount-time recovery (architecture §5.3 / ADR-016): classify leftover
+	// journal entries, wipe stale staging spill files (no sessions exist yet,
+	// so all of them are debris), and sweep orphaned block objects.
+	stagingDir := filepath.Join(cfg.Cache.Dir, "staging")
+	if _, rerr := pipeline.Recover(ctx, backend, db, opts.Space, stagingDir,
+		pipeline.RecoverOpts{Log: logger}); rerr != nil {
+		logger.Warn("recovery sweep incomplete; continuing",
+			"space", opts.Space, "err", rerr)
+	}
 
 	logger.Info("loading space metadata", "space", opts.Space)
 	tree, err := fscore.LoadSpace(ctx, backend, db, opts.Space)

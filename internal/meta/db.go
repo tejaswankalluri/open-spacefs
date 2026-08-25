@@ -84,6 +84,18 @@ var migrations = []string{
 	CREATE INDEX idx_blocks_lru ON blocks_cached(last_access);`,
 	// 5: remember each row's block size so eviction can compute byte offsets
 	`ALTER TABLE blocks_cached ADD COLUMN block_size INTEGER NOT NULL DEFAULT 0;`,
+	// 6: intent journal for write-path recovery (architecture §4.3). Entries
+	// are advisory notes about uploaded blocks / committed manifests; space is
+	// part of the key because file identity is per-space since migration v3.
+	`CREATE TABLE journal (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		space      TEXT NOT NULL,
+		file_uuid  TEXT NOT NULL,
+		op         TEXT NOT NULL,
+		payload    BLOB NOT NULL,
+		created_at INTEGER NOT NULL DEFAULT (unixepoch())
+	);
+	CREATE INDEX idx_journal_file ON journal(space, file_uuid);`,
 }
 
 // Open creates/opens the database at path and applies pending migrations.
