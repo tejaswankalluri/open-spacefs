@@ -126,7 +126,9 @@ Dependencies: M1 exit demo passed.
   Journal seam stubbed for T3-03. Full suite green incl. -race; lint clean.
   Daemon wiring + config knobs land with T3-04.
 - [ ] T3-02 Manifest CAS versioning + async GC of superseded blocks
-- [ ] T3-03 Intent journal + recovery sweep on mount
+- [ ] T3-03 Intent journal + recovery sweep on mount; **group-commit batching**
+      (ring buffer flushed every ~5 ms / 64 KiB, forced flush on fsync();
+      metadata ops ack from RAM per POSIX durability contract)
 - [ ] T3-04 create/write/truncate/rename/unlink/fsync semantics
 - [ ] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
 
@@ -152,6 +154,12 @@ FastCDC + dedup, E2E encryption, Windows backend, metadata-heavy dev-tree worklo
 ---
 
 ## Discovered Tasks
+
+- [ ] T2-D3 In-process block-presence memo: map-backed lookup replacing the one
+      remaining per-RPC SQLite query (`IsBlockCached`); SQLite stays as
+      checkpoint/persistence; evictor + WriteBlock keep memo coherent. Requires
+      documenting single-daemon-per-space assumption. Target: rand-4K warm
+      IOPS ~5.5k → 8–10k. *Verify: BenchmarkWarmSubBlock + fio rand-4K delta.*
 
 - [x] T3-D1 Eviction sweeps could interleave (background evictor kicked per WriteBlock
   plus any direct caller) and double-evict past the low watermark using stale byte
