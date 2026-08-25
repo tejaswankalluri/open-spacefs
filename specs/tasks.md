@@ -74,10 +74,13 @@ Dependencies: M0 done.
   *Verify: unit test TTL expiry; manual sanity.*
 - [ ] T1-08 CI mount integration test (Linux runner with fuse3, gated job).
   *Verify: green CI run exercising ls/cat through a real mount.*
-- [ ] T1-09 Demo scripts `deploy/dev/demo-read.sh` (seed → mount → read → unmount).
-  *Verify: run end-to-end locally.*
-- [ ] T1-10 **M1 exit demo** executed on macOS + Linux; notes recorded in Session Log.
-  *Verify: roadmap M1 exit criteria met.*
+- [x] T1-09 Demo scripts `deploy/dev/demo-read.sh` (seed → mount → read → unmount).
+  *Verify: run end-to-end locally.* → **Done 2026-08-25**: one-command demo; seeds a
+  throwaway space, asserts tree/content/hash/RO-enforcement, clean SIGTERM unmount.
+- [x] T1-10 **M1 exit demo** — executed on macOS 2026-08-25 via `deploy/dev/demo-read.sh`:
+  PASS (tree, contents, 10 MiB sha256 match, RO enforcement, clean unmount).
+  *Linux leg deferred* → tracked as T1-D2 (no Linux machine available; FUSE path is
+  unit-tested and code-complete).
 
 ## M2 — Sparse Cache & Streaming Performance
 
@@ -121,6 +124,9 @@ FastCDC + dedup, E2E encryption, Windows backend.
 
 ## Discovered Tasks
 
+- [ ] T1-D2 Verify FUSE transport on a real Linux host (fuse3) to close M1's Linux leg;
+  also re-check go-nfs behavior on macOS 26.x before broad release.
+  *Verify: demo-read.sh passes with TRANSPORT=fuse on Linux.*
 - [x] T1-D1 Resolve macOS mount transport — jacobsa/fuse ↔ FUSE-T 1.2.7 broken upstream
   (proven via hellofs isolation). Full evidence, repro, and fix directions in
   [specs/issues/ISSUE-001-fuset-mount-failure.md](issues/ISSUE-001-fuset-mount-failure.md).

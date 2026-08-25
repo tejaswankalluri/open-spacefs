@@ -118,3 +118,39 @@ func TestLoadSpaceEmpty(t *testing.T) {
 		t.Errorf("expected empty tree, got %d", len(kids))
 	}
 }
+
+func TestLoadSpaceNewestManifestWinsPath(t *testing.T) {
+	b := store.NewMemory()
+	defer b.Close()
+	db, err := meta.Open(t.TempDir() + "/meta.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	bs := int64(512 << 10)
+	oldData := []byte("old-payload")
+	newData := []byte("new-payload-bytes")
+
+	mOld, dOld := mkManifest("sp", "old-id", "data.bin", oldData, bs)
+	mOld.MtimeUnix = 1000
+	seedManifest(t, b, mOld, dOld)
+	mNew, dNew := mkManifest("sp", "new-id", "data.bin", newData, bs)
+	mNew.MtimeUnix = 2000
+	seedManifest(t, b, mNew, dNew)
+
+	tree, err := LoadSpace(t.Context(), b, db, "sp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := tree.Resolve("/data.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.File.UUID != "new-id" || n.File.Size != int64(len(newData)) {
+		t.Fatalf("expected newest manifest to win, got %+v", n.File)
+	}
+	if _, err := tree.Lookup(fuseops.RootInodeID, "data.bin"); err != nil {
+		t.Fatal(err)
+	}
+}

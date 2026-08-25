@@ -27,7 +27,7 @@
 |---|---|---|
 | Language | Go ≥ 1.23 | I/O-bound workload; goroutines fit parallel chunk fetch/upload |
 | FUSE binding | `jacobsa/fuse` | Pure Go FUSE protocol impl; battle-tested via gcsfuse v3 |
-| macOS mounting | **FUSE-T** (default) | Kext-less NFS-based FUSE; `brew install macos-fuse-t/homebrew-cask/fuse-t`. macFUSE optional fallback |
+| macOS mounting | **Loopback NFS** via `willscott/go-nfs` (ADR-012) | Daemon serves NFSv3 on 127.0.0.1 and mounts it non-root; zero external deps. FUSE-T rejected per ISSUE-001 |
 | Linux mounting | `/dev/fuse` directly | No libfuse C dependency |
 | Local metadata | SQLite WAL via `modernc.org/sqlite` | CGO-free → trivial cross-compilation |
 | Object storage | `minio-go` behind internal interface | Covers S3/R2/Wasabi/MinIO; clean Range GET |
@@ -38,8 +38,8 @@
 
 ```
 ospacefsd
-├── vfs        thin FUSE glue. Platform quirks (FUSE-T/NFS semantics,
-│              mount flags, unmount) are quarantined here. No business logic.
+├── vfs        transport glue: jacobsa/fuse server (Linux) + internal/vfs/nfs
+│              loopback NFS export (macOS). Platform quirks quarantined here.
 ├── fscore     platform-agnostic filesystem core: inode table, path resolution,
 │              attribute policy, open-handle bookkeeping. Testable without mounts.
 ├── meta       SQLite (WAL): file tree + block index + LRU stats + intent journal.
@@ -203,10 +203,10 @@ Mutating ops invalidate immediately.
 
 | | Linux | macOS |
 |---|---|---|
-| Driver | `/dev/fuse` via jacobsa/fuse | FUSE-T (NFS-backed userspace server) |
-| Install | `fuse3` pkg (distro) | `brew install macos-fuse-t/homebrew-cask/fuse-t` |
-| Unmount | `fusermount -u` | `diskutil unmount` |
-| Known caveats | tune `max_readahead`/`max_write` mount options | NFS semantics: some edge ops (mmap-heavy, xattrs) differ; vfs layer isolates workarounds |
+| Driver | `/dev/fuse` via jacobsa/fuse | Loopback NFSv3 served by ospacefsd (`willscott/go-nfs`) |
+| Install | `fuse3` pkg (distro) | none |
+| Mount/unmount | fusermount-style, in-process | `/sbin/mount` + `diskutil unmount`, both non-root |
+| Known caveats | tune `max_readahead`/`max_write` mount options | NFSv3 semantics: no xattrs (no Finder tags), actimeo-governed attr freshness, use `locallocks` for POSIX locks when writing (M3+) |
 
 ## 7. Performance engineering notes
 

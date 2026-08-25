@@ -26,7 +26,7 @@ and AI agent pipelines — see [spacefs.com](https://spacefs.com/) for the origi
 ┌──────────────────────────────▼──────────────────────────────┐
 │  ospacefsd (daemon)                                         │
 │    vfs       FUSE via jacobsa/fuse                          │
-│              Linux: /dev/fuse · macOS: FUSE-T (kext-less)   │
+│              Linux: /dev/fuse · macOS: loopback NFS server  │
 │    cache     sparse block cache · LRU · readahead           │
 │    meta      SQLite (WAL) tree + block index + journal      │
 │    pipeline  pipelined writes → parallel chunk uploads      │
@@ -75,8 +75,10 @@ open-spacefs/
 
 ## Development
 
-Requirements: Go 1.23+, a Cloudflare R2 bucket for dev/test (ADR-011),
-[FUSE-T](https://www.fuse-t.org/) (macOS) or fuse3 (Linux).
+Requirements: Go 1.23+, a Cloudflare R2 bucket for dev/test (ADR-011).
+No kernel extensions or third-party installers needed on macOS — the daemon
+serves loopback NFS itself and mounts it unprivileged (ADR-012). Optional
+Linux FUSE transport uses fuse3.
 
 ```bash
 cp deploy/dev/env.example .env   # add your R2 credentials (gitignored)

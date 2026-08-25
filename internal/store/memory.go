@@ -15,11 +15,16 @@ type Memory struct {
 	mu      sync.RWMutex
 	objects map[string][]byte
 	etags   map[string]string
+	mtimes  map[string]time.Time
 	closed  bool
 }
 
 func NewMemory() *Memory {
-	return &Memory{objects: map[string][]byte{}, etags: map[string]string{}}
+	return &Memory{
+		objects: map[string][]byte{},
+		etags:   map[string]string{},
+		mtimes:  map[string]time.Time{},
+	}
 }
 
 func (m *Memory) Probe(_ context.Context) error { return m.status() }
@@ -45,6 +50,7 @@ func (m *Memory) Put(_ context.Context, key string, r io.Reader, _ int64) error 
 	defer m.mu.Unlock()
 	m.objects[key] = data
 	m.etags[key] = fmt.Sprintf("mem-%x", len(data))
+	m.mtimes[key] = time.Now()
 	return nil
 }
 
@@ -76,7 +82,7 @@ func (m *Memory) Stat(_ context.Context, key string) (ObjectInfo, error) {
 		Key:     key,
 		Size:    int64(len(data)),
 		ETag:    m.etags[key],
-		ModTime: time.Time{},
+		ModTime: m.mtimes[key],
 	}, nil
 }
 
@@ -88,6 +94,7 @@ func (m *Memory) Delete(_ context.Context, key string) error {
 	defer m.mu.Unlock()
 	delete(m.objects, key)
 	delete(m.etags, key)
+	delete(m.mtimes, key)
 	return nil
 }
 
@@ -104,9 +111,10 @@ func (m *Memory) List(_ context.Context, prefix string) ([]ObjectInfo, error) {
 	out := make([]ObjectInfo, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, ObjectInfo{
-			Key:  k,
-			Size: int64(len(m.objects[k])),
-			ETag: m.etags[k],
+			Key:     k,
+			Size:    int64(len(m.objects[k])),
+			ETag:    m.etags[k],
+			ModTime: m.mtimes[k],
 		})
 	}
 	return out, nil
@@ -118,5 +126,6 @@ func (m *Memory) Close() error {
 	m.closed = true
 	m.objects = map[string][]byte{}
 	m.etags = map[string]string{}
+	m.mtimes = map[string]time.Time{}
 	return nil
 }

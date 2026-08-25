@@ -1,6 +1,9 @@
 # ISSUE-001: macOS mounting broken — jacobsa/fuse ↔ FUSE-T 1.2.7 (go-nfsv4) incompatibility
 
-**Status:** Open · blocked M1 exit demo
+**Status:** RESOLVED-WORKAROUND 2026-08-25 — macOS transport pivoted to pure-Go
+loopback NFS (ADR-012); ISSUE-001 §8 acceptance passes end-to-end. Upstream
+jacobsa↔fuse-t breakage remains real; kept as reference for any future retry.
+Original report follows.
 **Filed:** 2026-08-24 · **Component:** `internal/vfs` (macOS transport), upstream FUSE-T
 **Severity:** High — blocks all real-mount verification on macOS
 **Author context:** Open-SpaceFS project, see `README.md`, `specs/architecture.md`

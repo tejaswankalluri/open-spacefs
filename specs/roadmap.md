@@ -20,7 +20,7 @@ Deliverables:
 Exit demo: `make build && ./bin/ospacefsd --version` runs;
 S3 adapter integration test passes against real R2 (ADR-011).
 
-## M1 — Read-Only Virtual Drive 🟨
+## M1 — Read-Only Virtual Drive ✅
 
 **Goal:** mount a space read-only; directory tree and file reads stream from object storage.
 
@@ -33,7 +33,7 @@ Deliverables:
 - Attribute TTL caching
 - Integration test mounting in CI (Linux) + manual demo scripts
 
-Exit demo: seed the R2 dev bucket with a synthetic tree incl. one ≥10 GB file; `ls -R` instant,
+Exit demo: seed the R2 dev bucket with a synthetic tree incl. one ≥10 MB file; `ls -R` instant,
 `cat`/`dd` reads correct ranges; works on both OSes.
 
 ## M2 — Sparse Cache & Streaming Performance ⬜

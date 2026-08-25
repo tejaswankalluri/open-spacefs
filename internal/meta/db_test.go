@@ -171,3 +171,44 @@ func TestConcurrentUpserts(t *testing.T) {
 		t.Errorf("rows = %d, want 16", len(rows))
 	}
 }
+
+func TestSameUUIDAcrossSpaces(t *testing.T) {
+	db := openTestDB(t)
+	a := sample("shared-uuid", "a.txt")
+	a.Space = "spaceA"
+	b := sample("shared-uuid", "b.txt")
+	b.Space = "spaceB"
+	if err := db.UpsertFile(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertFile(b); err != nil {
+		t.Fatalf("same uuid in another space must be allowed: %v", err)
+	}
+	if got, _ := db.GetFile("spaceA", "shared-uuid"); got.Path != "a.txt" {
+		t.Errorf("spaceA row mutated: %+v", got)
+	}
+}
+
+func TestUpsertMovesRowOnPathChange(t *testing.T) {
+	db := openTestDB(t)
+	f := sample("mv-uuid", "old/name.bin")
+	if err := db.UpsertFile(f); err != nil {
+		t.Fatal(err)
+	}
+	f2 := f
+	f2.Path = "new/name.bin"
+	if err := db.UpsertFile(f2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetFileByPath("projects", "old/name.bin"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("old path still present: %v", err)
+	}
+	got, err := db.GetFileByPath("projects", "new/name.bin")
+	if err != nil || got.FileUUID != "mv-uuid" {
+		t.Errorf("moved row: %+v %v", got, err)
+	}
+	rows, _ := db.ListFiles("projects")
+	if len(rows) != 1 {
+		t.Errorf("expected 1 row after move, got %d", len(rows))
+	}
+}

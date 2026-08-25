@@ -46,8 +46,8 @@ func main() {
 		uuid, path string
 		payload    []byte
 	}{
-		{"seed-readme", "readme.txt", []byte("Hello from Open-SpaceFS.\nThis file was seeded by deploy/dev/seed.\n")},
-		{"seed-guide", "docs/guide.md", []byte("# Guide\n\nScrub me: byte-range reads only fetch needed blocks.\n")},
+		{fmt.Sprintf("%s-readme", *space), "readme.txt", []byte("Hello from Open-SpaceFS.\nThis file was seeded by deploy/dev/seed.\n")},
+		{fmt.Sprintf("%s-guide", *space), "docs/guide.md", []byte("# Guide\n\nScrub me: byte-range reads only fetch needed blocks.\n")},
 	}
 	if *bigMB > 0 {
 		big := make([]byte, *bigMB<<20)
@@ -57,7 +57,7 @@ func main() {
 		files = append(files, struct {
 			uuid, path string
 			payload    []byte
-		}{"seed-big", "media/big.bin", big})
+		}{fmt.Sprintf("%s-big", *space), "media/big.bin", big})
 	}
 
 	for _, f := range files {

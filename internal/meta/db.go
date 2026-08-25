@@ -48,6 +48,23 @@ var migrations = []string{
 		key   TEXT PRIMARY KEY,
 		value BLOB NOT NULL
 	);`,
+	// 3: file identity is per-space (the same manifest uuid may exist in
+	// multiple spaces); path remains the POSIX-level unique name.
+	`CREATE TABLE files_new (
+		space     TEXT NOT NULL,
+		file_uuid TEXT NOT NULL,
+		path      TEXT NOT NULL,
+		size      INTEGER NOT NULL,
+		mtime     INTEGER NOT NULL,
+		mversion  INTEGER NOT NULL DEFAULT 1,
+		PRIMARY KEY(space, file_uuid),
+		UNIQUE(space, path)
+	);
+	INSERT INTO files_new(space, file_uuid, path, size, mtime, mversion)
+	    SELECT space, file_uuid, path, size, mtime, mversion FROM files;
+	DROP TABLE files;
+	ALTER TABLE files_new RENAME TO files;
+	CREATE INDEX idx_files_space ON files(space);`,
 }
 
 // Open creates/opens the database at path and applies pending migrations.
@@ -126,11 +143,17 @@ func (d *DB) migrate() error {
 func (d *DB) Close() error { return d.sql.Close() }
 
 // UpsertFile inserts or replaces the row identified by (space, path).
+// A uuid reappearing at a new path within the space moves the row.
 func (d *DB) UpsertFile(f FileRow) error {
 	res, err := d.execRetry(`INSERT INTO files(file_uuid, space, path, size, mtime, mversion)
 		VALUES (?,?,?,?,?,?)
 		ON CONFLICT(space, path) DO UPDATE SET
 			file_uuid=excluded.file_uuid,
+			size=excluded.size,
+			mtime=excluded.mtime,
+			mversion=excluded.mversion
+		ON CONFLICT(space, file_uuid) DO UPDATE SET
+			path=excluded.path,
 			size=excluded.size,
 			mtime=excluded.mtime,
 			mversion=excluded.mversion`,
