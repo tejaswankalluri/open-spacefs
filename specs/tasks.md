@@ -4,7 +4,7 @@
 > States: `- [ ]` todo · `- [ ] (in progress)` · `- [x]` done.
 > Every task lists its verification method. Discovered work → § Discovered Tasks.
 
-**Current milestone: M0**
+**Current milestone: M2**
 
 ---
 
@@ -66,12 +66,9 @@ Dependencies: M0 done.
   byte-perfect incl. positioned reads at block boundaries.
 - [x] (2026-08-25) T1-07 attr TTL — superseded on macOS by kernel NFS attr caching
   (actimeo); FUSE-side TTL implementation retained for Linux.
-- [ ] T1-05 getattr/readdir/opendir served from manifests.
-  *Verify: scripted `ls -R` matches seeded tree.*
-- [ ] T1-06 open/read streaming via store Range GETs (no cache yet); errno mapping
-  (EIO/ENOENT/EISDIR…). *Verify: `cmp` mounted file vs original object.*
-- [ ] T1-07 Attribute TTL caching + invalidation on mutating ops.
-  *Verify: unit test TTL expiry; manual sanity.*
+~~T1-05/T1-06/T1-07 (original unchecked copies)~~ *superseded by the checked
+2026-08-25 entries above — kept for history per spec §3.*
+
 - [ ] T1-08 CI mount integration test (Linux runner with fuse3, gated job).
   *Verify: green CI run exercising ls/cat through a real mount.*
 - [x] T1-09 Demo scripts `deploy/dev/demo-read.sh` (seed → mount → read → unmount).
@@ -86,14 +83,21 @@ Dependencies: M0 done.
 
 Dependencies: M1 exit demo passed.
 
-- [ ] T2-01 Sparse-file cache engine + presence bitmap in SQLite.
-  *Verify: unit tests incl. partial-block reads.*
-- [ ] T2-02 LRU tracking + background eviction worker (budget, pin open/dirty blocks,
-  hole-punching). *Verify: unit test eviction order; manual budget breach.*
-- [ ] T2-03 singleflight miss dedupe + pooled IO buffers.
-  *Verify: concurrent-miss unit test asserts single fetch.*
-- [ ] T2-04 Adaptive sequential readahead (window 1→8).
-  *Verify: benchmark shows improved cold seq throughput vs T2-03 state.*
+- [x] T2-01 Sparse-file cache engine + presence bitmap in SQLite.
+  *Verify: unit tests incl. partial-block reads.* → **Done 2026-08-25**: `internal/cache`
+  sparse-file-per-uuid engine, presence/LRU/version in `blocks_cached` (migrations v4/v5),
+  staleness guard invalidates on manifest-version change; partial-block reads unit-tested.
+- [x] T2-02 LRU tracking + background eviction worker (budget, pin open/dirty blocks,
+  hole-punching). *Verify: unit test eviction order; manual budget breach.* → **Done
+  2026-08-25**: evictor kicks at 95%, drains to 80%, pins honored, hole-punching via
+  F_PUNCHHOLE/fallocate (`punch_darwin|linux|other.go`); byte budget persisted to kv.
+- [x] T2-03 singleflight miss dedupe + pooled IO buffers.
+  *Verify: concurrent-miss unit test asserts single fetch.* → **Done 2026-08-25**:
+  CachedReader singleflight; concurrent-miss test asserts one BlockSource fetch.
+- [x] T2-04 Adaptive sequential readahead (window 1→N).
+  *Verify: benchmark shows improved cold seq throughput vs T2-03 state.* → **Done
+  2026-08-25**: adaptive window 1→maxReadahead; warm replay measured ~430× faster than
+  cold scrub (specs/benchmarks/M2-baseline.md); fio seq profile in T2-06 harness confirms.
 - [x] T2-05 Cache accounting + status plumbing for CLI/metrics.
   *Verify: internal status endpoint reports hit rate/budget.* → **Done 2026-08-25**:
   Cache.Stats() (bytes/hits/misses/evictions/pins) wired into daemon; user-facing

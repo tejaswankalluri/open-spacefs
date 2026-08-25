@@ -1,7 +1,7 @@
 # Roadmap
 
 > Status legend: ⬜ not started · 🟨 in progress · ✅ done
-> **Current milestone: M1 — Read-Only Virtual Drive** (M0 open item: T0-08 CI, deferred)
+> **Current milestone: M2 — Sparse Cache & Streaming Performance** (M0 open item: T0-08 CI, deferred)
 
 ---
 
@@ -36,7 +36,7 @@ Deliverables:
 Exit demo: seed the R2 dev bucket with a synthetic tree incl. one ≥10 MB file; `ls -R` instant,
 `cat`/`dd` reads correct ranges; works on both OSes.
 
-## M2 — Sparse Cache & Streaming Performance ⬜
+## M2 — Sparse Cache & Streaming Performance 🟨
 
 **Goal:** production-feel read path: sparse block cache, LRU eviction, readahead.
 
