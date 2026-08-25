@@ -238,3 +238,58 @@ development/debugging but is no longer documented as user-facing.
 Daemon flags and behavior are unchanged; the CLI is a supervision layer over the same
 exec boundary. Reverting means documenting direct daemon use again — no data-format or
 wire changes involved.
+
+---
+
+## ADR-014: Write staging — path-keyed sessions, RAM pool + spill dir, generation-guarded flusher
+
+**Date:** 2026-08-25 · **Status:** accepted
+
+### Context
+
+M3 introduces the write path (architecture §5.2). The go-nfs write-op probe
+(specs/research/2026-08-25-go-nfs-write-validation.md) proved the transport opens and
+closes a fresh billy.File per kernel WRITE RPC and never reports application close/fsync,
+so writable state cannot live in file-handle objects and durability signals must be
+daemon-internal. Staged bytes need a home before their manifest commit (T3-02), bounded
+memory, and safety against rewrites racing uploads.
+
+### Decision
+
+`internal/pipeline` owns all dirty state:
+
+1. **Sessions are keyed by (space, uuid), never by OS handle.** Transports look sessions
+   up through a registry (`Staging.Open/Lookup`) per RPC — the write-path mirror of the
+   read path's `readerCache`.
+2. **Two-tier storage for staged bytes.** A daemon-wide RAM pool (default 256 MiB,
+   config `cache.staging_pool_bytes`) holds block buffers; on overflow, whole blocks spill
+   oldest-index-first to `<cache.dir>/staging/spaces/{space}/{uuid}.staging`, one sparse
+   file per session with block i at offset i×block_size — same layout discipline as the
+   read cache (§4.4). Spill files are process-local and never authoritative: recovery
+   discards uncommitted staging (T3-03 sweep).
+3. **Blocks are dense buffers with implicit zero holes** — an unwritten prefix inside a
+   written block reads as zeros, matching POSIX sparse-write semantics without per-byte
+   bitmaps.
+4. **The flusher uploads only complete blocks**, bounded parallelism (default 8 workers,
+   config `cache.flush_concurrency`), content-addressed idempotent PUTs, transient-error
+   retry with backoff. Each snapshot carries the block's mutation generation; if a rewrite
+   lands mid-upload the result is discarded and the newer bytes re-enqueue, so object
+   storage converges to the newest content. Tail blocks upload at commit time (T3-02).
+5. **Journal seam, minimal:** flushers notify an optional `Journal.StageBlock` interface;
+   nil until T3-03 supplies the SQLite intent journal.
+
+### Consequences
+
++ Writes work correctly under the handle-per-RPC transport; no close/fsync dependency
++ Memory bounded regardless of write volume; spill layout mirrors the proven cache design
++ Rewrite-during-upload races are detected by generations, not hoped away
+− Pre-upload access of uploaded-but-uncommitted blocks costs a network GET back (v1
+  trade-off; local retention could be revisited with profiles)
+− Concurrent overwrite + upload does redundant PUTs (idempotent, rare)
+− Staging spill files are lost on crash — acceptable: POSIX allows losing unflushed data,
+  and T3-03's mount-time sweep makes this explicit
+
+### Reversibility
+
+Session API is internal; spill layout is disposable by design. Changing pool policy or
+upload triggers touches only `internal/pipeline`.

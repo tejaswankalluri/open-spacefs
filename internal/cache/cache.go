@@ -35,6 +35,8 @@ type Cache struct {
 	pinMu sync.Mutex
 	pins  map[string]int // file_uuid -> open reader count
 
+	evictMu sync.Mutex // serializes eviction sweeps (see evict.go)
+
 	used      atomic.Int64
 	hits      atomic.Int64
 	misses    atomic.Int64

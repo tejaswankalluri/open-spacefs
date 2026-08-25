@@ -204,6 +204,29 @@ write(fd, buf)
 - Truncate: adjust manifest size; dropped-tail blocks GC'd. Extend past EOF writes zero-fill
   blocks lazily (sparse zeros served without upload until written).
 
+Notes (as implemented, T3-01 — details in ADR-014):
+
+- **Sessions are keyed by (space, uuid), not by handle:** go-nfs opens/closes a fresh
+  billy.File per kernel WRITE RPC and never sees application close/fsync
+  (specs/research/2026-08-25-go-nfs-write-validation.md). All writable state lives in
+  `pipeline.Session` behind `Staging.Open/Lookup`; per-RPC write files are thin views.
+- **Two-tier staging:** block buffers live in a daemon-wide RAM pool
+  (`cache.staging_pool_bytes`, default 256 MiB); on pressure, whole blocks spill to
+  `<cache.dir>/staging/spaces/{space}/{uuid}.staging` (block i at i×block_size). Spilled
+  blocks read back transparently; spill files are disposable (recovery discards them).
+- **Dense buffers, implicit zeros:** an unwritten prefix inside a written block reads as
+  zeros — POSIX sparse-write semantics without presence bitmaps.
+- **Flusher** (`pipeline.Flusher`): uploads only complete blocks with bounded parallelism
+  (`cache.flush_concurrency`, default 8); content-addressed idempotent PUTs; transient
+  errors retried with backoff, permanent failures leave blocks dirty for commit-time
+  retry. Snapshots carry a mutation generation — rewrites during upload are detected and
+  the newer bytes re-enqueue (object store converges to newest content). Tail blocks wait
+  for the commit step (T3-02).
+- **Journal seam:** flushers report successful PUTs through an optional `Journal`
+  interface; T3-03 provides the SQLite implementation.
+- COMMIT (NFS fsync) is a protocol no-op in go-nfs v0.0.4 — durability is driven by the
+  flusher cadence plus the commit policy, never by client fsync.
+
 ### 5.3 Crash recovery
 
 On mount start:

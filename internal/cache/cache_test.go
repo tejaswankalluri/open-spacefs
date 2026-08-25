@@ -306,8 +306,10 @@ func TestCachedReaderHitMissAndDedupe(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Concurrent ReadAt callers must not share a destination buffer.
+			local := make([]byte, bs-20)
 			// Tail read near EOF legitimately returns io.EOF.
-			if _, err := cr.ReadAt(buf[:bs-20], int64(2*bs)+10); err != nil && !errors.Is(err, io.EOF) {
+			if _, err := cr.ReadAt(local, int64(2*bs)+10); err != nil && !errors.Is(err, io.EOF) {
 				t.Error(err)
 			}
 		}()

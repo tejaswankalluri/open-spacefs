@@ -4,7 +4,7 @@
 > States: `- [ ]` todo · `- [ ] (in progress)` · `- [x]` done.
 > Every task lists its verification method. Discovered work → § Discovered Tasks.
 
-**Current milestone: M2**
+**Current milestone: M3**
 
 ---
 
@@ -113,9 +113,18 @@ Dependencies: M1 exit demo passed.
   eviction budget unit-tested + byte counter persisted. 10 GiB leg deferred to
   T2-D2 (free storage tier is 10 GB total; a 10 GiB space cannot fit).
 
-## M3 — Write Path & Crash Safety *(outline)*
+## M3 — Write Path & Crash Safety
 
-- [ ] T3-01 Dirty-block staging + bounded parallel flusher
+- [x] T3-01 Dirty-block staging + bounded parallel flusher.
+  *Verify: unit tests for split math, overlay reads, spill round-trip, retry
+  classification, bounded concurrency, overwrite-during-upload convergence
+  (`go test -race ./internal/pipeline/`).*
+  → **Done 2026-08-25**: `internal/pipeline` (Staging/Session/Flusher per ADR-014);
+  path-keyed sessions chosen after the go-nfs write-op probe
+  (specs/research/2026-08-25-go-nfs-write-validation.md): one billy.File per WRITE RPC,
+  no close/fsync signal. RAM pool + spill layout, generation-guarded uploads,
+  Journal seam stubbed for T3-03. Full suite green incl. -race; lint clean.
+  Daemon wiring + config knobs land with T3-04.
 - [ ] T3-02 Manifest CAS versioning + async GC of superseded blocks
 - [ ] T3-03 Intent journal + recovery sweep on mount
 - [ ] T3-04 create/write/truncate/rename/unlink/fsync semantics
@@ -143,6 +152,16 @@ FastCDC + dedup, E2E encryption, Windows backend.
 
 ## Discovered Tasks
 
+- [x] T3-D1 Eviction sweeps could interleave (background evictor kicked per WriteBlock
+  plus any direct caller) and double-evict past the low watermark using stale byte
+  counters — reproduced as a consistent TestEvictionHonorsLRUAndPins failure. Fixed by
+  serializing `evictToTarget` with a per-Cache mutex.
+  *Verify: `go test -count=10 -run 'TestEviction|TestBudget' ./internal/cache/`.*
+  → **Done 2026-08-25.**
+- [x] T3-D2 TestCachedReaderHitMissAndDedupe shared one destination buffer across
+  concurrent ReadAt goroutines — violates the io.ReaderAt concurrency contract; race
+  detector fired once scheduling exposed it. Fixed test-side (per-goroutine buffers).
+  *Verify: `go test -race -count=3 ./internal/cache/`.* → **Done 2026-08-25.**
 - [ ] T2-D2 Run the M2 exit scrub at true 10 GiB scale when bucket storage allows
   (R2 free tier caps at 10 GB total). Until then M2 exit stands on the 320 MiB
   demonstration in M2-baseline.md. *Verify: bench.sh JSON at 10 GiB scale.*
@@ -167,6 +186,30 @@ FastCDC + dedup, E2E encryption, Windows backend.
 ---
 
 ## Session Log
+
+**2026-08-25 — M3 kickoff: go-nfs write probe + T3-01 (staging & flusher)**
+Ran the write-op lifecycle spike first (mirror of the read-lifecycle pattern): a
+fully-logged billy backend served over loopback NFS and exercised with echo/cp/dd/
+truncate/mv/rm. Findings that shaped the design (specs/research/
+2026-08-25-go-nfs-write-validation.md): go-nfs opens+closes a fresh O_RDWR file per
+32 KiB WRITE RPC (Seek conveys offset; offset 0 skips Seek); CREATE is Create+Close;
+COMMIT/fsync is a protocol no-op; SETATTR-size arrives as OpenFile(O_WRONLY|O_EXCL)+
+Truncate+Close; chmod/chtimes need a billy.Change capability (plain cp hits fchmod EIO);
+macOS generates constant `._*` AppleDouble create/remove churn. Consequence: all writable
+state lives in path-keyed sessions, never handles; durability must be daemon-driven.
+T3-01 landed `internal/pipeline` per ADR-014: Staging registry + RAM pool with spill to
+`staging/spaces/{space}/{uuid}.staging`, dense zero-hole blocks, Session.WriteAt/ReadAt/
+Truncate overlay semantics (ErrNotStaged fall-through), Flusher with bounded workers,
+transient backoff retries, idempotent content-addressed PUTs, generation-guarded
+convergence for rewrite-during-upload races, Journal seam stubbed for T3-03.
+Verification: pipeline unit suite green under -race (split math, overlay, spill
+round-trip, retry/permanent classification, bounded concurrency ≤ workers, overwrite
+race convergence, tail-block exclusion); full repo suite + lint green. Two pre-existing
+defects surfaced during verification and fixed as T3-D1 (evictor concurrent-sweep
+over-eviction) and T3-D2 (test-side shared read buffer). Docs updated same commit
+(architecture §5.2 notes, ADR-014, roadmap M3 → in progress).
+**Next:** T3-02 manifest CAS commit + async GC (builds directly on UploadedKey /
+CompleteBlocks seams), then T3-03 journal + recovery sweep. Blockers: none.
 
 **2026-08-25 — M2 close-out + T2-D1 served-path perf fixes (fio-driven)**
 Reconciled task state (T2-01..04 checked, stale T1 dupes struck, banners→M2),

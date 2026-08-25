@@ -52,7 +52,7 @@ replay achieves >90% cache hit rate; eviction keeps cache under budget.
 100% hit rate, rand-1M p95 = 110 ms, budget enforced; 10 GiB leg deferred to T2-D2
 (R2 free-tier storage cap).
 
-## M3 — Write Path & Crash Safety ⬜
+## M3 — Write Path & Crash Safety 🟨
 
 **Goal:** full POSIX-ish write support with pipelined uploads and crash recovery.
 

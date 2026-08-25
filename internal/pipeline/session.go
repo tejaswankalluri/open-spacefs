@@ -1,0 +1,439 @@
+// Package pipeline implements the write path (architecture.md §5.2): dirty
+// blocks are staged locally — in a bounded RAM pool that spills to a staging
+// directory — and a bounded-parallel flusher uploads completed blocks to
+// content-addressed keys. Sessions are keyed per file, never per OS handle:
+// the NFS transport opens/closes a billy.File per kernel WRITE RPC (see
+// specs/research/2026-08-25-go-nfs-write-validation.md), so all writable
+// state lives here, behind path-keyed sessions.
+package pipeline
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+)
+
+// ErrNotStaged is returned by Session.ReadAt when a requested range must be
+// served from the file's committed base data instead of staged state.
+var ErrNotStaged = errors.New("pipeline: range not staged")
+
+// ErrClosed is returned when operating on a released session or stopped component.
+var ErrClosed = errors.New("pipeline: session closed")
+
+type blockState uint8
+
+const (
+	blockDirty blockState = iota
+	blockUploading
+	blockUploaded
+)
+
+// block is one dirty unit. Bytes live either in buf (RAM) or, once spilled,
+// at idx*blockSize in the session's spill file. gen counts mutations so the
+// flusher can detect a block that changed while its upload was in flight.
+type block struct {
+	buf      []byte
+	length   int64 // valid prefix of the block
+	gen      uint32
+	state    blockState
+	key      string // uploaded content key (hex sha256), valid iff state==blockUploaded
+	upGen    uint32 // gen captured by the successful upload
+	resident bool
+}
+
+// Session is the staged write-state of one file. Safe for concurrent use.
+// The zero value is not usable; obtain sessions via Staging.Open.
+type Session struct {
+	space     string
+	uuid      string
+	blockSize int64
+	baseSize  int64 // committed size the overlay falls back against
+
+	st     *Staging
+	mu     sync.Mutex
+	size   int64
+	blocks map[int64]*block
+	spill  *os.File
+	closed bool
+}
+
+// Space returns the session's space name.
+func (s *Session) Space() string { return s.space }
+
+// UUID returns the session's file UUID.
+func (s *Session) UUID() string { return s.uuid }
+
+// BlockSize returns the fixed block size staging was opened with.
+func (s *Session) BlockSize() int64 { return s.blockSize }
+
+// Size returns the current logical EOF: max(base size, highest byte written,
+// explicit truncate).
+func (s *Session) Size() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.size
+}
+
+// spillPath is where this session's spilled blocks live (ADR-014).
+func (s *Session) spillPath() string {
+	return filepath.Join(s.st.opts.Dir, "spaces", s.space, s.uuid+".staging")
+}
+
+func (s *Session) spillOpen() (*os.File, error) {
+	if s.spill != nil {
+		return s.spill, nil
+	}
+	p := s.spillPath()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, fmt.Errorf("pipeline: mkdir staging: %w", err)
+	}
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("pipeline: open staging %s: %w", p, err)
+	}
+	s.spill = f
+	return f, nil
+}
+
+// grow reserves a buffer able to hold [0,want) of a block, charging the
+// staging pool for the delta. Returns the (possibly same) slice.
+func (s *Session) grow(b *block, want int64) ([]byte, error) {
+	if int64(cap(b.buf)) >= want {
+		return b.buf[:want], nil
+	}
+	// Grow geometrically but never past the block size: tiny appends should
+	// not each cost a full 4 MiB of pool.
+	next := int64(cap(b.buf)) * 2
+	if next < 4096 {
+		next = 4096
+	}
+	for next < want {
+		next *= 2
+	}
+	if next > s.blockSize {
+		next = s.blockSize
+	}
+	nb := make([]byte, want, next)
+	copy(nb, b.buf)
+	s.st.take(int64(cap(nb)) - int64(cap(b.buf)))
+	b.buf = nb
+	b.resident = true
+	return nb, nil
+}
+
+func (s *Session) blockForWrite(idx int64) (*block, error) {
+	b := s.blocks[idx]
+	if b == nil {
+		b = &block{resident: true}
+		s.blocks[idx] = b
+		return b, nil
+	}
+	if !b.resident {
+		// Bring spilled bytes back into RAM before mutating them.
+		f, err := s.spillOpen()
+		if err != nil {
+			return nil, err
+		}
+		nb := make([]byte, b.length)
+		if _, err := f.ReadAt(nb, idx*s.blockSize); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("pipeline: spill readback %s#%d: %w", s.uuid, idx, err)
+		}
+		s.st.take(int64(cap(nb)))
+		b.buf = nb
+		b.resident = true
+	}
+	return b, nil
+}
+
+// spillLocked moves a block's bytes out of RAM into the spill file.
+func (s *Session) spillLocked(b *block, idx int64) error {
+	data := b.buf[:b.length]
+	f, err := s.spillOpen()
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteAt(data, idx*s.blockSize); err != nil {
+		return fmt.Errorf("pipeline: spill write %s#%d: %w", s.uuid, idx, err)
+	}
+	s.st.give(int64(cap(b.buf)))
+	b.buf = nil
+	b.resident = false
+	return nil
+}
+
+// WriteAt stages p at absolute offset off, splitting across block boundaries.
+// It returns the number of bytes accepted. Rewriting a block that was already
+// uploaded re-dirties it (generation bump); the flusher re-uploads such
+// blocks, keeping object-store content equal to the newest bytes.
+func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("pipeline: negative offset %d", off)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	total := 0
+	for total < len(p) {
+		cur := off + int64(total)
+		idx := cur / s.blockSize
+		bo := cur - idx*s.blockSize
+		want := int64(len(p) - total)
+		if rem := s.blockSize - bo; want > rem {
+			want = rem
+		}
+		b, err := s.blockForWrite(idx)
+		if err != nil {
+			return int64(total), err
+		}
+		buf, err := s.grow(b, bo+want)
+		if err != nil {
+			return int64(total), err
+		}
+		copy(buf[bo:], p[total:total+int(want)])
+		if bo+want > b.length {
+			b.length = bo + want
+		}
+		b.gen++
+		if b.state != blockDirty {
+			// An uploaded (or in-flight) version is no longer current.
+			b.state = blockDirty
+			b.key = ""
+		}
+		total += int(want)
+		if off+int64(total) > s.size {
+			s.size = off + int64(total)
+		}
+	}
+	s.st.maybeSpill(s)
+	return int64(total), nil
+}
+
+// ReadAt serves the staged view of [off, off+n): dirty/uploaded bytes take
+// precedence; unwritten extension area beyond the committed base size reads
+// as zeros; anything else yields ErrNotStaged after filling whatever prefix
+// it could, signaling the caller to fall through to the committed data.
+func (s *Session) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("pipeline: negative offset %d", off)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	total := 0
+	for total < len(p) {
+		cur := off + int64(total)
+		if cur >= s.size {
+			break
+		}
+		idx := cur / s.blockSize
+		bo := cur - idx*s.blockSize
+		span := int64(len(p) - total)
+		if rem := s.size - cur; span > rem {
+			span = rem
+		}
+
+		b := s.blocks[idx]
+		switch {
+		case b != nil && b.length > bo:
+			// Serve the staged prefix of this block, possibly shortening the
+			// span so the remainder is decided on the next iteration.
+			have := b.length - bo
+			if span > have {
+				span = have
+			}
+			data, err := s.bytesLocked(b, idx)
+			if err != nil {
+				return total, err
+			}
+			copy(p[total:], data[bo:bo+span])
+		case cur >= s.baseSize:
+			// Extension hole: never committed, never written → zeros.
+			for i := int64(0); i < span; i++ {
+				p[int64(total)+i] = 0
+			}
+		default:
+			return total, fmt.Errorf("pipeline: block %d: %w", idx, ErrNotStaged)
+		}
+		total += int(span)
+	}
+	if total < len(p) {
+		return total, io.EOF
+	}
+	return total, nil
+}
+
+// bytesLocked returns the authoritative bytes of a block, reading through
+// the spill file when the block was evicted from the RAM pool.
+func (s *Session) bytesLocked(b *block, idx int64) ([]byte, error) {
+	if b.resident {
+		return b.buf[:b.length], nil
+	}
+	f, err := s.spillOpen()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, b.length)
+	if _, err := f.ReadAt(out, idx*s.blockSize); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("pipeline: spill read %s#%d: %w", s.uuid, idx, err)
+	}
+	return out, nil
+}
+
+// DirtyBlocks returns indexes of blocks holding staged bytes, ascending.
+func (s *Session) DirtyBlocks() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]int64, 0, len(s.blocks))
+	for idx, b := range s.blocks {
+		if b.length > 0 {
+			out = append(out, idx)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// CompleteBlocks returns dirty indexes whose bytes fill an entire block —
+// eligible for immediate upload (the tail block usually completes at commit).
+func (s *Session) CompleteBlocks() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []int64
+	for idx, b := range s.blocks {
+		if b.length == s.blockSize && b.state == blockDirty {
+			out = append(out, idx)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// UploadedKey reports the content key of an uploaded block version, provided
+// the block has not been re-dirtied since.
+func (s *Session) UploadedKey(idx int64) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.blocks[idx]
+	if b == nil || b.state != blockUploaded {
+		return "", false
+	}
+	return b.key, true
+}
+
+// Truncate adjusts the logical size. Blocks wholly past the new size are
+// dropped; a block straddling the boundary is cut and re-dirtied, since any
+// uploaded version of it is no longer current. Extending only moves the EOF:
+// the new span is served as zeros (or committed base data) until written.
+func (s *Session) Truncate(n int64) error {
+	if n < 0 {
+		return fmt.Errorf("pipeline: negative truncate %d", n)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	for idx, b := range s.blocks {
+		if idx*s.blockSize >= n {
+			s.dropBlockLocked(idx, b)
+		}
+	}
+	if b := s.blocks[n/s.blockSize]; b != nil {
+		cut := n % s.blockSize
+		if cut < b.length {
+			b.length = cut
+			b.gen++
+			if b.state != blockDirty {
+				b.state = blockDirty
+				b.key = ""
+			}
+		}
+	}
+	s.size = n
+	return nil
+}
+
+// dropBlockLocked frees a block entirely. Spilled bytes are not punched out;
+// the whole spill file dies with the session.
+func (s *Session) dropBlockLocked(idx int64, b *block) {
+	if b.resident {
+		s.st.give(int64(cap(b.buf)))
+	}
+	delete(s.blocks, idx)
+}
+
+// snapshot copies the current bytes of one block for upload. ok is false when
+// the block vanished or holds no bytes; gen lets MarkUploaded detect races
+// with concurrent writes.
+func (s *Session) snapshot(idx int64) (data []byte, gen uint32, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.blocks[idx]
+	if b == nil || b.length == 0 {
+		return nil, 0, false
+	}
+	raw, err := s.bytesLocked(b, idx)
+	if err != nil {
+		return nil, 0, false
+	}
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	return cp, b.gen, true
+}
+
+// markUploaded records a successful upload. It reports whether the block was
+// mutated while the upload ran (gen mismatch): callers must re-enqueue such
+// blocks so the object store ends up matching the newest bytes.
+func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.blocks[idx]
+	if b == nil {
+		return false // truncated away mid-flight; nothing to record
+	}
+	if b.gen != gen {
+		return true
+	}
+	b.state = blockUploaded
+	b.upGen = gen
+	b.key = key
+	return false
+}
+
+// Release frees all staged state for this file (buffers, pool charge, spill
+// file). Called after the manifest commit landed or the write was discarded;
+// crash-left spill files are swept separately on mount (T3-03).
+func (s *Session) Release() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	for idx, b := range s.blocks {
+		if b.resident {
+			s.st.give(int64(cap(b.buf)))
+		}
+		delete(s.blocks, idx)
+	}
+	var err error
+	if s.spill != nil {
+		err = s.spill.Close()
+		s.spill = nil
+		if rmErr := os.Remove(s.spillPath()); rmErr != nil && !os.IsNotExist(rmErr) && err == nil {
+			err = rmErr
+		}
+	}
+	return err
+}

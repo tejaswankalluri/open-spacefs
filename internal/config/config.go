@@ -16,6 +16,8 @@ const (
 	DefaultBudgetBytes    = int64(20) << 30 // 20 GiB
 	DefaultReadahead      = 3
 	DefaultAttrTTLSeconds = 1
+	DefaultStagingPool    = int64(256) << 20 // dirty-block RAM pool
+	DefaultFlushWorkers   = 8                // parallel block uploads (architecture §7)
 )
 
 type Log struct {
@@ -37,6 +39,9 @@ type Cache struct {
 	BudgetBytes int64  `yaml:"budget_bytes"` // max on-disk cache size
 	BlockSize   int64  `yaml:"block_size"`   // bytes, power of two
 	Readahead   int    `yaml:"readahead"`    // blocks fetched ahead on sequential reads
+
+	StagingPoolBytes int64 `yaml:"staging_pool_bytes"` // RAM cap for dirty blocks (ADR-014)
+	FlushConcurrency int   `yaml:"flush_concurrency"`  // parallel block uploads (ADR-014)
 }
 
 type Mount struct {
@@ -54,10 +59,12 @@ func Defaults() Config {
 	dir, _ := os.UserCacheDir()
 	return Config{
 		Cache: Cache{
-			Dir:         filepath.Join(dir, "open-spacefs"),
-			BudgetBytes: DefaultBudgetBytes,
-			BlockSize:   DefaultBlockSize,
-			Readahead:   DefaultReadahead,
+			Dir:              filepath.Join(dir, "open-spacefs"),
+			BudgetBytes:      DefaultBudgetBytes,
+			BlockSize:        DefaultBlockSize,
+			Readahead:        DefaultReadahead,
+			StagingPoolBytes: DefaultStagingPool,
+			FlushConcurrency: DefaultFlushWorkers,
 		},
 		Mount: Mount{AttrTTLSeconds: DefaultAttrTTLSeconds},
 	}
@@ -152,6 +159,12 @@ func (c *Cache) validate() error {
 	}
 	if c.Readahead < 0 || c.Readahead > 32 {
 		return fmt.Errorf("cache.readahead %d out of range 0..32", c.Readahead)
+	}
+	if c.StagingPoolBytes < 0 {
+		return fmt.Errorf("cache.staging_pool_bytes %d must be >= 0", c.StagingPoolBytes)
+	}
+	if c.FlushConcurrency < 1 || c.FlushConcurrency > 64 {
+		return fmt.Errorf("cache.flush_concurrency %d out of range 1..64", c.FlushConcurrency)
 	}
 	return nil
 }

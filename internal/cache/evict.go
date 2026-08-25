@@ -30,7 +30,14 @@ func (c *Cache) evictLoop() {
 	}
 }
 
+// evictMu on Cache serializes sweeps: the kicked background loop and any
+// direct caller (kick storm, tests, future flusher hooks) must never
+// interleave, or two sweeps each acting on stale byte counters evict past
+// the low watermark.
+
 func (c *Cache) evictToTarget() {
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
 	target := int64(float64(c.opts.BudgetBytes) * evictLowWatermark)
 	for c.used.Load() > target {
 		blocks, err := c.db.EvictableBlocks(evictBatch, c.pinnedSet())
