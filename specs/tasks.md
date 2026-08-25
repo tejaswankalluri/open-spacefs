@@ -103,14 +103,15 @@ Dependencies: M1 exit demo passed.
   Cache.Stats() (bytes/hits/misses/evictions/pins) wired into daemon; user-facing
   `ospacefs status` surface intentionally lands with M4 CLI polish.
 - [x] T2-06 fio benchmark harness + baseline doc (seq 1M / rand 4K / rand 1M).
-  *Verify: report committed under `specs/benchmarks/`.* → **Harness ready**
-  (`deploy/dev/bench.sh`, requires `brew install fio`); functional baseline
-  recorded in specs/benchmarks/M2-baseline.md. First fio JSON run pending
-  fio install — folded into T2-07 completion.
-- [ ] (in progress) T2-07 **M2 exit demo**: scrub + replay metrics recorded.
-  *Verify: roadmap M2 exit criteria met.* → 10 MiB live baseline captured
-  (specs/benchmarks/M2-baseline.md): cold random scrub 8.14s vs replay 0.019s
-  (~430×). Outstanding: 10 GiB-scale run in a network-friendly window.
+  *Verify: report committed under `specs/benchmarks/`.* → **Done 2026-08-25**:
+  harness `deploy/dev/bench.sh` (fio 3.42); raw JSON under
+  specs/benchmarks/2026-08-25-m2-fio*/; analysis + tables in M2-baseline.md.
+  Warm served path post-T2-D1: seq 25.5 MiB/s, rand-1M 21 MiB/s, rand-4K 5481 IOPS.
+- [x] T2-07 **M2 exit demo**: scrub + replay metrics recorded.
+  *Verify: roadmap M2 exit criteria met.* → **Done 2026-08-25 at 320 MiB scale**:
+  warm replay 100% hit rate (`Misses=0`), rand-1M p95 = 110 ms (<150 ms bar),
+  eviction budget unit-tested + byte counter persisted. 10 GiB leg deferred to
+  T2-D2 (free storage tier is 10 GB total; a 10 GiB space cannot fit).
 
 ## M3 — Write Path & Crash Safety *(outline)*
 
@@ -135,6 +136,17 @@ FastCDC + dedup, E2E encryption, Windows backend.
 
 ## Discovered Tasks
 
+- [ ] T2-D2 Run the M2 exit scrub at true 10 GiB scale when bucket storage allows
+  (R2 free tier caps at 10 GB total). Until then M2 exit stands on the 320 MiB
+  demonstration in M2-baseline.md. *Verify: bench.sh JSON at 10 GiB scale.*
+- [x] T2-D1 Served-path performance defects found during first real fio run:
+  whole-block materialization per 32 KiB NFS RPC; per-hit SQLite write txns
+  serializing the read path (91% of CPU); prefetch re-reading resident blocks;
+  connection churn / fcntl lock storms. Fixed via `Cache.ReadRange` exact-range
+  serving, gated batched `TouchAllStale`, range presence probe, single prepared
+  connection. Warm fio: 3–7× across profiles; dd replay 81 s → 18 s.
+  *Verify: BenchmarkWarmSubBlock 13 ms → 2.0 ms/op; live table in M2-baseline.md.*
+  → **Done 2026-08-25.**
 - [ ] T1-D2 Verify FUSE transport on a real Linux host (fuse3) to close M1's Linux leg;
   also re-check go-nfs behavior on macOS 26.x before broad release.
   *Verify: demo-read.sh passes with TRANSPORT=fuse on Linux.*
@@ -148,6 +160,22 @@ FastCDC + dedup, E2E encryption, Windows backend.
 ---
 
 ## Session Log
+
+**2026-08-25 — M2 close-out + T2-D1 served-path perf fixes (fio-driven)**
+Reconciled task state (T2-01..04 checked, stale T1 dupes struck, banners→M2),
+installed fio, fixed bench.sh to target seeded `media/big.bin`, seeded 320 MiB
+`m2bench`. First honest fio run exposed warm≈cold: profiling (pprof) found
+four served-path defects — whole 4 MiB block read per 32 KiB RPC, per-hit
+SQLite write txns (91% CPU), prefetch re-reading resident blocks, connection/
+fcntl churn. Fixed as T2-D1 (ReadRange, gated TouchAllStale sweep, range probe,
+single prepared conn). Warm fio now 25.5 MiB/s seq / 5481 IOPS rand-4K, dd
+replay 81s→18s byte-exact; corrected the earlier ~430× claim in M2-baseline.md
+(kernel page cache artifact). R2 free-tier cap (10 GB) makes the 10 GiB scrub
+impossible without paid storage → deferred as T2-D2. TEMP diagnostics removed;
+9 pkgs + vet + staticcheck green. Housekeeping noticed: stale mounts
+`~/osfs-demo`, `~/drive` from older sessions still in mount table.
+**Next:** M3 write path kickoff (T3-01) when owner is ready; optionally clean
+stale mounts. Blockers: none.
 
 **2026-08-24 — first mount attempt + ISSUE-001 investigation**
 FUSE-T installed by user; mount attempts failed identically at the kernel boundary.

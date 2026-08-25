@@ -163,13 +163,22 @@ Notes (as implemented, M2):
   CachedReader per path inside a small LRU; go-nfs opens/closes a billy.File per
   kernel READ op, so op-level Close is a no-op and the LRU calls `Release()`
   (unpin, keep usable) on eviction — never `Close()` on a shared reader.
-- Misses fetch whole manifest-sized blocks under `singleflight`; concurrent
-  duplicates collapse to one network GET. Fetched blocks are written to the
-  sparse file before serving (fill-through); cache-write failures are logged
-  and non-fatal.
+- **Sub-block serving (T2-D1):** kernels issue READ RPCs far smaller than a block
+  (macOS negotiates rsize=32 KiB). Hits serve the exact requested range from the
+  sparse file (`Cache.ReadRange`); a hit must never materialize its whole 4 MiB
+  block. Misses still fetch whole manifest-sized blocks under `singleflight`
+  (concurrent duplicates collapse to one network GET) and write fill-through;
+  cache-write failures are logged and non-fatal.
+- **LRU bookkeeping is off the read path:** touches are batched by a time gate
+  into one `UPDATE … WHERE last_access <= unixepoch()-30` sweep at most every
+  30 s (per-RPC touch transactions serialized behind SQLite's single writer and
+  dominated served latency until removed). meta.DB uses one pooled connection
+  with the hot presence query prepared once — multi-connection pools re-acquire
+  fcntl POSIX locks per fresh connection under bursty load.
 - Adaptive readahead: window starts at 1, grows by 1 every 2nd sequential read
   up to config maxReadahead (default 3), resets on a random jump; prefetch runs
-  in background goroutines tracked per reader.
+  in background goroutines tracked per reader and probes upcoming indexes with
+  ONE range-presence query, skipping resident blocks entirely.
 - Staleness guard: cached rows carry the manifest version they were filled
   against; a version change invalidates that file's rows lazily on next touch.
 - Buffer pooling was evaluated and deferred: one allocation per unique block

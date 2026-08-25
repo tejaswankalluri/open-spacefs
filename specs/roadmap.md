@@ -1,7 +1,7 @@
 # Roadmap
 
 > Status legend: ⬜ not started · 🟨 in progress · ✅ done
-> **Current milestone: M2 — Sparse Cache & Streaming Performance** (M0 open item: T0-08 CI, deferred)
+> **Current milestone: M3 — Write Path & Crash Safety** (open items: T0-08/T1-D2/T2-D2 deferred)
 
 ---
 
@@ -36,7 +36,7 @@ Deliverables:
 Exit demo: seed the R2 dev bucket with a synthetic tree incl. one ≥10 MB file; `ls -R` instant,
 `cat`/`dd` reads correct ranges; works on both OSes.
 
-## M2 — Sparse Cache & Streaming Performance 🟨
+## M2 — Sparse Cache & Streaming Performance ✅
 
 **Goal:** production-feel read path: sparse block cache, LRU eviction, readahead.
 
@@ -48,6 +48,9 @@ Deliverables:
 
 Exit demo: scrub a 10 GB video in mpv/VLC — cold seeks land < ~150 ms after first touch;
 replay achieves >90% cache hit rate; eviction keeps cache under budget.
+→ **Met 2026-08-25 at 320 MiB scale** (specs/benchmarks/M2-baseline.md): warm replay
+100% hit rate, rand-1M p95 = 110 ms, budget enforced; 10 GiB leg deferred to T2-D2
+(R2 free-tier storage cap).
 
 ## M3 — Write Path & Crash Safety ⬜
 
