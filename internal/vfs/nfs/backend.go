@@ -31,7 +31,8 @@ var errReadOnly = errors.New("ospacefs/nfs: read-only transport")
 
 // Export serves space over a fresh loopback listener and returns the chosen port.
 func Export(space string, tree *fscore.Tree, backend store.Backend,
-	cacheH *cache.Cache, maxReadahead int) (port int, stop func(), err error) {
+	cacheH *cache.Cache, maxReadahead int,
+) (port int, stop func(), err error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, nil, fmt.Errorf("nfs: listen: %w", err)
@@ -197,12 +198,14 @@ func (i *nodeInfo) Size() int64 {
 	}
 	return 0
 }
+
 func (i *nodeInfo) Mode() fs.FileMode {
 	if i.n.IsDir {
 		return fs.ModeDir | 0o755
 	}
 	return 0o644
 }
+
 func (i *nodeInfo) ModTime() time.Time {
 	if !i.n.Mtime.IsZero() {
 		return i.n.Mtime

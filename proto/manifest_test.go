@@ -42,8 +42,10 @@ func TestValidateOK(t *testing.T) {
 			t.Errorf("size %d: unexpected error %v", size, err)
 		}
 	}
-	if err := (&Manifest{Version: 1, FileUUID: "x", Space: "s", Path: "p",
-		BlockSize: testBS}).Validate(); err != nil {
+	if err := (&Manifest{
+		Version: 1, FileUUID: "x", Space: "s", Path: "p",
+		BlockSize: testBS,
+	}).Validate(); err != nil {
 		t.Errorf("empty file: unexpected error %v", err)
 	}
 }
@@ -143,8 +145,11 @@ func TestBlockSpanCoverage(t *testing.T) {
 
 func TestNumBlocks(t *testing.T) {
 	cases := []struct{ size, bs, want int64 }{
-		{0, testBS, 0}, {1, testBS, 1}, {testBS, testBS, 1},
-		{testBS + 1, testBS, 2}, {5 * testBS, testBS, 5},
+		{0, testBS, 0},
+		{1, testBS, 1},
+		{testBS, testBS, 1},
+		{testBS + 1, testBS, 2},
+		{5 * testBS, testBS, 5},
 	}
 	for _, c := range cases {
 		if got := NumBlocks(c.size, c.bs); got != c.want {

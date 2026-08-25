@@ -53,8 +53,10 @@ func seed(t *testing.T, files map[string][]byte) *fixture {
 	for path, data := range files {
 		i++
 		uuid := fmt.Sprintf("uuid-%d", i)
-		m := &proto.Manifest{Version: 1, FileUUID: uuid, Space: "s", Path: path,
-			Size: int64(len(data)), BlockSize: testBS, MtimeUnix: now}
+		m := &proto.Manifest{
+			Version: 1, FileUUID: uuid, Space: "s", Path: path,
+			Size: int64(len(data)), BlockSize: testBS, MtimeUnix: now,
+		}
 		for off := int64(0); off < int64(len(data)) || off == 0; off += testBS {
 			end := off + testBS
 			if end > int64(len(data)) {

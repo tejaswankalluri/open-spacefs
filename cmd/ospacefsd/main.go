@@ -113,7 +113,8 @@ func mountOptions(point, space string, cfg *config.Config) vfs.Options {
 }
 
 func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
-	opts vfs.Options, transport string) error {
+	opts vfs.Options, transport string,
+) error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
 		return errors.New("storage not configured: set SPACEFS_* in .env or a config file")
 	}
