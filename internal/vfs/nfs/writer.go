@@ -650,7 +650,10 @@ func (w *writer) removeFile(clean string, node *fscore.Node) error {
 		slog.Warn("ospacefs-nfs: tree remove", "path", clean, "err", err)
 	}
 	if w.d.GC != nil && len(keys) > 0 {
-		w.d.GC.Enqueue(w.space, keys)
+		w.d.GC.EnqueueUnlink(w.space, keys)
+	} else if node.File.Size > 0 && len(keys) == 0 {
+		slog.Warn("ospacefs-nfs: remove could not load block keys for GC",
+			"space", w.space, "path", clean, "uuid", node.File.UUID, "size", node.File.Size)
 	}
 	w.b.readers.Remove(clean)
 	slog.Info("ospacefs-nfs: removed", "space", w.space, "path", clean)
@@ -687,7 +690,7 @@ func (w *writer) retireVersion(uuidv string) {
 		slog.Warn("ospacefs-nfs: retire manifest delete", "uuid", uuidv, "err", err)
 	}
 	if w.d.GC != nil && len(keys) > 0 {
-		w.d.GC.Enqueue(w.space, keys)
+		w.d.GC.EnqueueUnlink(w.space, keys)
 	}
 }
 
@@ -840,7 +843,7 @@ func (w *writer) rollbackPublished(man *proto.Manifest) {
 		for _, blk := range man.Blocks {
 			keys = append(keys, blk.Key)
 		}
-		w.d.GC.Enqueue(man.Space, keys)
+		w.d.GC.EnqueueUnlink(man.Space, keys)
 	}
 }
 

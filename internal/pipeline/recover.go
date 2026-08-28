@@ -190,6 +190,12 @@ func storageIndex(ctx context.Context, b store.Backend, space string) (map[strin
 	uuidSet := make(map[string]bool)
 	for i, r := range results {
 		if r.err != nil {
+			// List/get race after unlink: List may briefly return a key whose
+			// Get is already NotFound. Skip it — failing the whole index made
+			// SpaceRefs retain forever and GC drop unlink candidates.
+			if store.IsNotFound(r.err) {
+				continue
+			}
 			return nil, nil, fmt.Errorf("pipeline: recover fetch %s: %w", objs[i].Key, r.err)
 		}
 		if r.uuid != "" {

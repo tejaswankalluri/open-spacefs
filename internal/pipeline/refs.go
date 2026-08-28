@@ -12,8 +12,8 @@ import (
 // current manifest lists it. Manifests are refetched only after a TTL, so GC
 // candidates check against a recent-enough snapshot without hammering object
 // storage per candidate. A stale snapshot errs on the side of retention —
-// keys referenced only by manifests newer than the snapshot are deleted at
-// worst by the next sweep or the mount-time orphan scan.
+// Invalidate (called from GC.Enqueue) forces a refresh after unlinks so
+// Finder deletes do not keep blocks forever behind a warm cache.
 type SpaceRefs struct {
 	b     store.Backend
 	space string
@@ -30,6 +30,14 @@ func NewSpaceRefs(b store.Backend, space string, ttl time.Duration) *SpaceRefs {
 		ttl = 30 * time.Second
 	}
 	return &SpaceRefs{b: b, space: space, ttl: ttl}
+}
+
+// Invalidate drops the cached snapshot so the next Referenced call re-lists.
+func (r *SpaceRefs) Invalidate() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.known = nil
+	r.fetched = time.Time{}
 }
 
 // Referenced reports whether key appears in any manifest of the space.

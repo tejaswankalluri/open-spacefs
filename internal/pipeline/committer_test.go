@@ -487,6 +487,33 @@ func TestGCRetainsReferencedBlocks(t *testing.T) {
 	waitGone(t, mem, "sp", zkey)
 }
 
+// TestGCCollectsAfterStaleSpaceRefs is the Finder-unlink regression: a warm
+// SpaceRefs snapshot still lists the deleted file's blocks, grace is short
+// (so due fires before the TTL would expire), and GC must still delete after
+// Enqueue invalidates the cache — previously candidates were dropped forever.
+func TestGCCollectsAfterStaleSpaceRefs(t *testing.T) {
+	payload := blockPayload(t, 7, int(cbs))
+	sum := sha256.Sum256(payload)
+	key := hex.EncodeToString(sum[:])
+
+	mem := store.NewMemory()
+	seedRemote(t, mem, "sp", "victim", "media/victim.bin", [][]byte{payload})
+
+	refs := NewSpaceRefs(mem, "sp", time.Hour) // long TTL ⇒ stale without Invalidate
+	if !refs.Referenced(key) {
+		t.Fatal("expected key referenced before unlink")
+	}
+
+	// Unlink: drop the manifest the way removeFile does, then enqueue blocks.
+	if err := mem.Delete(context.Background(), proto.ManifestKey("sp", "victim")); err != nil {
+		t.Fatal(err)
+	}
+	gc := NewGC(mem, 5*time.Millisecond, refs)
+	defer gc.Close()
+	gc.Enqueue("sp", []string{key})
+	waitGone(t, mem, "sp", key)
+}
+
 func TestCommitFreezesViewAgainstConcurrentWrites(t *testing.T) {
 	mem := store.NewMemory()
 	rec := newRecording(mem)
