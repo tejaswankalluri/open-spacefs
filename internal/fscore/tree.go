@@ -40,6 +40,22 @@ type Node struct {
 	Mtime    time.Time        // dirs: max child mtime, updated on build
 }
 
+// AbsPath returns the cleaned absolute path ("/a/b.txt") for this node.
+func (n *Node) AbsPath() string {
+	if n == nil || n.Parent == nil {
+		return "/"
+	}
+	var segs []string
+	for cur := n; cur != nil && cur.Parent != nil; cur = cur.Parent {
+		segs = append(segs, cur.Name)
+	}
+	// segs are leaf→root; reverse.
+	for i, j := 0, len(segs)-1; i < j; i, j = i+1, j-1 {
+		segs[i], segs[j] = segs[j], segs[i]
+	}
+	return "/" + strings.Join(segs, "/")
+}
+
 // Tree is a read-oriented inode tree. Safe for concurrent use.
 type Tree struct {
 	mu     sync.RWMutex

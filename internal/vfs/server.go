@@ -2,8 +2,12 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"path"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -13,8 +17,10 @@ import (
 	"github.com/jacobsa/fuse/fuseops"
 	"github.com/jacobsa/fuse/fuseutil"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
+	"github.com/tejaswankalluri/open-spacefs/internal/vfs/writes"
 )
 
 type dirHandle struct {
@@ -24,7 +30,11 @@ type dirHandle struct {
 
 type fileHandle struct {
 	node   *fscore.Node
-	reader *fscore.FileReader // lazily opened on first read
+	path   string
+	reader *fscore.FileReader // lazy RO reader (no write stack / clean file)
+	cr     *cache.CachedReader
+	ent    *writes.Entry // non-nil when opened for write or overlay
+	write  bool
 }
 
 type server struct {
@@ -35,6 +45,11 @@ type server struct {
 	backend  store.Backend
 	attrTTL  time.Duration
 	readOnly bool
+
+	writes     *writes.Registry
+	writeHost  *fuseHost
+	blockCache *cache.Cache
+	maxAhead   int
 
 	mu         sync.Mutex
 	nextHandle atomic.Uint64
@@ -53,11 +68,20 @@ func (s *server) node(id fuseops.InodeID) (*fscore.Node, error) {
 func (s *server) fillEntry(e *fuseops.ChildInodeEntry, n *fscore.Node) {
 	e.Child = n.Inode
 	e.Generation = 1
-	e.Attributes = s.tree.Attributes(n)
+	e.Attributes = s.attrs(n)
 	e.AttributesExpiration = expiration(s.attrTTL)
 }
 
-// LookUpInode resolves one path component.
+func (s *server) attrs(n *fscore.Node) fuseops.InodeAttributes {
+	a := s.tree.Attributes(n)
+	if s.writes != nil && !n.IsDir {
+		if ent := s.writes.EntryFor(n.AbsPath()); ent != nil {
+			a.Size = uint64(ent.Size())
+		}
+	}
+	return a
+}
+
 func (s *server) LookUpInode(_ context.Context, op *fuseops.LookUpInodeOp) error {
 	n, err := s.tree.Lookup(op.Parent, op.Name)
 	if err != nil {
@@ -67,33 +91,65 @@ func (s *server) LookUpInode(_ context.Context, op *fuseops.LookUpInodeOp) error
 	return nil
 }
 
-// GetInodeAttributes serves stat() for any known inode.
 func (s *server) GetInodeAttributes(_ context.Context, op *fuseops.GetInodeAttributesOp) error {
 	n, err := s.node(op.Inode)
 	if err != nil {
 		return err
 	}
-	op.Attributes = s.tree.Attributes(n)
+	op.Attributes = s.attrs(n)
 	op.AttributesExpiration = expiration(s.attrTTL)
 	return nil
 }
 
-// SetInodeAttributes is rejected on read-only mounts.
-func (s *server) SetInodeAttributes(_ context.Context, _ *fuseops.SetInodeAttributesOp) error {
-	if s.readOnly {
+func (s *server) SetInodeAttributes(ctx context.Context, op *fuseops.SetInodeAttributesOp) error {
+	if s.readOnly || s.writes == nil {
 		return syscall.EPERM
 	}
-	return fuse.ENOSYS
+	n, err := s.node(op.Inode)
+	if err != nil {
+		return err
+	}
+	if op.Uid != nil || op.Gid != nil {
+		return syscall.EPERM
+	}
+	p := n.AbsPath()
+	if op.Size != nil {
+		if n.IsDir {
+			return syscall.EISDIR
+		}
+		ent := s.writes.EntryFor(p)
+		if ent == nil {
+			ent, err = s.writes.OpenWrite(p, os.O_RDWR)
+			if err != nil || ent == nil {
+				return fuseErr(err)
+			}
+		}
+		if err := s.writes.Truncate(ent, int64(*op.Size)); err != nil {
+			return fuseErr(err)
+		}
+		// Destructive truncates on NFS commit immediately; mirror that.
+		if *op.Size == 0 {
+			_ = s.writes.Flush(ctx, ent)
+		}
+	}
+	if op.Mtime != nil && !n.IsDir && n.File != nil {
+		row, gerr := s.writes.DB().GetFileByPath(s.space, writes.RelPath(p))
+		if gerr == nil {
+			row.Mtime = op.Mtime.Unix()
+			_ = s.writes.DB().UpsertFile(row)
+			_ = s.tree.AddFile(row)
+		}
+	}
+	// Mode changes are acknowledged without persistence (ADR-017).
+	op.Attributes = s.attrs(n)
+	op.AttributesExpiration = expiration(s.attrTTL)
+	return nil
 }
 
 func (s *server) ForgetInode(_ context.Context, _ *fuseops.ForgetInodeOp) error {
-	return nil // static inodes; reference counting is a no-op in M1
+	return nil
 }
 
-// --- directories ---
-
-// buildDirents snapshots a directory listing including "." and "..".
-// Entry i carries Offset i+1: the cursor the kernel resumes from.
 func buildDirents(dir *fscore.Node, kids []*fscore.Node) []fuseutil.Dirent {
 	parent := dir.Inode
 	if dir.Parent != nil {
@@ -150,7 +206,7 @@ func (s *server) ReadDir(_ context.Context, op *fuseops.ReadDirOp) error {
 	var n int
 	for i := int(op.Offset); i < len(h.dirents); i++ {
 		wrote := fuseutil.WriteDirent(op.Dst[n:], h.dirents[i])
-		if wrote == 0 { // page full; kernel resumes at this cursor
+		if wrote == 0 {
 			break
 		}
 		n += wrote
@@ -166,17 +222,24 @@ func (s *server) ReleaseDirHandle(_ context.Context, op *fuseops.ReleaseDirHandl
 	return nil
 }
 
-// --- files ---
-
 func (s *server) OpenFile(_ context.Context, op *fuseops.OpenFileOp) error {
 	n, err := s.node(op.Inode)
 	if err != nil {
 		return err
 	}
-	if n.IsDir || n.File == nil {
+	if n.IsDir {
 		return syscall.EISDIR
 	}
-	h := &fileHandle{node: n}
+	p := n.AbsPath()
+	h := &fileHandle{node: n, path: p}
+
+	// Kernel may open O_RDWR even for reads; treat write-intent when stack present
+	// and file already has a live session, or when OpenWrite is needed for append.
+	if s.writes != nil {
+		if ent := s.writes.EntryFor(p); ent != nil {
+			h.ent = ent
+		}
+	}
 	id := fuseops.HandleID(s.nextHandle.Add(1))
 	s.mu.Lock()
 	s.files[id] = h
@@ -193,16 +256,49 @@ func (s *server) ReadFile(_ context.Context, op *fuseops.ReadFileOp) error {
 	if !ok {
 		return fmt.Errorf("vfs: bad file handle %d", op.Handle)
 	}
+	if len(op.Dst) == 0 {
+		op.BytesRead = 0
+		return nil
+	}
+	if h.ent != nil && s.writes != nil {
+		n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
+		op.BytesRead = n
+		if err != nil && err != io.EOF {
+			return fmt.Errorf("vfs: overlay read %s@%d: %w", h.path, op.Offset, err)
+		}
+		return nil
+	}
+	if s.writes != nil {
+		if ent := s.writes.EntryFor(h.path); ent != nil {
+			h.ent = ent
+			n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
+			op.BytesRead = n
+			if err != nil && err != io.EOF {
+				return err
+			}
+			return nil
+		}
+	}
+	if h.cr == nil && s.writeHost != nil {
+		h.cr = s.writeHost.CommittedReader(h.path)
+	}
+	if h.cr != nil {
+		n, err := h.cr.ReadAt(op.Dst, op.Offset)
+		op.BytesRead = n
+		if err != nil && err != io.EOF {
+			return err
+		}
+		return nil
+	}
 	if h.reader == nil {
+		if h.node.File == nil {
+			return syscall.EIO
+		}
 		r, err := fscore.OpenReader(context.Background(), s.backend, h.node.File)
 		if err != nil {
 			return fmt.Errorf("vfs: open reader %s: %w", h.node.File.UUID, err)
 		}
 		h.reader = r
-	}
-	if len(op.Dst) == 0 {
-		op.BytesRead = 0
-		return nil
 	}
 	n, err := h.reader.ReadAt(op.Dst, op.Offset)
 	op.BytesRead = n
@@ -212,20 +308,209 @@ func (s *server) ReadFile(_ context.Context, op *fuseops.ReadFileOp) error {
 	return nil
 }
 
+func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
+	if s.readOnly || s.writes == nil {
+		return syscall.EPERM
+	}
+	s.mu.Lock()
+	h, ok := s.files[op.Handle]
+	s.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("vfs: bad file handle %d", op.Handle)
+	}
+	if h.ent == nil {
+		ent, err := s.writes.OpenWrite(h.path, os.O_RDWR)
+		if err != nil {
+			return fuseErr(err)
+		}
+		if ent == nil {
+			return nil // meta noise sink
+		}
+		h.ent = ent
+		h.write = true
+	}
+	_, err := s.writes.WriteAt(h.ent, op.Data, op.Offset)
+	return fuseErr(err)
+}
+
+func (s *server) FlushFile(ctx context.Context, op *fuseops.FlushFileOp) error {
+	if s.writes == nil {
+		return nil
+	}
+	s.mu.Lock()
+	h, ok := s.files[op.Handle]
+	s.mu.Unlock()
+	if !ok || h.ent == nil {
+		return nil
+	}
+	return fuseErr(s.writes.Flush(ctx, h.ent))
+}
+
+func (s *server) SyncFile(ctx context.Context, op *fuseops.SyncFileOp) error {
+	return s.FlushFile(ctx, &fuseops.FlushFileOp{Handle: op.Handle, Inode: op.Inode})
+}
+
 func (s *server) ReleaseFileHandle(_ context.Context, op *fuseops.ReleaseFileHandleOp) error {
 	s.mu.Lock()
+	h := s.files[op.Handle]
 	delete(s.files, op.Handle)
 	s.mu.Unlock()
+	if h != nil && h.ent != nil && s.writes != nil {
+		// Best-effort commit on last close so cp completes before unmount races.
+		_ = s.writes.Flush(context.Background(), h.ent)
+	}
 	return nil
 }
 
-// StatFS reports a nominal read-only cloud view.
+func (s *server) CreateFile(_ context.Context, op *fuseops.CreateFileOp) error {
+	if s.readOnly || s.writes == nil {
+		return syscall.EPERM
+	}
+	parent, err := s.node(op.Parent)
+	if err != nil {
+		return err
+	}
+	if !parent.IsDir {
+		return syscall.ENOTDIR
+	}
+	p := path.Join(parent.AbsPath(), op.Name)
+	if writes.IsMetaNoise(p) {
+		// Sink: fabricate nothing durable; kernel still needs an inode — refuse.
+		return syscall.EPERM
+	}
+	ent, err := s.writes.Create(p)
+	if err != nil {
+		return fuseErr(err)
+	}
+	n, err := s.tree.Resolve(p)
+	if err != nil {
+		return fuseErr(err)
+	}
+	s.fillEntry(&op.Entry, n)
+	h := &fileHandle{node: n, path: p, ent: ent, write: true}
+	id := fuseops.HandleID(s.nextHandle.Add(1))
+	s.mu.Lock()
+	s.files[id] = h
+	s.mu.Unlock()
+	op.Handle = id
+	return nil
+}
+
+func (s *server) MkDir(_ context.Context, op *fuseops.MkDirOp) error {
+	if s.readOnly || s.writes == nil {
+		return syscall.EPERM
+	}
+	parent, err := s.node(op.Parent)
+	if err != nil {
+		return err
+	}
+	p := path.Join(parent.AbsPath(), op.Name)
+	if err := s.writes.MkdirAll(p); err != nil {
+		return fuseErr(err)
+	}
+	n, err := s.tree.Resolve(p)
+	if err != nil {
+		return fuseErr(err)
+	}
+	s.fillEntry(&op.Entry, n)
+	return nil
+}
+
+func (s *server) RmDir(_ context.Context, op *fuseops.RmDirOp) error {
+	if s.readOnly || s.writes == nil {
+		return syscall.EPERM
+	}
+	parent, err := s.node(op.Parent)
+	if err != nil {
+		return err
+	}
+	p := path.Join(parent.AbsPath(), op.Name)
+	return fuseErr(s.writes.RemoveDir(p))
+}
+
+func (s *server) Unlink(_ context.Context, op *fuseops.UnlinkOp) error {
+	if s.readOnly || s.writes == nil {
+		return syscall.EPERM
+	}
+	parent, err := s.node(op.Parent)
+	if err != nil {
+		return err
+	}
+	p := path.Join(parent.AbsPath(), op.Name)
+	if writes.IsMetaNoise(p) {
+		return nil
+	}
+	node, nerr := s.tree.Resolve(p)
+	if nerr != nil {
+		if ent := s.writes.EntryFor(p); ent != nil {
+			return fuseErr(s.writes.RemoveUncommitted(p, ent))
+		}
+		return fuse.ENOENT
+	}
+	if node.IsDir {
+		return syscall.EISDIR
+	}
+	return fuseErr(s.writes.RemoveFile(p, node))
+}
+
+func (s *server) Rename(_ context.Context, op *fuseops.RenameOp) error {
+	if s.readOnly || s.writes == nil {
+		return syscall.EPERM
+	}
+	oldParent, err := s.node(op.OldParent)
+	if err != nil {
+		return err
+	}
+	newParent, err := s.node(op.NewParent)
+	if err != nil {
+		return err
+	}
+	oldPath := path.Join(oldParent.AbsPath(), op.OldName)
+	newPath := path.Join(newParent.AbsPath(), op.NewName)
+	return fuseErr(s.writes.Rename(oldPath, newPath))
+}
+
 func (s *server) StatFS(_ context.Context, op *fuseops.StatFSOp) error {
 	const bs = uint32(4096)
 	op.BlockSize = bs
-	op.Blocks = (uint64(1) << 30) / uint64(bs) // nominal 1 GiB view
-	op.BlocksFree = 0                          // read-only: nothing writable
-	op.BlocksAvailable = 0
+	op.Blocks = (uint64(1) << 40) / uint64(bs) // nominal 1 TiB cloud view
+	if s.readOnly {
+		op.BlocksFree = 0
+		op.BlocksAvailable = 0
+	} else {
+		free := op.Blocks / 2
+		op.BlocksFree = free
+		op.BlocksAvailable = free
+	}
 	op.IoSize = 128 << 10
 	return nil
+}
+
+func fuseErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fscore.ErrNotFound) {
+		return fuse.ENOENT
+	}
+	if errors.Is(err, writes.ErrRemoved) {
+		return nil
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno
+	}
+	switch {
+	case errors.Is(err, syscall.ENOTEMPTY):
+		return syscall.ENOTEMPTY
+	case errors.Is(err, syscall.EISDIR):
+		return syscall.EISDIR
+	case errors.Is(err, syscall.ENOTDIR):
+		return syscall.ENOTDIR
+	case errors.Is(err, syscall.EPERM):
+		return syscall.EPERM
+	case errors.Is(err, syscall.EINVAL):
+		return syscall.EINVAL
+	}
+	return err
 }

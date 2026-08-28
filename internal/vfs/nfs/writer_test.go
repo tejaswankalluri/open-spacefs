@@ -25,6 +25,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
+	"github.com/tejaswankalluri/open-spacefs/internal/vfs/writes"
 )
 
 // rpcRound mimics one kernel WRITE RPC: fresh writable handle, optional seek,
@@ -780,7 +781,7 @@ func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 		if err := fx.b.Remove(p); err != nil {
 			t.Fatalf("iter %d: remove: %v", i, err)
 		}
-		select { // Sync may legitimately fail with errRemoved; outcome governs
+		select { // Sync may legitimately fail with writes.ErrRemoved; outcome governs
 		case <-syncDone:
 		case <-time.After(10 * time.Second):
 			t.Fatalf("iter %d: sync goroutine hung", i)
@@ -837,8 +838,8 @@ func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 	gs.releasePuts() // commit now publishes into a deleted file's uuid
-	if err := <-syncDone; !errors.Is(err, errRemoved) {
-		t.Fatalf("sync after removal = %v, want errRemoved", err)
+	if err := <-syncDone; !errors.Is(err, writes.ErrRemoved) {
+		t.Fatalf("sync after removal = %v, want writes.ErrRemoved", err)
 	}
 	assertRemovedWins(t, fx, p, uuid)
 

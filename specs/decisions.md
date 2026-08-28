@@ -469,9 +469,16 @@ utimes need billy.Change or cp/tar fail post-write.
   fsync cannot tighten it because COMMIT never reaches us
 − Empty dirs vanish on remount; modes/owners are not persisted (v1 scope)
 
+### Follow-up (2026-08-29): shared registry + Linux FUSE RW
+
+The path-keyed registry moved to `internal/vfs/writes` and is shared by NFS
+(macOS default) and FUSE (Linux default). Hybrid transport selection is unchanged
+(ADR-012). On FUSE, flush/fsync/close additionally force commit (the sweeper
+remains for mid-write visibility).
+
 ### Reversibility
 
-Registry/sweeper parameters are constants local to internal/vfs/nfs; persisting modes
+Registry/sweeper parameters are constants local to `internal/vfs/writes`; persisting modes
 or real directories later means manifest-schema additions (new migration ADR), not
 structural change.
 

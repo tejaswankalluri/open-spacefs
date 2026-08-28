@@ -43,8 +43,9 @@ ospacefs (CLI — sole user surface, ADR-013/018)
 
 ospacefsd
 ├── admin      localhost HTTP: /readyz, /v1/status, pprof (Prometheus deferred)
-├── vfs        transport glue: jacobsa/fuse server (Linux) + internal/vfs/nfs
-│              loopback NFS export (macOS). Platform quirks quarantined here.
+├── vfs        transport glue: jacobsa/fuse server (Linux, RW) + internal/vfs/nfs
+│              loopback NFS export (macOS). Shared ADR-017 registry in
+│              internal/vfs/writes. Platform quirks quarantined here.
 ├── fscore     platform-agnostic filesystem core: inode table, path resolution,
 │              attribute policy, open-handle bookkeeping. Testable without mounts.
 ├── meta       SQLite (WAL): file tree + block index + LRU stats + intent journal.
@@ -250,19 +251,22 @@ Notes (as implemented, T3-01 — details in ADR-014):
   in-flight readers may still hold the old manifest) and a final RefChecker consult so
   content shared across files survives (blocks are content-addressed). A nil RefChecker
   retains everything; orphans and crash debris are backstopped by the T3-03 mount sweep.
-- **Transport wiring (T3-04, ADR-017):** `internal/vfs/nfs` keeps all writable state in
-  a path-keyed registry (`writer`); rwFile handles are stateless per-RPC views because
-  go-nfs opens a fresh handle per WRITE. Created files register in tree/meta instantly
-  (go-nfs Lstats within the CREATE RPC). Commits are sweeper-driven (500 ms tick:
-  idle ≥3 s or dirty ≥5 s); complete blocks upload continuously via the flusher;
-  `Sync()` forces drain+commit for direct callers. Partial overwrites backfill their
-  block's committed prefix below the truncate low-water mark. Overlay reads resume at
-  `off+total` after partial staged fills. AppleDouble/`.DS_Store` traffic is sunk.
-  billy.Change: Chmod acks, Chtimes refreshes local mtime only, chown refuses.
-  Kernel reads of a dirty path use `overlayROFile` so a missing first manifest
+- **Transport wiring (T3-04, ADR-017):** mutable state lives in `internal/vfs/writes`
+  (path-keyed registry shared by NFS and FUSE). NFS (`internal/vfs/nfs`) wraps it
+  with billy handles (stateless per-RPC views — go-nfs opens a fresh handle per
+  WRITE). FUSE (`internal/vfs`) maps Create/Write/SetAttr/Unlink/… onto the same
+  registry and additionally commits on flush/fsync/close. Created files register
+  in tree/meta instantly. Commits are sweeper-driven (500 ms tick: idle ≥3 s or
+  dirty ≥5 s); complete blocks upload continuously via the flusher; `Flush`/
+  `Sync` force drain+commit. Partial overwrites backfill their block's committed
+  prefix below the truncate low-water mark. Overlay reads resume at `off+total`
+  after partial staged fills. AppleDouble/`.DS_Store` traffic is sunk.
+  billy.Change (NFS): Chmod acks, Chtimes refreshes local mtime only, chown refuses.
+  Kernel reads of a dirty path use an overlay reader so a missing first manifest
   is not mapped to NFS3ERR_ACCESS. `ospacefsd -nfs-soft` opts the Darwin mount
   into bounded retries (`soft,timeo=50,retrans=2`) so a kill -9 returns an
-  error instead of wedging the client; default mounts stay hard.
+  error instead of wedging the client; default mounts stay hard. Hybrid defaults:
+  `-transport` empty ⇒ `nfs` on darwin, `fuse` on linux.
 
 ### 5.3 Crash recovery
 
@@ -302,10 +306,10 @@ Mutating ops invalidate immediately.
 
 | | Linux | macOS |
 |---|---|---|
-| Driver | `/dev/fuse` via jacobsa/fuse | Loopback NFSv3 served by ospacefsd (`willscott/go-nfs`) |
+| Driver | `/dev/fuse` via jacobsa/fuse (RW via shared ADR-017 write registry) | Loopback NFSv3 served by ospacefsd (`willscott/go-nfs`) |
 | Install | `fuse3` pkg (distro) | none |
-| Mount/unmount | fusermount-style, in-process | `/sbin/mount` + `diskutil unmount`, both non-root |
-| Known caveats | tune `max_readahead`/`max_write` mount options | NFSv3 semantics: no xattrs (no Finder tags — AppleDouble companions are sunk, ADR-017), actimeo-governed attr freshness, use `locallocks` for POSIX locks when writing; modes/owners not persisted (Chmod acks, chown EPERM); empty dirs are session-local |
+| Mount/unmount | fusermount-style, in-process; non-root | `/sbin/mount` + `diskutil unmount`, both non-root |
+| Known caveats | tune `max_readahead`/`max_write` mount options; FUSE also commits on flush/fsync/close (in addition to the idle sweeper) | NFSv3 semantics: no xattrs (no Finder tags — AppleDouble companions are sunk, ADR-017), actimeo-governed attr freshness, use `locallocks` for POSIX locks when writing; modes/owners not persisted (Chmod acks, chown EPERM); empty dirs are session-local |
 
 ## 7. Performance engineering notes
 

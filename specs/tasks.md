@@ -158,12 +158,12 @@ Dependencies: M1 exit demo passed.
   active dirty sessions, remove+GC enqueue, `._*` sink, mkdir/rmdir/prune,
   billy.Change acks, Sync force-commit; `go test -race ./...`); live: real-R2
   mount battery echo/dd-2MiB-sha/append/mv/truncate/rm all pass, clean unmount.*
-  → **Done 2026-08-26**: `internal/vfs/nfs/writer.go` per ADR-017 — path-keyed
-  registry (handles are stateless views), sweeper-driven commits (idle ≥3 s /
-  dirty ≥5 s), created files visible in tree/meta instantly (go-nfs Lstats
-  inside CREATE), partial overwrites backfill committed prefix below the
-  truncate low-water mark, overlay reads resume at off+total after partial
-  staged fills, AppleDouble sunk via sinkFile, billy.Change (Chmod ack,
+  → **Done 2026-08-26**: path-keyed registry per ADR-017 (now `internal/vfs/writes`,
+  originally `internal/vfs/nfs/writer.go`) — handles are transport-specific views,
+  sweeper-driven commits (idle ≥3 s / dirty ≥5 s), created files visible in tree/meta
+  instantly (go-nfs Lstats inside CREATE), partial overwrites backfill committed
+  prefix below the truncate low-water mark, overlay reads resume at off+total after
+  partial staged fills, AppleDouble sunk via sinkFile, billy.Change (Chmod ack,
   Chtimes local-only, chown EPERM), rename replaces targets POSIX-style and
   follows uncommitted sessions. fscore gains Tree.Remove (parent pruning) /
   AddDir; pipeline gains Sessions()/SetPath()/BlockGen(), Journal.ManifestCommitted,
@@ -172,6 +172,8 @@ Dependencies: M1 exit demo passed.
   tree visibility, and overlay fallback re-reading from range start (found via a
   leg-trace harness; also fixed backfill not extending block length).
   Cleanup verified: recovery sweep reclaimed smoke-test orphans on remount.
+  → **2026-08-29**: registry extracted to `internal/vfs/writes`; Linux FUSE wired
+  RW on the same stack (flush/fsync/close also commit). macOS NFS path unchanged.
 - [x] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
   *Verify: `SPACE_NAME=m3demo PRE_MB=96 bash deploy/dev/demo-write.sh` reaches
   `PASS: M3 exit demo complete` twice; space left empty; no leftover mounts or
@@ -257,9 +259,13 @@ columns, closure-table hierarchy).
   connection. Warm fio: 3–7× across profiles; dd replay 81 s → 18 s.
   *Verify: BenchmarkWarmSubBlock 13 ms → 2.0 ms/op; live table in M2-baseline.md.*
   → **Done 2026-08-25.**
-- [ ] T1-D2 Verify FUSE transport on a real Linux host (fuse3) to close M1's Linux leg;
+- [x] T1-D2 Verify FUSE transport on a real Linux host (fuse3) to close M1's Linux leg;
   also re-check go-nfs behavior on macOS 26.x before broad release.
   *Verify: demo-read.sh passes with TRANSPORT=fuse on Linux.*
+  → **Done 2026-08-29 (Linux leg)**: Ubuntu 24.04 host — `ospacefs mount` uses FUSE
+  `rw` / mode=read-write (shared `internal/vfs/writes`); text + 4 MiB copy, sha match,
+  unmount, remount, sha match again. macOS NFS still green via `demo-cli.sh`.
+  macOS 26.x go-nfs re-check remains open.
 - [x] T1-D1 Resolve macOS mount transport — jacobsa/fuse ↔ FUSE-T 1.2.7 broken upstream
   (proven via hellofs isolation). Full evidence, repro, and fix directions in
   [specs/issues/ISSUE-001-fuset-mount-failure.md](issues/ISSUE-001-fuset-mount-failure.md).
@@ -270,6 +276,15 @@ columns, closure-table hierarchy).
 ---
 
 ## Session Log
+
+**2026-08-29 — Linux FUSE read-write + shared write registry**
+
+Extracted ADR-017 path-keyed registry to `internal/vfs/writes`; NFS keeps thin
+billy adapters; FUSE implements Create/Write/SetAttr/Unlink/MkDir/Rename/Flush/
+Sync on the same stack. Daemon shares the pipeline write stack across transports;
+defaults unchanged (darwin→nfs, linux→fuse). Verified: macOS `demo-cli.sh`; Linux
+host mount→copy→unmount→remount with matching sha256. Specs: architecture §3/§5.2/§6,
+ADR-017 follow-up, T1-D2 Linux leg, T3-04 note.
 
 **2026-08-29 — M4: CLI product surface (Kong) + daemon supervision**
 Landed ADR-018 (Kong CLI, localhost admin HTTP without Prometheus, per-space

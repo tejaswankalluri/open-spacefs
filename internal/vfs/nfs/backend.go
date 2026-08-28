@@ -26,6 +26,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
+	"github.com/tejaswankalluri/open-spacefs/internal/vfs/writes"
 )
 
 var errReadOnly = errors.New("ospacefs/nfs: read-only transport")
@@ -51,7 +52,7 @@ func Export(space string, tree *fscore.Tree, backend store.Backend,
 		if d.Staging != nil { // writer attached ⇒ drain sessions first
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			b.w.shutdown(ctx)
+			b.w.Shutdown(ctx)
 		}
 		listener.Close()
 		select {
@@ -71,7 +72,7 @@ type backend struct {
 	readers  *readerCache
 	maxAhead int
 
-	w *writer // nil until enableWrites; guards accidental RO regressions
+	w *writes.Registry // nil until enableWrites; guards accidental RO regressions
 }
 
 func newBackend(space string, tree *fscore.Tree, be store.Backend, ch *cache.Cache, maxReadahead int) *backend {
@@ -83,11 +84,6 @@ func newBackend(space string, tree *fscore.Tree, be store.Backend, ch *cache.Cac
 		readers:  newReaderCache(512),
 		maxAhead: maxReadahead,
 	}
-}
-
-// enableWrites attaches the write layer (ADR-017).
-func (b *backend) enableWrites(d Deps) {
-	b.w = newWriter(b.space, b, d)
 }
 
 func (b *backend) node(p string) (*fscore.Node, error) {
@@ -121,7 +117,7 @@ func (b *backend) openRO(filename string) (billy.File, error) {
 	// after the first commit. Serve the live session so a separate reader
 	// (Phase A dd) sees staged bytes instead of NFS3ERR_ACCESS.
 	if b.w != nil {
-		if ent := b.w.entryFor(clean); ent != nil {
+		if ent := b.w.EntryFor(clean); ent != nil {
 			return &overlayROFile{rwFile: rwFile{reg: b.w, ent: ent, name: clean}}, nil
 		}
 	}
@@ -158,14 +154,14 @@ func (b *backend) Create(filename string) (billy.File, error) {
 	if b.w == nil {
 		return nil, errReadOnly
 	}
-	return b.w.create(b.clean(filename))
+	return b.createFile(filename)
 }
 
 func (b *backend) Rename(oldpath, newpath string) error {
 	if b.w == nil {
 		return errReadOnly
 	}
-	return b.w.rename(oldpath, newpath)
+	return b.w.Rename(oldpath, newpath)
 }
 
 func (b *backend) Remove(filename string) error {
@@ -173,22 +169,22 @@ func (b *backend) Remove(filename string) error {
 		return errReadOnly
 	}
 	clean := b.clean(filename)
-	if isMetaNoise(clean) {
+	if writes.IsMetaNoise(clean) {
 		return nil // companions are transient; removal always "succeeds"
 	}
 	node, nerr := b.tree.Resolve(clean)
 	if nerr != nil {
 		// Absent from the tree — but an uncommitted session file lives only
 		// in the registry; removing it must succeed (POSIX unlink semantics).
-		if ent := b.w.entryFor(clean); ent != nil {
-			return b.w.removeUncommitted(clean, ent)
+		if ent := b.w.EntryFor(clean); ent != nil {
+			return b.w.RemoveUncommitted(clean, ent)
 		}
 		return fs.ErrNotExist
 	}
 	if node.IsDir {
-		return b.w.removeDir(clean)
+		return b.w.RemoveDir(clean)
 	}
-	return b.w.removeFile(clean, node)
+	return b.w.RemoveFile(clean, node)
 }
 
 func (b *backend) MkdirAll(filename string, perm os.FileMode) error {
@@ -196,7 +192,7 @@ func (b *backend) MkdirAll(filename string, perm os.FileMode) error {
 	if b.w == nil {
 		return errReadOnly
 	}
-	return b.w.mkdirAll(b.clean(filename))
+	return b.w.MkdirAll(b.clean(filename))
 }
 
 func (b *backend) TempFile(_, _ string) (billy.File, error) {
@@ -221,7 +217,7 @@ func (b *backend) OpenFile(p string, flag int, _ os.FileMode) (billy.File, error
 		if b.w == nil {
 			return nil, errReadOnly
 		}
-		return b.w.openWrite(b.clean(p), flag)
+		return b.openWriteFile(p, flag)
 	}
 	return b.openRO(p)
 }
@@ -248,12 +244,12 @@ func (b *backend) Chtimes(name string, atime time.Time, mtime time.Time) error {
 	if err != nil || node.File == nil {
 		return fs.ErrNotExist
 	}
-	row, err := b.w.d.DB.GetFileByPath(b.space, strings.TrimPrefix(clean, "/"))
+	row, err := b.w.DB().GetFileByPath(b.space, strings.TrimPrefix(clean, "/"))
 	if err != nil {
 		return fs.ErrNotExist
 	}
 	row.Mtime = mtime.Unix()
-	if uerr := b.w.d.DB.UpsertFile(row); uerr != nil {
+	if uerr := b.w.DB().UpsertFile(row); uerr != nil {
 		return uerr
 	}
 	return b.tree.AddFile(row)
@@ -269,8 +265,8 @@ func (b *backend) Stat(p string) (os.FileInfo, error) {
 	// Overlay-aware size/mtime for paths with a live write session: ls and
 	// WCC post-attrs reflect staged progress without waiting for a commit.
 	if b.w != nil && !node.IsDir && node.File != nil {
-		if ent := b.w.entryFor(clean); ent != nil {
-			info.overrideSize(ent.sess.Size())
+		if ent := b.w.EntryFor(clean); ent != nil {
+			info.overrideSize(ent.Size())
 		}
 	}
 	return info, nil

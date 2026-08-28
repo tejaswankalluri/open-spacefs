@@ -188,7 +188,7 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 	mode := "read-only"
 
 	switch transport {
-	case "nfs":
+	case "nfs", "fuse":
 		cacheOpts := cache.Options{
 			Dir:          cfg.Cache.Dir,
 			BudgetBytes:  cfg.Cache.BudgetBytes,
@@ -222,6 +222,8 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 		if err != nil {
 			return err
 		}
+		defer journal.Close()
+		defer gc.Close()
 
 		deps := vfsnfs.Deps{
 			DB:         db,
@@ -233,36 +235,40 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 			BlockSize:  cfg.Cache.BlockSize,
 			CommitIdle: 0,
 		}
-
-		port, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend,
-			blockCache, cfg.Cache.Readahead, deps)
-		if err != nil {
-			journal.Close()
-			gc.Close()
-			return err
-		}
-		defer stopSrv()
-		defer journal.Close()
-		defer gc.Close()
 		logger.Info("cache ready",
 			"dir", cacheOpts.Dir,
 			"budget_bytes", cacheOpts.BudgetBytes,
 			"readahead", cfg.Cache.Readahead,
 			"flush_workers", cfg.Cache.FlushConcurrency)
-		if err := vfsnfs.MountAt(port, opts.MountPoint, nfsSoft); err != nil {
-			return err
+
+		if transport == "nfs" {
+			port, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend,
+				blockCache, cfg.Cache.Readahead, deps)
+			if err != nil {
+				return err
+			}
+			defer stopSrv()
+			if err := vfsnfs.MountAt(port, opts.MountPoint, nfsSoft); err != nil {
+				return err
+			}
+			mountDir = opts.MountPoint
+			unmount = func() error { return vfsnfs.UnmountAt(opts.MountPoint) }
+		} else {
+			opts.Write = &vfs.WriteStack{
+				Deps:     deps,
+				Cache:    blockCache,
+				MaxAhead: cfg.Cache.Readahead,
+			}
+			opts.ReadOnly = false
+			mounted, err := vfs.Mount(opts, backend, tree)
+			if err != nil {
+				return err
+			}
+			mountDir = mounted.Dir()
+			unmount = mounted.Unmount
+			go func() { _ = mounted.Join(ctx) }()
 		}
-		mountDir = opts.MountPoint
-		unmount = func() error { return vfsnfs.UnmountAt(opts.MountPoint) }
 		mode = "read-write"
-	case "fuse":
-		mounted, err := vfs.Mount(opts, backend, tree)
-		if err != nil {
-			return err
-		}
-		mountDir = mounted.Dir()
-		unmount = mounted.Unmount
-		go func() { _ = mounted.Join(ctx) }()
 	default:
 		return fmt.Errorf("unknown transport %q (nfs|fuse)", transport)
 	}
