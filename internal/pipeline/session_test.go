@@ -203,6 +203,44 @@ func TestSpillRoundTripAndPoolBound(t *testing.T) {
 	}
 }
 
+func TestGrowPreservesBytesAcrossGeometricCap(t *testing.T) {
+	// Production block size is 4 MiB; NFS WRITE RPCs are 32 KiB. Geometric
+	// cap hits 128 KiB exactly at the 4th RPC (offset 96 KiB). A 5th RPC
+	// reallocates to 256 KiB and used to copy only len(buf)=96 KiB.
+	const (
+		blockSize = 4 << 20
+		wsize     = 32 << 10
+		nWrites   = 8 // 256 KiB: crosses 128 KiB cap and the next realloc
+	)
+	st := newTestStaging(t, 16<<20)
+	s, err := st.Open("sp", "u1", "u1.bin", blockSize, 0)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	src := make([]byte, nWrites*wsize)
+	for i := range src {
+		src[i] = byte(i % 251)
+	}
+	for off := 0; off < len(src); off += wsize {
+		if _, err := s.WriteAt(src[off:off+wsize], int64(off)); err != nil {
+			t.Fatalf("WriteAt @%d: %v", off, err)
+		}
+	}
+	got := make([]byte, len(src))
+	if _, err := s.ReadAt(got, 0); err != nil {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if bytes.Equal(got, src) {
+		return
+	}
+	for i := range src {
+		if got[i] != src[i] {
+			t.Fatalf("first mismatch at byte %d (1-based %d): got %d want %d",
+				i, i+1, got[i], src[i])
+		}
+	}
+}
+
 func TestRewriteReDirtiesUploadedBlock(t *testing.T) {
 	st := newTestStaging(t, 1<<20)
 	s := mustOpen(t, st, 0)

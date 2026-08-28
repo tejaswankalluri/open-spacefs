@@ -7,12 +7,16 @@ import (
 )
 
 // MountAt attaches the exported loopback NFS share at mountPoint.
-// Uses explicit port options so no portmapper/root is required (macOS).
-func MountAt(port int, mountPoint string) error {
+// Uses explicit port options so no portmapper/root is required (macOS). soft
+// opts into bounded retries so a crashed loopback server returns an error.
+func MountAt(port int, mountPoint string, soft bool) error {
 	if runtime.GOOS != "darwin" {
 		return fmt.Errorf("nfs: MountAt supported on darwin only in v1")
 	}
 	opts := fmt.Sprintf("port=%d,mountport=%d,vers=3,tcp,mountporttimeo=3", port, port)
+	if soft {
+		opts += ",soft,timeo=50,retrans=2"
+	}
 	out, err := exec.Command("/sbin/mount", "-o", opts,
 		"-t", "nfs", "127.0.0.1:/", mountPoint).CombinedOutput()
 	if err != nil {

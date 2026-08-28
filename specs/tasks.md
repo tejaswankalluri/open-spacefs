@@ -4,7 +4,7 @@
 > States: `- [ ]` todo · `- [ ] (in progress)` · `- [x]` done.
 > Every task lists its verification method. Discovered work → § Discovered Tasks.
 
-**Current milestone: M3**
+**Current milestone: M4**
 
 ---
 
@@ -172,7 +172,22 @@ Dependencies: M1 exit demo passed.
   tree visibility, and overlay fallback re-reading from range start (found via a
   leg-trace harness; also fixed backfill not extending block length).
   Cleanup verified: recovery sweep reclaimed smoke-test orphans on remount.
-- [ ] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
+- [x] T3-05 Pre-upload access demo + kill -9 recovery script; **M3 exit demo**
+  *Verify: `SPACE_NAME=m3demo PRE_MB=96 bash deploy/dev/demo-write.sh` reaches
+  `PASS: M3 exit demo complete` twice; space left empty; no leftover mounts or
+  ospacefsd processes.*
+  → **Done 2026-08-28**: `deploy/dev/demo-write.sh` (96 MiB copy + 24 MiB crash
+  stream; roadmap 5 GB reduced for the 10 GB free tier). Daemon owns the NFS
+  mount (`-nfs-soft` for bounded retries on kill -9). Three live bugs closed
+  while running it: (1) geometric `Session.grow` dropped the 96–128 KiB NFS
+  write because a cap-reslice did not store `len(b.buf)` — first mismatch at
+  byte 98,305; (2) kernel READ (`billy.Open`) fetched a not-yet-published
+  manifest and go-nfs mapped that to EACCES — live sessions now serve
+  `overlayROFile`; (3) Phase C `ls | grep -v '^$'` exited 1 on an empty dir
+  under `pipefail`. Also landed with the T3-04 follow-ups already in the
+  working tree (ghost-row reconcile, unlink-vs-commit rollback, create-over-
+  existing retire, O_TRUNC publish, submitted-map mutex). 96 MiB demo passed
+  twice on 2026-08-28; `m3demo` left empty.
 
 ## M4 — CLI Product Surface & Observability *(outline — ADR-013)*
 
@@ -239,6 +254,22 @@ columns, closure-table hierarchy).
 ---
 
 ## Session Log
+
+**2026-08-28 — T3-05: M3 exit demo at 96 MiB (free-tier scale)**
+`deploy/dev/demo-write.sh` is the exit script: Phase A streams a 96 MiB copy
+and sha-verifies through a separate reader; Phase B kill -9 mid-write then
+remounts and asserts recovery-sweep + consistent state; Phase C remounts an
+empty space. Live runs exposed three real defects, all fixed: geometric
+buffer grow lost bytes at the 128 KiB cap (NFS wsize 32 KiB × 4); RO Open
+failed with EACCES until the first manifest PUT (overlay the live session);
+Phase C died silently because `grep -v '^$'` exits 1 on empty listings under
+`pipefail`. Soft NFS is opt-in (`ospacefsd -nfs-soft`); the script no longer
+double-mounts over the daemon-owned mountpoint. Two consecutive
+`PRE_MB=96` runs printed `PASS: M3 exit demo complete`; leftover mounts and
+daemons were zero. M3 is closed at this scale (5 GB roadmap bar deferred like
+M2's 10 GiB → T2-D2).
+**Next:** M4 T4-01 CLI command framework (ADR-013). Blockers: none.
+Deferred (unchanged): T0-08 CI, T1-D2 Linux FUSE, T2-D2 10 GiB scrub.
 
 **2026-08-26 — T3-04: write semantics wired through the NFS transport**
 Connected pipeline to the seams per ADR-017. Structure: path-keyed writer registry

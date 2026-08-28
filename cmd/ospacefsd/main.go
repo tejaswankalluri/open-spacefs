@@ -39,6 +39,7 @@ func run() error {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	mountPoint := flag.String("mount", "", "mount the space at this directory (M1: read-only)")
 	transport := flag.String("transport", "", "nfs (default on darwin) or fuse")
+	nfsSoft := flag.Bool("nfs-soft", false, "use bounded soft retries for the NFS mount")
 	space := flag.String("space", "", "space name to expose (defaults to bucket prefix or 'default')")
 	logLevel := flag.String("log-level", "", "override log level (debug|info|warn|error)")
 	logFormat := flag.String("log-format", "", "override log format (text|json)")
@@ -85,7 +86,7 @@ func run() error {
 	if t == "" {
 		t = "fuse"
 	}
-	return runMount(ctx, cfg, logger, mountOptions(*mountPoint, *space, cfg), t)
+	return runMount(ctx, cfg, logger, mountOptions(*mountPoint, *space, cfg), t, *nfsSoft)
 }
 
 // serveIdle is the no-mount skeleton mode: stay alive until signalled.
@@ -114,7 +115,7 @@ func mountOptions(point, space string, cfg *config.Config) vfs.Options {
 }
 
 func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
-	opts vfs.Options, transport string,
+	opts vfs.Options, transport string, nfsSoft bool,
 ) error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
 		return errors.New("storage not configured: set SPACEFS_* in .env or a config file")
@@ -223,7 +224,7 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 			"budget_bytes", cacheOpts.BudgetBytes,
 			"readahead", cfg.Cache.Readahead,
 			"flush_workers", cfg.Cache.FlushConcurrency)
-		if err := vfsnfs.MountAt(port, opts.MountPoint); err != nil {
+		if err := vfsnfs.MountAt(port, opts.MountPoint, nfsSoft); err != nil {
 			return err
 		}
 		mountDir = opts.MountPoint

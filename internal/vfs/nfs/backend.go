@@ -108,17 +108,38 @@ func (b *backend) clean(p string) string {
 }
 
 func (b *backend) openRO(filename string) (billy.File, error) {
-	n, err := b.node(filename)
+	clean := b.clean(filename)
+	n, err := b.node(clean)
 	if err != nil {
 		return nil, fs.ErrNotExist
 	}
 	if n.IsDir || n.File == nil {
 		return nil, syscall.EISDIR
 	}
-	cr, err := b.readers.getOrAdd(filename, func() (*cache.CachedReader, error) {
-		r, rerr := fscore.OpenReader(context.Background(), b.backend, n.File)
+	// Kernel READ RPCs arrive as billy.Open, not OpenFile. The tree node is
+	// visible from Create onward, but the manifest is only in object storage
+	// after the first commit. Serve the live session so a separate reader
+	// (Phase A dd) sees staged bytes instead of NFS3ERR_ACCESS.
+	if b.w != nil {
+		if ent := b.w.entryFor(clean); ent != nil {
+			return &overlayROFile{rwFile: rwFile{reg: b.w, ent: ent, name: clean}}, nil
+		}
+	}
+	cr, err := b.readers.getOrAdd(clean, func() (*cache.CachedReader, error) {
+		var r *fscore.FileReader
+		var rerr error
+		for attempt := 0; attempt < 4; attempt++ {
+			r, rerr = fscore.OpenReader(context.Background(), b.backend, n.File)
+			if rerr == nil || !store.IsTransient(rerr) {
+				break
+			}
+			time.Sleep(time.Duration(250*(attempt+1)) * time.Millisecond)
+		}
 		if rerr != nil {
-			slog.Error("ospacefs-nfs: open reader", "path", filename, "err", rerr)
+			slog.Error("ospacefs-nfs: open reader", "path", clean, "err", rerr)
+			if store.IsNotFound(rerr) {
+				return nil, fs.ErrNotExist
+			}
 			return nil, rerr
 		}
 		return cache.NewCachedReader(b.cacheH, r,
@@ -128,7 +149,7 @@ func (b *backend) openRO(filename string) (billy.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &roFile{name: filename, size: cr.Size(), cr: cr}, nil
+	return &roFile{name: clean, size: cr.Size(), cr: cr}, nil
 }
 
 // --- mutating ops (wired through the write layer; ADR-017) ---

@@ -112,14 +112,26 @@ func (t *Tree) AddFile(row meta.FileRow) error {
 		case last && child.IsDir:
 			return fmt.Errorf("fscore: %q is a directory and a file", row.Path)
 		case last:
-			// Replace entry in place: stable inode for open handles.
-			child.File = &FileEntry{
-				UUID:    row.FileUUID,
-				Space:   row.Space,
-				Size:    row.Size,
-				Mtime:   time.Unix(row.Mtime, 0),
-				Version: row.MVersion,
+			// Replace the node wholesale rather than mutating child.File:
+			// readers resolve nodes and dereference fields outside the tree
+			// lock, so in-place edits race their reads. The inode is kept so
+			// open handles stay stable; stale references simply keep serving
+			// the previous committed snapshot.
+			replacement := &Node{
+				Inode:  child.Inode,
+				Name:   child.Name,
+				Parent: cur,
+				File: &FileEntry{
+					UUID:    row.FileUUID,
+					Space:   row.Space,
+					Size:    row.Size,
+					Mtime:   time.Unix(row.Mtime, 0),
+					Version: row.MVersion,
+				},
 			}
+			cur.Children[seg] = replacement
+			t.nodes[replacement.Inode] = replacement
+			child = replacement
 		case !child.IsDir:
 			return fmt.Errorf("fscore: %q is a file but %q needs a directory",
 				strings.Join(segs[:i+1], "/"), row.Path)

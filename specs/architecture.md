@@ -200,8 +200,10 @@ write(fd, buf)
 ```
 
 - Readers elsewhere can already read uploaded blocks through their own manifests? No —
-  **pre-upload access** works within one machine's daemon (its own open handle sees staged
-  data); cross-client visibility lands with the control plane. Documented honestly as v1 scope.
+  **pre-upload access** is same-daemon only: kernel READ RPCs arrive as `billy.Open`
+  (not the write handle), so `openRO` serves a live write session via `overlayROFile`
+  until/alongside the committed snapshot. Cross-client visibility lands with the
+  control plane. Documented honestly as v1 scope.
 - Truncate: adjust manifest size; dropped-tail blocks GC'd. Extend past EOF writes zero-fill
   blocks lazily (sparse zeros served without upload until written).
 
@@ -216,7 +218,10 @@ Notes (as implemented, T3-01 — details in ADR-014):
   `<cache.dir>/staging/spaces/{space}/{uuid}.staging` (block i at i×block_size). Spilled
   blocks read back transparently; spill files are disposable (recovery discards them).
 - **Dense buffers, implicit zeros:** an unwritten prefix inside a written block reads as
-  zeros — POSIX sparse-write semantics without presence bitmaps.
+  zeros — POSIX sparse-write semantics without presence bitmaps. Geometric `grow`
+  (4 KiB…block size) must keep `len(buf)` equal to the reserved prefix: a reslice
+  that is returned but not stored makes the next realloc's `copy` drop the
+  96–128 KiB window (NFS wsize 32 KiB; first mismatch at byte 98,305).
 - **Flusher** (`pipeline.Flusher`): uploads only complete blocks with bounded parallelism
   (`cache.flush_concurrency`, default 8); content-addressed idempotent PUTs; transient
   errors retried with backoff, permanent failures leave blocks dirty for commit-time
@@ -248,6 +253,10 @@ Notes (as implemented, T3-01 — details in ADR-014):
   block's committed prefix below the truncate low-water mark. Overlay reads resume at
   `off+total` after partial staged fills. AppleDouble/`.DS_Store` traffic is sunk.
   billy.Change: Chmod acks, Chtimes refreshes local mtime only, chown refuses.
+  Kernel reads of a dirty path use `overlayROFile` so a missing first manifest
+  is not mapped to NFS3ERR_ACCESS. `ospacefsd -nfs-soft` opts the Darwin mount
+  into bounded retries (`soft,timeo=50,retrans=2`) so a kill -9 returns an
+  error instead of wedging the client; default mounts stay hard.
 
 ### 5.3 Crash recovery
 

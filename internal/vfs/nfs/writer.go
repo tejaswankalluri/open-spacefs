@@ -55,6 +55,10 @@ const (
 	maxRenameRetries  = 3
 )
 
+// errRemoved means the entry was unlinked while a commit involving it ran.
+// Callers treat it as completed-with-rollback, not as a retryable failure.
+var errRemoved = errors.New("ospacefs-nfs: entry removed during commit")
+
 // appleDoublePrefix marks macOS metadata companions ("._x", ".DS_Store").
 // They are accepted and discarded so Finder/xattr churn never reaches manifests
 // or object storage (write-probe research finding #7).
@@ -84,7 +88,18 @@ type writeEntry struct {
 
 	lastWrite  atomic.Int64 // unix nano of last mutation
 	dirtySince atomic.Int64 // unix nano staging began; 0 = clean
-	submitted  sync.Map     // block idx -> gen already handed to the flusher
+
+	// subMu guards submitted: the sweeper marks flushed generations while a
+	// concurrent Sync-path commit may reset the map, so a bare sync.Map
+	// swap-by-assignment would race those per-entry accesses.
+	subMu     sync.Mutex
+	submitted map[int64]uint32 // block idx -> gen already handed to the flusher
+
+	// removed is set by the unlink flows before anything is released or
+	// deleted. In-flight commits check it after Commit returns and roll back
+	// any manifest they published, so a sweeper tick racing an unlink can
+	// never resurrect the file (locally or in object storage).
+	removed atomic.Bool
 }
 
 func newWriter(space string, b *backend, d Deps) *writer {
@@ -127,6 +142,9 @@ func (w *writer) sweep() {
 	ctx := context.Background()
 	now := time.Now()
 	for _, ent := range w.snapshotEntries() {
+		if ent.removed.Load() {
+			continue // unlinked: committing would resurrect the file
+		}
 		w.submitComplete(ent)
 
 		dirty := ent.dirtySince.Load()
@@ -135,7 +153,8 @@ func (w *writer) sweep() {
 		}
 		idle := now.UnixNano() - ent.lastWrite.Load()
 		if idle >= int64(w.d.CommitIdle) || now.UnixNano()-dirty >= int64(maxDirtyAge) {
-			if _, err := w.commitEntry(ctx, ent); err != nil {
+			if _, err := w.commitEntry(ctx, ent); err != nil &&
+				!errors.Is(err, errRemoved) {
 				slog.Warn("ospacefs-nfs: idle commit failed; will retry",
 					"path", ent.path, "err", err)
 			}
@@ -158,10 +177,13 @@ func (w *writer) snapshotEntries() []*writeEntry {
 func (w *writer) submitComplete(ent *writeEntry) {
 	for _, idx := range ent.sess.CompleteBlocks() {
 		cur := ent.sess.BlockGen(idx)
-		if prev, ok := ent.submitted.Load(idx); ok && prev.(uint32) == cur {
+		ent.subMu.Lock()
+		if prev, ok := ent.submitted[idx]; ok && prev == cur {
+			ent.subMu.Unlock()
 			continue
 		}
-		ent.submitted.Store(idx, cur)
+		ent.submitted[idx] = cur
+		ent.subMu.Unlock()
 		if err := w.d.Flusher.Submit(ent.sess, idx); err != nil {
 			slog.Warn("ospacefs-nfs: flush submit failed",
 				"path", ent.path, "idx", idx, "err", err)
@@ -178,9 +200,10 @@ func (w *writer) getOrAdd(p string, sess *pipeline.Session) *writeEntry {
 		return ent
 	}
 	ent := &writeEntry{
-		path: p,
-		sess: sess,
-		cr:   w.readerFor(p),
+		path:      p,
+		sess:      sess,
+		cr:        w.readerFor(p),
+		submitted: map[int64]uint32{},
 	}
 	if ent.cr != nil {
 		cr := ent.cr
@@ -209,7 +232,18 @@ func (w *writer) readerFor(p string) *cache.CachedReader {
 		return nil
 	}
 	cr, cerr := w.b.readers.getOrAdd(p, func() (*cache.CachedReader, error) {
-		r, rerr := fscore.OpenReader(context.Background(), w.b.backend, node.File)
+		// Manifest fetches ride the network: transient storage errors must
+		// not surface as permanent EACCES on kernel opens (go-nfs maps any
+		// non-ENOENT open error to NFS3ERR_ACCESS).
+		var r *fscore.FileReader
+		var rerr error
+		for attempt := 0; attempt < 4; attempt++ {
+			r, rerr = fscore.OpenReader(context.Background(), w.b.backend, node.File)
+			if rerr == nil || !store.IsTransient(rerr) {
+				break
+			}
+			time.Sleep(time.Duration(250*(attempt+1)) * time.Millisecond)
+		}
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -217,6 +251,7 @@ func (w *writer) readerFor(p string) *cache.CachedReader {
 			node.File.Version, cache.ReaderOpts{MaxReadahead: w.b.maxAhead})
 	})
 	if cerr != nil {
+		slog.Warn("ospacefs-nfs: open reader", "path", p, "err", cerr)
 		return nil
 	}
 	return cr
@@ -241,6 +276,14 @@ func (f *rwFile) Write(p []byte) (int, error) {
 	f.reg.mutate(f.ent)
 	return int(n), err
 }
+
+// overlayROFile is a read-only view of a live write session. go-nfs opens it
+// for kernel READ RPCs (billy.Open), which must not fail just because the
+// manifest has not been published yet.
+type overlayROFile struct{ rwFile }
+
+func (f *overlayROFile) Write([]byte) (int, error) { return 0, errReadOnly }
+func (f *overlayROFile) Truncate(int64) error      { return errReadOnly }
 
 // Read serves sequential reads at the cursor (go-nfs reads through read-only
 // handles; this exists for interface completeness).
@@ -359,6 +402,9 @@ func (w *writer) create(p string) (billy.File, error) {
 		return &sinkFile{name: p}, nil
 	}
 	clean := w.b.clean(p)
+	if node, rerr := w.b.tree.Resolve(clean); rerr == nil && !node.IsDir && node.File != nil {
+		w.retireVersion(node.File.UUID)
+	}
 	uuid := uuid.NewString()
 	sess, err := w.d.Staging.Open(w.space, uuid, relPath(clean), w.d.BlockSize, 0)
 	if err != nil {
@@ -395,10 +441,19 @@ func (w *writer) openWrite(p string, flag int) (billy.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		if flag&os.O_TRUNC != 0 {
-			if err := sess.Truncate(0); err != nil {
-				return nil, err
+		if flag&os.O_TRUNC != 0 && node.File.Size > 0 {
+			// Truncate is destructive: publish the emptied state
+			// synchronously so no later open can serve pre-truncate bytes.
+			if terr := sess.Truncate(0); terr != nil {
+				return nil, terr
 			}
+			ent0 := w.getOrAdd(clean, sess)
+			if _, cerr := w.commitEntry(context.Background(), ent0); cerr != nil {
+				slog.Warn("ospacefs-nfs: truncate commit",
+					"path", clean, "err", cerr)
+			}
+			w.touch(ent0)
+			return &rwFile{reg: w, ent: ent0, name: clean}, nil
 		}
 		ent := w.getOrAdd(clean, sess)
 		w.touch(ent)
@@ -454,6 +509,7 @@ func (w *writer) rename(oldPath, newPath string) error {
 	// POSIX replace semantics: drop the target first — both a committed
 	// tree entry and any uncommitted session living at the new path.
 	if ent := w.entryFor(newClean); ent != nil {
+		ent.removed.Store(true) // its in-flight commit must not republish below
 		w.mu.Lock()
 		delete(w.byPath, newClean)
 		w.mu.Unlock()
@@ -576,6 +632,9 @@ func (w *writer) removeFile(clean string, node *fscore.Node) error {
 	}
 	w.mu.Unlock()
 	if ent != nil {
+		// Flag before releasing/deleting: any commit already past its
+		// closed-check must observe this after Commit returns and roll back.
+		ent.removed.Store(true)
 		_ = ent.sess.Release()
 	}
 
@@ -609,10 +668,27 @@ func (w *writer) removeUncommitted(clean string, ent *writeEntry) error {
 	}
 	w.mu.Unlock()
 	if ent != nil {
+		// Same discipline as removeFile: flag before the session dies.
+		ent.removed.Store(true)
 		_ = ent.sess.Release()
 	}
 	slog.Info("ospacefs-nfs: removed (uncommitted)", "space", w.space, "path", clean)
 	return nil
+}
+
+// retireVersion deletes a superseded manifest object and queues the block
+// keys it referenced for GC. Used when Create/Truncate destroy prior content:
+// storage must stop serving the old bytes immediately. Callers own meta-row
+// updates (Upsert overwrites in place; same-uuid flows keep the row).
+func (w *writer) retireVersion(uuidv string) {
+	keys := w.manifestKeys(uuidv)
+	if err := w.b.backend.Delete(context.Background(),
+		proto.ManifestKey(w.space, uuidv)); err != nil && !store.IsNotFound(err) {
+		slog.Warn("ospacefs-nfs: retire manifest delete", "uuid", uuidv, "err", err)
+	}
+	if w.d.GC != nil && len(keys) > 0 {
+		w.d.GC.Enqueue(w.space, keys)
+	}
 }
 
 func (w *writer) manifestKeys(uuidv string) []string {
@@ -699,9 +775,22 @@ func (w *writer) flushNow(ctx context.Context, ent *writeEntry) error {
 // commitEntry publishes the session's frozen state and refreshes local
 // indexes so readers on this mount see the new version.
 func (w *writer) commitEntry(ctx context.Context, ent *writeEntry) (*pipeline.CommitResult, error) {
+	if ent.removed.Load() {
+		// The entry was unlinked before this commit started (possibly via a
+		// stale snapshot pointer); committing would resurrect the file.
+		return nil, errRemoved
+	}
 	res, err := w.d.Committer.Commit(ctx, ent.sess)
 	if err != nil {
 		return nil, err
+	}
+	if ent.removed.Load() {
+		// The unlink landed while Commit ran. Its manifest publish may have
+		// raced past the removal's own delete, so undo the publication here —
+		// checking only before Commit is not enough because the freeze happens
+		// inside Commit and the flag can flip at any later point.
+		w.rollbackPublished(res.Manifest)
+		return nil, errRemoved
 	}
 	man := res.Manifest
 	row := meta.FileRow{
@@ -729,8 +818,30 @@ func (w *writer) commitEntry(ctx context.Context, ent *writeEntry) (*pipeline.Co
 	if ent.dirtySince.Load() != 0 {
 		ent.dirtySince.Store(0)
 	}
-	ent.submitted = sync.Map{}
+	ent.subMu.Lock()
+	ent.submitted = make(map[int64]uint32)
+	ent.subMu.Unlock()
 	return res, nil
+}
+
+// rollbackPublished undoes a commit that raced an unlink: the just-published
+// manifest object is deleted and its blocks queued for GC. Best-effort — the
+// mount-time orphan sweep reaps anything left behind. Local meta/tree/journal
+// stay untouched so the removed file cannot come back.
+func (w *writer) rollbackPublished(man *proto.Manifest) {
+	if err := w.b.backend.Delete(context.Background(),
+		proto.ManifestKey(man.Space, man.FileUUID)); err != nil &&
+		!store.IsNotFound(err) {
+		slog.Warn("ospacefs-nfs: rollback of manifest published for removed file",
+			"space", man.Space, "uuid", man.FileUUID, "err", err)
+	}
+	if w.d.GC != nil && len(man.Blocks) > 0 {
+		keys := make([]string, 0, len(man.Blocks))
+		for _, blk := range man.Blocks {
+			keys = append(keys, blk.Key)
+		}
+		w.d.GC.Enqueue(man.Space, keys)
+	}
 }
 
 // shutdown stops the sweeper, commits every live session best-effort, and

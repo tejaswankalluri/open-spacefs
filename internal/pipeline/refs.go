@@ -46,7 +46,7 @@ func (r *SpaceRefs) Referenced(key string) bool {
 }
 
 func (r *SpaceRefs) refresh(ctx context.Context) error {
-	keys, err := referencedKeySet(ctx, r.b, r.space)
+	_, keys, err := storageIndex(ctx, r.b, r.space)
 	if err != nil {
 		return err
 	}

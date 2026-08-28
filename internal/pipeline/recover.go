@@ -22,6 +22,7 @@ type RecoverStats struct {
 	InterruptedWrites   int // files with stage_block but no later manifest_commit
 	StagingFilesRemoved int
 	OrphansDeleted      int
+	GhostRowsRemoved    int // meta rows whose manifest does not exist in storage
 }
 
 // RecoverOpts tunes a sweep; zero values are production defaults.
@@ -57,10 +58,18 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 	}
 	stats := &RecoverStats{}
 
-	referenced, err := referencedKeySet(ctx, b, space)
+	manifestUUIDs, referenced, err := storageIndex(ctx, b, space)
 	if err != nil {
 		return stats, err
 	}
+	// Meta rows whose manifest is absent from storage are ghosts of writes
+	// that never committed: LoadSpace would otherwise resurrect them as files
+	// pointing at nonexistent manifests. Storage is the source of truth.
+	ghosts, gerr := reconcileRows(db, space, manifestUUIDs)
+	if gerr != nil {
+		return stats, gerr
+	}
+	stats.GhostRowsRemoved = ghosts
 	if err := replayJournal(db, space, &stats.JournalEntries, &stats.InterruptedWrites); err != nil {
 		return stats, err
 	}
@@ -81,6 +90,7 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 		"space", space,
 		"journal_entries", stats.JournalEntries,
 		"interrupted_writes", stats.InterruptedWrites,
+		"ghost_rows_removed", stats.GhostRowsRemoved,
 		"staging_files_removed", stats.StagingFilesRemoved,
 		"orphans_deleted", stats.OrphansDeleted,
 	)
@@ -133,16 +143,17 @@ func replayJournal(db *meta.DB, space string, entries, interrupted *int) error {
 	return nil
 }
 
-// referencedKeySet lists the space's manifests concurrently and collects every
-// block key they reference.
-func referencedKeySet(ctx context.Context, b store.Backend, space string) (map[string]bool, error) {
+// storageIndex lists the space's manifests concurrently and returns the set
+// of file UUIDs they cover plus every block key they reference.
+func storageIndex(ctx context.Context, b store.Backend, space string) (map[string]bool, map[string]bool, error) {
 	objs, err := b.List(ctx, fmt.Sprintf("spaces/%s/files/", space))
 	if err != nil {
-		return nil, fmt.Errorf("pipeline: recover list manifests: %w", err)
+		return nil, nil, fmt.Errorf("pipeline: recover list manifests: %w", err)
 	}
 	prefix := fmt.Sprintf("spaces/%s/files/", space)
 
 	type result struct {
+		uuid   string
 		blocks []proto.Block
 		err    error
 	}
@@ -169,21 +180,48 @@ func referencedKeySet(ctx context.Context, b store.Backend, space string) (map[s
 				results[i].err = derr
 				return
 			}
+			results[i].uuid = man.FileUUID
 			results[i].blocks = man.Blocks
 		}(i, o)
 	}
 	wg.Wait()
 
-	out := make(map[string]bool)
+	keys := make(map[string]bool)
+	uuidSet := make(map[string]bool)
 	for i, r := range results {
 		if r.err != nil {
-			return nil, fmt.Errorf("pipeline: recover fetch %s: %w", objs[i].Key, r.err)
+			return nil, nil, fmt.Errorf("pipeline: recover fetch %s: %w", objs[i].Key, r.err)
+		}
+		if r.uuid != "" {
+			uuidSet[r.uuid] = true
 		}
 		for _, blk := range r.blocks {
-			out[blk.Key] = true
+			keys[blk.Key] = true
 		}
 	}
-	return out, nil
+	return uuidSet, keys, nil
+}
+
+// reconcileRows deletes local meta rows whose manifest is absent from
+// storage. Returns how many rows were removed.
+func reconcileRows(db *meta.DB, space string, knownUUIDs map[string]bool) (int, error) {
+	rows, err := db.ListFiles(space)
+	if err != nil {
+		return 0, fmt.Errorf("pipeline: recover list rows: %w", err)
+	}
+	removed := 0
+	for _, row := range rows {
+		if knownUUIDs[row.FileUUID] {
+			continue
+		}
+		slog.Info("pipeline: recovery removing ghost row (manifest never committed)",
+			"space", space, "path", row.Path, "uuid", row.FileUUID)
+		if err := db.DeleteFile(space, row.Path); err != nil {
+			return removed, fmt.Errorf("pipeline: recover delete ghost %s: %w", row.Path, err)
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 func isManifestKey(key, prefix string) bool {

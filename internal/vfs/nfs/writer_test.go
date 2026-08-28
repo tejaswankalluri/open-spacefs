@@ -11,8 +11,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 	billy "github.com/go-git/go-billy/v5"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
@@ -86,6 +90,37 @@ func waitForManifest(t *testing.T, fx *fixture, uuid string, cond func(*proto.Ma
 	t.Fatalf("manifest for %s never satisfied condition (last: v%d size %d)",
 		uuid, last.Version, last.Size)
 	return nil
+}
+
+func TestOpenROSeesStagedBytesBeforeManifest(t *testing.T) {
+	fx := seed(t, nil)
+	payload := bytes.Repeat([]byte{0x3C}, 8000)
+
+	fh, err := fx.b.Create("/pre.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	fh.Close()
+
+	ro, err := fx.b.Open("/pre.bin")
+	if err != nil {
+		t.Fatalf("Open before commit: %v", err)
+	}
+	defer ro.Close()
+	if _, ok := ro.(*overlayROFile); !ok {
+		t.Fatalf("Open with live session got %T, want overlayROFile", ro)
+	}
+	got := make([]byte, len(payload))
+	n, rerr := ro.ReadAt(got, 0)
+	if n != len(payload) || (rerr != nil && rerr != io.EOF) {
+		t.Fatalf("overlay RO read n=%d err=%v", n, rerr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("overlay RO content mismatch")
+	}
 }
 
 func TestCreateWriteReadBackRoundTrip(t *testing.T) {
@@ -606,3 +641,281 @@ var (
 	_ billy.File = (*rwFile)(nil)
 	_            = meta.FileRow{}
 )
+
+// gatedStore interposes on Put so a test can park a commit after its session
+// freeze (mid-compose upload) while an unlink tears the file down — the exact
+// interleaving behind the resurrection bug. Test-only; no production hooks.
+type gatedStore struct {
+	store.Backend
+
+	mu       sync.Mutex
+	armed    bool
+	fired    bool
+	released bool
+
+	entered chan string
+	done    chan struct{}
+	relOnce sync.Once
+}
+
+func newGatedStore(be store.Backend) *gatedStore {
+	return &gatedStore{
+		Backend: be,
+		entered: make(chan string, 1),
+		done:    make(chan struct{}),
+	}
+}
+
+func (g *gatedStore) arm() {
+	g.mu.Lock()
+	g.armed = true
+	g.mu.Unlock()
+}
+
+func (g *gatedStore) releasePuts() {
+	g.mu.Lock()
+	g.released = true
+	g.mu.Unlock()
+	g.relOnce.Do(func() { close(g.done) })
+}
+
+func (g *gatedStore) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	g.mu.Lock()
+	park := g.armed && !g.fired
+	if park {
+		g.fired = true
+	}
+	g.mu.Unlock()
+	if park {
+		g.entered <- key
+		close(g.entered)
+		select {
+		case <-g.done:
+		case <-time.After(15 * time.Second): // fail-safe; assertions below fail
+		}
+	}
+	return g.Backend.Put(ctx, key, r, size)
+}
+
+func waitGoneObject(t *testing.T, fx *fixture, key string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := fx.store.Stat(context.Background(), key); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("object %s… never reclaimed", key[:24])
+}
+
+// assertRemovedWins verifies the only legal end state of an unlink racing a
+// commit: no manifest object, no tree node, no meta row, not readable.
+func assertRemovedWins(t *testing.T, fx *fixture, p, uuid string) {
+	t.Helper()
+	mkey := proto.ManifestKey("s", uuid)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, merr := fx.store.Stat(context.Background(), mkey)
+		_, terr := fx.b.tree.Resolve(p)
+		_, derr := fx.db.GetFileByPath("s", strings.TrimPrefix(p, "/"))
+		if store.IsNotFound(merr) && terr != nil && derr != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := fx.store.Stat(context.Background(), mkey); !store.IsNotFound(err) {
+		t.Fatalf("manifest survived remove race: %v", err)
+	}
+	if _, err := fx.b.tree.Resolve(p); err == nil {
+		t.Fatal("tree node resurrected")
+	}
+	if _, err := fx.db.GetFileByPath("s", strings.TrimPrefix(p, "/")); err == nil {
+		t.Fatal("meta row resurrected")
+	}
+	if _, err := fx.b.Open(p); !os.IsNotExist(err) {
+		t.Fatalf("removed file still readable: %v", err)
+	}
+}
+
+// TestRemoveRacingCommitDoesNotResurrect pins the unlink-vs-commit TOCTOU: a
+// commit frozen before an unlink must never republish manifest, meta row, or
+// tree node once Remove has flagged the entry. Once marked removed, every
+// interleaving converges on "gone".
+func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
+	// Timing sweep: Sync launched just before Remove samples whatever
+	// interleaving the scheduler picks (pre-check or mid-commit).
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("race%d.bin", i)
+		p := "/" + name
+		base := make([]byte, int(2*testBS)+7777) // multi-block payload
+		for j := range base {
+			base[j] = byte(j*7 + i)
+		}
+		fx := seed(t, map[string][]byte{name: base})
+
+		row, err := fx.db.GetFileByPath("s", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uuid := row.FileUUID
+
+		fh, err := fx.b.OpenFile(p, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirty := bytes.Repeat([]byte{0x5A}, 4096)
+		if _, err := fh.Seek(int64(i*13), io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fh.Write(dirty); err != nil { // opens the dirty window
+			t.Fatal(err)
+		}
+
+		syncDone := make(chan error, 1)
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			syncDone <- fh.(interface{ Sync() error }).Sync()
+		}()
+		if err := fx.b.Remove(p); err != nil {
+			t.Fatalf("iter %d: remove: %v", i, err)
+		}
+		select { // Sync may legitimately fail with errRemoved; outcome governs
+		case <-syncDone:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iter %d: sync goroutine hung", i)
+		}
+		assertRemovedWins(t, fx, p, uuid)
+		fh.Close()
+	}
+
+	// Deterministic mid-commit: hold compose's first block upload while
+	// Remove deletes manifest/meta/tree, then let the commit publish. The
+	// post-Commit removed check must roll the publication back.
+	name := "racegated.bin"
+	p := "/" + name
+	base := make([]byte, int(2*testBS)+7777)
+	for j := range base {
+		base[j] = byte(j * 11)
+	}
+	gs := newGatedStore(store.NewMemory())
+	fx := seedWithStore(t, map[string][]byte{name: base}, gs)
+
+	row, err := fx.db.GetFileByPath("s", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uuid := row.FileUUID
+
+	fh, err := fx.b.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirty := bytes.Repeat([]byte{0xC9}, 4096)
+	if _, err := fh.Seek(37, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.Write(dirty); err != nil {
+		t.Fatal(err)
+	}
+
+	gs.arm()
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- fh.(interface{ Sync() error }).Sync() }()
+	var parkedKey string
+	select {
+	case k := <-gs.entered:
+		parkedKey = k // freeze done; compose parked on this block upload
+	case <-time.After(10 * time.Second):
+		t.Fatal("commit never reached its first upload")
+	}
+	if strings.Contains(parkedKey, ".manifest.json") {
+		t.Fatalf("parked on %q, expected a block upload", parkedKey)
+	}
+
+	if err := fx.b.Remove(p); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	gs.releasePuts() // commit now publishes into a deleted file's uuid
+	if err := <-syncDone; !errors.Is(err, errRemoved) {
+		t.Fatalf("sync after removal = %v, want errRemoved", err)
+	}
+	assertRemovedWins(t, fx, p, uuid)
+
+	// The published manifest is gone AND every block it referenced was
+	// handed to GC. The seeded base blocks appear in every manifest this
+	// commit could possibly publish, so they must be reclaimed. (A speculative
+	// upload abandoned by a CAS retry becomes an unreferenced orphan instead,
+	// reclaimed by the mount-time sweep — out of scope here.)
+	for off := int64(0); off < int64(len(base)); off += testBS {
+		end := off + testBS
+		if end > int64(len(base)) {
+			end = int64(len(base))
+		}
+		waitGoneObject(t, fx, proto.BlockKey("s", payloadKey(base[off:end])))
+	}
+	fh.Close()
+}
+
+func TestCreateOverExistingRetiresOldVersion(t *testing.T) {
+	old := bytes.Repeat([]byte{0x01}, 600)
+	fx := seed(t, map[string][]byte{"over/x.bin": old})
+
+	oldUUID := ""
+	if row, err := fx.db.GetFileByPath("s", "over/x.bin"); err == nil {
+		oldUUID = row.FileUUID
+	}
+
+	// Creating over the path starts a NEW identity; storage must stop serving
+	// the old manifest immediately.
+	fh, err := fx.b.Create("/over/x.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.Write(bytes.Repeat([]byte{0x02}, 300)); err != nil {
+		t.Fatal(err)
+	}
+	rw := fh.(interface{ Sync() error })
+	if err := rw.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.Stat(context.Background(),
+		proto.ManifestKey("s", oldUUID)); !store.IsNotFound(err) && err == nil {
+		t.Error("old manifest survived Create-over-existing")
+	}
+	row, err := fx.db.GetFileByPath("s", "over/x.bin")
+	if err != nil || row.Size != 300 {
+		t.Fatalf("row = %+v %v", row, err)
+	}
+	waitGoneKey(t, fx, payloadKey(old))
+	got := readStored(t, fx, fetchMan(t, fx, row.FileUUID))
+	if !bytes.Equal(got, bytes.Repeat([]byte{0x02}, 300)) {
+		t.Error("new content mismatch")
+	}
+}
+
+func TestOpenTruncPublishesEmptiedStateImmediately(t *testing.T) {
+	old := bytes.Repeat([]byte{0x07}, 500)
+	fx := seed(t, map[string][]byte{"t/zero.bin": old})
+
+	fh, err := fx.b.OpenFile("/t/zero.bin", os.O_RDWR|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh.Close()
+
+	// A fresh read-only open right after the truncating open must see the
+	// emptied state — never the pre-truncate bytes.
+	ro, err := fx.b.Open("/t/zero.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if n, rerr := ro.ReadAt(make([]byte, 8), 0); n != 0 {
+		t.Fatalf("stale post-trunc read n=%d err=%v", n, rerr)
+	}
+	fi, err := fx.b.Stat("/t/zero.bin")
+	if err != nil || fi.Size() != 0 {
+		t.Fatalf("stat = %+v %v", fi, err)
+	}
+}

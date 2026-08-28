@@ -291,3 +291,53 @@ func writeFile(path string, data []byte) error {
 	_, err = f.Write(data)
 	return err
 }
+
+func TestRecoverRemovesGhostRows(t *testing.T) {
+	mem := store.NewMemory()
+	db := openJournalDB(t)
+
+	// A committed file (manifest exists) and a ghost (meta row only — its
+	// create never committed before the crash).
+	good := blockPayload(t, 21, 1024)
+	sum := sha256.Sum256(good)
+	gkey := hex.EncodeToString(sum[:])
+	if err := mem.Put(context.Background(), proto.BlockKey("sp", gkey),
+		bytes.NewReader(good), int64(len(good))); err != nil {
+		t.Fatal(err)
+	}
+	man := &proto.Manifest{
+		Version: 1, FileUUID: "real", Space: "sp", Path: "real.txt",
+		Size: int64(len(good)), BlockSize: cbs, MtimeUnix: time.Now().Unix(),
+		Blocks: []proto.Block{{Idx: 0, Key: gkey, Len: int64(len(good))}},
+	}
+	var buf bytes.Buffer
+	if err := man.Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Put(context.Background(), proto.ManifestKey("sp", "real"),
+		bytes.NewReader(buf.Bytes()), int64(buf.Len())); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []meta.FileRow{
+		{FileUUID: "real", Space: "sp", Path: "real.txt", Size: int64(len(good)), Mtime: 1, MVersion: 1},
+		{FileUUID: "ghost-uuid", Space: "sp", Path: "ghost.txt", Size: 5, Mtime: 1, MVersion: 0},
+	} {
+		if err := db.UpsertFile(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stats, err := Recover(context.Background(), mem, db, "sp", t.TempDir(), RecoverOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.GhostRowsRemoved != 1 {
+		t.Fatalf("ghost rows removed = %d, want 1", stats.GhostRowsRemoved)
+	}
+	if _, err := db.GetFileByPath("sp", "real.txt"); err != nil {
+		t.Error("committed row was removed")
+	}
+	if _, err := db.GetFileByPath("sp", "ghost.txt"); err == nil {
+		t.Error("ghost row survived reconciliation")
+	}
+}

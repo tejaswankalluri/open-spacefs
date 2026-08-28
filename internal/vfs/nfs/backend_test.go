@@ -34,8 +34,18 @@ type fixture struct {
 }
 
 func seed(t *testing.T, files map[string][]byte) *fixture {
+	return seedWithStore(t, files, nil)
+}
+
+// seedWithStore builds the standard fixture over a caller-supplied backend
+// (nil ⇒ fresh memory store), letting tests interpose proxy behavior beneath
+// the entire write stack (flusher, committer, GC, backend).
+func seedWithStore(t *testing.T, files map[string][]byte, be store.Backend) *fixture {
 	t.Helper()
-	st := store.NewMemory()
+	st := be
+	if st == nil {
+		st = store.NewMemory()
+	}
 	t.Cleanup(func() { st.Close() })
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	mdb, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))

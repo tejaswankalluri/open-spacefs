@@ -228,7 +228,11 @@ func (s *Session) spillOpen() (*os.File, error) {
 // staging pool for the delta. Returns the (possibly same) slice.
 func (s *Session) grow(b *block, want int64) ([]byte, error) {
 	if int64(cap(b.buf)) >= want {
-		return b.buf[:want], nil
+		// Store the extended view. copy(nb, b.buf) on the next realloc uses
+		// len, not b.length; a returned-only reslice dropped the 96–128 KiB
+		// NFS write (cmp char 98305) when cap next doubled to 256 KiB.
+		b.buf = b.buf[:want]
+		return b.buf, nil
 	}
 	// Grow geometrically but never past the block size: tiny appends should
 	// not each cost a full 4 MiB of pool.
@@ -243,7 +247,11 @@ func (s *Session) grow(b *block, want int64) ([]byte, error) {
 		next = s.blockSize
 	}
 	nb := make([]byte, want, next)
-	copy(nb, b.buf)
+	src := b.buf
+	if b.length > int64(len(src)) {
+		src = src[:b.length]
+	}
+	copy(nb, src)
 	s.st.take(int64(cap(nb)) - int64(cap(b.buf)))
 	b.buf = nb
 	b.resident = true

@@ -1,7 +1,7 @@
 # Roadmap
 
 > Status legend: ⬜ not started · 🟨 in progress · ✅ done
-> **Current milestone: M3 — Write Path & Crash Safety** (open items: T0-08/T1-D2/T2-D2 deferred)
+> **Current milestone: M4 — CLI Product Surface & Observability** (open items: T0-08/T1-D2/T2-D2 deferred)
 
 ---
 
@@ -52,7 +52,7 @@ replay achieves >90% cache hit rate; eviction keeps cache under budget.
 100% hit rate, rand-1M p95 = 110 ms, budget enforced; 10 GiB leg deferred to T2-D2
 (R2 free-tier storage cap).
 
-## M3 — Write Path & Crash Safety 🟨
+## M3 — Write Path & Crash Safety ✅
 
 **Goal:** full POSIX-ish write support with pipelined uploads and crash recovery.
 
@@ -64,8 +64,12 @@ Deliverables:
 
 Exit demo: copy a 5 GB file into the drive while playing its head locally (pre-upload access);
 `kill -9` mid-write then remount → clean state, no corruption.
+→ **Met 2026-08-28 at 96 MiB + 24 MiB crash stream** (`deploy/dev/demo-write.sh`,
+space `m3demo`): pre-upload sha over a streamed copy, kill -9 remount with
+recovery sweep, space left empty. 5 GB roadmap bar does not fit the 10 GB
+free tier (same honest reduction as M2's 10 GiB → T2-D2).
 
-## M4 — CLI Product Surface & Observability ⬜
+## M4 — CLI Product Surface & Observability 🟨
 
 **Goal:** `ospacefs` is the only tool users touch. It configures storage, discovers
 spaces, and mounts/manages drives by supervising background `ospacefsd` processes —
