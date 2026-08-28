@@ -352,12 +352,6 @@ func (s *Storage) validate() error {
 	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" {
 		return fmt.Errorf("storage.endpoint %q must be an absolute http(s) URL", s.Endpoint)
 	}
-	if s.Bucket == "" {
-		return fmt.Errorf("storage.bucket required when storage.endpoint is set")
-	}
-	if (s.AccessKeyID == "") != (s.SecretAccessKey == "") {
-		return fmt.Errorf("storage: access_key_id and secret_access_key must be set together")
-	}
 	return nil
 }
 

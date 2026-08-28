@@ -93,10 +93,11 @@ Configuration is persistent and managed via the CLI, saving to `~/.config/open-s
 Set your S3-compatible credentials (like Cloudflare R2, AWS S3, etc.) using the `config set` command:
 
 ```bash
-ospacefs config set endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com
-ospacefs config set access_key_id your_access_key
-ospacefs config set secret_access_key your_secret_key
-ospacefs config set bucket open-spacefs
+ospacefs config set storage.endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+ospacefs config set storage.access_key_id your_access_key
+ospacefs config set storage.secret_access_key your_secret_key
+ospacefs config set storage.bucket open-spacefs
+ospacefs config verify
 ```
 
 This will automatically create and populate the `config.yaml` file.
