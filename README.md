@@ -2,125 +2,126 @@
 
 **A cloud-native virtual filesystem for data-intensive workflows.**
 
-Repo: [github.com/tejaswankalluri/open-spacefs](https://github.com/tejaswankalluri/open-spacefs)
+Open-SpaceFS mounts S3-compatible object storage (Cloudflare R2, AWS S3, Wasabi, MinIO) as a native local drive on **Linux and macOS**. Files appear instantly with zero download; applications read only the byte ranges they need. Built in Go.
 
-Open-SpaceFS mounts S3-compatible object storage (Cloudflare R2, AWS S3, Wasabi, MinIO) as a
-native local drive on **Linux and macOS**. Files appear instantly with zero download; applications
-read only the byte ranges they need. Built in Go.
-
-Inspired by the workflow needs of video editors (DaVinci Resolve, Premiere), 3D artists (Blender),
-and AI agent pipelines — see [spacefs.com](https://spacefs.com/) for the original concept.
-
-> Status: **pre-alpha** — M0–M4 implemented (read/write VFS, sparse cache, CLI product surface).
-> Current milestone: see [specs/roadmap.md](specs/roadmap.md).
+Inspired by the workflow needs of video editors (DaVinci Resolve, Premiere), 3D artists (Blender), and AI pipelines — see [spacefs.com](https://spacefs.com/) for the original concept.
 
 ---
 
-## How it works
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│      Local apps: Finder / shell / NLE / AI agents           │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ POSIX file I/O
-┌──────────────────────────────▼──────────────────────────────┐
-│  ospacefs (CLI)  →  spawns/supervises ospacefsd             │
-│    vfs       Linux FUSE · macOS loopback NFS                │
-│    cache     sparse block cache · LRU · readahead           │
-│    meta      SQLite (WAL) tree + block index + journal      │
-│    pipeline  pipelined writes → parallel chunk uploads      │
-│    store     S3-compatible API adapter                      │
-│    control   gRPC client stub (future sync/locks)           │
-└──────────────┬──────────────────────────────┬───────────────┘
-               │ Range GETs / block PUTs      │ gRPC (later)
-┌──────────────▼──────────────┐   ┌───────────▼───────────────┐
-│  Object store (R2/S3/MinIO) │   │ Control plane (phase 2)   │
-└─────────────────────────────┘   └───────────────────────────┘
-```
-
-**Core behaviors**
+## Features
 
 - **Zero footprint mount** — full folder hierarchy appears immediately; nothing is downloaded up front.
 - **Byte-range streaming** — app seeks are served by fetching only the required 4 MiB blocks.
 - **Sparse block caching** — accessed blocks land in a local sparse file with LRU eviction.
 - **Pipelined uploads** — writes stream to storage block-by-block before close, so collaborators can preview files mid-upload.
 
-## Binaries
+## Installation
 
-| Binary | Purpose |
-|---|---|
-| `ospacefs` | **User-facing CLI** — config, spaces, mount/unmount, status, cache, logs |
-| `ospacefsd` | Background daemon (spawned by the CLI; keep for debugging only) |
-
-## Quick start
+Currently, Open-SpaceFS is built from source. Ensure you have Go 1.23+ installed.
 
 ```bash
-cp deploy/dev/env.example .env   # add your R2 credentials (gitignored)
+git clone https://github.com/tejaswankalluri/open-spacefs.git
+cd open-spacefs
 make build
-ospacefs config verify           # or: make check-storage
-ospacefs spaces list
-ospacefs mount m2bench           # → ~/OpenSpaceFS/m2bench
-ospacefs status
-ospacefs unmount m2bench
 ```
 
-Config persists at `~/.config/open-spacefs/config.yaml` (mode 0600); `SPACEFS_*`
-env vars still override. Full CLI-only exit demo: `bash deploy/dev/demo-cli.sh`.
+This will produce the `ospacefs` CLI binary in the `bin/` directory. You can move this to your `$PATH` for easier access.
 
-## Repository layout
+## Quick Start
 
+1. **Configure Object Storage**: 
+   Set up your S3 or R2 credentials. If using the default environment flow:
+   ```bash
+   cp deploy/dev/env.example .env   # Add your R2/S3 credentials here
+   ```
+2. **Verify Configuration**:
+   ```bash
+   ospacefs config verify
+   ```
+3. **Mount a Space**:
+   ```bash
+   ospacefs spaces list
+   ospacefs mount my-space-name  # Mounts to ~/OpenSpaceFS/my-space-name
+   ```
+4. **Check Status & Unmount**:
+   ```bash
+   ospacefs status
+   ospacefs unmount my-space-name
+   ```
+
+## CLI Usage
+
+The `ospacefs` CLI manages storage configuration, spaces discovery, and drive mounting.
+
+```text
+Usage: ospacefs <command> [flags]
+
+Open-SpaceFS control CLI — configure storage, discover spaces, mount drives.
+
+Flags:
+  -h, --help             Show context-sensitive help.
+      --json             Machine-readable JSON output
+      --config=STRING    Path to config.yaml (default: user config)
+
+Commands:
+  config path      Print the user config file path
+  config get       Get a config value
+  config set       Set a config value and persist
+  config verify    Probe object-storage connectivity
+  spaces list      List spaces in the configured bucket
+  mount            Mount a space (supervises ospacefsd)
+  unmount          Unmount and stop the daemon
+  logs             Tail daemon logs
+  status           Mounted spaces and cache stats
+  cache stats      Show cache stats for mounted spaces
+  cache clear      Clear on-disk cache (space must be unmounted)
+  version          Print version
 ```
-open-spacefs/
-├── cmd/ospacefsd/        daemon entrypoint
-├── cmd/ospacefs/         CLI entrypoint (Kong)
-├── internal/
-│   ├── cli/              Kong commands
-│   ├── daemonctl/        daemon supervision + mount registry
-│   ├── admin/            localhost status + pprof
-│   ├── vfs/              FUSE / NFS glue
-│   ├── fscore/           platform-agnostic inode/tree logic
-│   ├── meta/             SQLite: file tree, block index, LRU, intent journal
-│   ├── cache/            sparse cache, readahead, eviction
-│   ├── store/            object-storage backends (s3, memory)
-│   ├── pipeline/         write path, flusher, manifest versioning
-│   └── control/          control-plane client stub (phase 2)
-├── proto/                manifest schema + future control-plane API
-├── deploy/
-│   └── dev/              env template, seed/demo scripts
-└── specs/                project documentation & development protocol
-```
 
-## Development
+## How it works
 
-Requirements: Go 1.23+, a Cloudflare R2 bucket for dev/test (ADR-011).
-No kernel extensions or third-party installers needed on macOS — the daemon
-serves loopback NFS itself and mounts it unprivileged (ADR-012). Optional
-Linux FUSE transport uses fuse3.
+Open-SpaceFS consists of two main components:
+- `ospacefs`: The user-facing CLI for managing mounts and configuration.
+- `ospacefsd`: The background daemon spawned by the CLI. It handles the FUSE (Linux) or loopback NFS (macOS) filesystem logic, caching, and object-storage interactions.
+
+## Configuration
+
+Configuration is persistent and managed via the CLI, saving to `~/.config/open-spacefs/config.yaml` (mode 0600). Environment variables prefixed with `SPACEFS_*` can also be used to override settings (ideal for CI/CD or temporary overrides).
+
+### 1. Using the CLI (Recommended)
+
+Set your S3-compatible credentials (like Cloudflare R2, AWS S3, etc.) using the `config set` command:
 
 ```bash
-cp deploy/dev/env.example .env   # add your R2 credentials (gitignored)
-make check-storage               # verify R2 connectivity
-make build                       # build ospacefsd and ospacefs
-make test                        # unit tests (no creds needed)
-make test-integration            # integration tests against real R2
-make lint                        # vet + staticcheck
+ospacefs config set endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+ospacefs config set access_key_id your_access_key
+ospacefs config set secret_access_key your_secret_key
+ospacefs config set bucket open-spacefs
 ```
 
-`ospacefsd` flags remain available for developers (`-mount`, `-space`, `-admin-addr`);
-day-to-day use goes through `ospacefs` (ADR-013/018).
+This will automatically create and populate the `config.yaml` file.
 
-## Documentation
+### 2. Using Environment Variables
 
-All development is spec-driven so that human or AI contributors can continue work from any session:
+Alternatively, you can export these as environment variables:
 
-| Document | Purpose |
-|---|---|
-| [specs/spec.md](specs/spec.md) | **Read this first** — documentation map, conventions, session protocol |
-| [specs/architecture.md](specs/architecture.md) | System design, data model, core flows |
-| [specs/roadmap.md](specs/roadmap.md) | Milestones with acceptance criteria |
-| [specs/tasks.md](specs/tasks.md) | Living task tracker |
-| [specs/decisions.md](specs/decisions.md) | Architecture decision records |
+```bash
+export SPACEFS_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+export SPACEFS_ACCESS_KEY_ID="your_access_key"
+export SPACEFS_SECRET_ACCESS_KEY="your_secret_key"
+export SPACEFS_BUCKET="open-spacefs"
+export SPACEFS_PREFIX=""
+```
 
-## License
+## Development & Architecture
 
-Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+If you're interested in contributing or learning more about the internal architecture:
+
+- **[Architecture Spec](specs/architecture.md)**: System design, data model, and core flows.
+- **[Development Specs](specs/spec.md)**: Documentation map, conventions, and session protocol.
+- **[Roadmap](specs/roadmap.md)**: Current milestones and acceptance criteria.
+- **[Decisions](specs/decisions.md)**: Architecture decision records.
+
+---
+
+**License**: Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
