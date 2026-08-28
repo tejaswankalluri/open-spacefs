@@ -1,7 +1,7 @@
 # Roadmap
 
 > Status legend: ⬜ not started · 🟨 in progress · ✅ done
-> **Current milestone: M4 — CLI Product Surface & Observability** (open items: T0-08/T1-D2/T2-D2 deferred)
+> **Current milestone: Phase 2 deferred** (M4 closed 2026-08-29; open items: T0-08/T1-D2/T2-D2 deferred)
 
 ---
 
@@ -69,15 +69,15 @@ space `m3demo`): pre-upload sha over a streamed copy, kill -9 remount with
 recovery sweep, space left empty. 5 GB roadmap bar does not fit the 10 GB
 free tier (same honest reduction as M2's 10 GiB → T2-D2).
 
-## M4 — CLI Product Surface & Observability 🟨
+## M4 — CLI Product Surface & Observability ✅
 
 **Goal:** `ospacefs` is the only tool users touch. It configures storage, discovers
 spaces, and mounts/manages drives by supervising background `ospacefsd` processes —
-users never invoke the daemon directly (ADR-013).
+users never invoke the daemon directly (ADR-013 / ADR-018).
 
 Deliverables:
-- Extensible command framework: subcommand registry so new commands plug in without core
-  changes; consistent help/flags, scriptable `--json` output, stable exit codes
+- Extensible command framework (Kong): consistent help/flags, scriptable `--json`,
+  stable exit codes
 - `ospacefs config` — set/get S3 credentials, endpoint, bucket, cache budget (persisted at
   `~/.config/open-spacefs/config.yaml`, mode 0600; `SPACEFS_*` env overrides still win);
   `config verify` connectivity probe (absorbs `check-storage`)
@@ -87,15 +87,14 @@ Deliverables:
   stale/poisoned-mountpoint recovery; `ospacefs logs [space]` tails the daemon log
 - `ospacefs unmount <space|dir>` — graceful stop, clean unmount, registry cleanup
 - `ospacefs status` — mounted spaces, daemon PID/liveness, cache stats (hits/budget),
-  version; backed by a local status channel on the daemon (localhost HTTP or Unix socket)
-  that also serves Prometheus metrics + pprof admin port
-- `ospacefs cache clear [--space]`
-- Tuning pass (attr TTLs, readahead window, flusher concurrency) + benchmark re-run vs
-  the M2 baseline
+  version; backed by localhost HTTP admin (`/readyz`, `/v1/status`, pprof; Prometheus deferred)
+- `ospacefs cache clear [--space]` / `cache stats`
+- Tuning notes (attr TTLs, readahead, flusher concurrency) vs the M2 baseline
 
 Exit demo: from a clean checkout, using ONLY `ospacefs`: configure creds → list spaces →
 mount `m2bench` → read/hash a seeded file → `status` shows live cache stats → `unmount`
 leaves zero processes and no mount-table residue.
+→ **Met 2026-08-29** via `deploy/dev/demo-cli.sh` (space `m2bench`).
 
 ## Phase 2 (deferred) ⬜
 

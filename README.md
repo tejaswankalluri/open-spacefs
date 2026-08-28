@@ -11,7 +11,7 @@ read only the byte ranges they need. Built in Go.
 Inspired by the workflow needs of video editors (DaVinci Resolve, Premiere), 3D artists (Blender),
 and AI agent pipelines — see [spacefs.com](https://spacefs.com/) for the original concept.
 
-> Status: **pre-alpha / design phase** — specs are written, implementation is starting.
+> Status: **pre-alpha** — M0–M4 implemented (read/write VFS, sparse cache, CLI product surface).
 > Current milestone: see [specs/roadmap.md](specs/roadmap.md).
 
 ---
@@ -24,9 +24,8 @@ and AI agent pipelines — see [spacefs.com](https://spacefs.com/) for the origi
 └──────────────────────────────┬──────────────────────────────┘
                                │ POSIX file I/O
 ┌──────────────────────────────▼──────────────────────────────┐
-│  ospacefsd (daemon)                                         │
-│    vfs       FUSE via jacobsa/fuse                          │
-│              Linux: /dev/fuse · macOS: loopback NFS server  │
+│  ospacefs (CLI)  →  spawns/supervises ospacefsd             │
+│    vfs       Linux FUSE · macOS loopback NFS                │
 │    cache     sparse block cache · LRU · readahead           │
 │    meta      SQLite (WAL) tree + block index + journal      │
 │    pipeline  pipelined writes → parallel chunk uploads      │
@@ -50,17 +49,35 @@ and AI agent pipelines — see [spacefs.com](https://spacefs.com/) for the origi
 
 | Binary | Purpose |
 |---|---|
-| `ospacefsd` | The daemon: mounts drives, owns cache and network engine |
-| `ospacefs` | CLI: `mount`, `unmount`, `status`, `cache clear`, config |
+| `ospacefs` | **User-facing CLI** — config, spaces, mount/unmount, status, cache, logs |
+| `ospacefsd` | Background daemon (spawned by the CLI; keep for debugging only) |
+
+## Quick start
+
+```bash
+cp deploy/dev/env.example .env   # add your R2 credentials (gitignored)
+make build
+ospacefs config verify           # or: make check-storage
+ospacefs spaces list
+ospacefs mount m2bench           # → ~/OpenSpaceFS/m2bench
+ospacefs status
+ospacefs unmount m2bench
+```
+
+Config persists at `~/.config/open-spacefs/config.yaml` (mode 0600); `SPACEFS_*`
+env vars still override. Full CLI-only exit demo: `bash deploy/dev/demo-cli.sh`.
 
 ## Repository layout
 
 ```
 open-spacefs/
 ├── cmd/ospacefsd/        daemon entrypoint
-├── cmd/ospacefs/         CLI entrypoint
+├── cmd/ospacefs/         CLI entrypoint (Kong)
 ├── internal/
-│   ├── vfs/              FUSE glue (platform quirks isolated here)
+│   ├── cli/              Kong commands
+│   ├── daemonctl/        daemon supervision + mount registry
+│   ├── admin/            localhost status + pprof
+│   ├── vfs/              FUSE / NFS glue
 │   ├── fscore/           platform-agnostic inode/tree logic
 │   ├── meta/             SQLite: file tree, block index, LRU, intent journal
 │   ├── cache/            sparse cache, readahead, eviction
@@ -69,7 +86,7 @@ open-spacefs/
 │   └── control/          control-plane client stub (phase 2)
 ├── proto/                manifest schema + future control-plane API
 ├── deploy/
-│   └── dev/              dev helpers (env template, seed/demo scripts)
+│   └── dev/              env template, seed/demo scripts
 └── specs/                project documentation & development protocol
 ```
 
@@ -88,6 +105,9 @@ make test                        # unit tests (no creds needed)
 make test-integration            # integration tests against real R2
 make lint                        # vet + staticcheck
 ```
+
+`ospacefsd` flags remain available for developers (`-mount`, `-space`, `-admin-addr`);
+day-to-day use goes through `ospacefs` (ADR-013/018).
 
 ## Documentation
 

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/admin"
 	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
@@ -37,10 +38,11 @@ func main() {
 func run() error {
 	configPath := flag.String("config", "", "path to YAML config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
-	mountPoint := flag.String("mount", "", "mount the space at this directory (M1: read-only)")
+	mountPoint := flag.String("mount", "", "mount the space at this directory")
 	transport := flag.String("transport", "", "nfs (default on darwin) or fuse")
 	nfsSoft := flag.Bool("nfs-soft", false, "use bounded soft retries for the NFS mount")
 	space := flag.String("space", "", "space name to expose (defaults to bucket prefix or 'default')")
+	adminAddr := flag.String("admin-addr", "", "loopback admin HTTP listen addr (e.g. 127.0.0.1:9100)")
 	logLevel := flag.String("log-level", "", "override log level (debug|info|warn|error)")
 	logFormat := flag.String("log-format", "", "override log format (text|json)")
 	flag.Parse()
@@ -58,6 +60,7 @@ func run() error {
 		return err
 	}
 	cfg.Storage.ApplyEnv(os.LookupEnv)
+	cfg.ApplyEnv(os.LookupEnv)
 	if *logLevel != "" {
 		cfg.Log.Level = *logLevel
 	}
@@ -86,10 +89,9 @@ func run() error {
 	if t == "" {
 		t = "fuse"
 	}
-	return runMount(ctx, cfg, logger, mountOptions(*mountPoint, *space, cfg), t, *nfsSoft)
+	return runMount(ctx, cfg, logger, mountOptions(*mountPoint, *space, cfg), t, *nfsSoft, *adminAddr)
 }
 
-// serveIdle is the no-mount skeleton mode: stay alive until signalled.
 func serveIdle(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	logger.Info("ospacefsd starting (idle; pass -mount to attach a drive)",
 		"version", version, "pid", os.Getpid())
@@ -115,7 +117,7 @@ func mountOptions(point, space string, cfg *config.Config) vfs.Options {
 }
 
 func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
-	opts vfs.Options, transport string, nfsSoft bool,
+	opts vfs.Options, transport string, nfsSoft bool, adminAddr string,
 ) error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
 		return errors.New("storage not configured: set SPACEFS_* in .env or a config file")
@@ -128,6 +130,31 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 	}
 	if err := os.MkdirAll(cfg.Cache.Dir, 0o755); err != nil {
 		return fmt.Errorf("create cache dir %s: %w", cfg.Cache.Dir, err)
+	}
+
+	var adm *admin.Server
+	if adminAddr != "" {
+		var err error
+		adm, err = admin.New(admin.Options{
+			Addr:      adminAddr,
+			Version:   version,
+			Space:     opts.Space,
+			Mount:     opts.MountPoint,
+			Transport: transport,
+			Mode:      "starting",
+		})
+		if err != nil {
+			return err
+		}
+		if err := adm.Start(); err != nil {
+			return err
+		}
+		defer func() {
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = adm.Close(cctx)
+		}()
+		logger.Info("admin listening", "addr", adm.Addr())
 	}
 
 	backend, err := store.OpenS3(cfg.Storage)
@@ -143,9 +170,6 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 	}
 	defer db.Close()
 
-	// Mount-time recovery (architecture §5.3 / ADR-016): classify leftover
-	// journal entries, wipe stale staging spill files (no sessions exist yet,
-	// so all of them are debris), and sweep orphaned block objects.
 	stagingDir := filepath.Join(cfg.Cache.Dir, "staging")
 	if _, rerr := pipeline.Recover(ctx, backend, db, opts.Space, stagingDir,
 		pipeline.RecoverOpts{Log: logger}); rerr != nil {
@@ -161,7 +185,7 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 
 	var mountDir string
 	var unmount func() error
-	mode := "read-only" // fuse transport remains read-only (Linux leg, T1-D2)
+	mode := "read-only"
 
 	switch transport {
 	case "nfs":
@@ -175,9 +199,10 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 			return err
 		}
 		defer blockCache.Close()
+		if adm != nil {
+			adm.SetStats(blockCache.Stats)
+		}
 
-		// Write stack (ADR-014/015/016): staging → flusher → committer,
-		// journal + GC alongside. All daemon-owned; NFS writer consumes them.
 		staging, err := pipeline.NewStaging(pipeline.Options{
 			Dir:          filepath.Join(cfg.Cache.Dir, "staging"),
 			RamPoolBytes: cfg.Cache.StagingPoolBytes,
@@ -206,7 +231,7 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 			Journal:    journal,
 			GC:         gc,
 			BlockSize:  cfg.Cache.BlockSize,
-			CommitIdle: 0, // default (3s) until T4 tuning exposes a knob
+			CommitIdle: 0,
 		}
 
 		port, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend,
@@ -240,6 +265,11 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 		go func() { _ = mounted.Join(ctx) }()
 	default:
 		return fmt.Errorf("unknown transport %q (nfs|fuse)", transport)
+	}
+
+	if adm != nil {
+		adm.SetMount(mountDir, transport, mode)
+		adm.MarkReady()
 	}
 
 	logger.Info("mounted",

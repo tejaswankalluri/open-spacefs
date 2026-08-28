@@ -1,0 +1,125 @@
+package cli
+
+import (
+	"strings"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/admin"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+)
+
+// StatusCmd shows mounted spaces and live cache stats.
+type StatusCmd struct {
+	Space string `arg:"" optional:"" help:"Limit to one space"`
+}
+
+type statusRow struct {
+	Space      string          `json:"space"`
+	PID        int             `json:"pid"`
+	Alive      bool            `json:"alive"`
+	MountPoint string          `json:"mountpoint"`
+	AdminAddr  string          `json:"admin_addr,omitempty"`
+	LogPath    string          `json:"log_path,omitempty"`
+	Daemon     *admin.Snapshot `json:"daemon,omitempty"`
+	Error      string          `json:"error,omitempty"`
+}
+
+func (c *StatusCmd) Run(ctx *Context) error {
+	_ = daemonctl.ScrubStale()
+	ents, err := daemonctl.ListEntries()
+	if err != nil {
+		return err
+	}
+	var rows []statusRow
+	for _, e := range ents {
+		if c.Space != "" && e.Space != c.Space {
+			continue
+		}
+		row := statusRow{
+			Space:      e.Space,
+			PID:        e.PID,
+			Alive:      daemonctl.Alive(e.PID),
+			MountPoint: e.MountPoint,
+			AdminAddr:  e.AdminAddr,
+			LogPath:    e.LogPath,
+		}
+		if row.Alive && e.AdminAddr != "" {
+			var snap admin.Snapshot
+			if err := daemonctl.FetchStatus(e.AdminAddr, &snap); err != nil {
+				row.Error = err.Error()
+			} else {
+				row.Daemon = &snap
+			}
+		}
+		rows = append(rows, row)
+	}
+	if c.Space != "" && len(rows) == 0 {
+		return exitf(ExitNotMounted, "not mounted: %s", c.Space)
+	}
+	if ctx.JSON {
+		return ctx.printJSON(map[string]any{"mounts": rows})
+	}
+	if len(rows) == 0 {
+		ctx.println("no mounts")
+		return nil
+	}
+	for _, r := range rows {
+		alive := "dead"
+		if r.Alive {
+			alive = "alive"
+		}
+		line := fmtStatus(r.Space, r.PID, alive, r.MountPoint)
+		if r.Daemon != nil {
+			cs := r.Daemon.Cache
+			line += fmtStatusCache(cs.Hits, cs.Misses, cs.BytesUsed, cs.Budget)
+		}
+		if r.Error != "" {
+			line += " err=" + r.Error
+		}
+		ctx.println("%s", line)
+	}
+	return nil
+}
+
+func fmtStatus(space string, pid int, alive, mp string) string {
+	var b strings.Builder
+	b.WriteString(space)
+	b.WriteString("  pid=")
+	b.WriteString(itoa(pid))
+	b.WriteString("  ")
+	b.WriteString(alive)
+	b.WriteString("  ")
+	b.WriteString(mp)
+	return b.String()
+}
+
+func fmtStatusCache(hits, misses, used, budget int64) string {
+	return "  cache hits=" + itoa64(hits) + " misses=" + itoa64(misses) +
+		" used=" + itoa64(used) + "/" + itoa64(budget)
+}
+
+func itoa(n int) string {
+	return itoa64(int64(n))
+}
+
+func itoa64(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	var neg bool
+	if n < 0 {
+		neg = true
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

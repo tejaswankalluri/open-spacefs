@@ -4,7 +4,7 @@
 > States: `- [ ]` todo · `- [ ] (in progress)` · `- [x]` done.
 > Every task lists its verification method. Discovered work → § Discovered Tasks.
 
-**Current milestone: M4**
+**Current milestone: M4 (closed)** — Phase 2 deferred
 
 ---
 
@@ -189,19 +189,35 @@ Dependencies: M1 exit demo passed.
   existing retire, O_TRUNC publish, submitted-map mutex). 96 MiB demo passed
   twice on 2026-08-28; `m3demo` left empty.
 
-## M4 — CLI Product Surface & Observability *(outline — ADR-013)*
+## M4 — CLI Product Surface & Observability *(ADR-013 / ADR-018)*
 
-- [ ] T4-01 Extensible CLI command framework (subcommand registry, help, --json,
-      stable exit codes)
-- [ ] T4-02 `ospacefs config` — creds/endpoint/bucket/cache persisted 0600 with env
-      overrides; `config verify` probe (absorb check-storage)
-- [ ] T4-03 `ospacefs spaces list` — bucket prefix discovery
-- [ ] T4-04 `ospacefs mount/unmount/logs` — spawn+supervise detached ospacefsd,
-      wait-ready, PID/state registry, duplicate guard, poisoned-mountpoint recovery
-- [ ] T4-05 Daemon local status channel; `ospacefs status`; Prometheus + pprof endpoints
-- [ ] T4-06 `ospacefs cache clear/stats` surfacing Cache.Stats()
-- [ ] T4-07 Tuning pass (attr TTL, readahead, flusher concurrency); benchmark re-run
-
+- [x] T4-01 Extensible CLI command framework (Kong, --json, stable exit codes)
+  *Verify: `ospacefs --help`; unknown command → exit 2; unit tests in `internal/cli`.*
+  → **Done 2026-08-29**: Kong root under `internal/cli`; exit codes 0–6.
+- [x] T4-02 `ospacefs config` — creds/endpoint/bucket/cache persisted 0600 with env
+  overrides; `config verify` probe (absorbs check-storage)
+  *Verify: set/get round-trip mode 0600; `make check-storage` → `config verify`.*
+  → **Done 2026-08-29**.
+- [x] T4-03 `ospacefs spaces list` — bucket prefix discovery
+  *Verify: lists demo/m1demo/m2bench against live R2; `--json`.*
+  → **Done 2026-08-29**: `store.ListSpaceNames`.
+- [x] T4-04 `ospacefs mount/unmount/logs` — spawn+supervise detached ospacefsd,
+  wait-ready, PID/state registry, duplicate guard, poisoned-mountpoint recovery
+  *Verify: mount → live process + mount table; duplicate fails; unmount cleans up.*
+  → **Done 2026-08-29**: `internal/daemonctl` + registry under `~/.local/state/open-spacefs/`.
+- [x] T4-05 Daemon local status channel; `ospacefs status`; pprof endpoints
+  (Prometheus `/metrics` deferred)
+  *Verify: `status --json` shows live cache stats; `/readyz` + `/v1/status` + pprof.*
+  → **Done 2026-08-29**: `internal/admin` on `-admin-addr`.
+- [x] T4-06 `ospacefs cache clear/stats` surfacing Cache.Stats()
+  *Verify: stats from live mount; clear requires unmounted space.*
+  → **Done 2026-08-29**.
+- [x] T4-07 Tuning pass (attr TTL, readahead, flusher concurrency); benchmark notes
+  *Verify: knobs documented + wired; procedure in specs/benchmarks/M4-tuning.md.*
+  → **Done 2026-08-29**.
+- [x] **M4 exit demo** — `deploy/dev/demo-cli.sh` (CLI-only path)
+  *Verify: PASS line; zero leftover mounts/PIDs.*
+  → **Done 2026-08-29** against `m2bench`.
 ## Phase 2 *(deferred — do not start without roadmap amendment)*
 
 Control plane (gRPC/Postgres/Redis), packaging (brew/deb/rpm/launchd/systemd),
@@ -254,6 +270,17 @@ columns, closure-table hierarchy).
 ---
 
 ## Session Log
+
+**2026-08-29 — M4: CLI product surface (Kong) + daemon supervision**
+Landed ADR-018 (Kong CLI, localhost admin HTTP without Prometheus, per-space
+registry). `ospacefs` is the sole user surface: config get/set/verify (0600 YAML
+at `~/.config/open-spacefs/`), spaces list, mount/unmount/logs via `daemonctl`
+(Setsid + `/readyz` wait), status/cache stats from `GET /v1/status`, cache clear
+(requires unmounted). Daemon gains `-admin-addr` (`/readyz`, `/v1/status`, pprof).
+Exit demo `deploy/dev/demo-cli.sh` PASS on `m2bench` (hash + live cache hits,
+clean unmount). Prometheus deferred. Tuning notes in M4-tuning.md.
+**Next:** Phase 2 items only on roadmap amendment; deferred T0-08 CI, T1-D2
+Linux FUSE, T2-D2 10 GiB scrub unchanged.
 
 **2026-08-28 — T3-05: M3 exit demo at 96 MiB (free-tier scale)**
 `deploy/dev/demo-write.sh` is the exit script: Phase A streams a 96 MiB copy

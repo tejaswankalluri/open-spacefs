@@ -3,7 +3,9 @@ module github.com/tejaswankalluri/open-spacefs
 go 1.26.4
 
 require (
+	github.com/alecthomas/kong v1.16.1
 	github.com/go-git/go-billy/v5 v5.9.1
+	github.com/google/uuid v1.6.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/jacobsa/fuse v0.0.0-20260630194014-a124548f6da7
 	github.com/minio/minio-go/v7 v7.3.0
@@ -17,7 +19,6 @@ require (
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.19.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	github.com/klauspost/crc32 v1.3.0 // indirect

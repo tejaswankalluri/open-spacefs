@@ -1,0 +1,123 @@
+// Package cli implements the Kong-driven ospacefs command surface (ADR-018).
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/alecthomas/kong"
+)
+
+// Exit codes (ADR-018).
+const (
+	ExitOK             = 0
+	ExitRuntime        = 1
+	ExitUsage          = 2
+	ExitNotConfigured  = 3
+	ExitNotMounted     = 4
+	ExitAlreadyMounted = 5
+	ExitDaemonFailed   = 6
+)
+
+// ExitError carries a process exit code.
+type ExitError struct {
+	Code int
+	Err  error
+}
+
+func (e *ExitError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("exit %d", e.Code)
+	}
+	return e.Err.Error()
+}
+
+func (e *ExitError) Unwrap() error { return e.Err }
+
+func exitf(code int, format string, args ...any) error {
+	return &ExitError{Code: code, Err: fmt.Errorf(format, args...)}
+}
+
+// Globals shared across commands.
+type Globals struct {
+	JSON       bool   `name:"json" help:"Machine-readable JSON output"`
+	ConfigFile string `name:"config" help:"Path to config.yaml (default: user config)" type:"path"`
+}
+
+// Root is the Kong CLI root.
+type Root struct {
+	Globals
+
+	Config  ConfigCmd  `cmd:"" help:"Get/set persisted configuration"`
+	Spaces  SpacesCmd  `cmd:"" help:"Discover spaces in the configured bucket"`
+	Mount   MountCmd   `cmd:"" help:"Mount a space (supervises ospacefsd)"`
+	Unmount UnmountCmd `cmd:"" help:"Unmount and stop the daemon"`
+	Logs    LogsCmd    `cmd:"" help:"Tail daemon logs"`
+	Status  StatusCmd  `cmd:"" help:"Mounted spaces and cache stats"`
+	Cache   CacheCmd   `cmd:"" help:"Cache clear / stats"`
+	Version VersionCmd `cmd:"" help:"Print version"`
+}
+
+// Version is set by main via ldflags / SetVersion.
+var Version = "dev"
+
+// SetVersion updates the reported version string.
+func SetVersion(v string) { Version = v }
+
+// Context is passed to Kong Run methods.
+type Context struct {
+	*Globals
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+// Run parses args and executes. Returns a process exit code.
+func Run(args []string, stdout, stderr io.Writer) int {
+	var root Root
+	parser, err := kong.New(&root,
+		kong.Name("ospacefs"),
+		kong.Description("Open-SpaceFS control CLI — configure storage, discover spaces, mount drives."),
+		kong.UsageOnError(),
+		kong.ConfigureHelp(kong.HelpOptions{Compact: true}),
+		kong.Vars{"version": Version},
+	)
+	if err != nil {
+		fmt.Fprintf(stderr, "ospacefs: %v\n", err)
+		return ExitRuntime
+	}
+	kctx, err := parser.Parse(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "ospacefs: %v\n", err)
+		return ExitUsage
+	}
+	ctx := &Context{Globals: &root.Globals, Stdout: stdout, Stderr: stderr}
+	if err := kctx.Run(ctx); err != nil {
+		var ee *ExitError
+		if asExit(err, &ee) {
+			if ee.Err != nil {
+				fmt.Fprintf(stderr, "ospacefs: %v\n", ee.Err)
+			}
+			return ee.Code
+		}
+		fmt.Fprintf(stderr, "ospacefs: %v\n", err)
+		return ExitRuntime
+	}
+	return ExitOK
+}
+
+func asExit(err error, dest **ExitError) bool {
+	if err == nil {
+		return false
+	}
+	if e, ok := err.(*ExitError); ok {
+		*dest = e
+		return true
+	}
+	return false
+}
+
+// Main is the process entry used by cmd/ospacefs.
+func Main() {
+	os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))
+}

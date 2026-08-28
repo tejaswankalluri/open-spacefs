@@ -37,7 +37,12 @@
 ## 3. Component model
 
 ```
+ospacefs (CLI — sole user surface, ADR-013/018)
+├── cli         Kong commands: config, spaces, mount/unmount, status, cache, logs
+└── daemonctl   spawn/supervise detached ospacefsd; PID/state registry; wait-ready
+
 ospacefsd
+├── admin      localhost HTTP: /readyz, /v1/status, pprof (Prometheus deferred)
 ├── vfs        transport glue: jacobsa/fuse server (Linux) + internal/vfs/nfs
 │              loopback NFS export (macOS). Platform quirks quarantined here.
 ├── fscore     platform-agnostic filesystem core: inode table, path resolution,
@@ -53,7 +58,8 @@ ospacefsd
 ```
 
 Dependency direction: `vfs → fscore → {meta, cache, pipeline} → store`.
-Nothing imports `vfs`; only `cmd/ospacefsd` wires everything.
+Nothing imports `vfs`; only `cmd/ospacefsd` wires everything. Users invoke
+`ospacefs`, which spawns `ospacefsd` (ADR-018).
 
 ## 4. Data model
 
@@ -306,8 +312,8 @@ Mutating ops invalidate immediately.
 - All hot-path buffers pooled (`sync.Pool`); zero-copy slicing between kernel reads and cache.
 - Readahead window adaptive: 1→8 blocks based on observed sequential ratio.
 - Flusher concurrency configurable; default 8 parallel PUTs.
-- Metrics (M4): Prometheus endpoint — cache hit rate, bytes served cold/warm, p50/p99
-  per-op latency, inflight uploads, eviction counts. `pprof` on localhost admin port.
+- Metrics (M4): `GET /v1/status` exposes cache hit/miss/evict/bytes/budget; `pprof` on
+  localhost admin port. Prometheus `/metrics` deferred.
 
 ## 8. Testing strategy
 

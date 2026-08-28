@@ -1,0 +1,149 @@
+package cli
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+)
+
+// MountCmd mounts a space by supervising ospacefsd.
+type MountCmd struct {
+	Space string `arg:"" help:"Space name to mount"`
+	At    string `name:"at" help:"Mountpoint directory (default: ~/OpenSpaceFS/<space>)" type:"path"`
+}
+
+func (c *MountCmd) Run(ctx *Context) error {
+	cfg, err := loadEffective(ctx)
+	if err != nil {
+		return err
+	}
+	if err := requireStorage(cfg); err != nil {
+		return err
+	}
+	mp := c.At
+	if mp == "" {
+		mp, err = daemonctl.DefaultMountPoint(c.Space)
+		if err != nil {
+			return err
+		}
+	}
+	// Persist effective config to a temp path the daemon can read, or use user config.
+	cfgPath, err := ensureDaemonConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	e, err := daemonctl.SpawnAndWait(daemonctl.MountOpts{
+		Space:      c.Space,
+		MountPoint: mp,
+		ConfigPath: cfgPath,
+		Timeout:    60 * time.Second,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "already mounted") {
+			return exitf(ExitAlreadyMounted, "%v", err)
+		}
+		return exitf(ExitDaemonFailed, "%v", err)
+	}
+	if ctx.JSON {
+		return ctx.printJSON(e)
+	}
+	ctx.println("mounted %s at %s (pid %d)", e.Space, e.MountPoint, e.PID)
+	return nil
+}
+
+func ensureDaemonConfig(ctx *Context, cfg *config.Config) (string, error) {
+	path, err := configPath(ctx)
+	if err != nil {
+		return "", err
+	}
+	// Always rewrite so env-applied values land in the file the daemon reads.
+	if err := config.Save(path, cfg); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// UnmountCmd stops a supervised daemon.
+type UnmountCmd struct {
+	Target string `arg:"" help:"Space name or mountpoint directory"`
+}
+
+func (c *UnmountCmd) Run(ctx *Context) error {
+	e, err := daemonctl.FindByMountOrSpace(c.Target)
+	if err != nil {
+		return exitf(ExitNotMounted, "%v", err)
+	}
+	if err := daemonctl.Unmount(e); err != nil {
+		return err
+	}
+	if ctx.JSON {
+		return ctx.printJSON(map[string]string{"unmounted": e.Space})
+	}
+	ctx.println("unmounted %s", e.Space)
+	return nil
+}
+
+// LogsCmd tails a daemon log.
+type LogsCmd struct {
+	Space  string `arg:"" optional:"" help:"Space name (default: sole mounted space)"`
+	Follow bool   `name:"f" help:"Follow log output" short:"f"`
+}
+
+func (c *LogsCmd) Run(ctx *Context) error {
+	space := c.Space
+	if space == "" {
+		ents, err := daemonctl.ListEntries()
+		if err != nil {
+			return err
+		}
+		live := make([]daemonctl.Entry, 0)
+		for _, e := range ents {
+			if daemonctl.Alive(e.PID) {
+				live = append(live, e)
+			}
+		}
+		if len(live) == 0 {
+			return exitf(ExitNotMounted, "no mounted spaces")
+		}
+		if len(live) > 1 {
+			return exitf(ExitUsage, "multiple mounts; specify space")
+		}
+		space = live[0].Space
+	}
+	e, err := daemonctl.LoadEntry(space)
+	if err != nil {
+		return err
+	}
+	if e == nil {
+		return exitf(ExitNotMounted, "not mounted: %s", space)
+	}
+	f, err := os.Open(e.LogPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if !c.Follow {
+		_, err = io.Copy(ctx.Stdout, f)
+		return err
+	}
+	r := bufio.NewReader(f)
+	for {
+		line, err := r.ReadString('\n')
+		if len(line) > 0 {
+			fmt.Fprint(ctx.Stdout, line)
+		}
+		if err == io.EOF {
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+}

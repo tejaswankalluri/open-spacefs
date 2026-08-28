@@ -24,8 +24,8 @@ lint: ## gofmt + go vet + staticcheck
 	$(GO) vet ./...
 	$(GO) run honnef.co/go/tools/cmd/staticcheck@latest ./...
 
-check-storage: build ## Probe object-storage connectivity using .env
-	$(BIN)/ospacefs check-storage
+check-storage: build ## Probe object-storage connectivity using .env / config
+	$(BIN)/ospacefs config verify
 
 clean: ## Remove build artifacts
 	rm -rf $(BIN)

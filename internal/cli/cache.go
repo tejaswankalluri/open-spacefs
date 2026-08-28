@@ -1,0 +1,94 @@
+package cli
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/admin"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+)
+
+// CacheCmd groups cache management commands.
+type CacheCmd struct {
+	Stats CacheStatsCmd `cmd:"" help:"Show cache stats for mounted spaces"`
+	Clear CacheClearCmd `cmd:"" help:"Clear on-disk cache (space must be unmounted)"`
+}
+
+type CacheStatsCmd struct {
+	Space string `name:"space" help:"Limit to one space"`
+}
+
+func (c *CacheStatsCmd) Run(ctx *Context) error {
+	_ = daemonctl.ScrubStale()
+	ents, err := daemonctl.ListEntries()
+	if err != nil {
+		return err
+	}
+	var out []map[string]any
+	for _, e := range ents {
+		if c.Space != "" && e.Space != c.Space {
+			continue
+		}
+		if !daemonctl.Alive(e.PID) {
+			continue
+		}
+		var snap admin.Snapshot
+		if err := daemonctl.FetchStatus(e.AdminAddr, &snap); err != nil {
+			out = append(out, map[string]any{"space": e.Space, "error": err.Error()})
+			continue
+		}
+		out = append(out, map[string]any{"space": e.Space, "stats": snap.Cache})
+		if !ctx.JSON {
+			cs := snap.Cache
+			ctx.println("%s  hits=%d misses=%d evictions=%d used=%d/%d pinned=%d",
+				e.Space, cs.Hits, cs.Misses, cs.Evictions, cs.BytesUsed, cs.Budget, cs.PinnedFiles)
+		}
+	}
+	if ctx.JSON {
+		return ctx.printJSON(map[string]any{"caches": out})
+	}
+	if len(out) == 0 {
+		ctx.println("no live mounts")
+	}
+	return nil
+}
+
+type CacheClearCmd struct {
+	Space string `name:"space" help:"Space whose local cache to clear (required)" required:""`
+}
+
+func (c *CacheClearCmd) Run(ctx *Context) error {
+	if err := sanitizeSpace(c.Space); err != nil {
+		return exitf(ExitUsage, "%v", err)
+	}
+	if e, _ := daemonctl.LoadEntry(c.Space); e != nil && daemonctl.Alive(e.PID) {
+		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
+	}
+	cfg, err := loadEffective(ctx)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(cfg.Cache.Dir, "spaces", c.Space)
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clear cache %s: %w", dir, err)
+	}
+	// Staging spill for the space.
+	staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
+	_ = os.RemoveAll(staging)
+
+	if ctx.JSON {
+		return ctx.printJSON(map[string]string{"cleared": c.Space, "dir": dir})
+	}
+	ctx.println("cleared cache for %s (%s)", c.Space, dir)
+	return nil
+}
+
+// sanitizeSpace rejects path traversal in space names used for filesystem paths.
+func sanitizeSpace(space string) error {
+	if space == "" || strings.Contains(space, "..") || strings.ContainsAny(space, `/\`) {
+		return fmt.Errorf("invalid space name %q", space)
+	}
+	return nil
+}

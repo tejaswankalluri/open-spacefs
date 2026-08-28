@@ -5,8 +5,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	appName        = "open-spacefs"
+	configFileName = "config.yaml"
 )
 
 const (
@@ -73,6 +80,18 @@ func Defaults() Config {
 	}
 }
 
+// UserConfigPath returns ~/.config/open-spacefs/config.yaml (XDG; ADR-018).
+func UserConfigPath() (string, error) {
+	if v := os.Getenv("XDG_CONFIG_HOME"); v != "" {
+		return filepath.Join(v, appName, configFileName), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("config: home dir: %w", err)
+	}
+	return filepath.Join(home, ".config", appName, configFileName), nil
+}
+
 // Load reads a YAML config file over the defaults and validates the result.
 // An empty path skips file loading entirely.
 func Load(path string) (*Config, error) {
@@ -90,6 +109,200 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 	return &cfg, nil
+}
+
+// LoadEffective loads path (or the user config path when empty), then applies
+// SPACEFS_* env overrides. Missing user config file is treated as defaults-only.
+func LoadEffective(path string) (*Config, error) {
+	if path == "" {
+		p, err := UserConfigPath()
+		if err != nil {
+			return nil, err
+		}
+		path = p
+	}
+	cfg := Defaults()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("config: read %s: %w", path, err)
+		}
+	} else {
+		if err := yaml.Unmarshal(data, &cfg); err != nil {
+			return nil, fmt.Errorf("config: parse %s: %w", path, err)
+		}
+	}
+	cfg.Storage.ApplyEnv(os.LookupEnv)
+	cfg.ApplyEnv(os.LookupEnv)
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return &cfg, nil
+}
+
+// Save writes cfg as YAML to path with mode 0600, creating parent dirs as needed.
+func Save(path string, cfg *Config) error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("config: mkdir: %w", err)
+	}
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("config: marshal: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("config: write: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("config: rename: %w", err)
+	}
+	return nil
+}
+
+// ApplyEnv overlays non-storage knobs from SPACEFS_* when set.
+func (c *Config) ApplyEnv(get func(string) (string, bool)) {
+	if v, ok := get("SPACEFS_CACHE_DIR"); ok && v != "" {
+		c.Cache.Dir = v
+	}
+	if v, ok := get("SPACEFS_CACHE_BUDGET_BYTES"); ok && v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			c.Cache.BudgetBytes = n
+		}
+	}
+	if v, ok := get("SPACEFS_LOG_LEVEL"); ok && v != "" {
+		c.Log.Level = v
+	}
+	if v, ok := get("SPACEFS_LOG_FORMAT"); ok && v != "" {
+		c.Log.Format = v
+	}
+}
+
+// GetField returns a dotted config key as a string (secrets redacted unless showSecrets).
+func (c *Config) GetField(key string, showSecrets bool) (string, error) {
+	key = strings.TrimSpace(strings.ToLower(key))
+	switch key {
+	case "log.level":
+		return c.Log.Level, nil
+	case "log.format":
+		return c.Log.Format, nil
+	case "storage.endpoint":
+		return c.Storage.Endpoint, nil
+	case "storage.region":
+		return c.Storage.Region, nil
+	case "storage.access_key_id":
+		if showSecrets {
+			return c.Storage.AccessKeyID, nil
+		}
+		return redact(c.Storage.AccessKeyID), nil
+	case "storage.secret_access_key":
+		if showSecrets {
+			return c.Storage.SecretAccessKey, nil
+		}
+		return redact(c.Storage.SecretAccessKey), nil
+	case "storage.bucket":
+		return c.Storage.Bucket, nil
+	case "storage.prefix":
+		return c.Storage.Prefix, nil
+	case "cache.dir":
+		return c.Cache.Dir, nil
+	case "cache.budget_bytes":
+		return strconv.FormatInt(c.Cache.BudgetBytes, 10), nil
+	case "cache.block_size":
+		return strconv.FormatInt(c.Cache.BlockSize, 10), nil
+	case "cache.readahead":
+		return strconv.Itoa(c.Cache.Readahead), nil
+	case "cache.staging_pool_bytes":
+		return strconv.FormatInt(c.Cache.StagingPoolBytes, 10), nil
+	case "cache.flush_concurrency":
+		return strconv.Itoa(c.Cache.FlushConcurrency), nil
+	case "cache.gc_grace_seconds":
+		return strconv.Itoa(c.Cache.GcGraceSeconds), nil
+	case "mount.attr_ttl_seconds":
+		return strconv.Itoa(c.Mount.AttrTTLSeconds), nil
+	default:
+		return "", fmt.Errorf("unknown config key %q", key)
+	}
+}
+
+// SetField sets a dotted config key from a string value.
+func (c *Config) SetField(key, value string) error {
+	key = strings.TrimSpace(strings.ToLower(key))
+	switch key {
+	case "log.level":
+		c.Log.Level = value
+	case "log.format":
+		c.Log.Format = value
+	case "storage.endpoint":
+		c.Storage.Endpoint = value
+	case "storage.region":
+		c.Storage.Region = value
+	case "storage.access_key_id":
+		c.Storage.AccessKeyID = value
+	case "storage.secret_access_key":
+		c.Storage.SecretAccessKey = value
+	case "storage.bucket":
+		c.Storage.Bucket = value
+	case "storage.prefix":
+		c.Storage.Prefix = value
+	case "cache.dir":
+		c.Cache.Dir = value
+	case "cache.budget_bytes":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("cache.budget_bytes: %w", err)
+		}
+		c.Cache.BudgetBytes = n
+	case "cache.block_size":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("cache.block_size: %w", err)
+		}
+		c.Cache.BlockSize = n
+	case "cache.readahead":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("cache.readahead: %w", err)
+		}
+		c.Cache.Readahead = n
+	case "cache.staging_pool_bytes":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("cache.staging_pool_bytes: %w", err)
+		}
+		c.Cache.StagingPoolBytes = n
+	case "cache.flush_concurrency":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("cache.flush_concurrency: %w", err)
+		}
+		c.Cache.FlushConcurrency = n
+	case "cache.gc_grace_seconds":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("cache.gc_grace_seconds: %w", err)
+		}
+		c.Cache.GcGraceSeconds = n
+	case "mount.attr_ttl_seconds":
+		n, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("mount.attr_ttl_seconds: %w", err)
+		}
+		c.Mount.AttrTTLSeconds = n
+	default:
+		return fmt.Errorf("unknown config key %q", key)
+	}
+	return c.Validate()
+}
+
+func redact(s string) string {
+	if s == "" {
+		return ""
+	}
+	return "***"
 }
 
 // ApplyEnv overrides Storage fields from SPACEFS_* environment variables when set.
@@ -132,8 +345,8 @@ func validateLog(level, format string) error {
 }
 
 func (s *Storage) validate() error {
-	if s.Endpoint == "" && s.Bucket == "" {
-		return nil // unconfigured storage is allowed until a mount needs it
+	if s.Endpoint == "" {
+		return nil // incomplete config allowed until mount/verify
 	}
 	u, err := url.Parse(s.Endpoint)
 	if err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" {

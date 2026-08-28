@@ -474,3 +474,49 @@ utimes need billy.Change or cp/tar fail post-write.
 Registry/sweeper parameters are constants local to internal/vfs/nfs; persisting modes
 or real directories later means manifest-schema additions (new migration ADR), not
 structural change.
+
+---
+
+## ADR-018: Kong CLI, localhost admin HTTP, and per-space mount registry
+
+**Date:** 2026-08-29 · **Status:** accepted
+
+### Context
+
+ADR-013 left the CLI framework, status-channel transport, and registry layout
+unspecified. M4 needs concrete choices so `ospacefs` can supervise detached
+`ospacefsd` processes with wait-ready, status JSON, and pprof.
+
+### Decision
+
+1. **CLI parser is Kong** (`github.com/alecthomas/kong`). Commands are Go structs
+   with tags under `internal/cli`. Global `--json` and stable exit codes
+   (`0` ok · `1` runtime · `2` usage · `3` not configured · `4` not mounted ·
+   `5` already mounted · `6` daemon died/timeout). `ospacefsd` keeps stdlib
+   `flag` for developer debugging and stays free of Kong.
+2. **Status channel is localhost HTTP.** The CLI allocates a free port and passes
+   `-admin-addr 127.0.0.1:PORT` to the daemon. The daemon serves:
+   - `GET /readyz` — 200 after mount is live
+   - `GET /v1/status` — JSON (version, space, mount, cache.Stats, …)
+   - `/debug/pprof/*` — stdlib pprof
+   Authz is bind-to-loopback only (uid-local trust). Prometheus `/metrics` is
+   deferred (cache stats remain available via `/v1/status` and `ospacefs status`).
+3. **Mount registry** lives under `~/.local/state/open-spacefs/mounts/{space}.json`
+   (XDG state; logs under `…/logs/`). Each entry records pid, mountpoint,
+   admin_addr, log_path, started_at. Stale PIDs are scrubbed on next mount.
+4. **Config** persists at `~/.config/open-spacefs/config.yaml` mode 0600;
+   `SPACEFS_*` env overrides still win. Default mountpoint is `~/OpenSpaceFS/<space>`.
+5. **Detach model:** Setsid + stdout/stderr → log file; CLI polls `/readyz` then exits.
+
+### Consequences
+
++ One dependency for the product CLI; pprof works with stock tooling
++ No port-discovery race (CLI owns the port)
+− Registry hygiene is CLI responsibility (crash → stale entries until next mount)
+− Secrets in config.yaml require 0600 + redacted `config get` (opt-in `--show-secrets`)
+− Prometheus scrape endpoint deferred; use `/v1/status` until then
+
+### Reversibility
+
+Daemon flags remain usable without the CLI. Switching the status channel to a Unix
+socket later would only change `-admin-addr` semantics and the registry field.
