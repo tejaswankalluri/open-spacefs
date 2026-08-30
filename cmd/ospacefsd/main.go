@@ -17,6 +17,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
 	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/logging"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
@@ -78,9 +79,11 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	if *mountPoint == "" {
-		return serveIdle(ctx, cfg, logger)
+		return serveIdle(runCtx, cfg, logger)
 	}
 	t := strings.ToLower(*transport)
 	if t == "" && runtime.GOOS == "darwin" {
@@ -89,7 +92,7 @@ func run() error {
 	if t == "" {
 		t = "fuse"
 	}
-	return runMount(ctx, cfg, logger, mountOptions(*mountPoint, *space, cfg), t, *nfsSoft, *adminAddr)
+	return runMount(runCtx, cancel, cfg, logger, mountOptions(*mountPoint, *space, cfg), t, *nfsSoft, *adminAddr)
 }
 
 func serveIdle(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
@@ -116,7 +119,7 @@ func mountOptions(point, space string, cfg *config.Config) vfs.Options {
 	}
 }
 
-func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
+func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config, logger *slog.Logger,
 	opts vfs.Options, transport string, nfsSoft bool, adminAddr string,
 ) error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
@@ -150,8 +153,8 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 			return err
 		}
 		defer func() {
-			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
+			cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer ccancel()
 			_ = adm.Close(cctx)
 		}()
 		logger.Info("admin listening", "addr", adm.Addr())
@@ -253,6 +256,23 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 			}
 			mountDir = opts.MountPoint
 			unmount = func() error { return vfsnfs.UnmountAt(opts.MountPoint) }
+			
+			go func() {
+				ticker := time.NewTicker(2 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						if !daemonctl.IsMountPoint(opts.MountPoint) {
+							logger.Info("external unmount detected, exiting")
+							cancel()
+							return
+						}
+					}
+				}
+			}()
 		} else {
 			opts.Write = &vfs.WriteStack{
 				Deps:     deps,
@@ -266,7 +286,11 @@ func runMount(ctx context.Context, cfg *config.Config, logger *slog.Logger,
 			}
 			mountDir = mounted.Dir()
 			unmount = mounted.Unmount
-			go func() { _ = mounted.Join(ctx) }()
+			go func() {
+				_ = mounted.Join(ctx)
+				logger.Info("mount detached, exiting")
+				cancel()
+			}()
 		}
 		mode = "read-write"
 	default:
