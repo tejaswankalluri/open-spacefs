@@ -331,9 +331,11 @@ by the tasks below. Integration branch: `m6-scale`.
   *Verify: full race suite green.* → **Done 2026-12-24**.
 
 **Wave 1 — independent foundations (parallel)**
-- [ ] T6-02 Scale harness. Owns `internal/scaletest/`. Counting/latency/fault-injecting
+- [x] T6-02 Scale harness. Owns `internal/scaletest/`. Counting/latency/fault-injecting
   Backend wrapper; request-count baselines for today's paths; v3 budgets as skipped tests.
   *Verify: reproduces 5 requests/small file and 2 GETs/file at mount.*
+  → **Done 2026-12-25**: three review rounds. Measured per 5 KiB file with the cache on:
+  5 requests per commit, 6 through the registry or NFS backend, 8 on a real FUSE mount.
 - [x] T6-03 Store. Owns `internal/store/`. Conditional PUT (`If-None-Match`, `If-Match`),
   ETag reads, paged listing after a key, GET without the extra HEAD.
   *Verify: shared conformance tests on memory + S3 adapter against a fake HTTP server.*
@@ -379,6 +381,10 @@ by the tasks below. Integration branch: `m6-scale`.
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
+- [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
+  mount with GETs faulted on metadata packs only, which must fail, so a process-wide page
+  cache can't hide metadata reads. Also: raw network errors injected before a conditional
+  PUT should be ambiguous, cap the Gate's total hold time, keep read errors while peeking.
 
 - [ ] T5-D1 v1 commit resurrects truncated-away bytes on shrink-then-sparse-
   regrow: fixed `compose` reuses untouched base blocks (and merges base
