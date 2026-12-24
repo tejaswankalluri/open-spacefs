@@ -17,6 +17,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 )
 
 // ErrNotStaged is returned by Session.ReadAt when a requested range must be
@@ -32,6 +34,12 @@ const (
 	blockDirty blockState = iota
 	blockUploading
 	blockUploaded
+	// blockCommitted marks a staging block whose bytes are covered by a CDC
+	// (v2) manifest commit. Unlike blockUploaded it carries no content key:
+	// CDC chunks don't align with fixed staging blocks, so there is nothing
+	// sound to record — but the bytes are committed, and rewrites re-dirty
+	// through the shared WriteAt/Truncate path.
+	blockCommitted
 )
 
 // block is one dirty unit. Bytes live either in buf (RAM) or, once spilled,
@@ -48,13 +56,18 @@ type block struct {
 }
 
 // Session is the staged write-state of one file. Safe for concurrent use.
-// The zero value is not usable; obtain sessions via Staging.Open.
+// The zero value is not usable; obtain sessions via Staging.Open (v1
+// fixed-block mode) or Staging.OpenCDC (CDC mode, T5-03+).
 type Session struct {
 	space     string
 	uuid      string
 	path      string // slash path in the space; immutable for the session
 	blockSize int64
 	baseSize  int64 // committed size the overlay falls back against
+	// cdc is nil in v1 mode. Set, the session commits v2 manifests through
+	// CommitCDC and its fixed staging blocks are never flusher-uploaded
+	// (their keys wouldn't match CDC chunks). Immutable after Open/OpenCDC.
+	cdc *chunker.Options
 
 	// backfill, when set, seeds a freshly-touched block with the committed
 	// bytes it should inherit (partial overwrites inside existing files).
@@ -103,7 +116,12 @@ func (s *Session) SetPath(p string) {
 }
 
 // BlockSize returns the fixed block size staging was opened with.
+// In CDC mode this is the chunking target: staging granularity only, with no
+// fixed-block semantics attached to commits.
 func (s *Session) BlockSize() int64 { return s.blockSize }
+
+// IsCDC reports whether the session commits content-defined (v2) manifests.
+func (s *Session) IsCDC() bool { return s.cdc != nil }
 
 // Size returns the current logical EOF: max(base size, highest byte written,
 // explicit truncate).
@@ -118,14 +136,25 @@ type FrozenBlock struct {
 	Length int64
 	Gen    uint32
 	Key    string // uploaded content key; "" while dirty
+	// Committed is set for blocks covered by an earlier CDC commit whose
+	// bytes haven't changed since. stagedRanges skips them so idle
+	// re-commits compose purely from the base manifest (no re-cutting).
+	Committed bool
 }
 
 // FrozenView is a point-in-time snapshot of session state taken by
 // Committer.Commit. Writes landing after the freeze belong to the next
 // commit; block bytes composed during this commit are clamped to Size.
+// LowWater carries the session's truncate low-water mark so CDC composition
+// never inherits base bytes the application logically discarded (a v1
+// blind spot: fixed composition reuses untouched base blocks even across a
+// shrink-then-sparse-regrow).
 type FrozenView struct {
 	Size     int64
 	BaseSize int64
+	// LowWater is the smallest size any Truncate ever applied; base bytes at
+	// or beyond it must not be inherited (read as zeros when unstaged).
+	LowWater int64
 	Blocks   map[int64]FrozenBlock
 }
 
@@ -148,12 +177,16 @@ func (s *Session) freeze() *FrozenView {
 	fv := &FrozenView{
 		Size:     s.size,
 		BaseSize: s.baseSize,
+		LowWater: s.lowWater.Load(),
 		Blocks:   make(map[int64]FrozenBlock, len(s.blocks)),
 	}
 	for idx, b := range s.blocks {
 		fb := FrozenBlock{Length: b.length, Gen: b.gen}
 		if b.state == blockUploaded {
 			fb.Key = b.key
+		}
+		if b.state == blockCommitted {
+			fb.Committed = true
 		}
 		fv.Blocks[idx] = fb
 	}
@@ -458,9 +491,14 @@ func (s *Session) DirtyBlocks() []int64 {
 
 // CompleteBlocks returns dirty indexes whose bytes fill an entire block —
 // eligible for immediate upload (the tail block usually completes at commit).
+// CDC sessions report none: fixed-block uploads would land under keys no v2
+// manifest references (orphans), so CDC chunks upload once, at commit time.
 func (s *Session) CompleteBlocks() []int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cdc != nil {
+		return nil
+	}
 	var out []int64
 	for idx, b := range s.blocks {
 		if b.length == s.blockSize && b.state == blockDirty {
@@ -569,6 +607,38 @@ func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool
 	b.upGen = gen
 	b.key = key
 	return false
+}
+
+// markCommitted records that a CDC commit covered block idx at generation
+// gen: its bytes now match the published manifest. A gen mismatch (rewrite
+// raced the commit) leaves the block dirty for the next round. Unlike
+// markUploaded it records no key — CDC chunks don't align with staging
+// blocks — and v1 composition treats committed blocks as dirty (Key stays
+// empty), so mixed-mode use stays sound.
+func (s *Session) markCommitted(idx int64, gen uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.blocks[idx]
+	if b == nil || b.gen != gen {
+		return false
+	}
+	b.state = blockCommitted
+	b.key = ""
+	return true
+}
+
+// stagedGens snapshots mutation generations of blocks holding staged bytes
+// (length > 0), for freeze validation across slow compose/upload phases.
+func (s *Session) stagedGens() map[int64]uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int64]uint32, len(s.blocks))
+	for idx, b := range s.blocks {
+		if b.length > 0 {
+			out[idx] = b.gen
+		}
+	}
+	return out
 }
 
 // Release frees all staged state for this file (buffers, pool charge, spill

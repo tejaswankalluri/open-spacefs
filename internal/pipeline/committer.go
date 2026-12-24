@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
@@ -24,10 +25,15 @@ const maxCommitAttempts = 3
 
 // Committer turns staged session state into committed manifest versions
 // (architecture §4.2 CAS rules) and hands superseded blocks to GC.
+// Without EnableCDC it writes v1 fixed-block manifests (Commit); with it,
+// CommitCDC cuts content-defined v2 manifests (ADR-019).
 type Committer struct {
 	b  store.Backend
 	f  *Flusher
 	gc *GC
+
+	cdc     *chunker.Chunker
+	cdcOpts chunker.Options
 }
 
 // NewCommitter wires a committer over a backend, flusher (PutBlock reuse),
@@ -260,7 +266,7 @@ func (c *Committer) build(s *Session, fv *FrozenView, version int64, keys map[in
 		if rem := fv.Size - idx*bs; rem < length {
 			length = rem
 		}
-		man.Blocks = append(man.Blocks, proto.Block{Idx: idx, Key: keys[idx], Len: length})
+		man.Blocks = append(man.Blocks, proto.Block{Idx: idx, Off: idx * bs, Key: keys[idx], Len: length})
 	}
 	return man
 }

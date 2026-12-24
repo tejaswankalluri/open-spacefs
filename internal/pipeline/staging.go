@@ -6,6 +6,8 @@ import (
 	"os"
 	"sort"
 	"sync"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 )
 
 // Options configures a Staging instance.
@@ -46,6 +48,22 @@ func NewStaging(opts Options) (*Staging, error) {
 // path is the slash path commits publish the file under; baseSize is the
 // file's committed size — writes past it extend with holes.
 func (st *Staging) Open(space, uuid, path string, blockSize, baseSize int64) (*Session, error) {
+	return st.open(space, uuid, path, blockSize, baseSize, nil)
+}
+
+// OpenCDC returns the writable session for (space, uuid) in CDC mode,
+// creating it if needed. Staging granularity is the chunking target; commits
+// through a CDC-enabled Committer cut v2 manifests (CommitCDC). The mode is
+// fixed for the session's life: opening a live session in the other mode
+// fails loudly instead of mixing fixed-block and CDC accounting.
+func (st *Staging) OpenCDC(space, uuid, path string, opts chunker.Options, baseSize int64) (*Session, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+	return st.open(space, uuid, path, int64(opts.TargetSize), baseSize, &opts)
+}
+
+func (st *Staging) open(space, uuid, path string, blockSize, baseSize int64, cdc *chunker.Options) (*Session, error) {
 	if space == "" || uuid == "" {
 		return nil, fmt.Errorf("pipeline: space and uuid required")
 	}
@@ -63,6 +81,9 @@ func (st *Staging) Open(space, uuid, path string, blockSize, baseSize int64) (*S
 		closed := s.closed
 		s.mu.Unlock()
 		if !closed {
+			if s.IsCDC() != (cdc != nil) {
+				return nil, fmt.Errorf("pipeline: session %s mode mismatch (cdc=%v)", key, cdc != nil)
+			}
 			return s, nil
 		}
 		delete(st.sessions, key) // released earlier this process; start fresh
@@ -73,6 +94,7 @@ func (st *Staging) Open(space, uuid, path string, blockSize, baseSize int64) (*S
 		path:      path,
 		blockSize: blockSize,
 		baseSize:  baseSize,
+		cdc:       cdc,
 		st:        st,
 		size:      baseSize,
 		blocks:    map[int64]*block{},
