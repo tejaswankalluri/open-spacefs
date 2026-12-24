@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -18,12 +17,6 @@ import (
 
 	"github.com/minio/minio-go/v7"
 )
-
-// TestMain shortens minio-go's backoff; the attempts are what matters here.
-func TestMain(m *testing.M) {
-	minio.DefaultRetryUnit, minio.DefaultRetryCap = 2*time.Millisecond, 10*time.Millisecond
-	os.Exit(m.Run())
-}
 
 func TestS3GetRequestCount(t *testing.T) {
 	f := newFakeS3(t)
@@ -417,7 +410,7 @@ func TestCheckConditionalWritesDetectsBadServers(t *testing.T) {
 			fakeError(w, 412, "PreconditionFailed")
 			return true
 		}
-		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) || !strings.Contains(err.Error(), "was rejected") {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -431,7 +424,7 @@ func TestCheckConditionalWritesDetectsBadServers(t *testing.T) {
 			fakeError(w, 412, "PreconditionFailed")
 			return true
 		}
-		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) || !strings.Contains(err.Error(), "was rejected") {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -515,6 +508,92 @@ func TestCheckConditionalWritesOwn412(t *testing.T) {
 				t.Errorf("%d requests for one check", n)
 			}
 		})
+	}
+}
+
+// Opening connections takes far longer than the server's window between check
+// and write. The racers must still arrive together.
+func TestCheckConditionalWritesRaceWithSlowConnects(t *testing.T) {
+	for i := range 10 {
+		f := newFakeS3(t)
+		f.connectCost = 60 * time.Millisecond
+		f.checkThenWrite = 20 * time.Millisecond
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
+			t.Errorf("round %d: err = %v", i, err)
+		}
+	}
+}
+
+func TestCheckConditionalWritesRaceOverwritesWinner(t *testing.T) {
+	f := newFakeS3(t)
+	f.hook = func(_ http.ResponseWriter, r *http.Request, key string) bool {
+		if strings.HasSuffix(key, "-race") {
+			r.Header.Del("If-None-Match")
+		}
+		return false
+	}
+	var raced atomic.Int64
+	f.afterPut = func(w http.ResponseWriter, key string) bool {
+		if !strings.HasSuffix(key, "-race") || raced.Add(1) == 1 {
+			return false
+		}
+		fakeError(w, 412, "PreconditionFailed") // claims to have refused
+		return true
+	}
+	err := CheckConditionalWrites(t.Context(), f.open(""), "")
+	if !errors.Is(err, ErrConditionalWritesUnsupported) || !strings.Contains(err.Error(), "overwrote the winner") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCheckConditionalWritesRaceWithoutWinnerIsReported(t *testing.T) {
+	f := newFakeS3(t)
+	f.hook = func(w http.ResponseWriter, r *http.Request, key string) bool {
+		if r.Method != http.MethodPut || !strings.HasSuffix(key, "-race") {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		fakeError(w, 429, "TooManyRequests")
+		return true
+	}
+	err := CheckConditionalWrites(t.Context(), f.open(""), "")
+	if err == nil || errors.Is(err, ErrConditionalWritesUnsupported) || !strings.Contains(err.Error(), "inconclusive") {
+		t.Fatalf("err = %v, want inconclusive", err)
+	}
+}
+
+func TestCheckConditionalWritesStaleReads(t *testing.T) {
+	for _, always := range []bool{false, true} {
+		t.Run(fmt.Sprint("always ", always), func(t *testing.T) {
+			f := newFakeS3(t)
+			var gets atomic.Int64
+			f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+				if r.Method != http.MethodGet || (gets.Add(1)%2 == 0 && !always) {
+					return false
+				}
+				fakeError(w, http.StatusNotFound, "NoSuchKey") // from before the write
+				return true
+			}
+			err := CheckConditionalWrites(t.Context(), f.open(""), "")
+			if !always && err != nil {
+				t.Fatalf("one stale read decided the check: %v", err)
+			}
+			if always && (!errors.Is(err, ErrConditionalWritesUnsupported) || !strings.Contains(err.Error(), "stale")) {
+				t.Fatalf("err = %v, want a verdict naming stale reads", err)
+			}
+		})
+	}
+}
+
+func TestCheckConditionalWritesRefusesSpaceData(t *testing.T) {
+	f := newFakeS3(t)
+	for _, prefix := range []string{"spaces", "spaces/", "/spaces/x", "spaces/x/v3/log", "spaces/x/v3/packs/"} {
+		if err := CheckConditionalWrites(t.Context(), f.open(""), prefix); err == nil || errors.Is(err, ErrConditionalWritesUnsupported) {
+			t.Errorf("prefix %q: err = %v", prefix, err)
+		}
+	}
+	if got := f.take(); len(got) != 0 {
+		t.Errorf("sent %q", got)
 	}
 }
 
