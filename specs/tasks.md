@@ -370,6 +370,16 @@ by the tasks below. Integration branch: `m6-scale`.
 
 ## Discovered Tasks
 
+- [ ] T6-D1 Conditional-write check follow-ups (`internal/store/condcheck.go`).
+  **Blocks T6-16.** Over a network the create race rarely catches a check-then-write
+  server: open the connections first (parallel reads plus a short pause caught 20/20).
+  Also: name stale reads in the verdict, say when the race was skipped, keep real
+  backoff in live integration runs, test the "winner was overwritten" branch.
+- [ ] T6-D2 v1 manifests are written with an unconditional PUT (`putManifest`,
+  `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
+  manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
+  from several machines before the switch.*
+
 - [ ] T5-D1 v1 commit resurrects truncated-away bytes on shrink-then-sparse-
   regrow: fixed `compose` reuses untouched base blocks (and merges base
   suffixes) without consulting the truncate low-water mark, so e.g.
