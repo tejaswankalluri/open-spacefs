@@ -50,6 +50,9 @@ type fakeS3 struct {
 	noLength    bool // send GET bodies chunked, without Content-Length
 	// Headers this server silently ignores on PUT, e.g. "If-Match".
 	ignoreConditions []string
+	// checkThenWrite makes the server evaluate conditions and store the object
+	// in two separate steps, this far apart.
+	checkThenWrite time.Duration
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -157,6 +160,11 @@ func (f *fakeS3) put(w http.ResponseWriter, r *http.Request, key string) {
 			fakeError(w, http.StatusPreconditionFailed, "PreconditionFailed")
 			return
 		}
+	}
+	if f.checkThenWrite > 0 {
+		f.mu.Unlock()
+		time.Sleep(f.checkThenWrite)
+		f.mu.Lock()
 	}
 	o := f.store(key, data)
 	after := f.afterPut
@@ -286,6 +294,13 @@ func (f *fakeS3) list(w http.ResponseWriter, q url.Values) {
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(res)
+}
+
+// objectCount returns how many objects the server holds.
+func (f *fakeS3) objectCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.objects)
 }
 
 // dropConn closes the client's connection without an answer.

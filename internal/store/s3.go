@@ -219,51 +219,49 @@ func (s *S3) getRange(ctx context.Context, key string, off, length int64) (io.Re
 	if err != nil {
 		return nil, ObjectInfo{}, mapErr(err, what)
 	}
-	info := ObjectInfo{Key: key, Size: st.Size, ETag: st.ETag, ModTime: st.LastModified}
-	if info.Size < 0 { // chunked response without Content-Length
-		if info, err = s.sizeOf(ctx, key, info, hdr.Get("Content-Range")); err != nil {
+	contentRange := hdr.Get("Content-Range")
+	partial := ranged && contentRange != "" // a server may ignore Range and answer 200
+	size := st.Size
+	var first, end int64
+	if partial {
+		first, end, size, err = parseContentRange(contentRange)
+	}
+	if err == nil && size < 0 { // chunked response, or "bytes a-b/*"
+		if size, err = s.sizeOf(ctx, key, st.ETag); err != nil {
 			body.Close()
 			return nil, ObjectInfo{}, err
 		}
 	}
-	if !ranged {
+	info := ObjectInfo{Key: key, Size: size, ETag: st.ETag, ModTime: st.LastModified}
+	switch {
+	case !ranged:
 		return body, info, nil
-	}
-
-	if hdr.Get("Content-Range") == "" { // 200: a server may ignore Range
-		body, err := sliceBody(body, key, off, length, info.Size)
+	case !partial:
+		body, err := sliceBody(body, key, off, length, size)
 		if err != nil {
 			return nil, ObjectInfo{}, err
 		}
 		return body, info, nil
-	}
-	first, end, size, err := parseContentRange(hdr.Get("Content-Range"))
-	if err != nil || first != off || end != min(last, size-1) || (st.Size >= 0 && st.Size != end-first+1) {
+	case err != nil || first != off || end != min(last, size-1) || (st.Size >= 0 && st.Size != end-first+1):
 		body.Close()
 		return nil, ObjectInfo{}, fmt.Errorf("store: %s: asked for bytes %d-%d, got Content-Range %q, Content-Length %d",
-			what, off, last, hdr.Get("Content-Range"), st.Size)
+			what, off, last, contentRange, st.Size)
 	}
-	info.Size = size
 	return body, info, nil
 }
 
-// sizeOf fills in the object size for a response that did not carry one.
-// contentRange, if present, has it; otherwise it takes a HEAD of the same version.
-func (s *S3) sizeOf(ctx context.Context, key string, info ObjectInfo, contentRange string) (ObjectInfo, error) {
-	if contentRange != "" {
-		_, _, size, err := parseContentRange(contentRange)
-		info.Size = size
-		return info, err
-	}
+// sizeOf learns the size of the version etag by a HEAD, for a GET whose
+// response did not tell. Without a matching ETag the size could be another
+// version's.
+func (s *S3) sizeOf(ctx context.Context, key, etag string) (int64, error) {
 	st, err := s.Stat(ctx, key)
 	if err != nil {
-		return ObjectInfo{}, err
+		return 0, err
 	}
-	if st.ETag != info.ETag {
-		return ObjectInfo{}, fmt.Errorf("store: get %s: size unknown, object changed during the read", key)
+	if etag == "" || st.ETag != etag {
+		return 0, fmt.Errorf("store: get %s: size unknown: no ETag, or object changed during the read", key)
 	}
-	info.Size = st.Size
-	return info, nil
+	return st.Size, nil
 }
 
 // sliceBody cuts the requested window out of a whole-object body.
@@ -283,7 +281,7 @@ func sliceBody(body io.ReadCloser, key string, off, length, size int64) (io.Read
 	}{io.LimitReader(body, end-start), body}, nil
 }
 
-// parseContentRange parses "bytes first-last/size".
+// parseContentRange parses "bytes first-last/size". size is -1 for "*".
 func parseContentRange(v string) (first, last, size int64, err error) {
 	rng, total, ok := strings.Cut(strings.TrimPrefix(v, "bytes "), "/")
 	lo, hi, ok2 := strings.Cut(rng, "-")
@@ -296,7 +294,13 @@ func parseContentRange(v string) (first, last, size int64, err error) {
 	if last, err = strconv.ParseInt(hi, 10, 64); err != nil {
 		return 0, 0, 0, err
 	}
+	if total == "*" {
+		return first, last, -1, nil
+	}
 	size, err = strconv.ParseInt(total, 10, 64)
+	if err == nil && size < 0 {
+		err = fmt.Errorf("store: bad Content-Range %q", v)
+	}
 	return first, last, size, err
 }
 

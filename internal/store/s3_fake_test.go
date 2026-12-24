@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -17,6 +18,12 @@ import (
 
 	"github.com/minio/minio-go/v7"
 )
+
+// TestMain shortens minio-go's backoff; the attempts are what matters here.
+func TestMain(m *testing.M) {
+	minio.DefaultRetryUnit, minio.DefaultRetryCap = 2*time.Millisecond, 10*time.Millisecond
+	os.Exit(m.Run())
+}
 
 func TestS3GetRequestCount(t *testing.T) {
 	f := newFakeS3(t)
@@ -165,6 +172,106 @@ func TestS3GetRejectsWrong206AndClosesBody(t *testing.T) {
 	}
 }
 
+// The clamped answer of the fallback is dropped when the object turns out to
+// have grown; its connection must be released.
+func TestS3GetGrownObjectClosesFirstBody(t *testing.T) {
+	f := newFakeS3(t)
+	closed := make(chan struct{})
+	var n atomic.Int64
+	partial := func(w http.ResponseWriter, contentRange, length string) {
+		w.Header().Set("Content-Range", contentRange)
+		w.Header().Set("Content-Length", length)
+		w.WriteHeader(http.StatusPartialContent)
+		w.(http.Flusher).Flush()
+	}
+	f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		switch n.Add(1) {
+		case 1:
+			fakeError(w, http.StatusRequestedRangeNotSatisfiable, "InvalidRange")
+		case 2: // HEAD
+			w.Header().Set("Content-Length", "8")
+		case 3:
+			partial(w, "bytes 5-7/1000", "3")
+			select {
+			case <-r.Context().Done():
+				close(closed)
+			case <-time.After(5 * time.Second):
+			}
+		case 4:
+			partial(w, "bytes 5-13/1000", "9")
+			_, _ = w.Write([]byte("56789abcd"))
+		}
+		return true
+	}
+	if got := mustGet(t, f.open(""), "k", 5, 9); got != "56789abcd" {
+		t.Fatalf("got %q", got)
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dropped response body was not closed")
+	}
+}
+
+func TestS3GetUnknownTotalSize(t *testing.T) {
+	f := newFakeS3(t)
+	f.store("k", []byte("0123456789"))
+	etag := f.objects["k"].etag
+	f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+		if r.Method == http.MethodHead {
+			return false
+		}
+		w.Header().Set("Content-Range", "bytes 4-7/*")
+		w.Header().Set("Content-Length", "4")
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("4567"))
+		return true
+	}
+	b := f.open("")
+	rc, info, err := b.GetWithInfo(t.Context(), "k", 4, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || string(got) != "4567" || info.Size != 10 {
+		t.Fatalf("got %q, info %+v, %v", got, info, err)
+	}
+	// The HEAD's size still validates the range: 4-7 is short of what was asked.
+	if _, err := b.Get(t.Context(), "k", 4, 6); err == nil {
+		t.Error("accepted a short range")
+	}
+	etag = `"another-version"`
+	if _, err := b.Get(t.Context(), "k", 4, 4); err == nil {
+		t.Error("took the size of another version")
+	}
+	etag = ""
+	f.objects["k"] = fakeObject{data: []byte("0123456789"), mtime: time.Now()} // HEAD has none either
+	if _, err := b.Get(t.Context(), "k", 4, 4); err == nil {
+		t.Error("took a size without an ETag to compare")
+	}
+}
+
+func TestS3GetChunkedObjectChangedBeforeHead(t *testing.T) {
+	f := newFakeS3(t)
+	f.noLength = true
+	f.store("k", []byte("0123456789"))
+	f.hook = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
+		if r.Method == http.MethodHead {
+			f.mu.Lock()
+			f.store("k", []byte("other"))
+			f.mu.Unlock()
+		}
+		return false
+	}
+	if _, info, err := f.open("").GetWithInfo(t.Context(), "k", 0, 0); err == nil {
+		t.Fatalf("mixed two versions: %+v", info)
+	}
+}
+
 // The object changes between the 416, the HEAD and the second GET.
 func TestS3GetObjectChangesDuringFallback(t *testing.T) {
 	const small, big = "01234", "0123456789abcdef"
@@ -258,6 +365,10 @@ func TestS3UnconditionalAttempts(t *testing.T) {
 
 // Cancelling must interrupt the adapter's backoff, not wait it out.
 func TestS3CancelInterruptsBackoff(t *testing.T) {
+	unit, limit := minio.DefaultRetryUnit, minio.DefaultRetryCap
+	minio.DefaultRetryUnit, minio.DefaultRetryCap = 200*time.Millisecond, time.Second
+	defer func() { minio.DefaultRetryUnit, minio.DefaultRetryCap = unit, limit }()
+
 	f := newFakeS3(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -310,6 +421,51 @@ func TestCheckConditionalWritesDetectsBadServers(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+	t.Run("If-None-Match always fails", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+			if r.Method != http.MethodPut {
+				return false
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			fakeError(w, 412, "PreconditionFailed")
+			return true
+		}
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("stale If-Match stored but answered 412", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.ignoreConditions = []string{"If-Match"}
+		var swaps atomic.Int64
+		f.hook = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
+			if r.Header.Get("If-Match") != "" {
+				swaps.Add(1)
+			}
+			return false
+		}
+		f.afterPut = func(w http.ResponseWriter, _ string) bool {
+			if swaps.Load() != 2 {
+				return false
+			}
+			fakeError(w, 412, "PreconditionFailed")
+			return true
+		}
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("checks and writes in two steps", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.checkThenWrite = 50 * time.Millisecond
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
+			t.Fatalf("err = %v", err)
+		}
+		if n := f.objectCount(); n != 0 {
+			t.Errorf("left %d objects behind", n)
+		}
+	})
 	t.Run("throttled, then fine", func(t *testing.T) {
 		f := newFakeS3(t)
 		var n atomic.Int64
@@ -336,6 +492,50 @@ func TestCheckConditionalWritesDetectsBadServers(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+}
+
+// A proxy or the service may repeat a PUT that was already stored; the answer
+// is then a 412 caused by our own write. That server is fine.
+func TestCheckConditionalWritesOwn412(t *testing.T) {
+	for _, nth := range []int64{1, 2} { // stored PUTs: create, swap
+		t.Run(fmt.Sprint("stored put ", nth), func(t *testing.T) {
+			f := newFakeS3(t)
+			var stored atomic.Int64
+			f.afterPut = func(w http.ResponseWriter, _ string) bool {
+				if stored.Add(1) != nth {
+					return false
+				}
+				fakeError(w, 412, "PreconditionFailed")
+				return true
+			}
+			if err := CheckConditionalWrites(t.Context(), f.open("p"), ""); err != nil {
+				t.Fatal(err)
+			}
+			if n := len(f.take()); n > 20 {
+				t.Errorf("%d requests for one check", n)
+			}
+		})
+	}
+}
+
+func TestCheckConditionalWritesCleansUpAfterCancel(t *testing.T) {
+	f := newFakeS3(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var puts atomic.Int64
+	f.hook = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
+		if r.Method == http.MethodPut && puts.Add(1) == 2 {
+			cancel()
+		}
+		return false
+	}
+	err := CheckConditionalWrites(ctx, f.open(""), "")
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConditionalWritesUnsupported) {
+		t.Fatalf("err = %v, want context.Canceled and no verdict", err)
+	}
+	if n := f.objectCount(); n != 0 {
+		t.Fatalf("left %d objects behind", n)
+	}
 }
 
 func TestS3ListAfterSkipsPrefixPlaceholder(t *testing.T) {

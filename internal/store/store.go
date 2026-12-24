@@ -81,6 +81,12 @@ type Backend interface {
 	// Probe verifies connectivity and bucket existence cheaply.
 	Probe(ctx context.Context) error
 	// Put stores r under key. size < 0 means the size is unknown up front.
+	//
+	// Put is for immutable or content-addressed keys, where repeating it is
+	// harmless. For a key that changes, do not repeat a Put whose response was
+	// lost: the repeat, or the first attempt arriving late, can overwrite newer
+	// data. The S3 adapter itself repeats failed Puts, so not looping is no
+	// protection. Use PutIfMatch for mutable keys.
 	Put(ctx context.Context, key string, r io.Reader, size int64) error
 	Get(ctx context.Context, key string, off, length int64) (io.ReadCloser, error)
 	// GetWithInfo is Get plus the metadata of the exact version being read.
