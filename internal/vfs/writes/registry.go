@@ -20,8 +20,8 @@ import (
 
 	"github.com/google/uuid"
 
-
 	"github.com/tejaswankalluri/open-spacefs/internal/cache"
+	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
@@ -40,6 +40,11 @@ type Deps struct {
 	BlockSize  int64
 	CommitIdle time.Duration // idle delay before a dirty session commits; 0 = default
 	SweepEvery time.Duration // registry sweep cadence; 0 = default (tests shrink it)
+	// Chunking, when non-zero, opens sessions in CDC mode (v2 manifests via
+	// CommitCDC; T5-04+). Zero value keeps v1 fixed-block sessions. The
+	// committer must be EnableCDC'd with matching geometry; commitEntry
+	// follows the session mode, so mixed fleets stay sound.
+	Chunking chunker.Options
 }
 
 const (
@@ -186,6 +191,17 @@ func (w *Registry) submitComplete(ent *Entry) {
 	}
 }
 
+// openSession opens a staging session in the registry's configured mode:
+// CDC (OpenCDC) when Deps.Chunking is set, else v1 fixed blocks. OpenCDC
+// validates the geometry, so a misconfigured daemon fails at first write,
+// not at first commit.
+func (w *Registry) openSession(uuid, relPath string, baseSize int64) (*pipeline.Session, error) {
+	if w.d.Chunking != (chunker.Options{}) {
+		return w.d.Staging.OpenCDC(w.space, uuid, relPath, w.d.Chunking, baseSize)
+	}
+	return w.d.Staging.Open(w.space, uuid, relPath, w.d.BlockSize, baseSize)
+}
+
 // getOrAdd returns the live entry for path, creating it over sess. New
 // entries get a backfill hook so first-touch blocks inherit committed bytes.
 func (w *Registry) getOrAdd(p string, sess *pipeline.Session) *Entry {
@@ -224,7 +240,6 @@ func (w *Registry) getOrAdd(p string, sess *pipeline.Session) *Entry {
 func (w *Registry) readerFor(p string) *cache.CachedReader {
 	return w.host.CommittedReader(p)
 }
-
 
 // Path returns the cleaned absolute path for this entry.
 func (e *Entry) Path() string { return e.path }
@@ -286,7 +301,6 @@ func (w *Registry) ReadAt(ent *Entry, p []byte, off int64) (int, error) {
 // MetaNoise is true when Create/OpenWrite should sink the path (AppleDouble).
 func (w *Registry) MetaNoise(p string) bool { return IsMetaNoise(p) }
 
-
 // --- create / open-for-write ---
 
 // relPath converts a cleaned absolute billy path to the manifest's relative
@@ -308,7 +322,7 @@ func (w *Registry) Create(p string) (*Entry, error) {
 		w.retireVersion(node.File.UUID)
 	}
 	uuid := uuid.NewString()
-	sess, err := w.d.Staging.Open(w.space, uuid, RelPath(clean), w.d.BlockSize, 0)
+	sess, err := w.openSession(uuid, RelPath(clean), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -338,8 +352,7 @@ func (w *Registry) OpenWrite(p string, flag int) (*Entry, error) {
 	node, nerr := w.host.Tree().Resolve(clean)
 	switch {
 	case nerr == nil && !node.IsDir && node.File != nil:
-		sess, err := w.d.Staging.Open(w.space, node.File.UUID, RelPath(clean),
-			w.d.BlockSize, node.File.Size)
+		sess, err := w.openSession(node.File.UUID, RelPath(clean), node.File.Size)
 		if err != nil {
 			return nil, err
 		}
@@ -685,7 +698,13 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 		// stale snapshot pointer); committing would resurrect the file.
 		return nil, ErrRemoved
 	}
-	res, err := w.d.Committer.Commit(ctx, ent.sess)
+	var res *pipeline.CommitResult
+	var err error
+	if ent.sess.IsCDC() {
+		res, err = w.d.Committer.CommitCDC(ctx, ent.sess)
+	} else {
+		res, err = w.d.Committer.Commit(ctx, ent.sess)
+	}
 	if err != nil {
 		return nil, err
 	}

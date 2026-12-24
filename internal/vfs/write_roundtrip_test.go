@@ -113,8 +113,8 @@ type memHost struct {
 	store store.Backend
 }
 
-func (h *memHost) Tree() *fscore.Tree                  { return h.tree }
-func (h *memHost) Store() store.Backend                { return h.store }
+func (h *memHost) Tree() *fscore.Tree   { return h.tree }
+func (h *memHost) Store() store.Backend { return h.store }
 func (h *memHost) Clean(p string) string {
 	if p == "" || p == "." {
 		return "/"
@@ -124,5 +124,5 @@ func (h *memHost) Clean(p string) string {
 	}
 	return filepath.ToSlash(filepath.Clean(p))
 }
-func (h *memHost) InvalidateReaders(string)            {}
+func (h *memHost) InvalidateReaders(string)                   {}
 func (h *memHost) CommittedReader(string) *cache.CachedReader { return nil }

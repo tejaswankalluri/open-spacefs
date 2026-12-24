@@ -22,9 +22,9 @@ import (
 type Deps = writes.Deps
 
 // Host methods on backend for writes.Registry.
-func (b *backend) Tree() *fscore.Tree     { return b.tree }
-func (b *backend) Store() store.Backend   { return b.backend }
-func (b *backend) Clean(p string) string  { return b.clean(p) }
+func (b *backend) Tree() *fscore.Tree    { return b.tree }
+func (b *backend) Store() store.Backend  { return b.backend }
+func (b *backend) Clean(p string) string { return b.clean(p) }
 func (b *backend) InvalidateReaders(p string) {
 	b.readers.Remove(p)
 }

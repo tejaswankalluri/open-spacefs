@@ -24,8 +24,8 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
-	"github.com/tejaswankalluri/open-spacefs/proto"
 	"github.com/tejaswankalluri/open-spacefs/internal/vfs/writes"
+	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
 // rpcRound mimics one kernel WRITE RPC: fresh writable handle, optional seek,

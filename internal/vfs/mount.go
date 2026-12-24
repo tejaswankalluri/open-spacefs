@@ -33,10 +33,10 @@ type Options struct {
 
 // WriteStack is the pipeline + registry wiring shared with the NFS transport.
 type WriteStack struct {
-	Deps       writes.Deps
-	Cache      *cache.Cache
-	MaxAhead   int
-	registry   *writes.Registry
+	Deps     writes.Deps
+	Cache    *cache.Cache
+	MaxAhead int
+	registry *writes.Registry
 }
 
 // Mounted is a live mount; use Join to block until unmounted.

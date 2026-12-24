@@ -256,7 +256,7 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 			}
 			mountDir = opts.MountPoint
 			unmount = func() error { return vfsnfs.UnmountAt(opts.MountPoint) }
-			
+
 			go func() {
 				ticker := time.NewTicker(2 * time.Second)
 				defer ticker.Stop()
