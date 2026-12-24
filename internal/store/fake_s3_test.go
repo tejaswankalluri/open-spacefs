@@ -47,6 +47,9 @@ type fakeS3 struct {
 	// strictRange rejects ranges that run past EOF instead of clamping.
 	strictRange bool
 	ignoreRange bool // always answer 200 with the full body
+	noLength    bool // send GET bodies chunked, without Content-Length
+	// Headers this server silently ignores on PUT, e.g. "If-Match".
+	ignoreConditions []string
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -132,6 +135,9 @@ func (f *fakeS3) put(w http.ResponseWriter, r *http.Request, key string) {
 	if err != nil {
 		fakeError(w, http.StatusBadRequest, "IncompleteBody")
 		return
+	}
+	for _, h := range f.ignoreConditions {
+		r.Header.Del(h)
 	}
 	f.mu.Lock()
 	cur, exists := f.objects[key]
@@ -224,8 +230,13 @@ func (f *fakeS3) get(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	w.Header().Set("ETag", o.etag)
 	w.Header().Set("Last-Modified", o.mtime.UTC().Format(http.TimeFormat))
-	w.Header().Set("Content-Length", strconv.FormatInt(last-first+1, 10))
+	if !f.noLength || r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.FormatInt(last-first+1, 10))
+	}
 	w.WriteHeader(status)
+	if f.noLength && r.Method == http.MethodGet {
+		w.(http.Flusher).Flush()
+	}
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(o.data[first : last+1])
 	}

@@ -5,13 +5,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
@@ -204,6 +208,54 @@ func TestTransientRetriesThenSucceeds(t *testing.T) {
 	}
 	if f.Stats().Failures != 0 || f.Stats().Uploads != 1 {
 		t.Errorf("stats = %+v, want uploads=1 failures=0", f.Stats())
+	}
+}
+
+// The adapter and PutBlock both retry, so their attempts multiply. Keep the
+// product small: a store that is down must not be hammered.
+func TestPutBlockTotalAttemptsAgainstFailingS3(t *testing.T) {
+	var puts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		puts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	b, err := store.OpenS3(config.Storage{
+		Endpoint: srv.URL, Bucket: "bkt", Region: "us-east-1",
+		AccessKeyID: "test", SecretAccessKey: "test-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := NewFlusher(b, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.PutBlock(t.Context(), "sp", []byte("x")); !store.IsTransient(err) {
+		t.Fatalf("err = %v, want a transient failure", err)
+	}
+	if got := puts.Load(); got != 15 {
+		t.Fatalf("%d PUTs for one block, want 5 x 3", got)
+	}
+}
+
+func TestPutBlockBackoffHonoursContext(t *testing.T) {
+	rec := newRecording(store.NewMemory())
+	rec.transientLeft.Store(1000)
+	f, err := NewFlusher(rec, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := f.PutBlock(ctx, "sp", []byte("x")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if used := 1000 - rec.transientLeft.Load(); used != 1 {
+		t.Fatalf("%d attempts after cancellation, want 1", used)
 	}
 }
 

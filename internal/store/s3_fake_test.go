@@ -3,10 +3,12 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -84,6 +86,32 @@ func TestS3GetOddRangeServers(t *testing.T) {
 		f.store("k", []byte("0123456789"))
 		check(t, f.open(""))
 	})
+	t.Run("no Content-Length", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.noLength = true
+		f.store("k", []byte("0123456789"))
+		check(t, f.open(""))
+	})
+	t.Run("no Content-Length and ignores Range", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.noLength, f.ignoreRange = true, true
+		f.store("k", []byte("0123456789"))
+		check(t, f.open(""))
+	})
+	t.Run("no length anywhere", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.hook = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			return true
+		}
+		for _, off := range []int64{0, 3} {
+			if _, info, err := f.open("").GetWithInfo(t.Context(), "k", off, 0); err == nil || errors.Is(err, ErrOutOfRange) {
+				t.Errorf("offset %d: info %+v, err %v; want a plain error", off, info, err)
+			}
+		}
+	})
 	t.Run("wrong range", func(t *testing.T) {
 		f := newFakeS3(t)
 		f.hook = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
@@ -97,6 +125,180 @@ func TestS3GetOddRangeServers(t *testing.T) {
 			t.Fatal("accepted bytes from the wrong offset")
 		}
 	})
+}
+
+// A 206 that does not cover the request must fail, and must not leak the
+// connection: closing the body is what lets the blocked handler finish.
+func TestS3GetRejectsWrong206AndClosesBody(t *testing.T) {
+	for name, h := range map[string][2]string{ // Content-Range, Content-Length; asked for 4-7
+		"wrong start":    {"bytes 0-3/1000000", "4"},
+		"too long":       {"bytes 4-9/1000000", "6"},
+		"ends early":     {"bytes 4-5/1000000", "2"},
+		"garbage":        {"nonsense", "4"},
+		"length differs": {"bytes 4-7/1000000", "3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeS3(t)
+			closed := make(chan struct{})
+			f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+				w.Header().Set("Content-Range", h[0])
+				w.Header().Set("Content-Length", h[1])
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				w.WriteHeader(http.StatusPartialContent)
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					close(closed)
+				case <-time.After(5 * time.Second):
+				}
+				return true
+			}
+			if _, err := f.open("").Get(t.Context(), "k", 4, 4); err == nil {
+				t.Fatal("accepted")
+			}
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("response body was not closed")
+			}
+		})
+	}
+}
+
+// The object changes between the 416, the HEAD and the second GET.
+func TestS3GetObjectChangesDuringFallback(t *testing.T) {
+	const small, big = "01234", "0123456789abcdef"
+	for _, c := range []struct {
+		name        string
+		off, length int64
+		versions    []string // object content at request 1, 2, ...; last one stays
+		strict      bool
+		want        string
+		err         error
+	}{
+		{"grows twice, to end", 5, 0, []string{small, big[:8], big}, false, big[5:], nil},
+		{"grows twice, bounded", 5, 9, []string{small, big[:8], big}, true, big[5:14], nil},
+		{"shrinks after HEAD, past EOF", 7, 0, []string{small, big, small}, false, "", ErrOutOfRange},
+		{"shrinks after HEAD, at EOF", 5, 3, []string{small, big, small}, false, "", nil},
+		{"deleted after 416", 7, 0, []string{small, ""}, false, "", ErrNotFound},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeS3(t)
+			f.strictRange = c.strict
+			n := 0
+			f.hook = func(http.ResponseWriter, *http.Request, string) bool {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if v := c.versions[min(n, len(c.versions)-1)]; v != "" {
+					f.store("k", []byte(v))
+				} else {
+					delete(f.objects, "k")
+				}
+				n++
+				return false
+			}
+			rc, err := f.open("").Get(t.Context(), "k", c.off, c.length)
+			if c.err != nil {
+				if !errors.Is(err, c.err) {
+					t.Fatalf("err = %v, want %v", err, c.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc.Close()
+			if got, err := io.ReadAll(rc); err != nil || string(got) != c.want {
+				t.Fatalf("got %q, %v; want %q", got, err, c.want)
+			}
+			// A read to the end is repeated open-ended, so growth costs nothing.
+			if got := f.take(); c.length == 0 && !slices.Equal(got, []string{"GET k", "HEAD k", "GET k"}) {
+				t.Errorf("requests = %q", got)
+			}
+		})
+	}
+}
+
+func TestS3UnconditionalAttemptsAreBounded(t *testing.T) {
+	f := newFakeS3(t)
+	f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+		_, _ = io.Copy(io.Discard, r.Body)
+		dropConn(w)
+		return true
+	}
+	err := f.open("").Put(t.Context(), "k", strings.NewReader("x"), 1)
+	if !IsTransient(err) {
+		t.Errorf("dropped connections: %v is not transient, so callers would give up", err)
+	}
+	if n := len(f.take()); n != maxAttempts {
+		t.Errorf("%d attempts, want %d", n, maxAttempts)
+	}
+}
+
+func TestCheckConditionalWritesDetectsBadServers(t *testing.T) {
+	for _, ignored := range [][]string{{"If-None-Match"}, {"If-Match"}, {"If-None-Match", "If-Match"}} {
+		t.Run(strings.Join(ignored, "+"), func(t *testing.T) {
+			f := newFakeS3(t)
+			f.ignoreConditions = ignored
+			if err := CheckConditionalWrites(t.Context(), f.open("p"), "x"); !errors.Is(err, ErrConditionalWritesUnsupported) {
+				t.Fatalf("err = %v", err)
+			}
+			if len(f.objects) != 0 {
+				t.Errorf("left %d objects behind", len(f.objects))
+			}
+		})
+	}
+	t.Run("If-Match always fails", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+			if r.Header.Get("If-Match") == "" {
+				return false
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			fakeError(w, 412, "PreconditionFailed")
+			return true
+		}
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("throttled, then fine", func(t *testing.T) {
+		f := newFakeS3(t)
+		var n atomic.Int64
+		f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+			if r.Method != http.MethodPut || n.Add(1)%2 == 0 {
+				return false
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			fakeError(w, 429, "TooManyRequests")
+			return true
+		}
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("no access is not a verdict", func(t *testing.T) {
+		f := newFakeS3(t)
+		f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+			_, _ = io.Copy(io.Discard, r.Body)
+			fakeError(w, 403, "AccessDenied")
+			return true
+		}
+		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); err == nil || errors.Is(err, ErrConditionalWritesUnsupported) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func TestS3ListAfterSkipsPrefixPlaceholder(t *testing.T) {
+	f := newFakeS3(t)
+	f.store("p/", nil) // "folder" object some S3 tools create
+	f.store("p/a", nil)
+	f.store("p/b", nil)
+	objs, err := f.open("p").ListAfter(t.Context(), "", "", 1)
+	if err != nil || !slices.Equal(keysOf(objs), []string{"a"}) {
+		t.Fatalf("got %q, %v; want [a]", keysOf(objs), err)
+	}
 }
 
 func TestS3GetTruncatedBodyIsAnError(t *testing.T) {
@@ -144,6 +346,8 @@ func TestS3ConditionalPutLostResponse(t *testing.T) {
 		"503":                func(w http.ResponseWriter, _ string) bool { fakeError(w, 503, "SlowDown"); return true },
 		"500":                func(w http.ResponseWriter, _ string) bool { fakeError(w, 500, "InternalError"); return true },
 		"504 no body":        func(w http.ResponseWriter, _ string) bool { w.WriteHeader(504); return true },
+		"408":                func(w http.ResponseWriter, _ string) bool { fakeError(w, 408, "RequestTimeout"); return true },
+		"499":                func(w http.ResponseWriter, _ string) bool { w.WriteHeader(499); return true },
 		"no etag":            func(w http.ResponseWriter, _ string) bool { w.WriteHeader(200); return true },
 	}
 	for name, afterPut := range lost {
@@ -215,6 +419,7 @@ func TestS3ConditionalPutRejections(t *testing.T) {
 		{412, "PreconditionFailed", ErrPreconditionFailed, false},
 		{412, "", ErrPreconditionFailed, false},
 		{409, "ConditionalRequestConflict", ErrConditionalConflict, true},
+		{409, "OperationAborted", ErrConditionalConflict, true},
 		{409, "", ErrConditionalConflict, true},
 		{409, "ObjectLockedByBucketPolicy", nil, false},
 		{403, "AccessDenied", nil, false},
@@ -335,6 +540,9 @@ func TestIsTransientClassification(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", context.DeadlineExceeded), true},
 		{context.Canceled, false},
 		{errors.New("other"), false},
+		{mapErr(&url.Error{Op: "Put", Err: errors.New("connection reset")}, "x"), true},
+		{mapErr(&url.Error{Op: "Put", Err: context.Canceled}, "x"), false},
+		{mapErr(&url.Error{Op: "Put", Err: &tls.CertificateVerificationError{Err: errors.New("bad")}}, "x"), false},
 	} {
 		if got := IsTransient(c.err); got != c.want {
 			t.Errorf("IsTransient(%v) = %v, want %v", c.err, got, c.want)

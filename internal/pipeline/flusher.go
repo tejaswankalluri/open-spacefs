@@ -63,7 +63,8 @@ type Flusher struct {
 const queueDepth = 1024
 
 // maxPutAttempts bounds transient-failure retries per block; permanent errors
-// fail on first sight and surface via FlushAll/Stats.
+// fail on first sight and surface via FlushAll/Stats. The S3 adapter makes up to
+// 3 attempts of its own within each of these.
 const maxPutAttempts = 5
 
 var backoffSteps = []time.Duration{
@@ -225,10 +226,13 @@ func (f *Flusher) PutBlock(ctx context.Context, space string, data []byte) (stri
 	var err error
 	for attempt := 0; attempt < maxPutAttempts; attempt++ {
 		err = f.b.Put(ctx, objKey, bytes.NewReader(data), int64(len(data)))
-		if err == nil || !store.IsTransient(err) {
+		if err == nil || !store.IsTransient(err) || attempt == maxPutAttempts-1 {
 			break
 		}
-		sleepBackoff(attempt)
+		if cerr := sleepBackoff(ctx, attempt); cerr != nil {
+			err = fmt.Errorf("%w (last error: %w)", cerr, err)
+			break
+		}
 	}
 	if err != nil {
 		return "", fmt.Errorf("pipeline: put %s: %w", objKey, err)
@@ -271,6 +275,14 @@ func hashKey(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func sleepBackoff(attempt int) {
-	time.Sleep(backoffSteps[min(attempt, len(backoffSteps)-1)])
+// sleepBackoff waits before the next attempt, or returns ctx's error early.
+func sleepBackoff(ctx context.Context, attempt int) error {
+	t := time.NewTimer(backoffSteps[min(attempt, len(backoffSteps)-1)])
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

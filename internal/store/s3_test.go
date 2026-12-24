@@ -145,6 +145,10 @@ func TestS3IntegrationConditional(t *testing.T) {
 		}
 	})
 
+	if err := CheckConditionalWrites(ctx, b, prefix); err != nil {
+		t.Fatal(err)
+	}
+
 	key := prefix + "/a"
 	etag, err := b.PutIfAbsent(ctx, key, []byte("one"))
 	if err != nil {

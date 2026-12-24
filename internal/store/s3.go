@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -14,16 +15,22 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 )
+
+// maxAttempts is how often minio-go sends an unconditional request. It covers
+// brief hiccups; longer outages belong to callers, which retry on IsTransient.
+// minio-go's default of 10 multiplies with those loops.
+const maxAttempts = 3
 
 // S3 is a Backend over any S3-compatible API (R2, AWS, Wasabi, MinIO).
 type S3 struct {
 	client *minio.Client
 	// once shares client's connections but sends every request a single time.
-	// minio-go otherwise makes up to 10 attempts, repeating a PUT whose
-	// response was lost or was a 5xx. The repeat of a conditional PUT that did
+	// minio-go otherwise retries, repeating a PUT whose response was lost or
+	// was a 5xx. The repeat of a conditional PUT that did
 	// commit gets a 412, which would look like losing to another writer.
 	once   *minio.Client
 	bucket string
@@ -52,6 +59,7 @@ func OpenS3(cfg config.Storage) (*S3, error) {
 		Region:    cfg.Region,
 		Transport: transport,
 	}
+	opts.MaxRetries = maxAttempts
 	client, err := minio.New(u.Host, &opts)
 	if err != nil {
 		return nil, fmt.Errorf("store: s3 client: %w", err)
@@ -112,6 +120,11 @@ func (s *S3) putIf(ctx context.Context, key string, body []byte, opts minio.PutO
 	if err := ctx.Err(); err != nil { // nothing sent yet, so not ambiguous
 		return "", fmt.Errorf("store: put %s: %w", key, err)
 	}
+	// Checked here because minio-go reports these without an HTTP status, just
+	// like a lost response. Repeating such a call can never succeed.
+	if err := s.checkTarget(key); err != nil {
+		return "", err
+	}
 	opts.DisableMultipart = true
 	info, err := s.once.PutObject(ctx, s.bucket, s.Key(key), bytes.NewReader(body), int64(len(body)), opts)
 	if err != nil {
@@ -121,6 +134,16 @@ func (s *S3) putIf(ctx context.Context, key string, body []byte, opts minio.PutO
 		return "", fmt.Errorf("%w: put %s: response has no etag", ErrAmbiguousWrite, key)
 	}
 	return info.ETag, nil
+}
+
+func (s *S3) checkTarget(key string) error {
+	if err := checkKey(key, s.Key(key)); err != nil {
+		return err
+	}
+	if err := s3utils.CheckValidBucketName(s.bucket); err != nil {
+		return fmt.Errorf("store: put %s: %w", key, err)
+	}
+	return nil
 }
 
 func (s *S3) Get(ctx context.Context, key string, off, length int64) (io.ReadCloser, error) {
@@ -134,29 +157,41 @@ func (s *S3) GetWithInfo(ctx context.Context, key string, off, length int64) (io
 	if off < 0 {
 		return nil, ObjectInfo{}, fmt.Errorf("store: %s negative offset %d", key, off)
 	}
-	rc, info, err := s.getRange(ctx, key, off, length)
-	if !errors.Is(err, ErrOutOfRange) {
-		return rc, info, err
-	}
+	want := length
+	for range 3 { // more than one round only if the object changes meanwhile
+		rc, info, err := s.getRange(ctx, key, off, want)
+		switch {
+		case err == nil:
+			if want == length || info.Size <= off+want {
+				return rc, info, nil
+			}
+			// want was cut to the size we saw, but the object has grown since.
+			rc.Close()
+			want = min(length, info.Size-off)
+			continue
+		case !errors.Is(err, ErrOutOfRange):
+			return nil, ObjectInfo{}, err
+		}
 
-	info, err = s.Stat(ctx, key)
-	if err != nil {
-		return nil, ObjectInfo{}, err
+		info, err = s.Stat(ctx, key)
+		if err != nil {
+			return nil, ObjectInfo{}, err
+		}
+		start, end, err := clampRange(key, off, length, info.Size)
+		if err != nil {
+			return nil, ObjectInfo{}, err
+		}
+		if start == end {
+			return io.NopCloser(bytes.NewReader(nil)), info, nil
+		}
+		// The range is valid after all: the object just changed, or the server
+		// refuses ranges running past EOF. Ask for what exists. A read to the
+		// end stays open-ended.
+		if length > 0 {
+			want = end - start
+		}
 	}
-	start, end, err := clampRange(key, off, length, info.Size)
-	if err != nil {
-		return nil, ObjectInfo{}, err
-	}
-	if start == end {
-		return io.NopCloser(bytes.NewReader(nil)), info, nil
-	}
-	// The range is valid after all: the server refuses ranges running past EOF,
-	// or the object just grew. Ask again for exactly what exists.
-	rc, info, err = s.getRange(ctx, key, start, end-start)
-	if errors.Is(err, ErrOutOfRange) {
-		return nil, ObjectInfo{}, fmt.Errorf("store: get %s: server rejects valid range [%d,%d)", key, start, end)
-	}
-	return rc, info, err
+	return nil, ObjectInfo{}, fmt.Errorf("store: get %s: no stable answer for offset %d: object keeps changing or server rejects valid ranges", key, off)
 }
 
 // getRange performs one GET; length <= 0 means to the end of the object.
@@ -184,33 +219,54 @@ func (s *S3) getRange(ctx context.Context, key string, off, length int64) (io.Re
 		return nil, ObjectInfo{}, mapErr(err, what)
 	}
 	info := ObjectInfo{Key: key, Size: st.Size, ETag: st.ETag, ModTime: st.LastModified}
+	if info.Size < 0 { // chunked response without Content-Length
+		if info, err = s.sizeOf(ctx, key, info, hdr.Get("Content-Range")); err != nil {
+			body.Close()
+			return nil, ObjectInfo{}, err
+		}
+	}
 	if !ranged {
 		return body, info, nil
 	}
 
 	if hdr.Get("Content-Range") == "" { // 200: a server may ignore Range
-		body, err := sliceBody(body, key, off, length, st.Size)
+		body, err := sliceBody(body, key, off, length, info.Size)
 		if err != nil {
 			return nil, ObjectInfo{}, err
 		}
 		return body, info, nil
 	}
 	first, end, size, err := parseContentRange(hdr.Get("Content-Range"))
-	if err != nil || first != off || end > last {
+	if err != nil || first != off || end != min(last, size-1) || (st.Size >= 0 && st.Size != end-first+1) {
 		body.Close()
-		return nil, ObjectInfo{}, fmt.Errorf("store: %s: asked for bytes %d-%d, got Content-Range %q",
-			what, off, last, hdr.Get("Content-Range"))
+		return nil, ObjectInfo{}, fmt.Errorf("store: %s: asked for bytes %d-%d, got Content-Range %q, Content-Length %d",
+			what, off, last, hdr.Get("Content-Range"), st.Size)
 	}
 	info.Size = size
 	return body, info, nil
 }
 
+// sizeOf fills in the object size for a response that did not carry one.
+// contentRange, if present, has it; otherwise it takes a HEAD of the same version.
+func (s *S3) sizeOf(ctx context.Context, key string, info ObjectInfo, contentRange string) (ObjectInfo, error) {
+	if contentRange != "" {
+		_, _, size, err := parseContentRange(contentRange)
+		info.Size = size
+		return info, err
+	}
+	st, err := s.Stat(ctx, key)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	if st.ETag != info.ETag {
+		return ObjectInfo{}, fmt.Errorf("store: get %s: size unknown, object changed during the read", key)
+	}
+	info.Size = st.Size
+	return info, nil
+}
+
 // sliceBody cuts the requested window out of a whole-object body.
 func sliceBody(body io.ReadCloser, key string, off, length, size int64) (io.ReadCloser, error) {
-	if size < 0 {
-		body.Close()
-		return nil, fmt.Errorf("store: get %s: server ignored Range and sent no length", key)
-	}
 	start, end, err := clampRange(key, off, length, size)
 	if err != nil {
 		body.Close()
@@ -247,6 +303,9 @@ func (s *S3) Stat(ctx context.Context, key string) (ObjectInfo, error) {
 	st, err := s.client.StatObject(ctx, s.bucket, s.Key(key), minio.StatObjectOptions{})
 	if err != nil {
 		return ObjectInfo{}, mapErr(err, "stat "+key)
+	}
+	if st.Size < 0 {
+		return ObjectInfo{}, fmt.Errorf("store: stat %s: server sent no Content-Length", key)
 	}
 	return ObjectInfo{
 		Key:     key,
@@ -357,11 +416,14 @@ func mapConditionalErr(err error, what string, match bool) error {
 	return fmt.Errorf("%w: %s: %w", ErrAmbiguousWrite, what, err)
 }
 
-// isTransientS3 reports whether err carries a retryable S3 error response.
+// isTransientS3 reports whether err is a retryable S3 error response, or a
+// request that got no response at all (reset, refused, DNS, timeout).
 func isTransientS3(err error) bool {
 	var resp minio.ErrorResponse
 	if !errors.As(err, &resp) {
-		return false
+		var ue *url.Error
+		var cert *tls.CertificateVerificationError
+		return errors.As(err, &ue) && !errors.Is(err, context.Canceled) && !errors.As(err, &cert)
 	}
 	switch resp.Code {
 	case "InternalError", "SlowDown", "RequestTimeout", "ServiceUnavailable",

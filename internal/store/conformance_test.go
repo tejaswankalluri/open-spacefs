@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -173,6 +174,49 @@ func TestConformanceConditionalPut(t *testing.T) {
 		}
 		if _, err := b.PutIfMatch(ctx, "log/2", []byte("v3"), objs[0].ETag); err != nil {
 			t.Fatalf("cas with List etag: %v", err)
+		}
+	})
+}
+
+func TestConformanceBadKeysAreDefiniteErrors(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, b Backend) {
+		for _, key := range []string{"", "/", strings.Repeat("k", 1025), "bad\xff"} {
+			_, e1 := b.PutIfAbsent(t.Context(), key, []byte("x"))
+			_, e2 := b.PutIfMatch(t.Context(), key, []byte("x"), "abc")
+			for _, err := range []error{e1, e2} {
+				if err == nil || errors.Is(err, ErrAmbiguousWrite) || IsPreconditionFailed(err) || IsTransient(err) {
+					t.Errorf("key %.10q: err = %v, want a permanent error", key, err)
+				}
+			}
+		}
+	})
+}
+
+func TestConformanceCancelledContext(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, b Backend) {
+		put(t, b, "k", "v")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, getErr := b.Get(ctx, "k", 0, 0)
+		_, listErr := b.ListAfter(ctx, "", "", 1)
+		_, putErr := b.PutIfAbsent(ctx, "new", []byte("x"))
+		for name, err := range map[string]error{"get": getErr, "list": listErr, "put": putErr} {
+			if !errors.Is(err, context.Canceled) || errors.Is(err, ErrAmbiguousWrite) {
+				t.Errorf("%s: err = %v, want context.Canceled", name, err)
+			}
+		}
+	})
+}
+
+func TestConformanceCheckConditionalWrites(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, b Backend) {
+		for _, prefix := range []string{"", "v3/check", "v3/check/"} {
+			if err := CheckConditionalWrites(t.Context(), b, prefix); err != nil {
+				t.Errorf("prefix %q: %v", prefix, err)
+			}
+		}
+		if objs, err := b.List(t.Context(), ""); err != nil || len(objs) != 0 {
+			t.Errorf("left behind: %q, %v", keysOf(objs), err)
 		}
 	})
 }
