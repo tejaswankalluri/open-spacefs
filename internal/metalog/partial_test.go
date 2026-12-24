@@ -565,7 +565,7 @@ func TestPartialEvictor(t *testing.T) {
 	}
 }
 
-// endless is a State that always lacks something else.
+// endless is a State that always lacks something else to know the name f.
 type endless struct {
 	State
 	loads uint64
@@ -580,7 +580,10 @@ func (e *endless) View(ctx context.Context, fn func(View) error) error {
 	return e.State.View(ctx, func(v View) error { return fn(endlessView{v, e.loads}) })
 }
 func (e *endless) Load(context.Context, []*NotLoadedError) error { e.loads++; return nil }
-func (v endlessView) Child(uint64, string) (uint64, error) {
+func (v endlessView) Child(dir uint64, name string) (uint64, error) {
+	if name != "f" {
+		return v.View.Child(dir, name)
+	}
 	return 0, &NotLoadedError{Ino: 100 + v.n, Entries: true}
 }
 
@@ -588,11 +591,144 @@ func TestLoadsAreLimited(t *testing.T) {
 	st := &endless{State: NewMemState()}
 	l := must[*Log](t)(open(t.Context(), Config{Backend: newSpace(t), Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
 	defer l.Close(t.Context())
-	_, err := l.Commit(t.Context(), Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "f", "x")}})
+	check(t, l.enter(t.Context()))
+	l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "fine", "x")}})
+	k := l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "f", "x")}})
+	l.leave()
+	_, err := k.Wait(t.Context())
 	wantErr(t, err, ErrNotLoaded)
 	if st.loads != maxLoads {
 		t.Errorf("%d loads", st.loads)
 	}
+}
+
+// TestLoadsOfLongQueue: getting on with the queue starts the count again.
+func TestLoadsOfLongQueue(t *testing.T) {
+	st := &stepwise{State: NewMemState(), known: map[string]int{}}
+	l := must[*Log](t)(open(t.Context(), Config{Backend: newSpace(t), Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
+	defer l.Close(t.Context())
+	check(t, l.enter(t.Context()))
+	a := l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "a", "x")}})
+	b := l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "b", "x")}})
+	l.leave()
+	must[Result](t)(a.Wait(t.Context()))
+	must[Result](t)(b.Wait(t.Context()))
+	if st.loads <= maxLoads {
+		t.Errorf("only %d loads: nothing was tested", st.loads)
+	}
+}
+
+// stepwise is a State that needs many loads, one after the other, to know a name.
+type stepwise struct {
+	State
+	known map[string]int
+	loads int
+}
+
+type stepwiseView struct {
+	View
+	s *stepwise
+}
+
+const steps = maxLoads * 2 / 3
+
+func (s *stepwise) View(ctx context.Context, fn func(View) error) error {
+	return s.State.View(ctx, func(v View) error { return fn(stepwiseView{v, s}) })
+}
+
+func (s *stepwise) Load(_ context.Context, need []*NotLoadedError) error {
+	s.loads++
+	s.known[need[0].Name[:1]]++
+	return nil
+}
+
+func (v stepwiseView) Child(dir uint64, name string) (uint64, error) {
+	for _, first := range []string{"a", name} { // b needs what a needs, and then more
+		if n := v.s.known[first]; n < steps {
+			return 0, &NotLoadedError{Ino: dir, Entries: true, Name: fmt.Sprint(first, n)}
+		}
+	}
+	return v.View.Child(dir, name)
+}
+
+// byFolder is a State that loads the whole folder of an inode.
+type byFolder struct{ *partial }
+
+func (p byFolder) Load(ctx context.Context, need []*NotLoadedError) error {
+	check(p.t, p.partial.Load(ctx, need))
+	for _, n := range need {
+		if in := p.l.inodes[n.Ino]; !n.Entries && in != nil {
+			p.loadDir(in.Parent)
+		}
+	}
+	return nil
+}
+
+// TestPartialManyRemoves: someone deletes a lot offline and starts again. That
+// must not take one load for each file.
+func TestPartialManyRemoves(t *testing.T) {
+	const folders, each = 300, 4
+	var ops []Op
+	var files []*Create
+	for i := range folders {
+		d := newDir(RootIno, fmt.Sprint("d", i))
+		ops = append(ops, d)
+		for j := range each {
+			f := newFile(d.Inode.Ino, fmt.Sprint("f", j), "x")
+			ops, files = append(ops, f), append(files, f)
+		}
+	}
+	for name, tc := range map[string]struct {
+		state func(*partial) State
+		loads int
+	}{
+		"inodes":  {func(p *partial) State { return p }, folders*each/maxMissing + 1},
+		"folders": {func(p *partial) State { return byFolder{p} }, folders*each/maxMissing + 1},
+	} {
+		b := newSpace(t)
+		first := newMachine(t, b, "A")
+		first.do(ops...)
+		p := newPartial(t, first.st, func() bool { return false })
+		l := must[*Log](t)(open(t.Context(), Config{Backend: b, Space: testSpace, State: tc.state(p)}, func(l *Log) { l.retry = fastRetry }))
+		check(t, l.enter(t.Context()))
+		stream := NewID()
+		var tickets []*Ticket
+		for i, f := range files {
+			tickets = append(tickets, l.Submit(Request{ID: TxnID{stream, uint64(i + 1)}, Ops: []Op{&Remove{Ino: f.Inode.Ino, Seen: f.Inode.Ver}}, Resubmit: true}))
+		}
+		l.leave()
+		for _, k := range tickets {
+			must[Result](t)(k.Wait(t.Context()))
+		}
+		if p.loads > tc.loads {
+			t.Errorf("%s: %d loads for %d files, want %d", name, p.loads, len(files), tc.loads)
+		}
+		check(t, l.Close(t.Context()))
+		first.sync()
+		if n := len(first.st.l.inodes); n != folders+1 {
+			t.Errorf("%s: %d inodes are left", name, n)
+		}
+		p.loadAll(first.st)
+	}
+}
+
+// vagueTx is a Tx whose ChildCount returns something along with the error.
+type vagueTx struct{ partialTx }
+
+func (vagueTx) ChildCount(dir uint64) (int64, error) {
+	return 3, &NotLoadedError{Ino: dir, Entries: true}
+}
+
+// TestCountWithError: a count that comes with an error means nothing.
+func TestCountWithError(t *testing.T) {
+	m := newMachine(t, newSpace(t), "A")
+	d := newDir(RootIno, "d")
+	m.do(d)
+	p := newPartial(t, m.st, func() bool { return false })
+	p.loadInode(d.Inode.Ino)
+	rec := &RemoveRecord{Ino: d.Inode.Ino, At: Place{RootIno, "d"}}
+	wantErr(t, applier{tx: vagueTx{partialTx{p.l, p}}, seq: 2}.record(rec), ErrNotLoaded)
+	check(t, applier{tx: vagueTx{partialTx{p.l, p}}, seq: 2, lenient: true}.record(rec))
 }
 
 // TestPartialResubmittedNumbers: for a transaction that is not new, a writer
@@ -704,6 +840,8 @@ func TestPartialBatch(t *testing.T) {
 		m.do(d)
 		dirs = append(dirs, d.Inode.Ino)
 	}
+	same := newFile(dirs[0], "same", "x")
+	m.do(same)
 	st := newPartial(t, m.st, func() bool { return false })
 	st.loadDir(RootIno)
 	l := must[*Log](t)(open(t.Context(), Config{Backend: b, Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
@@ -711,6 +849,9 @@ func TestPartialBatch(t *testing.T) {
 	check(t, l.enter(t.Context()))
 	stream := NewID()
 	var last *Ticket
+	for i := range 2 * maxMissing { // all lack the same, which counts once
+		l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{&SetAttr{Ino: same.Inode.Ino, Seen: same.Inode.Ver, Mode: ptr(uint32(i % 512))}}})
+	}
 	for i, d := range dirs {
 		in := newDir(d, "in") // and something that depends on the one before
 		last = l.Submit(Request{ID: TxnID{stream, uint64(2*i + 1)}, Ops: []Op{in}})

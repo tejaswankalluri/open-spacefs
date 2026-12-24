@@ -38,7 +38,7 @@ const (
 	fetchTimeout    = 2 * time.Minute
 	maxFloorsPerSeg = 1000
 	maxMissing      = 256    // loaded at once
-	maxLoads        = 10_000 // for one segment
+	maxLoads        = 10_000 // without getting past a transaction
 )
 
 // Config says which log to open and where the local state is.
@@ -574,6 +574,7 @@ type batch struct {
 	outcomes []outcome
 	refused  bool // some outcomes are refusals
 	next     *pending
+	judged   int // how many transactions came before the first that lacks something
 }
 
 // commit makes a batch out of the queue and tries to get it into the log. The
@@ -650,9 +651,11 @@ func (l *Log) chase(ctx context.Context) error {
 // buildLoaded is build for a state that may lack parts. Nothing is judged
 // without them: it loads what is missing and starts again. That ends, because a
 // state must keep what it was asked to load. If it does not know that much
-// later, it never will.
+// later, it never will. The limit is for a transaction that always needs something
+// else, and not for a long queue, which needs many rounds but gets on.
 func (l *Log) buildLoaded(ctx context.Context) (*batch, error) {
 	asked := map[NotLoadedError]bool{}
+	judged := 0 // the furthest that any round came
 	for rounds := 0; ; rounds++ {
 		b, missing, err := l.build(ctx)
 		if err != nil || len(missing) == 0 {
@@ -662,8 +665,11 @@ func (l *Log) buildLoaded(ctx context.Context) (*batch, error) {
 		if !ok {
 			return nil, missing[0]
 		}
+		if b.judged > judged {
+			rounds, judged = 0, b.judged
+		}
 		if asked[*missing[0]] || rounds == maxLoads {
-			return nil, fmt.Errorf("metalog: after loading %d times: %w", rounds, missing[0])
+			return nil, fmt.Errorf("metalog: loading gets nowhere: %w", missing[0])
 		}
 		for _, m := range missing {
 			asked[*m] = true
@@ -717,11 +723,13 @@ func (l *Log) build(ctx context.Context) (b *batch, missing []*NotLoadedError, e
 			out, fits, err := l.admit(state, enc, t.req, seq)
 			var m *NotLoadedError
 			if errors.As(err, &m) {
-				// See what the others need, to load it all at once. An unknown inode
-				// may just be one that a transaction before it would have made.
-				if len(missing) == 0 || m.Entries && !slices.ContainsFunc(missing, func(o *NotLoadedError) bool { return *o == *m }) {
-					missing = append(missing, m)
+				// See what the others need, to load it all at once. Now and then that is
+				// an inode that a transaction before it would have made. Asking for it
+				// is a waste, but one load for each would take far longer.
+				if len(missing) == 0 {
+					b.judged = len(b.tickets)
 				}
+				missing = appendMissing(missing, m)
 				if t.req.Resubmit {
 					missing = appendNumbers(missing, state, t.req.Ops)
 				}
@@ -774,11 +782,18 @@ func appendNumbers(missing []*NotLoadedError, v View, ops []Op) []*NotLoadedErro
 			continue
 		}
 		var m *NotLoadedError
-		if _, err := v.Inode(c.Inode.Ino); errors.As(err, &m) && *m != *missing[0] {
-			missing = append(missing, m)
+		if _, err := v.Inode(c.Inode.Ino); errors.As(err, &m) {
+			missing = appendMissing(missing, m)
 		}
 	}
 	return missing
+}
+
+func appendMissing(missing []*NotLoadedError, m *NotLoadedError) []*NotLoadedError {
+	if slices.ContainsFunc(missing, func(o *NotLoadedError) bool { return *o == *m }) {
+		return missing
+	}
+	return append(missing, m)
 }
 
 // take marks t as sent, so that its caller can no longer withdraw it. It
