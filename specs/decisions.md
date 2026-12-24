@@ -527,3 +527,140 @@ unspecified. M4 needs concrete choices so `ospacefs` can supervise detached
 
 Daemon flags remain usable without the CLI. Switching the status channel to a Unix
 socket later would only change `-admin-addr` semantics and the registry field.
+
+---
+
+## ADR-019: FastCDC via PlakarKorp/go-cdc-chunkers (per-space dedup, manifest v2)
+
+**Date:** 2026-09-03 · **Status:** accepted
+**Supersedes:** ADR-004 (fixed 4 MiB blocks); ADR-005 layout unchanged
+
+### Context
+
+ADR-004 fixed v1 at 4 MiB blocks and deferred content-defined chunking to
+Phase 2 with a promised migration tool. M5 scopes exactly that — but
+per-space only: cross-space dedup needs a global key namespace plus a
+cross-space RefChecker/sweep (a store-layout restructure), so it is deferred.
+A September 2026 eval harness (scratch, not committed) compared the two
+candidate pure-Go libraries at M5 params (min 1 MiB / target 4 MiB / max
+16 MiB) over 64–128 MiB random, 1 MiB-periodic pattern, textlike, and mixed
+corpora, measuring reassembly, geometry, sha-keyed resync on 1-byte
+prepend/mid-insert edits, indexed retrieval, concurrency under `-race`, and
+`CGO_ENABLED=0` builds.
+
+### Decision
+
+1. **Library is `PlakarKorp/go-cdc-chunkers` v1.1.0** (ISC, pure Go, no CGO in
+   dep closure — verified via `CGO_ENABLED=0` build + CgoFiles scan).
+   Alone it beat the alternative where it matters: avg chunk ≈ target on
+   every corpus (pattern 4.0 MiB) and 1-byte-edit reuse **93%+**, vs
+   `kalbasit/fastcdc` v1.0.0 averaging ~2–3× over target with max-outs and
+   28–72% reuse (its normalization sweep 0–3 had no effect at this scale).
+   In-house FastCDC rejected: chunking already runs ~30× R2 cold-fill
+   bandwidth; the subtleties (masks, normalization) are easy to get wrong,
+   as the comparison demonstrated.
+2. **Pin the versioned algo `fastcdc-v1.0.0`** (never bare `fastcdc` —
+   legacy cuts differently at identical params, proven in-eval: 32 vs 8
+   chunks on the same 32 MiB file). Manifest v2 records the exact algo
+   string alongside `target/min/max` (defaults 4/1/16 MiB, configurable).
+3. **Use `NewChunkerBuffer` with caller-pooled buffers** (one per worker;
+   bit-identical to `NewChunker` in-eval). A live chunker otherwise holds
+   2×MaxSize (32 MiB at our max) — pooling keeps peak memory proportional
+   to flusher concurrency, not chunker count.
+4. **Manifest v2 is additive with dual-read:** per-chunk `{idx, off, key,
+   len}` (explicit offsets — no `idx × size` math), `chunk_hash: "sha256"`
+   unchanged, new `file_hash: "blake3-<hex>"` whole-file identity. v1 stays
+   readable; new commits write v2. `proto.Validate` enforces `off/len`
+   contiguity + exact size sum.
+5. **Store layout unchanged** (ADR-005 holds): per-space
+   `spaces/{space}/blocks/{sha256}`. Dedup converges within a space;
+   PUTs are skipped on HEAD/exists hits. No key migration — identical bytes
+   keep identical keys across the re-chunk.
+6. **Copy-before-PUT rule:** both libs' `Next` may invalidate prior slices
+   (confirmed for kalbasit, defensively assumed for plakar) — the adapter
+   copies chunk bytes before handing them to the async flusher.
+7. **GC scope unchanged:** per-space `SpaceRefs` + space-scoped bounded
+   sweep; only the geometry assumption changes.
+
+### Consequences
+
++ Edit-resync (the M5 exit bar) met by measurement, not hope; chunk
+  granularity tracks target across corpora; dedup + migration need no layout
+  change, so M5 ships without a flag day
++ Pooled buffers + PUT-skip bound the cost at scale; versioned algo string
+  makes future chunker changes migratable per-manifest
+− One more dependency + transitive `zeebo/blake3` (used by the lib for
+  keyed tables only); ISC requires preserving its copyright in `NOTICE`
+− Plakar validates sizes lazily (constructor accepts odd params) — our
+  config layer must reject bad `target/min/max` before any chunker is built
+− Whole-file BLAKE3 library choice still open (T5-06); the lib's bundled
+  blake3 is *not* automatically the file-hash implementation
+
+### Reversibility
+
+Algo identity is per-manifest data, not code structure: adopting another
+chunker later means a new algo string + the same v1→v2-style migration.
+v1 manifests remain readable throughout, so M5 can be rolled back by
+committing v1 manifests again.
+
+---
+
+## ADR-020: Storage v3 — packs, metadata log, chunk-keyed cache
+
+**Date:** 2026-12-24 · **Status:** accepted
+**Supersedes:** ADR-005 (object layout), ADR-014/015/016 (staging, commit/GC, recovery)
+for v3 spaces, and ADR-019 §2 defaults and §5. The `fastcdc-v1.0.0` library choice stands.
+
+### Context
+
+Measured on the M5 tree: 5 store requests per small-file commit, two GETs per file at
+mount, a full manifest re-read per GC check, serial chunk uploads, and sessions that
+outlive their commit. Target: ≤10 machines, ~1M files and ~10 TB per space.
+
+### Decision
+
+1. **Strangler migration.** v3 lives in new packages beside v1/v2. The daemon switches
+   only at T6-16; old packages are deleted afterwards, in a separate task.
+2. **Object layout**, under `spaces/{space}/v3/`:
+   - `ROOT` — small JSON: format, checkpoint seq, root page ref, GC lease. CAS by ETag.
+   - `log/{seq:016x}` — immutable commit segments, created with `If-None-Match: *`.
+   - `packs/{id}` — immutable, ≤16 MiB target, random 128-bit hex id, footer index.
+     Kinds: `data` and `meta` (checkpoint pages).
+3. **Chunks:** SHA-256 identity; FastCDC min 256 KiB / target 1 MiB / max 4 MiB. Files
+   below min are one chunk.
+4. **A file record embeds chunk locations** (hash, len, pack, off), so reads never need
+   a drive-wide index. The local dedup index is a cache: a miss costs a duplicate
+   upload, never correctness. Legacy blocks are located by object key.
+5. **Namespace is inode-based:** entries keyed by (parent inode, name), so renaming a
+   directory is one record.
+6. **Commit order:** packs durable → segment PUT. On a lost race the writer applies the
+   missing segments, revalidates, and retries at the next seq. An ambiguous PUT result is
+   resolved by reading the segment back and comparing its writer id + nonce.
+7. **Conflicts:** each content update carries the base version. A mismatch commits the
+   later content as `name (conflict <host> <date>)`; no edit is silently dropped.
+8. **Small payloads** (≤64 KiB per chunk, ≤1 MiB per segment) may travel inline in the
+   segment and are folded into packs at checkpoint.
+9. **Checkpoints** are copy-on-write pages sorted by (parent inode, name). Only changed
+   pages are rewritten; large folders span pages. Mounts load pages on demand.
+10. **GC:** one lease holder. Pack states live → retiring → deleted, all via the log.
+    Commits referencing a retiring pack fail revalidation and re-upload. Deletion waits a
+    grace period; unlogged packs are orphans only after 48 h by server time. Compaction
+    logs a remap; readers that get a 404 catch up with the log and retry.
+11. **Local durability:** writes append to a shared local WAL. `close()` = in the OS page
+    cache (survives a daemon crash); `fsync()` = fdatasync, group-batched (survives power
+    loss). Upload is asynchronous. Startup replays the WAL and never wipes it.
+12. **Cache** is keyed by chunk hash: RAM tier plus disk tier, shared across files and
+    versions.
+
+### Consequences
+
++ Requests scale with bytes and commit batches, not file count; mounts are lazy
++ Several mounts can write one space with a total commit order
+− One log per space caps commits (est. 10–20/s): not a design for hundreds of machines
+− Builds before v3 cannot read v3 data and must not write to a migrated space
+− Compaction traffic grows with rewrite-heavy workloads
+
+### Reversibility
+
+v1/v2 objects are imported, not rewritten, and kept until the owner approves removal.
+Before that point rollback loses only changes made after migration.

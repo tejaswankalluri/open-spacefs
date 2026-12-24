@@ -4,7 +4,7 @@
 > States: `- [ ]` todo · `- [ ] (in progress)` · `- [x]` done.
 > Every task lists its verification method. Discovered work → § Discovered Tasks.
 
-**Current milestone: M4 (closed)** — Phase 2 deferred
+**Current milestone: M6 — Storage v3 (ADR-020)** — M5 superseded in part
 
 ---
 
@@ -220,17 +220,167 @@ Dependencies: M1 exit demo passed.
 - [x] **M4 exit demo** — `deploy/dev/demo-cli.sh` (CLI-only path)
   *Verify: PASS line; zero leftover mounts/PIDs.*
   → **Done 2026-08-29** against `m2bench`.
-## Phase 2 *(deferred — do not start without roadmap amendment)*
+
+## M5 — FastCDC Chunking & File Dedup (per-space) *(ADR-019)*
+
+Dependencies: M4 exit demo passed. Scope: per-space only; cross-space/global
+dedup deferred (store-layout restructure).
+
+- [x] T5-01 Chunker dependency + adapter (`PlakarKorp/go-cdc-chunkers`
+  v1.1.0, algo `fastcdc-v1.0.0`, `NewChunkerBuffer` pooled per worker,
+  `target/min/max` default 4/1/16 MiB with config validation, mandatory
+  copy-before-PUT).
+  *Verify: unit tests — determinism, geometry bounds, 1-byte-edit resync ≥90%
+  at ≥64 MiB scale, pooled==plain, `go test -race ./internal/chunker/`;
+  `CGO_ENABLED=0 go build ./...`; `NOTICE` carries ISC attribution.*
+  → **Done 2026-09-03**: `internal/chunker` (New/Split/SplitReader, `*[]byte`
+  pool per SA6002, eager Validate); 11 tests green incl. -race;
+  resync 93%+ prepend/mid at 64 MiB; `make build` + full `make test` green;
+  `CGO_ENABLED=0` build ok; gofumpt/vet/staticcheck clean on the package;
+  `NOTICE` attributes ISC. Note: repo-wide `make lint` still flags 6
+  pre-existing files (untouched by this task — verified via stash).
+- [x] T5-02 Manifest v2 codec (`proto/`): `chunking{algo,target,min,max}`,
+  per-chunk `{idx,off,key,len}`, `chunk_hash:"sha256"`,
+  `file_hash:"blake3-<hex>"`; `Validate` contiguity via `off/len`; dual-read
+  v1/v2 (new commits write v2).
+  *Verify: round-trip + invalid-geometry unit tests (`go test ./proto/`).*
+  → **Done 2026-09-03**: `Block.Off` always serialized; `ChunkingParams`,
+  `ChunkHash` (""|"sha256"), `FileHash` (""|"blake3-<hex>") on Manifest;
+  `Decode` derives v1 offs canonically (stored offs overwritten);
+  strict `Validate` (v1 fixed geometry incl. off check; v2 contiguity +
+  [min,max] bounds, tail may be short; `block_size==target`); `BlockSpan`
+  reads stored offs (both gens); `IsCDC()` helper; unknown algos pass
+  structurally (support enforced by consumers, locked by test). 18 proto
+  tests green incl. -race (byte-exact v1 fixture, ~40 v2 breakers, null
+  chunking, unknown-field tolerance). One-line prod fix: `committer.build`
+  stamps `Off` (v1 JSON gains explicit off; readers tolerate). Full suite
+  green; arch §4.2b documents v2.
+- [x] T5-03 Pipeline write path on CDC: cut staged bytes on content
+  boundaries (resync, not full re-chunk); committer composes variable chunks
+  keeping freeze-snapshot + optimistic CAS + grace-window GC (ADR-015);
+  PUT skipped on HEAD/exists hit.
+  *Verify: `go test -race ./internal/pipeline/` (edit-reuse, prepend-shift,
+  duplicate-converges, tail-chunk, no-op commit).*
+  → **Done 2026-09-03**: `CommitCDC` (+`EnableCDC`; v1 `Commit`/daemon wiring
+  untouched) with base-anchored span splice (no shifts — POSIX overwrites
+  only), spill-temp assembly (bounded RAM), streaming cut+upload, Stat-skip,
+  per-span tail repair (extend-or-merge), stale-freeze bounded retry;
+  `Staging.OpenCDC` + `blockCommitted` + flusher gate via `CompleteBlocks`;
+  backfill guard (loud, not silent zeros) + lowWater-gated reuse/holes (fixes
+  the v1-latent sparse-truncate class in the CDC path — v1 itself filed as
+  T5-D1). 21 tests green incl. -race (reuse ≥0.8/0.75 measured, dup PUTs==0,
+  GC reclaim via waitGone, CAS rebase across v1→v2 geometries, racing
+  appends, journal entries, 15-case span table). Full suite green;
+  gofumpt/vet/staticcheck clean on touched pkgs; `CGO_ENABLED=0` ok.
+  T5-01 amended additively (`chunker.SplitFunc` + tests). Daemon still
+  commits v1 (CDC opt-in lands with T5-04 read path).
+- [ ] (in progress) T5-04 Read path offset-based: `ReadRange` by chunk `off/len`
+  (no `idx × bs`); SQLite migration adds chunk `off` (+ file hash) columns;
+  LRU/eviction account variable lengths; readahead window in bytes with a
+  block-count cap.
+  *Verify: cache unit tests incl. sub-chunk reads spanning CDC boundaries;
+  BenchmarkWarmSubBlock vs M2 baseline.*
+- [ ] T5-05 GC + recovery for mixed v1/v2 (per-space `SpaceRefs` + bounded
+  space-scoped sweep unchanged in scope; variable-length aware).
+  *Verify: shared-chunk retention + orphan-reclaim unit tests; live remount
+  sweep reclaims dead fixed-blocks, keeps shared chunks.*
+- [ ] T5-06 Whole-file BLAKE3 identity: hash-lib choice (spike; bundled
+  `zeebo/blake3` not automatically it), commit-time compute, verify on
+  read-back, surfaced in manifest + status.
+  *Verify: unit tests — hash matches streaming reference; mismatch rejected.*
+- [ ] T5-07 CLI + observability: `cache.chunker_{target,min,max}` knobs via
+  `ospacefs config`; `status`/`GET /v1/status` report logical-vs-stored
+  bytes, dedup ratio, shared-chunk counts; `specs/benchmarks/M5-dedup.md`.
+  *Verify: `status --json` on a deduped space shows ratio >1.*
+- [ ] T5-08 Offline migration `ospacefs migrate --space S [--dry-run]`:
+  v1 → v2 idempotent (rerun uploads nothing new); dead fixed-blocks GC'd
+  after grace; rollback = old manifests untouched until commit confirms.
+  *Verify: migrate twice against live R2; second run zero PUTs; v1 space
+  still readable pre-cutover.*
+- [ ] **M5 exit demo** — `deploy/dev/demo-dedup.sh` (single space, ≤500 MiB)
+  *Verify: PASS line; same-space 100 MiB dup stores ≈1×; 1-byte head insert
+  reuses >90% keys; file_hash verifies; remount byte-exact; shared blocks
+  survive one-copy delete; space left clean, zero leftover mounts/PIDs.*
+
+## Phase 2 *(remaining, deferred — do not start without roadmap amendment)*
 
 Control plane (gRPC/Postgres/Redis), packaging (brew/deb/rpm/launchd/systemd),
-FastCDC + dedup (content-addressed identities, BLAKE3-class), E2E encryption, Windows
+cross-space/global dedup (store-layout restructure), E2E encryption, Windows
 backend, metadata-heavy dev-tree workloads (npm i / cargo build at 10k+-file scale —
 see roadmap Phase 2; incl. snapshot schema upgrades: directory-path table, aggregate
 columns, closure-table hierarchy).
 
 ---
 
+## M6 — Storage v3 (ADR-020)
+
+Replaces the remaining M5 work: T5-04 landed as groundwork; T5-05…T5-08 are superseded
+by the tasks below. Integration branch: `m6-scale`.
+
+**Workflow for every task**
+1. *Implement* on branch `t6-NN`, in its own worktree, touching only the files it owns.
+2. *Test:* unit tests plus failure cases; `go test -race` on touched packages, `go vet`, gofmt.
+3. *Peer review* by a different agent that did not write the code. It reads the diff, runs
+   the tests, and tries to break it. Verdict: APPROVE or CHANGES with file:line reasons.
+4. *Fix* and re-review until approved.
+5. *Merge* by the coordinator only, after the full race suite passes on the merged tree.
+   Task boxes and the session log are updated by the coordinator to avoid conflicts.
+
+**Wave 0 — base (coordinator)**
+- [x] T6-01 Commit the M5 tree in pieces, fix the two red tests, stop the daemon enabling CDC.
+  *Verify: full race suite green.* → **Done 2026-12-24**.
+
+**Wave 1 — independent foundations (parallel)**
+- [ ] T6-02 Scale harness. Owns `internal/scaletest/`. Counting/latency/fault-injecting
+  Backend wrapper; request-count baselines for today's paths; v3 budgets as skipped tests.
+  *Verify: reproduces 5 requests/small file and 2 GETs/file at mount.*
+- [ ] T6-03 Store. Owns `internal/store/`. Conditional PUT (`If-None-Match`, `If-Match`),
+  ETag reads, paged listing after a key, GET without the extra HEAD.
+  *Verify: shared conformance tests on memory + S3 adapter against a fake HTTP server.*
+- [ ] T6-04 Pack format. Owns `internal/pack/`. Builder, footer index, range planning,
+  corruption detection. *Verify: round-trip, fuzzed footer, truncation and bit-flip tests.*
+- [ ] T6-05 Local WAL. Owns `internal/wal/`. Append, group fsync, replay, torn-tail
+  handling, space reclaim, disk cap with backpressure.
+  *Verify: kill -9 subprocess test; every synced record survives.*
+- [ ] T6-06 Chunk cache. Owns `internal/chunkcache/`. RAM + disk tiers, real LRU-class
+  eviction, single-flight fill, hash check on fill.
+  *Verify: budget held under concurrent load; survives restart; race-clean.*
+
+**Wave 2 — metadata and write path**
+- [ ] T6-07 Log records, segment codec, conditional append, catch-up, conflicts. Owns
+  `internal/metalog/`. Needs T6-03, T6-04. *Verify: N concurrent writers, no lost commit.*
+- [ ] T6-08 Dedup index and local namespace DB. Owns `internal/nsdb/`. Needs T6-07 record types.
+- [ ] T6-09 Streaming ingest: WAL → FastCDC → parallel packs → group commit. Owns
+  `internal/ingest/`. Needs T6-04, T6-05, T6-07, T6-08.
+- [ ] T6-10 go-nfs durability fix (honest WRITE stability + COMMIT). Owns the go-nfs patch
+  and `internal/vfs/nfs/`. Needs T6-05.
+
+**Wave 3 — scale-out**
+- [ ] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
+- [ ] T6-12 Read path: file record → chunk cache → merged range reads. Needs T6-06, T6-07.
+- [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
+- [ ] T6-14 Import of v1/v2 manifests. Needs T6-07.
+
+**Wave 4 — switch over**
+- [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
+- [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
+- [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
+
 ## Discovered Tasks
+
+- [ ] T5-D1 v1 commit resurrects truncated-away bytes on shrink-then-sparse-
+  regrow: fixed `compose` reuses untouched base blocks (and merges base
+  suffixes) without consulting the truncate low-water mark, so e.g.
+  truncate(0) + write at 5 MiB publishes the old blocks 0–1 instead of
+  zeros (proven 2026-09-03 with a throwaway probe: seed 2×512 KiB,
+  truncate 0, write 8 B at 5 MiB → manifest references old keys in
+  [0,1 MiB)). CDC path is immune (lowWater-gated reuse/holes + discard
+  seeds, locked by TestCDCSparseAfterFullTruncate). Fix = gate v1 reuse
+  and base-merge reads below frozen lowWater (FrozenView.LowWater already
+  carried); verify with the probe as a regression test + full suite.
+  *Verify: new TestCommitSparseAfterTruncate asserting zeros; `go test
+  -race ./internal/pipeline/`; live daemon still on v1 until T5-04, so fix
+  before any v1 production reliance debate — narrow, corruption-class.*
 
 - [ ] T2-D3 In-process block-presence memo: map-backed lookup replacing the one
       remaining per-RPC SQLite query (`IsBlockCached`); SQLite stays as
@@ -276,6 +426,61 @@ columns, closure-table hierarchy).
 ---
 
 ## Session Log
+
+**2026-09-03 — T5-03: CDC write path landed**
+
+`CommitCDC`/`EnableCDC` + `Staging.OpenCDC` + `blockCommitted` + flusher
+gate + `chunker.SplitFunc`. 21 CDC tests green incl. `-race` (edit-reuse,
+shift, dup-converge with 0 PUTs, tail/empty, no-op stability, shrink incl.
+boundary + GC reclaim, extend, mixed v1→v2, CAS rebase, racing appends,
+journal entries, backfill guard, sparse-after-truncate, 15-case spans).
+Found live while testing: (1) my own concurrent-assertion compared unequal
+lengths (impl was correct — firstDiff=-1); (2) staged zero-prefixes over
+existing data need the backfill discipline → loud guard, not silent zeros;
+(3) genuine latent v1 corruption (shrink-then-sparse-regrow resurrects
+truncated bytes — proven by probe, CDC immune) filed as T5-D1, not fixed
+here. Full suite + `-race` green; lint trio clean on touched pkgs (repo-wide
+`make lint` still red on the same 6 pre-existing files); `CGO_ENABLED=0` ok;
+architecture §5.2 CDC note added.
+**Next:** T5-04 read path offset-based (then daemon opts into CDC).
+Blockers: none (T5-D1 tracked separately).
+
+**2026-09-03 — T5-02: manifest v2 codec landed**
+
+`proto` gains `Block.Off` (always serialized), `ChunkingParams`,
+`ChunkHash`/`FileHash` with format validation, v1-off derivation in
+`Decode`, strict split `validateV1`/`validateV2`, offset-based `BlockSpan`,
+`IsCDC()`. 18 tests incl. byte-exact v1 fixture, bogus-off overwrite lock,
+~40 v2 breakers, structural-acceptance of unknown algos. Strict validation
+surfaced two real call-site gaps pre-commit: `committer.build` now stamps
+`Off` (1 line; v1 JSON gains explicit off, tolerated by all readers) and the
+test helper sets it. Full suite + `-race` green; gofumpt/vet/staticcheck
+clean on proto+pipeline; `CGO_ENABLED=0` build ok; architecture §4.2b added.
+**Next:** T5-03 pipeline CDC write path. Blockers: none.
+
+**2026-09-03 — T5-01: chunker adapter landed**
+
+`internal/chunker` wraps plakar `fastcdc-v1.0.0` (pooled `*[]byte` buffers,
+eager size validation, owned-copy chunks, Split/SplitReader). 11 unit tests
+green incl. `-race` (geometry, determinism, pooled==plain, copy isolation,
+8-worker sharing, 64 MiB resync ≥90%, dup == 1.0). Full `make test` green;
+`CGO_ENABLED=0` build ok; package clean under gofumpt/vet/staticcheck
+(SA6002 pool-pointer fix applied). `NOTICE` updated with ISC attribution.
+Repo-wide `make lint` still red on 6 pre-existing files — left untouched.
+**Next:** T5-02 manifest v2 codec. Blockers: none.
+
+**2026-09-03 — M5 scoped (per-space) + chunker eval + ADR-019 + T5-xx**
+
+Eval harness (scratch `/tmp/.../cdc-eval`, not committed) compared
+`PlakarKorp/go-cdc-chunkers` vs `kalbasit/fastcdc` at 1/4/16 MiB over
+64–128 MiB corpora: plakar avg ≈ target everywhere with 93%+ 1-byte-edit
+resync; kalbasit ~2–3× over target, 28–72% resync, norm sweep inert —
+rejected, as was in-house FastCDC. Owner narrowed M5 to per-space dedup
+(cross-space needs a store-layout restructure — deferred). Specs: roadmap M5
+rewritten (plakar `fastcdc-v1.0.0` pinned, layout unchanged, single-space
+exit demo); ADR-019 accepted (supersedes ADR-004); tasks banner → M5 with
+T5-01…T5-08 + exit demo; Phase 2 paragraph updated.
+**Next:** T5-01 chunker adapter. Blockers: none.
 
 **2026-08-29 — Linux FUSE read-write + shared write registry**
 

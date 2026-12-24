@@ -103,6 +103,46 @@ Rules:
   advisory locking arrives with the control plane).
 - Last block may be short (`len < block_size`).
 
+### 4.2b Manifest schema (v2, CDC — M5, ADR-019)
+
+```json
+{
+  "version": 8,
+  "file_uuid": "0192f3a4-b5c6-7890-abcd-ef0123456789",
+  "space": "projects",
+  "path": "renders/shot_010.mov",
+  "size": 10737418240,
+  "block_size": 4194304,
+  "mtime_unix": 1779000000,
+  "writer": "ospacefsd@host-a",
+  "blocks": [
+    { "idx": 0, "off": 0, "key": "<hex sha256>", "len": 3909098 },
+    { "idx": 1, "off": 3909098, "key": "<hex sha256>", "len": 4516702 }
+  ],
+  "chunking": { "algo": "fastcdc-v1.0.0", "target_size": 4194304,
+                "min_size": 1048576, "max_size": 16777216 },
+  "chunk_hash": "sha256",
+  "file_hash": "blake3-<64 hex>"
+}
+```
+
+- `chunking == nil` means v1 (§4.2). V1 documents predate stored offsets:
+  `Decode` derives `off = idx × block_size` (canonical v1 semantics; any
+  stored `off` in a chunking-less document is overwritten, never trusted).
+- v2 rules: `block_size` carries the chunker target (must equal
+  `chunking.target_size`); `chunk_hash` is `""` (default) or `"sha256"` —
+  chunk keys stay hex sha256, so identical bytes keep identical keys across
+  the v1→v2 re-chunk (no key migration); `file_hash` is `""` (absent, v1)
+  or `"blake3-<hex>"` (whole-file identity, computed T5-06).
+- Validation is contiguity-based, not count-based: `off[0] == 0`,
+  `off[i+1] == off[i] + len[i]`, lengths sum to `size`; every chunk within
+  `[1, max_size]`, non-final chunks `≥ min_size` (only the tail may be
+  short). `proto` checks wire structure only — which `algo` strings this
+  daemon can cut is enforced by `internal/chunker` (the legacy unversioned
+  `"fastcdc"` cuts different boundaries and must never be recorded).
+- Dual-read: new code reads v1 and v2; all new commits write v2 (T5-03).
+  The per-space block layout (§4.1) and CAS/GC discipline are unchanged.
+
 ### 4.3 Local SQLite schema (sketch)
 
 ```sql
@@ -251,6 +291,19 @@ Notes (as implemented, T3-01 — details in ADR-014):
   in-flight readers may still hold the old manifest) and a final RefChecker consult so
   content shared across files survives (blocks are content-addressed). A nil RefChecker
   retains everything; orphans and crash debris are backstopped by the T3-03 mount sweep.
+- **CDC commits (T5-03, ADR-019):** `Committer.CommitCDC` (armed by `EnableCDC`;
+  daemon still uses v1 `Commit`) cuts v2 manifests: spans covering staged ranges
+  (plus shrink straddles, extension tails, and shrink-then-regrow discard zones)
+  are assembled via spill-dir temp files (bounded RAM, crash-swept with staging),
+  cut with `fastcdc-v1.0.0` (`internal/chunker`, pooled buffers, synchronous
+  per-chunk upload), and uploaded only when HEAD misses; clean spans reuse base
+  chunks verbatim (POSIX has no inserts, so offsets never shift). Base reuse and
+  clean-hole reads are gated below the frozen truncate low-water mark (v1
+  reuses across it — see T5-D1); staged zero-prefixes over existing data require
+  the backfill hook (same discipline as v1 partial overwrites), enforced loudly
+  at compose time. Sessions from `Staging.OpenCDC` report no `CompleteBlocks`,
+  so the flusher never uploads fixed staging blocks for them (orphan keys).
+  Write-during-compose aborts the attempt for a bounded retry (CAS-style).
 - **Transport wiring (T3-04, ADR-017):** mutable state lives in `internal/vfs/writes`
   (path-keyed registry shared by NFS and FUSE). NFS (`internal/vfs/nfs`) wraps it
   with billy handles (stateless per-RPC views — go-nfs opens a fresh handle per
