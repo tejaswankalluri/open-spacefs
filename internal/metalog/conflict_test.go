@@ -426,6 +426,16 @@ func TestAtomicSaves(t *testing.T) {
 	}
 	wantTree(t, B.st, "report.docx=from A", "report (conflict B DATE).docx=save 4")
 
+	// A folder does not take the place of the copy, or the file would be lost.
+	d := newDir(RootIno, "d")
+	B.do(d)
+	r := B.do(&Rename{Ino: d.Inode.Ino, Parent: RootIno, Name: "report.docx", Replace: cur.Ino, ReplaceSeen: cur.Ver})
+	if e := r.Effects[0]; !e.Diverted || e.Ino != d.Inode.Ino || B.inode(cur.Ino) == nil {
+		t.Errorf("folder over a file that is a copy now: %+v", e)
+	}
+	wantTree(t, B.st, "report.docx=from A", "report (conflict B DATE).docx=save 4", "report.docx (conflict B DATE)/")
+	B.do(&Remove{Ino: d.Inode.Ino})
+
 	// If the version to replace has moved and its name is free, both are kept.
 	g, h := newFile(RootIno, "g", "g"), newFile(RootIno, "h", "h")
 	B.do(g, h, &Rename{Ino: g.Inode.Ino, Seen: g.Inode.Ver, Parent: RootIno, Name: "g2"})

@@ -43,8 +43,15 @@ func (e *NotLoadedError) Is(target error) bool { return target == ErrNotLoaded }
 type Loader interface {
 	// Load gets all of need, so that the View knows whether they exist and what
 	// they are. It must bring what it reads up to the State's Position, which
-	// stays the same. What was loaded has to stay until the next Apply, or the Log
-	// might never have all it needs at the same time.
+	// stays the same.
+	//
+	// Everything that was loaded since the last Apply has to stay until the next
+	// one, not only what the last call asked for. The Log calls Load as often as
+	// it finds something else missing and needs all of it together. If it misses
+	// something again that it had asked for, the commit fails with ErrNotLoaded.
+	//
+	// If many single names of one folder are asked for, load the whole folder:
+	// the Log may try names it makes up, and these are new each time.
 	Load(ctx context.Context, need []*NotLoadedError) error
 }
 
@@ -65,6 +72,10 @@ type Change struct {
 // the inode itself. The zero value is no change. All it holds is absolute, so it
 // fits the inode as it was in any segment from the first change's on, up to the
 // last change's, and just before.
+//
+// Moves gets longer with every rename. When the State goes over to a checkpoint
+// of segment C, it can drop the moves up to C. Before that, only loading the
+// inode ends its Patch.
 type Patch struct {
 	Removed bool
 	Moves   []Move

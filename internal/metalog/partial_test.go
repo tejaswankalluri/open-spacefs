@@ -26,6 +26,7 @@ type partial struct {
 	gone    map[uint64]bool   // inodes that are known not to exist any more
 	patches map[uint64]*Patch // of unknown inodes, since the first checkpoint
 	loads   int
+	unloads int
 }
 
 // newPartial starts from a checkpoint with only the folders pick chooses.
@@ -223,6 +224,25 @@ func (p *partial) Apply(_ context.Context, s *Segment) error {
 	return nil
 }
 
+// unload forgets the entries of a folder that are as in the checkpoint.
+func (p *partial) unload(dir uint64) {
+	delete(p.loaded, dir)
+	for ino, n := range maps.Clone(p.l.inodes) {
+		old := p.base.l.inodes[ino]
+		if n.Parent != dir || ino == RootIno || old == nil {
+			continue
+		}
+		var now, then Digest
+		check(p.t, errors.Join(now.Inode(n, p.l.contents[ino]), then.Inode(old, p.base.l.contents[ino])))
+		if now == then {
+			delete(p.l.inodes, ino)
+			delete(p.l.contents, ino)
+			p.unlink(ino, n.place())
+			p.unloads++
+		}
+	}
+}
+
 // tidy removes the entries that hide something, as there is nothing below.
 func (p *partial) tidy() {
 	l := p.l
@@ -347,7 +367,7 @@ func randomOps(r *rand.Rand, st *MemState) []Op {
 // without loading anything, know nothing wrong at any time, and are equal to the
 // others once everything is loaded, also from a newer checkpoint.
 func TestPartialReplay(t *testing.T) {
-	patched, moved := 0, 0
+	patched, moved, unloaded := 0, 0, 0
 	for seed := range uint64(*partialRounds) {
 		r := rand.New(rand.NewPCG(seed, 21))
 		b := newSpace(t)
@@ -391,6 +411,14 @@ func TestPartialReplay(t *testing.T) {
 					old, _ := p.base.l.Position()
 					p.base = at[int(old.Seq)+r.IntN(i+2-int(old.Seq))].Clone()
 				}
+				if r.IntN(8) == 0 {
+					for _, ino := range slices.Sorted(maps.Keys(p.loaded)) {
+						if r.IntN(2) == 0 {
+							p.unload(ino)
+						}
+					}
+					p.compare(at[i+1])
+				}
 				if r.IntN(15) == 0 {
 					for ino, n := range at[i+1].l.inodes {
 						if n.Type == TypeDir && r.IntN(4) == 0 {
@@ -400,14 +428,15 @@ func TestPartialReplay(t *testing.T) {
 					p.compare(at[i+1])
 				}
 			}
+			unloaded += p.unloads
 			p.loadAll(at[len(segs)])
 		}
 		if t.Failed() {
 			t.Fatalf("seed %d", seed)
 		}
 	}
-	if patched == 0 || moved == 0 {
-		t.Errorf("%d patches, %d moves: nothing was tested", patched, moved)
+	if patched == 0 || moved == 0 || unloaded == 0 {
+		t.Errorf("%d patches, %d moves, %d unloaded: nothing was tested", patched, moved, unloaded)
 	}
 }
 
@@ -503,6 +532,245 @@ type idleLoader struct{ State }
 
 func (idleLoader) Load(context.Context, []*NotLoadedError) error { return nil }
 
+// evictor is a State that keeps only what the last Load asked for.
+type evictor struct {
+	*partial
+	fresh func() *partial
+}
+
+func (e *evictor) Load(ctx context.Context, need []*NotLoadedError) error {
+	loads := e.loads
+	*e.partial = *e.fresh()
+	e.loads = loads
+	return e.partial.Load(ctx, need[:1])
+}
+
+// TestPartialEvictor: a State that breaks the rule for Load gets an error, not an
+// endless loop.
+func TestPartialEvictor(t *testing.T) {
+	b := newSpace(t)
+	m := newMachine(t, b, "A")
+	from, to := newDir(RootIno, "from"), newDir(RootIno, "to")
+	f := newFile(from.Inode.Ino, "f", "x")
+	m.do(from, to, f)
+	fresh := func() *partial { return newPartial(t, m.st, func() bool { return false }) }
+	st := &evictor{fresh(), fresh}
+	l := must[*Log](t)(open(t.Context(), Config{Backend: b, Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
+	defer l.Close(t.Context())
+	_, err := l.Commit(t.Context(), Request{ID: TxnID{NewID(), 1}, Ops: []Op{
+		&Rename{Ino: f.Inode.Ino, Seen: f.Inode.Ver, Parent: to.Inode.Ino, Name: "g"}}})
+	wantErr(t, err, ErrNotLoaded)
+	if st.loads > 10 {
+		t.Errorf("%d loads", st.loads)
+	}
+}
+
+// endless is a State that always lacks something else to know the name f.
+type endless struct {
+	State
+	loads uint64
+}
+
+type endlessView struct {
+	View
+	n uint64
+}
+
+func (e *endless) View(ctx context.Context, fn func(View) error) error {
+	return e.State.View(ctx, func(v View) error { return fn(endlessView{v, e.loads}) })
+}
+func (e *endless) Load(context.Context, []*NotLoadedError) error { e.loads++; return nil }
+func (v endlessView) Child(dir uint64, name string) (uint64, error) {
+	if name != "f" {
+		return v.View.Child(dir, name)
+	}
+	return 0, &NotLoadedError{Ino: 100 + v.n, Entries: true}
+}
+
+func TestLoadsAreLimited(t *testing.T) {
+	st := &endless{State: NewMemState()}
+	l := must[*Log](t)(open(t.Context(), Config{Backend: newSpace(t), Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
+	defer l.Close(t.Context())
+	check(t, l.enter(t.Context()))
+	l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "fine", "x")}})
+	k := l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "f", "x")}})
+	l.leave()
+	_, err := k.Wait(t.Context())
+	wantErr(t, err, ErrNotLoaded)
+	if st.loads != maxLoads {
+		t.Errorf("%d loads", st.loads)
+	}
+}
+
+// TestLoadsOfLongQueue: getting on with the queue starts the count again.
+func TestLoadsOfLongQueue(t *testing.T) {
+	st := &stepwise{State: NewMemState(), known: map[string]int{}}
+	l := must[*Log](t)(open(t.Context(), Config{Backend: newSpace(t), Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
+	defer l.Close(t.Context())
+	check(t, l.enter(t.Context()))
+	a := l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "a", "x")}})
+	b := l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "b", "x")}})
+	l.leave()
+	must[Result](t)(a.Wait(t.Context()))
+	must[Result](t)(b.Wait(t.Context()))
+	if st.loads <= maxLoads {
+		t.Errorf("only %d loads: nothing was tested", st.loads)
+	}
+}
+
+// stepwise is a State that needs many loads, one after the other, to know a name.
+type stepwise struct {
+	State
+	known map[string]int
+	loads int
+}
+
+type stepwiseView struct {
+	View
+	s *stepwise
+}
+
+const steps = maxLoads * 2 / 3
+
+func (s *stepwise) View(ctx context.Context, fn func(View) error) error {
+	return s.State.View(ctx, func(v View) error { return fn(stepwiseView{v, s}) })
+}
+
+func (s *stepwise) Load(_ context.Context, need []*NotLoadedError) error {
+	s.loads++
+	s.known[need[0].Name[:1]]++
+	return nil
+}
+
+func (v stepwiseView) Child(dir uint64, name string) (uint64, error) {
+	for _, first := range []string{"a", name} { // b needs what a needs, and then more
+		if n := v.s.known[first]; n < steps {
+			return 0, &NotLoadedError{Ino: dir, Entries: true, Name: fmt.Sprint(first, n)}
+		}
+	}
+	return v.View.Child(dir, name)
+}
+
+// byFolder is a State that loads the whole folder of an inode.
+type byFolder struct{ *partial }
+
+func (p byFolder) Load(ctx context.Context, need []*NotLoadedError) error {
+	check(p.t, p.partial.Load(ctx, need))
+	for _, n := range need {
+		if in := p.l.inodes[n.Ino]; !n.Entries && in != nil {
+			p.loadDir(in.Parent)
+		}
+	}
+	return nil
+}
+
+// TestPartialManyRemoves: someone deletes a lot offline and starts again. That
+// must not take one load for each file.
+func TestPartialManyRemoves(t *testing.T) {
+	const folders, each = 300, 4
+	var ops []Op
+	var files []*Create
+	for i := range folders {
+		d := newDir(RootIno, fmt.Sprint("d", i))
+		ops = append(ops, d)
+		for j := range each {
+			f := newFile(d.Inode.Ino, fmt.Sprint("f", j), "x")
+			ops, files = append(ops, f), append(files, f)
+		}
+	}
+	for name, tc := range map[string]struct {
+		state func(*partial) State
+		loads int
+	}{
+		"inodes":  {func(p *partial) State { return p }, folders*each/maxMissing + 1},
+		"folders": {func(p *partial) State { return byFolder{p} }, folders*each/maxMissing + 1},
+	} {
+		b := newSpace(t)
+		first := newMachine(t, b, "A")
+		first.do(ops...)
+		p := newPartial(t, first.st, func() bool { return false })
+		l := must[*Log](t)(open(t.Context(), Config{Backend: b, Space: testSpace, State: tc.state(p)}, func(l *Log) { l.retry = fastRetry }))
+		check(t, l.enter(t.Context()))
+		stream := NewID()
+		var tickets []*Ticket
+		for i, f := range files {
+			tickets = append(tickets, l.Submit(Request{ID: TxnID{stream, uint64(i + 1)}, Ops: []Op{&Remove{Ino: f.Inode.Ino, Seen: f.Inode.Ver}}, Resubmit: true}))
+		}
+		l.leave()
+		for _, k := range tickets {
+			must[Result](t)(k.Wait(t.Context()))
+		}
+		if p.loads > tc.loads {
+			t.Errorf("%s: %d loads for %d files, want %d", name, p.loads, len(files), tc.loads)
+		}
+		check(t, l.Close(t.Context()))
+		first.sync()
+		if n := len(first.st.l.inodes); n != folders+1 {
+			t.Errorf("%s: %d inodes are left", name, n)
+		}
+		p.loadAll(first.st)
+	}
+}
+
+// vagueTx is a Tx whose ChildCount returns something along with the error.
+type vagueTx struct{ partialTx }
+
+func (vagueTx) ChildCount(dir uint64) (int64, error) {
+	return 3, &NotLoadedError{Ino: dir, Entries: true}
+}
+
+// TestCountWithError: a count that comes with an error means nothing.
+func TestCountWithError(t *testing.T) {
+	m := newMachine(t, newSpace(t), "A")
+	d := newDir(RootIno, "d")
+	m.do(d)
+	p := newPartial(t, m.st, func() bool { return false })
+	p.loadInode(d.Inode.Ino)
+	rec := &RemoveRecord{Ino: d.Inode.Ino, At: Place{RootIno, "d"}}
+	wantErr(t, applier{tx: vagueTx{partialTx{p.l, p}}, seq: 2}.record(rec), ErrNotLoaded)
+	check(t, applier{tx: vagueTx{partialTx{p.l, p}}, seq: 2, lenient: true}.record(rec))
+}
+
+// TestPartialResubmittedNumbers: for a transaction that is not new, a writer
+// makes sure that nobody has its inode numbers, as a complete state would stop
+// at a second inode of the same number.
+func TestPartialResubmittedNumbers(t *testing.T) {
+	b := newSpace(t)
+	m := newMachine(t, b, "A")
+	d1, d2 := newDir(RootIno, "d1"), newDir(RootIno, "d2")
+	f, d := newFile(d1.Inode.Ino, "f", "x"), newDir(d1.Inode.Ino, "sub")
+	m.do(d1, d2, f, d)
+	m.do(&Rename{Ino: f.Inode.Ino, Seen: f.Inode.Ver, Parent: d2.Inode.Ino, Name: "g"})
+	m.do(&Rename{Ino: d.Inode.Ino, Parent: d2.Inode.Ino, Name: "sub2"})
+	m.do(newDir(d1.Inode.Ino, "sub")) // a second attempt at d would merge with it: an alias
+	st := newPartial(t, m.st, func() bool { return false })
+	l := must[*Log](t)(open(t.Context(), Config{Backend: b, Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
+	defer l.Close(t.Context())
+	st.loadDir(RootIno)
+	st.loadDir(d1.Inode.Ino) // so nothing but the number is missing
+	for _, op := range []Op{f, d} {
+		_, err := l.Commit(t.Context(), Request{ID: TxnID{NewID(), 1}, Ops: []Op{op}, Resubmit: true})
+		wantErr(t, err, ErrInodeExists)
+	}
+	m.sync() // does not stop
+
+	// After a restart many are submitted again. They are looked up together.
+	st.loads = 0
+	check(t, l.enter(t.Context()))
+	stream := NewID()
+	var last *Ticket
+	for i := range 200 {
+		last = l.Submit(Request{ID: TxnID{stream, uint64(i + 1)}, Ops: []Op{newFile(d1.Inode.Ino, fmt.Sprint(i), "x")}, Resubmit: true})
+	}
+	l.leave()
+	must[Result](t)(last.Wait(t.Context()))
+	if st.loads > 3 {
+		t.Errorf("%d loads for 200 new files", st.loads)
+	}
+	m.sync()
+	st.loadAll(m.st)
+}
+
 // TestPartialDeadFolder: the folder that takes the place of a deleted one has a
 // new number each time the Log decides, and no checkpoint knows it.
 func TestPartialDeadFolder(t *testing.T) {
@@ -572,6 +840,8 @@ func TestPartialBatch(t *testing.T) {
 		m.do(d)
 		dirs = append(dirs, d.Inode.Ino)
 	}
+	same := newFile(dirs[0], "same", "x")
+	m.do(same)
 	st := newPartial(t, m.st, func() bool { return false })
 	st.loadDir(RootIno)
 	l := must[*Log](t)(open(t.Context(), Config{Backend: b, Space: testSpace, State: st}, func(l *Log) { l.retry = fastRetry }))
@@ -579,6 +849,9 @@ func TestPartialBatch(t *testing.T) {
 	check(t, l.enter(t.Context()))
 	stream := NewID()
 	var last *Ticket
+	for i := range 2 * maxMissing { // all lack the same, which counts once
+		l.Submit(Request{ID: TxnID{NewID(), 1}, Ops: []Op{&SetAttr{Ino: same.Inode.Ino, Seen: same.Inode.Ver, Mode: ptr(uint32(i % 512))}}})
+	}
 	for i, d := range dirs {
 		in := newDir(d, "in") // and something that depends on the one before
 		last = l.Submit(Request{ID: TxnID{stream, uint64(2*i + 1)}, Ops: []Op{in}})
@@ -607,6 +880,16 @@ func TestPatchAdd(t *testing.T) {
 		if got := p.PlaceAt(seq); got != want {
 			t.Errorf("at %d: %+v", seq, got)
 		}
+	}
+	again := p
+	check(t, again.Add(&Change{Seq: 10, At: c, Mode: ptr(uint32(2)), Mtime: ptr(int64(8))}))
+	if *again.Mode != 2 || *again.Mtime != 8 || *p.Mode != 1 {
+		t.Errorf("the second change of attributes is lost: %+v", again)
+	}
+	written := Patch{}
+	check(t, written.Add(&Change{Seq: 4, At: a, Ver: 9, Content: &Content{}}))
+	for _, typ := range []FileType{TypeDir, TypeSymlink} {
+		wantErr(t, written.Apply(&Inode{Ino: 9, Parent: 1, Name: "a", Type: typ}), ErrDiverged)
 	}
 	one, two := p, p // a State that rolls back goes on from the same Patch twice
 	check(t, one.Add(&Change{Seq: 10, At: c, To: &a}))
