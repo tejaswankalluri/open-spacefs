@@ -356,8 +356,6 @@ by the tasks below. Integration branch: `m6-scale`.
 - [ ] T6-08 Dedup index and local namespace DB. Owns `internal/nsdb/`. Needs T6-07 record types.
 - [ ] T6-09 Streaming ingest: WAL → FastCDC → parallel packs → group commit. Owns
   `internal/ingest/`. Needs T6-04, T6-05, T6-07, T6-08.
-- [ ] T6-10 go-nfs durability fix (honest WRITE stability + COMMIT). Owns the go-nfs patch
-  and `internal/vfs/nfs/`. Needs T6-05.
 
 **Wave 3 — scale-out**
 - [ ] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
@@ -369,6 +367,11 @@ by the tasks below. Integration branch: `m6-scale`.
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
 - [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
+
+**Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
+macOS code must keep compiling. v3 stays off by default there until tested on a real Mac.
+- [ ] T6-10 go-nfs durability fix (honest WRITE stability + COMMIT). Owns the go-nfs patch
+  and `internal/vfs/nfs/`. Needs T6-05.
 
 ## Discovered Tasks
 
