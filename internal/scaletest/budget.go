@@ -14,12 +14,16 @@ type Budget struct {
 	Ops       map[Op]int64
 	BytesUp   int64
 	BytesDown int64
+
+	// AllowIdle accepts a snapshot without any requests: "at most N, possibly
+	// zero". By default that is an error, because a workload that never reached
+	// the backend stays within every limit.
+	AllowIdle bool
 }
 
 // Check returns one message per problem: an exceeded limit, and anything that
 // makes the comparison meaningless, namely a budget without limits, an unknown
-// Op, requests still in flight, or no requests at all. To assert that nothing
-// was requested use AssertOps with a nil map.
+// Op, requests still in flight, or no requests at all unless AllowIdle is set.
 func (bu Budget) Check(s Snapshot) []string {
 	out := sanity(s, bu.Ops)
 	limit := func(name string, got, most int64) {
@@ -30,7 +34,7 @@ func (bu Budget) Check(s Snapshot) []string {
 	if bu.Requests == 0 && len(bu.Ops) == 0 && bu.BytesUp == 0 && bu.BytesDown == 0 {
 		out = append(out, "budget sets no limits")
 	}
-	if s.Requests() == 0 {
+	if s.Requests() == 0 && !bu.AllowIdle {
 		out = append(out, "no requests were made: the workload did not reach this backend")
 	}
 	if bu.Requests != 0 {

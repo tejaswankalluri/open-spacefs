@@ -6,16 +6,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
 // Gate measures upload (or any request) concurrency independently of CPU
 // speed. It holds matching requests until Want of them are waiting at once,
-// keeps them for Linger so that surplus ones have time to show up, and then
-// lets everything through. If Want is not reached within Timeout of the first
+// keeps them until none has arrived for Linger, so that surplus ones have time
+// to show up, and then lets everything through. If Want is not reached within Timeout of the first
 // arrival it gives up and opens. Peak covers the whole run, not only the hold.
 type Gate struct {
-	Op      Op
-	Match   func(key string) bool // nil matches every key
+	Op Op
+	// Match selects requests by key and, for PUTs, by the first bytes of the
+	// body (at most 16; nil otherwise). A nil Match selects every request.
+	Match   func(key string, head []byte) bool
 	Want    int
 	Timeout time.Duration
 	Linger  time.Duration
@@ -24,7 +28,8 @@ type Gate struct {
 	open      chan struct{}
 	isOpen    bool
 	started   bool
-	reached   bool
+	linger    *time.Timer // set once Want is reached
+	lingerEnd time.Time
 	cur, peak int
 }
 
@@ -59,8 +64,8 @@ func (g *Gate) Check() error {
 	return nil
 }
 
-func (g *Gate) matches(op Op, key string) bool {
-	return op == g.Op && (g.Match == nil || g.Match(key))
+func (g *Gate) matches(c *call) bool {
+	return c.op == g.Op && (g.Match == nil || g.Match(c.key, c.head))
 }
 
 func (g *Gate) enter(ctx context.Context) {
@@ -69,11 +74,15 @@ func (g *Gate) enter(ctx context.Context) {
 	g.peak = max(g.peak, g.cur)
 	if !g.started {
 		g.started = true
-		time.AfterFunc(g.Timeout, func() { g.release(false) })
+		time.AfterFunc(g.Timeout, g.giveUp)
 	}
-	if g.cur >= g.Want && !g.reached {
-		g.reached = true
-		time.AfterFunc(g.Linger, func() { g.release(true) })
+	if g.linger != nil || g.cur >= g.Want {
+		g.lingerEnd = time.Now().Add(g.Linger)
+		if g.linger == nil {
+			g.linger = time.AfterFunc(g.Linger, g.endLinger)
+		} else if !g.isOpen {
+			g.linger.Reset(g.Linger)
+		}
 	}
 	g.mu.Unlock()
 	select {
@@ -82,15 +91,29 @@ func (g *Gate) enter(ctx context.Context) {
 	}
 }
 
-// release opens the gate. The timeout does not cut a linger short.
-func (g *Gate) release(lingered bool) {
+// giveUp opens the gate at the timeout, unless Want was reached: then only the
+// end of the linger does.
+func (g *Gate) giveUp() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.isOpen || (g.reached && !lingered) {
-		return
+	if g.linger == nil {
+		g.release()
 	}
-	g.isOpen = true
-	close(g.open)
+}
+
+func (g *Gate) endLinger() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !time.Now().Before(g.lingerEnd) { // else an arrival has just reset the timer
+		g.release()
+	}
+}
+
+func (g *Gate) release() {
+	if !g.isOpen {
+		g.isOpen = true
+		close(g.open)
+	}
 }
 
 func (g *Gate) leave() {
@@ -99,5 +122,9 @@ func (g *Gate) leave() {
 	g.mu.Unlock()
 }
 
-// IsPack matches the keys of v3 data and metadata packs (ADR-020).
-func IsPack(key string) bool { return strings.Contains(key, "/packs/") }
+// IsDataPack is a Gate.Match for uploads of v3 data packs. Metadata packs share
+// their key prefix and differ only in the pack header (see package pack).
+func IsDataPack(key string, head []byte) bool {
+	return strings.Contains(key, "/packs/") && len(head) > 10 &&
+		string(head[:8]) == "OSFSPACK" && pack.Kind(head[10]) == pack.KindData
+}

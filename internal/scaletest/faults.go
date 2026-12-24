@@ -1,9 +1,13 @@
 package scaletest
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync/atomic"
+
+	"github.com/minio/minio-go/v7"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -41,10 +45,12 @@ const (
 // Fault fails matching requests. Set the fields, then pass it to Inject; do
 // not change them afterwards.
 //
-// On a conditional PUT the error follows the contract of store.Backend: an
-// After fault is always store.ErrAmbiguousWrite, with Err only in its text, and
-// so is a Before fault whose Err is transient (a timeout or 5xx proves nothing
-// to the caller, although here nothing was stored).
+// On a conditional PUT the error is classified as the S3 adapter would. An
+// After fault is store.ErrAmbiguousWrite, wrapping Err. So is a Before fault
+// whose Err proves nothing to the caller: a timeout, a cancellation, a 5xx. A
+// Before fault with a 4xx answer such as 429 stays a plain rejection. An After
+// fault does not strike a conditional PUT that the adapter refused to send, for
+// example for an invalid ETag, but that call does use up a turn of Nth.
 type Fault struct {
 	Op    Op
 	Match func(key string) bool // nil matches every key; List passes its prefix
@@ -68,13 +74,49 @@ func (f *Fault) fire(c *call) error {
 	if err == nil {
 		err = ErrInjected
 	}
-	if c.cond && (f.When == After || (store.IsTransient(err) && !errors.Is(err, store.ErrConditionalConflict))) {
-		return fmt.Errorf("%w: %s %s: %w (%v)", store.ErrAmbiguousWrite, c.op, c.key, ErrInjected, err)
+	if c.cond && (f.When == After || !provesRejection(err)) {
+		if isRefusal(err) { // as a cause it would contradict the ambiguity
+			err = errors.New(err.Error())
+		}
+		return fmt.Errorf("%w: %s %s: %w", store.ErrAmbiguousWrite, c.op, c.key, injected(err))
 	}
-	if !errors.Is(err, ErrInjected) {
-		err = errors.Join(ErrInjected, err)
-	}
+	err = injected(err)
 	return fmt.Errorf("%s %s: %w", c.op, c.key, err)
+}
+
+// injected puts ErrInjected into the chain of err.
+func injected(err error) error {
+	if errors.Is(err, ErrInjected) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrInjected, err)
+}
+
+// isRefusal reports the two answers by which a server declines a conditional PUT.
+func isRefusal(err error) bool {
+	return errors.Is(err, store.ErrPreconditionFailed) || errors.Is(err, store.ErrConditionalConflict)
+}
+
+// provesRejection mirrors how store.S3 classifies a failed conditional PUT:
+// whether err tells the caller that nothing was stored.
+func provesRejection(err error) bool {
+	var resp minio.ErrorResponse
+	switch {
+	case isRefusal(err):
+		return true
+	case errors.As(err, &resp) && resp.StatusCode != 0:
+		c := resp.StatusCode
+		return c >= 300 && c < 500 && c != http.StatusRequestTimeout && c != 499
+	}
+	return !store.IsTransient(err) && !errors.Is(err, context.Canceled)
+}
+
+// wasSent reports whether a conditional PUT that ended with err left the
+// adapter. Everything the server or the network says has one of these forms;
+// any other error is the adapter refusing the arguments.
+func wasSent(err error) bool {
+	var resp minio.ErrorResponse
+	return err == nil || isRefusal(err) || errors.Is(err, store.ErrAmbiguousWrite) || errors.As(err, &resp)
 }
 
 // Inject arms f and returns it. Nth counts matching requests from this moment,

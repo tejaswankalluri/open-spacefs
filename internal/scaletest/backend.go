@@ -5,6 +5,8 @@
 package scaletest
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -121,6 +123,7 @@ type call struct {
 	op    Op
 	key   string
 	cond  bool   // conditional PUT
+	head  []byte // first bytes of a PUT body, for the gate
 	gate  *Gate  // gate the call passed, if any
 	fault *Fault // After or body fault still to strike
 }
@@ -139,7 +142,7 @@ func (b *Instrumented) begin(ctx context.Context, c call) (*call, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, c.close(err)
 	}
-	if g := b.gate.Load(); g != nil && g.matches(c.op, c.key) {
+	if g := b.gate.Load(); g != nil && g.matches(&c) {
 		c.gate = g
 		g.enter(ctx)
 	}
@@ -166,8 +169,9 @@ func (b *Instrumented) begin(ctx context.Context, c call) (*call, error) {
 
 // end closes the request with the operation's result. An After fault replaces
 // that result, whatever it was: the caller cannot learn what really happened.
+// A conditional PUT that was never sent keeps its own error.
 func (c *call) end(err error) error {
-	if c.fault != nil && c.fault.When == After {
+	if c.fault != nil && c.fault.When == After && (!c.cond || wasSent(err)) {
 		err = c.fault.fire(c)
 	}
 	return c.close(err)
@@ -208,11 +212,26 @@ func (b *Instrumented) Probe(ctx context.Context) error {
 // Put counts the bytes the backend reads from r. The backend sees r only as a
 // plain io.Reader, so an adapter that seeks to retry an upload cannot do so.
 func (b *Instrumented) Put(ctx context.Context, key string, r io.Reader, size int64) error {
-	c, err := b.begin(ctx, call{op: OpPut, key: key})
+	r, head := b.peek(r)
+	c, err := b.begin(ctx, call{op: OpPut, key: key, head: head})
 	if err != nil {
 		return err
 	}
 	return c.end(b.inner.Put(ctx, key, &countingReader{r: r, n: &b.bytesUp}, size))
+}
+
+// headSize is how much of a PUT body Gate.Match sees.
+const headSize = 16
+
+// peek returns the start of a body and an equivalent reader. It leaves r alone
+// unless a gate wants to look.
+func (b *Instrumented) peek(r io.Reader) (io.Reader, []byte) {
+	if b.gate.Load() == nil {
+		return r, nil
+	}
+	br := bufio.NewReaderSize(r, headSize)
+	head, _ := br.Peek(headSize) // a short body or a read error resurfaces in br
+	return br, bytes.Clone(head)
 }
 
 // PutIfAbsent counts as a PUT and in Snapshot.Conditional.
@@ -228,7 +247,7 @@ func (b *Instrumented) PutIfMatch(ctx context.Context, key string, body []byte, 
 // putIf counts the whole body as sent even if the condition fails, as it is on
 // the wire.
 func (b *Instrumented) putIf(ctx context.Context, key string, body []byte, do func() (string, error)) (string, error) {
-	c, err := b.begin(ctx, call{op: OpPut, key: key, cond: true})
+	c, err := b.begin(ctx, call{op: OpPut, key: key, cond: true, head: body[:min(len(body), headSize)]})
 	if err != nil {
 		return "", err
 	}

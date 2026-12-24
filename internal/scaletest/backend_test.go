@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/minio-go/v7"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -69,9 +72,12 @@ func TestCountsEveryOperation(t *testing.T) {
 	}
 
 	mustPut(t, b, "b", "xyz")
+	if _, err := b.Stat(ctx, "missing"); err == nil {
+		t.Error("found a missing key")
+	}
 	d := b.Snapshot().Diff(s)
-	AssertOps(t, "diff", d, map[Op]int64{OpPut: 1})
-	if d.BytesUp != 3 || d.BytesDown != 0 || d.ListPages != 0 {
+	AssertOps(t, "diff", d, map[Op]int64{OpPut: 1, OpStat: 1})
+	if d.Ops[OpGet].Errors != 0 || d.Ops[OpStat].Errors != 1 || d.BytesUp != 3 || d.BytesDown != 0 || d.ListPages != 0 {
 		t.Errorf("diff = %+v", d)
 	}
 	b.Reset()
@@ -141,6 +147,19 @@ func TestLatency(t *testing.T) {
 	mustPut(t, b, "a", "x")
 	if d := time.Since(start); d < 20*time.Millisecond {
 		t.Errorf("put took %v", d)
+	}
+
+	for op, do := range map[Op]func(context.Context) error{ // each kind has its own latency
+		OpPut:  func(ctx context.Context) error { return b.Put(ctx, "a", strings.NewReader("x"), 1) },
+		OpStat: func(ctx context.Context) error { _, err := b.Stat(ctx, "a"); return err },
+	} {
+		b.SetAllLatency(time.Hour)
+		b.SetLatency(op, time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		if err := do(ctx); err != nil {
+			t.Errorf("%s: %v", op, err)
+		}
+		cancel()
 	}
 
 	b.SetAllLatency(time.Hour)
@@ -263,13 +282,14 @@ func TestBudgetAssertions(t *testing.T) {
 	s.Ops[OpList].Count = 1
 	s.ListPages = 5 // one call, five requests
 	s.BytesUp = 100
+	s.BytesDown = 50
 	cases := []struct {
 		name string
 		bu   Budget
 		want int
 	}{
-		{"at the limit", Budget{Requests: 8, Ops: map[Op]int64{OpPut: 3, OpGet: 0, OpList: 5}, BytesUp: 100, BytesDown: 1}, 0},
-		{"over everywhere", Budget{Requests: 7, Ops: map[Op]int64{OpPut: 2, OpList: 4}, BytesUp: 99}, 4},
+		{"at the limit", Budget{Requests: 8, Ops: map[Op]int64{OpPut: 3, OpGet: 0, OpList: 5}, BytesUp: 100, BytesDown: 50}, 0},
+		{"over everywhere", Budget{Requests: 7, Ops: map[Op]int64{OpPut: 2, OpList: 4}, BytesUp: 99, BytesDown: 49}, 5},
 		{"no limits", Budget{}, 1},
 		{"unknown op", Budget{Ops: map[Op]int64{numOps: 9, -1: 9}}, 2},
 	}
@@ -296,6 +316,9 @@ func TestBudgetAssertions(t *testing.T) {
 	fails("unknown op", 1, exact(s, map[Op]int64{OpPut: 3, OpList: 5, numOps: 0}))
 	fails("nothing requested", 0, exact(Snapshot{}, nil))
 	fails("budget without traffic", 1, func(f *fakeTB) { AssertBudget(f, "idle", Snapshot{}, Budget{Requests: 99}) })
+	fails("idle allowed", 0, func(f *fakeTB) { AssertBudget(f, "idle", Snapshot{}, Budget{Requests: 1, AllowIdle: true}) })
+	fails("idle allowed, over", 1, func(f *fakeTB) { AssertBudget(f, "idle", s, Budget{Requests: 1, AllowIdle: true}) })
+	fails("idle allowed, no limits", 1, func(f *fakeTB) { AssertBudget(f, "idle", Snapshot{}, Budget{AllowIdle: true}) })
 	s.InFlight = 1
 	fails("open request", 1, func(f *fakeTB) { AssertBudget(f, "open", s, Budget{Requests: 99}) })
 	fails("open request", 1, exact(s, map[Op]int64{OpPut: 3, OpList: 5}))
@@ -453,6 +476,13 @@ func TestConditionalPutFaults(t *testing.T) {
 		{"lost response", After, nil, true, true, false},
 		{"timed out response", After, ErrInjectedTimeout, true, true, false},
 		{"contradictory error", After, store.ErrPreconditionFailed, true, true, false},
+		{"deadline", Before, context.DeadlineExceeded, false, true, false},
+		{"deadline after", After, context.DeadlineExceeded, true, true, false},
+		{"cancelled", Before, context.Canceled, false, true, false},
+		{"429", Before, minio.ErrorResponse{Code: "TooManyRequests", StatusCode: 429}, false, false, true},
+		{"403", Before, minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403}, false, false, false},
+		{"408", Before, minio.ErrorResponse{Code: "RequestTimeout", StatusCode: 408}, false, true, false},
+		{"503", Before, minio.ErrorResponse{Code: "SlowDown", StatusCode: 503}, false, true, false},
 	} {
 		b := Wrap(store.NewMemory())
 		b.Inject(&Fault{Op: OpPut, When: c.when, Err: c.err})
@@ -463,8 +493,21 @@ func TestConditionalPutFaults(t *testing.T) {
 			store.IsPreconditionFailed(err) {
 			t.Errorf("%s: etag %q, stored %v, err %v", c.name, etag, statErr == nil, err)
 		}
+		if c.err != nil && errors.Is(err, c.err) == (c.name == "contradictory error") {
+			t.Errorf("%s: cause in the chain of %v: %v", c.name, err, errors.Is(err, c.err))
+		}
 		if got := b.Snapshot().Conditional; got != (ConditionalStats{Other: 1}) {
 			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+	// Arguments the adapter refuses are never sent, so nothing is ambiguous.
+	local := Wrap(store.NewMemory())
+	f := local.Inject(&Fault{Op: OpPut, When: After})
+	_, etagErr := local.PutIfMatch(t.Context(), "a", nil, "")
+	_, keyErr := local.PutIfAbsent(t.Context(), "", nil)
+	for _, err := range []error{etagErr, keyErr} {
+		if err == nil || errors.Is(err, store.ErrAmbiguousWrite) || errors.Is(err, ErrInjected) || f.Fired() != 0 {
+			t.Errorf("locally refused: %v, fired %d", err, f.Fired())
 		}
 	}
 	// The response is lost, so the caller must not learn that it was a refusal.
@@ -474,6 +517,21 @@ func TestConditionalPutFaults(t *testing.T) {
 	if _, err := b.PutIfAbsent(t.Context(), "a", []byte("x")); !errors.Is(err, store.ErrAmbiguousWrite) || store.IsPreconditionFailed(err) {
 		t.Errorf("lost refusal: %v", err)
 	}
+}
+
+func TestFaultOrderAndRefusedList(t *testing.T) {
+	b := Wrap(store.NewMemory())
+	first := b.Inject(&Fault{Op: OpList, Nth: 1})
+	second := b.Inject(&Fault{Op: OpList})
+	for i := range 2 {
+		if _, err := b.List(t.Context(), ""); !errors.Is(err, ErrInjected) {
+			t.Errorf("list %d: %v", i, err)
+		}
+		if first.Fired() != 1 || second.Fired() != int64(i) {
+			t.Errorf("after list %d: fired %d and %d", i, first.Fired(), second.Fired())
+		}
+	}
+	AssertOps(t, "failed lists still cost a request", b.Snapshot(), map[Op]int64{OpList: 2})
 }
 
 // fakeBody is a body of n bytes that ends with err and records Close.
@@ -620,8 +678,25 @@ func TestImpossibleFaultPanics(t *testing.T) {
 	}
 }
 
+func onePack(t *testing.T, kind pack.Kind) string {
+	t.Helper()
+	b, err := pack.NewBuilder(kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Add([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := b.Seal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(obj)
+}
+
 // The gate must accept exactly Want, on a machine of any speed.
 func TestGate(t *testing.T) {
+	data, metadata := onePack(t, pack.KindData), onePack(t, pack.KindMeta)
 	for _, c := range []struct {
 		workers int
 		timeout time.Duration
@@ -632,10 +707,12 @@ func TestGate(t *testing.T) {
 		{5, time.Minute, false},
 	} {
 		b := Wrap(store.NewMemory())
-		gate := b.SetGate(&Gate{Op: OpPut, Match: IsPack, Want: 4, Timeout: c.timeout, Linger: 500 * time.Millisecond})
-		mustPut(t, b, "spaces/s/v3/log/1", "x") // not a pack: neither held nor counted
+		gate := b.SetGate(&Gate{Op: OpPut, Match: IsDataPack, Want: 4, Timeout: c.timeout, Linger: 500 * time.Millisecond})
+		mustPut(t, b, "spaces/s/v3/log/1", data) // these are neither held nor counted
+		mustPut(t, b, "spaces/s/v3/packs/meta", metadata)
+		mustPut(t, b, "spaces/s/v3/packs/short", "x")
 		if gate.Peak() != 0 {
-			t.Error("the gate counted a log segment")
+			t.Error("the gate counted something other than a data pack")
 		}
 		jobs := make(chan int)
 		var wg sync.WaitGroup
@@ -643,7 +720,7 @@ func TestGate(t *testing.T) {
 			wg.Go(func() {
 				for i := range jobs {
 					key := fmt.Sprintf("spaces/s/v3/packs/%d", i)
-					if err := b.Put(context.Background(), key, strings.NewReader("x"), 1); err != nil {
+					if err := b.Put(context.Background(), key, strings.NewReader(data), int64(len(data))); err != nil {
 						t.Error(err)
 					}
 				}
@@ -654,6 +731,9 @@ func TestGate(t *testing.T) {
 		}
 		close(jobs)
 		wg.Wait()
+		if got := b.Snapshot().BytesUp; got != int64(13*len(data)+len(metadata)+1) {
+			t.Errorf("bytes up = %d", got) // looking at the header must not lose or repeat any
+		}
 		if err := gate.Check(); (err == nil) != c.ok || gate.Peak() != c.workers {
 			t.Errorf("%d workers: %v, peak %d", c.workers, err, gate.Peak())
 		}
@@ -665,6 +745,21 @@ func TestGate(t *testing.T) {
 	mustPut(t, lingering, "a", "x")
 	if d := time.Since(start); d < 100*time.Millisecond {
 		t.Errorf("held for %v", d)
+	}
+	// Every arrival restarts the linger: a surplus request that shows up within
+	// the linger of the previous one is caught, however late that is in total.
+	slow := Wrap(store.NewMemory())
+	gate := slow.SetGate(&Gate{Op: OpPut, Want: 1, Timeout: time.Minute, Linger: 600 * time.Millisecond})
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			time.Sleep(time.Duration(i) * 300 * time.Millisecond) // the last after 900 ms
+			_ = slow.Put(context.Background(), fmt.Sprint(i), strings.NewReader("x"), 1)
+		})
+	}
+	wg.Wait()
+	if gate.Peak() != 4 || gate.Check() == nil {
+		t.Errorf("slow surplus: peak %d, %v", gate.Peak(), gate.Check())
 	}
 	// A cancelled call leaves the gate.
 	b := Wrap(store.NewMemory())

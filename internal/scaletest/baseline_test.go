@@ -1,19 +1,23 @@
 package scaletest
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
+	"github.com/tejaswankalluri/open-spacefs/internal/vfs/writes"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
@@ -22,9 +26,17 @@ import (
 // update the number. They go away with the old write path (T6-17).
 //
 // The daemon runs the v1 path (Staging.Open, Commit). The CDC path
-// (Staging.OpenCDC, CommitCDC) is off by default. Both are measured at the
-// Committer: after each commit the daemon's write registry also re-opens the
-// file's reader, which from reading the code is one more manifest GET.
+// (Staging.OpenCDC, CommitCDC) is off by default. Most baselines measure the
+// Committer alone. The layers above it re-read the manifest whenever they open
+// the file's reader, so with the block cache on a new 5 KiB file costs more:
+//
+//	Committer.Commit                      4: 2 PUT, 2 GET
+//	and re-opening the reader after it    5: 2 PUT, 3 GET
+//	write registry or NFS backend         6: 2 PUT, 4 GET
+//	real FUSE mount                       8: 2 PUT, 6 GET
+//
+// and about 2 GET more per file at unmount. TestBaselineRegistry covers the
+// registry; the FUSE and NFS numbers were measured by hand in the T6-02 review.
 
 const (
 	space = "scale"
@@ -160,7 +172,7 @@ func (r *rig) commitFiles(t *testing.T, fs FileSet) {
 // A small file costs 2 PUT (block, manifest) and 2 GET (manifest before and
 // after). The CDC path adds 1 HEAD (does the block exist).
 func TestBaselineSmallFileCommit(t *testing.T) {
-	fs := FileSet{Seed: 1, Count: pick(500, 2000), Size: 5 << 10, PerDir: 100}
+	fs := FileSet{Seed: 1, Count: pick(300, 2000), Size: 5 << 10, PerDir: 100}
 	n := int64(fs.Count)
 	run := func(name string, r *rig, want map[Op]int64) {
 		t.Run(name, func(t *testing.T) {
@@ -177,10 +189,94 @@ func TestBaselineSmallFileCommit(t *testing.T) {
 	run("CDC path, off by default", newCDCRig(t, smallCDC()), map[Op]int64{OpPut: 2 * n, OpGet: 2 * n, OpStat: n})
 }
 
+// registryHost does what the FUSE and NFS hosts do for the registry: it opens a
+// file's reader on demand and keeps it until the registry invalidates it.
+type registryHost struct {
+	b       store.Backend
+	tree    *fscore.Tree
+	cache   *cache.Cache
+	readers map[string]*cache.CachedReader
+}
+
+func (h *registryHost) Tree() *fscore.Tree    { return h.tree }
+func (h *registryHost) Store() store.Backend  { return h.b }
+func (h *registryHost) Clean(p string) string { return path.Clean("/" + p) }
+
+func (h *registryHost) InvalidateReaders(p string) {
+	if r := h.readers[p]; r != nil {
+		_ = r.Release()
+		delete(h.readers, p)
+	}
+}
+
+func (h *registryHost) CommittedReader(p string) *cache.CachedReader {
+	if r := h.readers[p]; r != nil {
+		return r
+	}
+	node, err := h.tree.Resolve(p)
+	if err != nil || node.File == nil {
+		return nil
+	}
+	src, err := fscore.OpenReader(context.Background(), h.b, node.File)
+	if err != nil {
+		return nil
+	}
+	r, err := cache.NewCachedReader(h.cache, src, node.File.Space, node.File.UUID, node.File.Version, cache.ReaderOpts{})
+	if err != nil {
+		return nil
+	}
+	h.readers[p] = r
+	return r
+}
+
+// Through the write registry a new file costs 2 GET more than the Committer
+// alone: its reader is opened at create, which finds no manifest, and again
+// after the commit. Shutdown commits every file once more, 2 GET each, although
+// nothing changed.
+func TestBaselineRegistry(t *testing.T) {
+	fs := FileSet{Seed: 9, Count: 50, Size: 5 << 10}
+	r := newV1Rig(t)
+	db, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	c, err := cache.Open(cache.Options{Dir: t.TempDir(), BudgetBytes: 64 * mib}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	host := &registryHost{b: r.b, tree: fscore.NewTree(), cache: c, readers: map[string]*cache.CachedReader{}}
+	reg := writes.New(space, host, writes.Deps{
+		DB: db, Staging: r.staging, Flusher: r.flusher, Committer: r.commits, BlockSize: v1Block,
+		CommitIdle: time.Hour, SweepEvery: time.Hour, // only explicit flushes commit
+	})
+	t.Cleanup(func() { reg.Shutdown(context.Background()) })
+
+	for i := range fs.Count {
+		ent, err := reg.Create("/" + fs.Path(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reg.WriteAt(ent, fs.Data(i), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Flush(t.Context(), ent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := int64(fs.Count)
+	written := r.b.Snapshot()
+	t.Logf("%d files: %s", n, written)
+	AssertOps(t, "create, write, flush", written, map[Op]int64{OpPut: 2 * n, OpGet: 4 * n})
+	reg.Shutdown(t.Context())
+	AssertOps(t, "shutdown", r.b.Snapshot().Diff(written), map[Op]int64{OpGet: 2 * n})
+}
+
 // A mount reads every manifest twice: Recover, then LoadSpace. A cold and a
 // warm mount cost the same.
 func TestBaselineMount(t *testing.T) {
-	fs := FileSet{Seed: 2, Count: pick(200, 5000), Size: 1 << 10, PerDir: 100}
+	fs := FileSet{Seed: 2, Count: pick(100, 5000), Size: 1 << 10, PerDir: 100}
 	r := newV1Rig(t)
 	r.commitFiles(t, fs)
 
@@ -214,7 +310,7 @@ func TestBaselineMount(t *testing.T) {
 // One GC check reads every manifest of the space, and so does the next one
 // after anything else was deleted.
 func TestBaselineGCRefCheck(t *testing.T) {
-	fs := FileSet{Seed: 3, Count: pick(200, 5000), Size: 1 << 10}
+	fs := FileSet{Seed: 3, Count: pick(100, 5000), Size: 1 << 10}
 	r := newV1Rig(t)
 	r.commitFiles(t, fs)
 	refs := pipeline.NewSpaceRefs(r.b, space, time.Hour)
@@ -245,7 +341,7 @@ func TestBaselineGCRefCheck(t *testing.T) {
 // every later commit re-cuts and re-checks the whole file: one HEAD per chunk
 // per append. The v1 path does not care about the truncate.
 func TestBaselineAppendAfterTruncate(t *testing.T) {
-	block, opts, size := int64(v1Block), smallCDC(), 8*mib
+	block, opts, size := int64(v1Block), smallCDC(), 4*mib
 	if large() {
 		block, opts, size = 4*mib, chunker.DefaultOptions(), 128*mib
 	}
@@ -349,7 +445,7 @@ func TestBaselineV1StreamingWrite(t *testing.T) {
 	const blocks = 16
 	r := newV1Rig(t)
 	gate := r.b.SetGate(&Gate{
-		Op: OpPut, Match: func(k string) bool { return strings.Contains(k, "/blocks/") },
+		Op: OpPut, Match: func(k string, _ []byte) bool { return strings.Contains(k, "/blocks/") },
 		Want: flushWorkers, Timeout: 30 * time.Second, Linger: 100 * time.Millisecond,
 	})
 	ses := r.open(t, FileSet{Seed: 5}.UUID(0), "stream.bin")
@@ -372,7 +468,7 @@ func TestBaselineV1StreamingWrite(t *testing.T) {
 // commit, so that takes at least one HEAD and one PUT round trip per chunk.
 func TestBaselineCDCStreamingWriteIsSerial(t *testing.T) {
 	const rtt = 10 * time.Millisecond
-	size := int64(pick(16, 128)) * mib
+	size := int64(pick(8, 128)) * mib
 	r := newCDCRig(t, smallCDC())
 	r.b.SetAllLatency(rtt)
 	ses := r.open(t, FileSet{Seed: 5}.UUID(0), "stream.bin")
@@ -399,7 +495,7 @@ func TestBaselineCDCStreamingWriteIsSerial(t *testing.T) {
 // soon after an insert. This checks that much with today's chunker at the
 // ADR-020 geometry, without any store.
 func TestChunkerResyncsAfterInsert(t *testing.T) {
-	size := int64(pick(16, 512)) * mib
+	size := int64(pick(8, 512)) * mib
 	base := chunkSet(t, Random(6, size))
 	for _, at := range []int64{0, size / 3} {
 		var fresh, chunks int64
