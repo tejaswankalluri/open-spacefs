@@ -343,9 +343,11 @@ by the tasks below. Integration branch: `m6-scale`.
 - [x] T6-04 Pack format. Owns `internal/pack/`. Builder, footer index, range planning,
   corruption detection. *Verify: round-trip, fuzzed footer, truncation and bit-flip tests.*
   → **Done 2026-12-24**: two review rounds; format v1 frozen (ADR-021).
-- [ ] T6-05 Local WAL. Owns `internal/wal/`. Append, group fsync, replay, torn-tail
+- [x] T6-05 Local WAL. Owns `internal/wal/`. Append, group fsync, replay, torn-tail
   handling, space reclaim, disk cap with backpressure.
   *Verify: kill -9 subprocess test; every synced record survives.*
+  → **Done 2026-12-25**: four review rounds, log format v1 frozen (ADR-022). No synced
+  record lost in 850 kill -9 rounds and tens of thousands of simulated crash histories.
 - [x] T6-06 Chunk cache. Owns `internal/chunkcache/`. RAM + disk tiers, real LRU-class
   eviction, single-flight fill, hash check on fill.
   *Verify: budget held under concurrent load; survives restart; race-clean.*
@@ -386,6 +388,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
+- [ ] T6-D5 Write log salvage tool. **Before T6-16 makes v3 the default.** One damaged old
+  record stops Open; give the owner a way to save every readable record and carry on.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold

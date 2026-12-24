@@ -693,3 +693,29 @@ Before that point rollback loses only changes made after migration.
 ### Reversibility
 
 A new version number. Readers of v1 refuse it cleanly as unsupported.
+
+---
+
+## ADR-022: Local write log format v1 and its rules for callers
+
+**Date:** 2026-12-25 · **Status:** accepted
+**Extends:** ADR-020 §11 (local durability).
+
+### Decision
+
+1. The log format is frozen as specified in the `internal/wal` package doc and pinned by a
+   fixture from an independent encoder.
+2. Append survives a daemon crash; Sync survives power loss. After a failed fsync the log
+   refuses new data until it is reopened, because lost pages can look clean.
+3. Damage to data that was provably synced stops Open with an error and changes nothing.
+4. A record is identified by (log ID, Seq). A log directory must never be copied or
+   restored and then used: both copies would hand out the same Seqs.
+5. Callers must call Compact, skip Seqs they know are committed when replaying, and
+   upload from full, checksummed reads only.
+
+### Consequences
+
++ A crash, full disk or disk error can't silently drop or reorder acknowledged writes
+− One damaged old record blocks the whole log; a salvage tool is needed before v3 is
+  the default (T6-D5)
+− Not yet run on a real Mac, a really full disk, btrfs or APFS
