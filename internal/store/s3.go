@@ -40,7 +40,10 @@ type S3 struct {
 
 // OpenS3 builds an S3 Backend from storage config. Credentials may be empty
 // only if the endpoint supports anonymous access (uncommon; not used here).
-func OpenS3(cfg config.Storage) (*S3, error) {
+func OpenS3(cfg config.Storage) (*S3, error) { return openS3(cfg, nil) }
+
+// openS3 lets tests adjust the transport through tune, which may be nil.
+func openS3(cfg config.Storage, tune func(*http.Transport)) (*S3, error) {
 	if cfg.Endpoint == "" || cfg.Bucket == "" {
 		return nil, fmt.Errorf("store: endpoint and bucket are required")
 	}
@@ -53,6 +56,9 @@ func OpenS3(cfg config.Storage) (*S3, error) {
 	transport, err := minio.DefaultTransport(secure)
 	if err != nil {
 		return nil, fmt.Errorf("store: s3 transport: %w", err)
+	}
+	if tune != nil {
+		tune(transport)
 	}
 	opts := minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKeyID, cfg.SecretAccessKey, ""),

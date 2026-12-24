@@ -2,11 +2,13 @@ package store
 
 import (
 	"bufio"
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -53,6 +55,7 @@ type fakeS3 struct {
 	// checkThenWrite makes the server evaluate conditions and store the object
 	// in two separate steps, this far apart.
 	checkThenWrite time.Duration
+	connectCost    time.Duration // how long clients take to connect
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -65,9 +68,15 @@ func newFakeS3(t *testing.T) *fakeS3 {
 
 func (f *fakeS3) open(prefix string) *S3 {
 	f.t.Helper()
-	b, err := OpenS3(config.Storage{
+	b, err := openS3(config.Storage{
 		Endpoint: f.srv.URL, Bucket: fakeBucket, Region: "us-east-1", Prefix: prefix,
 		AccessKeyID: "test", SecretAccessKey: "test-secret",
+	}, func(tr *http.Transport) {
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			time.Sleep(f.connectCost)
+			return dial(ctx, network, addr)
+		}
 	})
 	if err != nil {
 		f.t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"time"
@@ -16,25 +17,41 @@ import (
 // If-None-Match or If-Match on PUT, so it cannot hold a metadata log.
 var ErrConditionalWritesUnsupported = errors.New("store: server does not enforce conditional writes")
 
-// checkRacers is how many creates of one key the check runs at once.
-const checkRacers = 8
+const (
+	// checkRacers is how many creates of one key the check runs at once.
+	checkRacers = 8
+	// connectWait bounds how long racers wait for each other to connect.
+	connectWait = 5 * time.Second
+	// rereadDelay is the pause before an unexpected read is repeated.
+	rereadDelay = 500 * time.Millisecond
+)
 
-// CheckConditionalWrites tests on scratch objects under keyPrefix that b
-// enforces conditional PUTs, and deletes them again. It sends about 20 small
-// requests.
+// CheckConditionalWrites tests on scratch objects named condcheck-* under
+// keyPrefix that b enforces conditional PUTs, and deletes them again. It sends
+// about 20 small requests. keyPrefix must lie outside "spaces/", so that the
+// scratch objects can never be taken for a space's data.
 //
-// ErrConditionalWritesUnsupported means b was seen breaking the rules. Any
-// other error (network, throttling, permissions, cancellation) means "not
-// known", not "unsupported": the check could not be completed.
+// ErrConditionalWritesUnsupported means b was seen breaking the rules, or that
+// it served stale reads: verdicts rest on reading objects back, once more after
+// a pause if the content is unexpected. The log needs consistent reads anyway.
+// Any other error (network, throttling, permissions, cancellation, or a race
+// that no request won) means "not known", not "unsupported": run it again.
 //
 // A nil result is not a proof. The check includes a short race that can expose
 // a server which tests the condition and writes in two separate steps, but
 // such a server may also get through by luck.
+//
+// If ctx is cancelled, or a response is lost, the server may store a scratch
+// object after the clean-up ran. It is a few bytes and safe to delete.
 func CheckConditionalWrites(ctx context.Context, b Backend, keyPrefix string) error {
+	prefix := strings.Trim(keyPrefix, "/")
+	if prefix == "spaces" || strings.HasPrefix(prefix, "spaces/") {
+		return fmt.Errorf("store: conditional write check: prefix %q is inside spaces/", keyPrefix)
+	}
 	c := condCheck{b: b, nonce: rand.Text()}
 	c.key = "condcheck-" + c.nonce
-	if p := strings.TrimSuffix(keyPrefix, "/"); p != "" {
-		c.key = p + "/" + c.key
+	if prefix != "" {
+		c.key = prefix + "/" + c.key
 	}
 	raceKey := c.key + "-race"
 	defer c.cleanUp(ctx, c.key, raceKey)
@@ -64,8 +81,22 @@ func (c *condCheck) cleanUp(ctx context.Context, keys ...string) {
 // body returns a payload unique to this run and step.
 func (c *condCheck) body(step string) string { return step + "-" + c.nonce }
 
-// holds reports whether key contains exactly body, and its ETag.
+// holds reports whether key contains exactly body, and its ETag. It looks a
+// second time before saying no, in case the first read was stale.
 func (c *condCheck) holds(ctx context.Context, key, body string) (bool, string, error) {
+	ok, etag, err := c.read(ctx, key, body)
+	if ok || err != nil {
+		return ok, etag, err
+	}
+	select {
+	case <-time.After(rereadDelay):
+	case <-ctx.Done():
+		return false, "", fmt.Errorf("store: conditional write check: read back: %w", ctx.Err())
+	}
+	return c.read(ctx, key, body)
+}
+
+func (c *condCheck) read(ctx context.Context, key, body string) (bool, string, error) {
 	rc, info, err := c.b.GetWithInfo(ctx, key, 0, 0)
 	if IsNotFound(err) {
 		return false, "", nil
@@ -97,7 +128,7 @@ func (c *condCheck) mustStore(ctx context.Context, what, body string, put func([
 		return "", err
 	}
 	if !stored {
-		return "", fmt.Errorf("%w: %s was rejected", ErrConditionalWritesUnsupported, what)
+		return "", fmt.Errorf("%w: %s was rejected (or reads are stale)", ErrConditionalWritesUnsupported, what)
 	}
 	return etag, nil
 }
@@ -117,7 +148,7 @@ func (c *condCheck) mustReject(ctx context.Context, what, body, current string, 
 		return err
 	}
 	if !unchanged {
-		return fmt.Errorf("%w: %s was answered 412 but changed the object", ErrConditionalWritesUnsupported, what)
+		return fmt.Errorf("%w: %s was answered 412 but changed the object (or reads are stale)", ErrConditionalWritesUnsupported, what)
 	}
 	return nil
 }
@@ -145,34 +176,60 @@ func (c *condCheck) sequence(ctx context.Context) error {
 // succeed, and its body must be the one stored. Racers that are throttled or
 // fail otherwise are not repeated; they just do not count.
 func (c *condCheck) race(ctx context.Context, key string) error {
+	// A racer that finds an idle connection would be done before the others
+	// have even connected. So each one waits, connection in hand, until all
+	// have one (or have finished without, like the memory backend).
+	var ready sync.WaitGroup
+	ready.Add(checkRacers)
+	allReady := make(chan struct{})
+	go func() {
+		ready.Wait()
+		close(allReady)
+	}()
+	gctx, cancel := context.WithTimeout(ctx, connectWait)
+	defer cancel()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var winners []string
-	start := make(chan struct{})
+	var lastErr error
 	for i := range checkRacers {
 		body := c.body(fmt.Sprintf("race%d", i))
 		wg.Go(func() {
-			<-start
-			if _, err := c.b.PutIfAbsent(ctx, key, []byte(body)); err == nil {
-				mu.Lock()
+			arrive := sync.OnceFunc(ready.Done)
+			defer arrive()
+			// net/http calls GotConn after connecting and before sending.
+			rctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GotConn: func(httptrace.GotConnInfo) {
+					arrive()
+					select {
+					case <-allReady:
+					case <-gctx.Done():
+					}
+				},
+			})
+			_, err := c.b.PutIfAbsent(rctx, key, []byte(body))
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
 				winners = append(winners, body)
-				mu.Unlock()
+			} else {
+				lastErr = err
 			}
 		})
 	}
-	close(start)
 	wg.Wait()
 
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("store: conditional write check: race: %w", err)
 	}
 	switch len(winners) {
-	case 0: // nothing learned beyond the sequence, which passed
-		return nil
+	case 0:
+		return fmt.Errorf("store: conditional write check: race: inconclusive, no create succeeded: %w", lastErr)
 	case 1:
 		kept, _, err := c.holds(ctx, key, winners[0])
 		if err == nil && !kept {
-			err = fmt.Errorf("%w: a racing If-None-Match overwrote the winner", ErrConditionalWritesUnsupported)
+			err = fmt.Errorf("%w: a racing If-None-Match overwrote the winner (or reads are stale)", ErrConditionalWritesUnsupported)
 		}
 		return err
 	}
