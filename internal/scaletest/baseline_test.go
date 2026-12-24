@@ -20,6 +20,11 @@ import (
 // The baselines pin what the v1/v2 code costs today, in Backend calls. They
 // are records, not goals: if one fails because the old code got cheaper,
 // update the number. They go away with the old write path (T6-17).
+//
+// The daemon runs the v1 path (Staging.Open, Commit). The CDC path
+// (Staging.OpenCDC, CommitCDC) is off by default. Both are measured at the
+// Committer: after each commit the daemon's write registry also re-opens the
+// file's reader, which from reading the code is one more manifest GET.
 
 const (
 	space = "scale"
@@ -41,22 +46,29 @@ func smallCDC() chunker.Options {
 	return chunker.Options{MinSize: 512 << 10, TargetSize: 1 << 20, MaxSize: 4 << 20}
 }
 
+// v1Block is the staging block size of v1 rigs, small to keep runs quick.
+const v1Block = 1 << 20
+
+const flushWorkers = 8
+
 // rig is today's write path over an instrumented memory backend.
 type rig struct {
 	b       *Instrumented
 	staging *pipeline.Staging
-	commit  *pipeline.Committer
-	opts    chunker.Options
+	flusher *pipeline.Flusher
+	commits *pipeline.Committer
+	block   int64
+	cdc     *chunker.Options // nil means v1, what the daemon runs
 }
 
-func newRig(t *testing.T, opts chunker.Options) *rig {
+func newRig(t *testing.T, block int64, cdc *chunker.Options) *rig {
 	t.Helper()
 	b := Wrap(store.NewMemory())
 	st, err := pipeline.NewStaging(pipeline.Options{Dir: t.TempDir(), RamPoolBytes: 8 * mib})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := pipeline.NewFlusher(b, 8, nil)
+	f, err := pipeline.NewFlusher(b, flushWorkers, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,16 +79,28 @@ func newRig(t *testing.T, opts chunker.Options) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.EnableCDC(opts); err != nil {
-		t.Fatal(err)
+	if cdc != nil {
+		if err := c.EnableCDC(*cdc); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return &rig{b: b, staging: st, commit: c, opts: opts}
+	return &rig{b: b, staging: st, flusher: f, commits: c, block: block, cdc: cdc}
 }
+
+func newV1Rig(t *testing.T) *rig { return newRig(t, v1Block, nil) }
+
+func newCDCRig(t *testing.T, opts chunker.Options) *rig { return newRig(t, 0, &opts) }
 
 // open starts a session for a file that does not exist yet.
 func (r *rig) open(t *testing.T, uuid, path string) *pipeline.Session {
 	t.Helper()
-	s, err := r.staging.OpenCDC(space, uuid, path, r.opts, 0)
+	var s *pipeline.Session
+	var err error
+	if r.cdc != nil {
+		s, err = r.staging.OpenCDC(space, uuid, path, *r.cdc, 0)
+	} else {
+		s, err = r.staging.Open(space, uuid, path, r.block, 0)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,9 +108,13 @@ func (r *rig) open(t *testing.T, uuid, path string) *pipeline.Session {
 	return s
 }
 
-func (r *rig) commitCDC(t *testing.T, s *pipeline.Session) *proto.Manifest {
+func (r *rig) commit(t *testing.T, s *pipeline.Session) *proto.Manifest {
 	t.Helper()
-	res, err := r.commit.CommitCDC(t.Context(), s)
+	do := r.commits.Commit
+	if r.cdc != nil {
+		do = r.commits.CommitCDC
+	}
+	res, err := do(t.Context(), s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +149,7 @@ func (r *rig) commitFiles(t *testing.T, fs FileSet) {
 		if _, err := s.WriteAt(fs.Data(i), 0); err != nil {
 			t.Fatal(err)
 		}
-		r.commitCDC(t, s)
+		r.commit(t, s)
 		r.staging.Forget(s)
 		if err := s.Release(); err != nil {
 			t.Fatal(err)
@@ -129,26 +157,31 @@ func (r *rig) commitFiles(t *testing.T, fs FileSet) {
 	}
 }
 
-// Every small file costs 2 PUT (block, manifest), 2 GET (manifest before and
-// after) and 1 HEAD (does the block exist).
+// A small file costs 2 PUT (block, manifest) and 2 GET (manifest before and
+// after). The CDC path adds 1 HEAD (does the block exist).
 func TestBaselineSmallFileCommit(t *testing.T) {
 	fs := FileSet{Seed: 1, Count: pick(500, 2000), Size: 5 << 10, PerDir: 100}
-	r := newRig(t, smallCDC())
-	r.commitFiles(t, fs)
-	s := r.b.Snapshot()
-	t.Logf("%d files: %s", fs.Count, s)
 	n := int64(fs.Count)
-	AssertOps(t, "small-file commit", s, map[Op]int64{OpPut: 2 * n, OpGet: 2 * n, OpStat: n})
-	if s.Peak != 1 {
-		t.Errorf("peak concurrency = %d, want 1", s.Peak)
+	run := func(name string, r *rig, want map[Op]int64) {
+		t.Run(name, func(t *testing.T) {
+			r.commitFiles(t, fs)
+			s := r.b.Snapshot()
+			t.Logf("%d files: %s", fs.Count, s)
+			AssertOps(t, "small-file commit", s, want)
+			if s.Peak != 1 {
+				t.Errorf("peak concurrency = %d, want 1", s.Peak)
+			}
+		})
 	}
+	run("v1", newV1Rig(t), map[Op]int64{OpPut: 2 * n, OpGet: 2 * n})
+	run("CDC path, off by default", newCDCRig(t, smallCDC()), map[Op]int64{OpPut: 2 * n, OpGet: 2 * n, OpStat: n})
 }
 
 // A mount reads every manifest twice: Recover, then LoadSpace. A cold and a
 // warm mount cost the same.
 func TestBaselineMount(t *testing.T) {
 	fs := FileSet{Seed: 2, Count: pick(200, 5000), Size: 1 << 10, PerDir: 100}
-	r := newRig(t, smallCDC())
+	r := newV1Rig(t)
 	r.commitFiles(t, fs)
 
 	db, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
@@ -156,7 +189,7 @@ func TestBaselineMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	n := int64(fs.Count)
+	n, pages := int64(fs.Count), ListPages(fs.Count) // one block per file, too
 	for _, mount := range []string{"cold", "warm"} {
 		r.b.Reset()
 		if _, err := pipeline.Recover(t.Context(), r.b, db, space, t.TempDir(),
@@ -164,13 +197,13 @@ func TestBaselineMount(t *testing.T) {
 			t.Fatal(err)
 		}
 		recovered := r.b.Snapshot()
-		AssertOps(t, mount+" Recover", recovered, map[Op]int64{OpList: 2, OpGet: n})
+		AssertOps(t, mount+" Recover", recovered, map[Op]int64{OpList: 2 * pages, OpGet: n})
 		tree, err := fscore.LoadSpace(t.Context(), r.b, db, space)
 		if err != nil {
 			t.Fatal(err)
 		}
 		s := r.b.Snapshot()
-		AssertOps(t, mount+" LoadSpace", s.Diff(recovered), map[Op]int64{OpList: 1, OpGet: n})
+		AssertOps(t, mount+" LoadSpace", s.Diff(recovered), map[Op]int64{OpList: pages, OpGet: n})
 		t.Logf("%s mount of %d files: %s", mount, fs.Count, s)
 		if _, err := tree.Resolve(fs.Path(fs.Count - 1)); err != nil {
 			t.Errorf("%s mount lost a file: %v", mount, err)
@@ -182,10 +215,10 @@ func TestBaselineMount(t *testing.T) {
 // after anything else was deleted.
 func TestBaselineGCRefCheck(t *testing.T) {
 	fs := FileSet{Seed: 3, Count: pick(200, 5000), Size: 1 << 10}
-	r := newRig(t, smallCDC())
+	r := newV1Rig(t)
 	r.commitFiles(t, fs)
 	refs := pipeline.NewSpaceRefs(r.b, space, time.Hour)
-	full := map[Op]int64{OpList: 1, OpGet: int64(fs.Count)}
+	full := map[Op]int64{OpList: ListPages(fs.Count), OpGet: int64(fs.Count)}
 
 	for _, step := range []struct {
 		name string
@@ -208,17 +241,17 @@ func TestBaselineGCRefCheck(t *testing.T) {
 	}
 }
 
-// After truncate(0) a session keeps its low-water mark at 0, so every later
-// commit re-cuts and re-checks the whole file: one HEAD per chunk per append.
+// On the CDC path a session keeps its low-water mark at 0 after truncate(0), so
+// every later commit re-cuts and re-checks the whole file: one HEAD per chunk
+// per append. The v1 path does not care about the truncate.
 func TestBaselineAppendAfterTruncate(t *testing.T) {
-	opts, size := smallCDC(), 8*mib
+	block, opts, size := int64(v1Block), smallCDC(), 8*mib
 	if large() {
-		opts, size = chunker.DefaultOptions(), 128*mib
+		block, opts, size = 4*mib, chunker.DefaultOptions(), 128*mib
 	}
-	size += 100 << 10 // stay clear of TestBaselineAlignedAppendFails
+	size += 100 << 10 // stay clear of TestBaselineCDCGrowthFails
 	const appends = 3
-	run := func(t *testing.T, truncate bool) (s Snapshot, chunks int64) {
-		r := newRig(t, opts)
+	run := func(t *testing.T, r *rig, truncate bool) (s Snapshot, chunks int64) {
 		ses := r.open(t, FileSet{Seed: 4}.UUID(0), "log.bin")
 		if truncate {
 			if err := ses.Truncate(0); err != nil {
@@ -226,13 +259,13 @@ func TestBaselineAppendAfterTruncate(t *testing.T) {
 			}
 		}
 		writeStream(t, ses, Random(4, size))
-		chunks = int64(len(r.commitCDC(t, ses).Blocks))
+		chunks = int64(len(r.commit(t, ses).Blocks))
 		r.b.Reset()
 		for i := range int64(appends) {
 			if _, err := ses.WriteAt([]byte{1}, size+i); err != nil {
 				t.Fatal(err)
 			}
-			man := r.commitCDC(t, ses)
+			man := r.commit(t, ses)
 			if man.Size != size+i+1 {
 				t.Fatalf("size = %d after append %d", man.Size, i)
 			}
@@ -241,55 +274,106 @@ func TestBaselineAppendAfterTruncate(t *testing.T) {
 		t.Logf("%d MiB in %d chunks, truncate=%v, %d appends: %s", size/mib, chunks, truncate, appends, s)
 		return s, chunks
 	}
-
-	plain, _ := run(t, false)
-	truncated, chunks := run(t, true)
-	fixed := map[Op]int64{OpPut: 2 * appends, OpGet: 2 * appends} // last chunk + manifest; manifest twice
+	// Per append: last chunk and manifest up, manifest down twice.
 	want := func(heads int64) map[Op]int64 {
-		return map[Op]int64{OpPut: fixed[OpPut], OpGet: fixed[OpGet], OpStat: heads}
+		return map[Op]int64{OpPut: 2 * appends, OpGet: 2 * appends, OpStat: heads}
 	}
-	AssertOps(t, "appends", plain, want(appends))
-	AssertOps(t, "appends after truncate", truncated, want(appends*chunks))
+
+	t.Run("v1", func(t *testing.T) {
+		for _, truncate := range []bool{false, true} {
+			s, _ := run(t, newRig(t, block, nil), truncate)
+			AssertOps(t, "appends", s, want(0))
+		}
+	})
+	t.Run("CDC path, off by default", func(t *testing.T) {
+		s, _ := run(t, newCDCRig(t, opts), false)
+		AssertOps(t, "appends", s, want(appends))
+		s, chunks := run(t, newCDCRig(t, opts), true)
+		AssertOps(t, "appends after truncate", s, want(appends*chunks))
+	})
 }
 
-// Known defect: an append that starts on a staging-block boundary does not
-// re-cut the old last chunk. If that chunk is shorter than the minimum, which
-// only a last chunk may be, the manifest is invalid and the commit fails. The
-// defect goes away with the old write path, so it is recorded, not fixed.
-func TestBaselineAlignedAppendFails(t *testing.T) {
-	r := newRig(t, smallCDC())
-	ses := r.open(t, FileSet{Seed: 8}.UUID(0), "aligned.bin")
-	const size = mib // exactly one staging block
-	for seed := uint64(0); ; seed++ {
-		if seed == 100 {
-			t.Fatal("no seed produced a short last chunk")
-		}
-		writeStream(t, ses, Random(seed, size))
-		man := r.commitCDC(t, ses)
-		if man.Blocks[len(man.Blocks)-1].Len < int64(r.opts.MinSize) {
-			break
-		}
+// Known defect of the CDC path, off by default. Only the last chunk of a
+// manifest may be shorter than the minimum. When a file grows without staging
+// any byte of its short last chunk, that chunk is not re-cut and is no longer
+// last, so the manifest is invalid and the commit fails, also when retried.
+// That takes a truncate to a larger size, a write beyond the old end, or an
+// append that starts exactly on a staging-block boundary. The defect goes away
+// with the old write path, so it is recorded, not fixed.
+func TestBaselineCDCGrowthFails(t *testing.T) {
+	writeAt := func(off int64) func(*pipeline.Session) error {
+		return func(s *pipeline.Session) error { _, err := s.WriteAt([]byte{1}, off); return err }
 	}
-	if _, err := ses.WriteAt([]byte{1}, size); err != nil {
+	for _, c := range []struct {
+		name string
+		size int64
+		grow func(*pipeline.Session) error
+	}{
+		{"grow by truncate", 5 << 10, func(s *pipeline.Session) error { return s.Truncate(2 * mib) }},
+		{"sparse write past the end", 5 << 10, writeAt(3 * mib)},
+		{"append on a block boundary", mib, writeAt(mib)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newCDCRig(t, smallCDC())
+			ses := r.open(t, FileSet{Seed: 8}.UUID(0), "grow.bin")
+			for seed := uint64(0); ; seed++ {
+				if seed == 100 {
+					t.Fatal("no seed produced a short last chunk")
+				}
+				writeStream(t, ses, Random(seed, c.size))
+				man := r.commit(t, ses)
+				if man.Blocks[len(man.Blocks)-1].Len < int64(r.cdc.MinSize) {
+					break
+				}
+			}
+			if err := c.grow(ses); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				_, err := r.commits.CommitCDC(t.Context(), ses)
+				if err == nil {
+					t.Fatal("the commit worked: the defect is fixed, delete this case")
+				}
+				if !strings.Contains(err.Error(), "below chunking.min_size") {
+					t.Fatalf("failed for another reason: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// On the v1 path full blocks upload in the background, one per flush worker at
+// a time; the daemon submits them while the file is still being written. The
+// commit then only adds the manifest.
+func TestBaselineV1StreamingWrite(t *testing.T) {
+	const blocks = 16
+	r := newV1Rig(t)
+	gate := r.b.SetGate(&Gate{
+		Op: OpPut, Match: func(k string) bool { return strings.Contains(k, "/blocks/") },
+		Want: flushWorkers, Timeout: 30 * time.Second, Linger: 100 * time.Millisecond,
+	})
+	ses := r.open(t, FileSet{Seed: 5}.UUID(0), "stream.bin")
+	writeStream(t, ses, Random(5, blocks*v1Block))
+	if err := r.flusher.FlushAll(t.Context(), ses); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 { // a retry does not help
-		_, err := r.commit.CommitCDC(t.Context(), ses)
-		if err == nil {
-			t.Fatal("the append committed: the defect is fixed, delete this test")
-		}
-		if !strings.Contains(err.Error(), "below chunking.min_size") {
-			t.Fatalf("failed for another reason: %v", err)
-		}
+	flushed := r.b.Snapshot()
+	AssertOps(t, "background flush", flushed, map[Op]int64{OpPut: blocks})
+	r.commit(t, ses)
+	s := r.b.Snapshot()
+	AssertOps(t, "commit", s.Diff(flushed), map[Op]int64{OpPut: 1, OpGet: 2})
+	if err := gate.Check(); err != nil {
+		t.Error(err)
 	}
+	t.Logf("%d blocks, %d workers: %s", blocks, flushWorkers, s)
 }
 
-// A streamed file uploads one chunk at a time, so its commit takes at least
-// one HEAD and one PUT round trip per chunk.
-func TestBaselineStreamingWriteIsSerial(t *testing.T) {
+// The CDC path, off by default, uploads one chunk at a time and only at the
+// commit, so that takes at least one HEAD and one PUT round trip per chunk.
+func TestBaselineCDCStreamingWriteIsSerial(t *testing.T) {
 	const rtt = 10 * time.Millisecond
 	size := int64(pick(16, 128)) * mib
-	r := newRig(t, smallCDC())
+	r := newCDCRig(t, smallCDC())
 	r.b.SetAllLatency(rtt)
 	ses := r.open(t, FileSet{Seed: 5}.UUID(0), "stream.bin")
 
@@ -298,7 +382,7 @@ func TestBaselineStreamingWriteIsSerial(t *testing.T) {
 		t.Errorf("uploads began before the commit: %s", s)
 	}
 	start := time.Now()
-	chunks := int64(len(r.commitCDC(t, ses).Blocks))
+	chunks := int64(len(r.commit(t, ses).Blocks))
 	elapsed := time.Since(start)
 	s := r.b.Snapshot()
 	t.Logf("%d MiB in %d chunks at %v per request: %v, %s", size/mib, chunks, rtt, elapsed.Round(time.Millisecond), s)
