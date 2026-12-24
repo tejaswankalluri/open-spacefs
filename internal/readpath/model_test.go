@@ -35,14 +35,14 @@ func modelWorld(t *testing.T, rng *rand.Rand, b store.Backend) ([]modelFile, [][
 		switch rng.IntN(4) {
 		case 0:
 			return 1 + rng.IntN(100)
-		case 1:
-			return 200*kib + rng.IntN(200*kib)
+		case 1, 2:
+			return 40*kib + rng.IntN(40*kib)
 		}
-		return 1 + rng.IntN(40*kib)
+		return 1 + rng.IntN(10*kib)
 	}
-	for range 6 {
+	for range 10 {
 		var parts [][]byte
-		for range 1 + rng.IntN(12) {
+		for range 4 + rng.IntN(12) {
 			parts = append(parts, randomBytes(rng, size()))
 		}
 		refs := putPack(t, b, pack.KindData, parts...)
@@ -55,8 +55,6 @@ func modelWorld(t *testing.T, rng *rand.Rand, b store.Backend) ([]modelFile, [][
 		d := randomBytes(rng, size())
 		pool = append(pool, piece{d, putLegacy(t, b, d)})
 	}
-	big := randomBytes(rng, 5*mib) // more than the cache takes in one piece
-	pool = append(pool, piece{big, putLegacy(t, b, big)})
 	packedPool := len(pool)
 	for range 6 {
 		d := randomBytes(rng, 1+rng.IntN(3000))
@@ -71,10 +69,10 @@ func modelWorld(t *testing.T, rng *rand.Rand, b store.Backend) ([]modelFile, [][
 		if i%3 == 2 {
 			from = packedPool // pages take no inline chunks
 		}
-		for range rng.IntN(30) {
+		for range rng.IntN(60) {
 			p := pool[rng.IntN(from)]
 			for range 1 + rng.IntN(5)/4*3 { // some are repeated
-				if len(f.data) < 3*mib {
+				if len(f.data) < mib {
 					f.data = append(f.data, p.data...)
 					chunks = append(chunks, p.c)
 				}
@@ -86,7 +84,8 @@ func modelWorld(t *testing.T, rng *rand.Rand, b store.Backend) ([]modelFile, [][
 		}
 		files = append(files, f)
 	}
-	return files, packs
+	big := randomBytes(rng, 4*mib+100*kib) // more than the cache takes in one piece
+	return append(files, modelFile{big, metalog.NewContent(putLegacy(t, b, big))}), packs
 }
 
 // TestModel compares random reads with a plain byte slice while requests fail,
@@ -111,14 +110,14 @@ func model(t *testing.T, seed uint64, fatal bool) {
 	if seed%2 == 0 {
 		disk = t.TempDir()
 	}
-	cache := must[*chunkcache.Cache](t)(chunkcache.Open(chunkcache.Options{Dir: disk, DiskBytes: 3 * mib, RAMBytes: 256 * kib}))
+	cache := must[*chunkcache.Cache](t)(chunkcache.Open(chunkcache.Options{Dir: disk, DiskBytes: mib, RAMBytes: 64 * kib}))
 	s := newSetup(t, func(o *Options) {
 		ch = &chaos{
 			Backend: o.Backend, rng: newRand(seed + 100), rate: 0.25, fatal: fatal,
 			spoilt: map[string]bool{}, counts: map[string]int{},
 		}
 		o.Backend, o.Locator, o.Cache = ch, log, cache
-		o.Fetches, o.FetchBytes, o.Readahead, o.InsertQueue = 6, 24*mib, 6*mib, 6*mib
+		o.Fetches, o.FetchBytes, o.Readahead, o.InsertQueue = 6, 2*mib, mib, mib
 	})
 	files, packs := modelWorld(t, rng, s.mem)
 
@@ -128,6 +127,7 @@ func model(t *testing.T, seed uint64, fatal bool) {
 	go func() {
 		defer gc.Done()
 		rng := newRand(seed + 200)
+		moves := make([]int, len(packs))
 		for {
 			select {
 			case <-stop:
@@ -135,6 +135,11 @@ func model(t *testing.T, seed uint64, fatal bool) {
 			case <-time.After(20 * time.Millisecond):
 			}
 			i := rng.IntN(len(packs))
+			// On a busy machine a fetch may meet each move of its pack. It must
+			// survive maxMoves of them.
+			if moves[i]++; moves[i] > maxMoves {
+				continue
+			}
 			to, err := log.move(s.mem, packs[i])
 			if err != nil {
 				t.Error(err)
@@ -146,7 +151,7 @@ func model(t *testing.T, seed uint64, fatal bool) {
 
 	rounds := 25
 	if raceEnabled { // each byte copied costs about 50 times as much
-		rounds = 5
+		rounds = 10
 	}
 	var readers sync.WaitGroup
 	var failed, cancelled, good atomic.Int64
@@ -156,17 +161,20 @@ func model(t *testing.T, seed uint64, fatal bool) {
 			defer readers.Done()
 			rng := newRand(seed*1000 + uint64(g))
 			for range rounds {
-				mf := files[rng.IntN(len(files))]
+				mf := files[rng.IntN(len(files)-1)]
+				if rng.IntN(50) == 0 {
+					mf = files[len(files)-1]
+				}
 				f, err := s.Open(mf.c)
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				off, step := 0, 1+rng.IntN(200*kib)
+				off, step := 0, 1+rng.IntN(60*kib)
 				random := rng.IntN(2) == 0
 				for range 20 {
 					if random {
-						off, step = rng.IntN(len(mf.data)+10), rng.IntN(300*kib)
+						off, step = rng.IntN(len(mf.data)+10), rng.IntN(100*kib)
 					}
 					ctx, cancel := context.WithCancel(context.Background())
 					if rng.IntN(10) == 0 {

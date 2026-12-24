@@ -15,9 +15,17 @@ const (
 	// window survives it unless maxStrays come without one that fits.
 	maxStray  = 64 << 20
 	maxStrays = 3
-	// minRun is what must be read in sequence before anything is read ahead, so
-	// that random reads never cause it.
-	minRun    = 128 << 10
+	// minRun is what must be read in sequence before anything is read ahead.
+	minRun = 128 << 10
+	// oneRead is the largest read of a program that arrives in pieces. A run that
+	// did not begin at the start of the file has to get further, or random reads
+	// would cause readahead that the next one throws away.
+	oneRead = 1 << 20
+	// Who goes on after a first read of a file of a few MiB, like a photo, mostly
+	// wants all of it. This much then comes at once. Larger files are
+	// left out: many programs read only their first MiB.
+	wholeStep = 8 << 20
+	wholeFile = 2 * wholeStep
 	minWindow = 4 << 20
 
 	// The window lasts for aheadGets times the latency of a GET, but not less
@@ -29,8 +37,8 @@ const (
 
 // run is a sequential pass over a file and its readahead window.
 //
-// The window is at most four times what was read in sequence, and a fair share of
-// the memory for all files. At first that is all, so it grows fast. As soon as the
+// The window is at most four times what was read in sequence (more for a small
+// file, see wholeFile), and a fair share of the memory for all files. At first that is all, so it grows fast. As soon as the
 // reader gets less than a quarter of what such a window could bring, the link or the
 // reader itself is the limit. From then on the window holds what the reader uses
 // during four GETs, or half a second if that is longer. So a slow link is not
@@ -119,8 +127,18 @@ func (f *File) advance(off, end int64, last aheadChunk) (*run, []aheadChunk) {
 		out = append(out, last)
 		rn.kept = last.end
 	}
+	if rn.start != 0 && rn.head-rn.start <= max(end-off, oneRead) {
+		return rn, out
+	}
+	if rn.head-rn.start > 2*rn.read { // it skips most of the file
+		return rn, out
+	}
 	rn.resize(now, latency, 4*sequential, f.r.o.StreamReadahead)
-	target := min(rn.window, 4*sequential)
+	target := 4 * sequential
+	if sequential > end-off && f.c.Size <= wholeFile {
+		target = max(target, wholeStep)
+	}
+	target = min(rn.window, target)
 	// Wait until there is enough to do for a large range, not a GET per chunk.
 	full := func() bool { return rn.ahead-rn.head > target-min(target/2, maxRange) }
 	if full() {

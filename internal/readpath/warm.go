@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -13,9 +12,6 @@ import (
 // ErrCacheSlow means that WarmUp stopped because the cache does not take chunks
 // as fast as they arrive.
 var ErrCacheSlow = errors.New("readpath: cache is too slow to warm up")
-
-// warmWait is how long WarmUp waits for the disk between two parts.
-const warmWait = 2 * time.Second
 
 // WarmUp fetches whole files into the cache with few requests, for example the
 // small files of a folder that is likely to be read. Files that were written
@@ -54,7 +50,7 @@ func (r *Fetcher) WarmUp(ctx context.Context, files []metalog.Content) error {
 		if len(part) == 0 {
 			return nil
 		}
-		wctx, cancel := context.WithTimeout(ctx, warmWait)
+		wctx, cancel := context.WithTimeout(ctx, r.o.warmWait)
 		err := r.waitForRoom(wctx, limit)
 		cancel()
 		if err != nil {

@@ -3,6 +3,8 @@ package readpath
 import (
 	"container/list"
 	"context"
+	"errors"
+	"sync"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -12,6 +14,11 @@ const (
 	insertBatchBytes = 8 << 20 // or a quarter of the queue
 	insertBatchCount = 1024
 	maxMarks         = 1024
+
+	// The cache hashes what it is given, on one core. A batch is offered in parts
+	// at the same time, or that would limit how fast anything can be cached.
+	insertParts     = 4
+	insertPartBytes = 1 << 20 // so that small batches stay one write
 )
 
 // enqueueInsert queues a finished chunk for the cache. A full queue gives up its
@@ -104,13 +111,39 @@ func (r *Fetcher) insert(batch []*chunk) {
 		for i, p := range pieces {
 			hashes[i] = p.Hash
 		}
-		if r.o.Cache.PutBatch(pieces) == nil {
-			r.pieces.Add(c.ref.Hash, hashes)
+		r.put(pieces)
+		r.pieces.Add(legacyKey{c.ref.Hash, c.ref.Len}, hashes)
+	}
+	r.put(puts)
+}
+
+func (r *Fetcher) put(chunks []chunkcache.Chunk) {
+	total := 0
+	for _, c := range chunks {
+		total += len(c.Data)
+	}
+	limit := max(total/insertParts, insertPartBytes)
+	var wg sync.WaitGroup
+	for len(chunks) > 0 {
+		n := 0
+		for size := 0; n < len(chunks) && size < limit; n++ {
+			size += len(chunks[n].Data)
 		}
+		part := chunks[:n]
+		chunks = chunks[n:]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = r.o.Cache.PutBatch(part)
+		}()
 	}
-	if len(puts) > 0 {
-		_ = r.o.Cache.PutBatch(puts)
-	}
+	wg.Wait()
+}
+
+// legacyKey has the length too, so that a record with a wrong one finds nothing.
+type legacyKey struct {
+	hash pack.Hash
+	len  int64
 }
 
 // splitLegacy cuts a block of v1 or v2 that is too large for the cache into
@@ -148,7 +181,7 @@ func (r *Fetcher) cached(ref pack.Ref) bool {
 	if ref.Len <= chunkcache.MaxChunkSize {
 		return r.o.Cache.Contains(ref.Hash)
 	}
-	hashes, ok := r.pieces.Get(ref.Hash)
+	hashes, ok := r.pieces.Get(legacyKey{ref.Hash, ref.Len})
 	for _, h := range hashes {
 		ok = ok && r.o.Cache.Contains(h)
 	}
@@ -159,22 +192,35 @@ func (r *Fetcher) cached(ref pack.Ref) bool {
 // failure of the cache is a miss.
 func (r *Fetcher) readCache(ref pack.Ref, p []byte, off int64) bool {
 	if ref.Len <= chunkcache.MaxChunkSize {
-		n, _ := r.o.Cache.ReadAt(ref.Hash, p, off)
-		return n == len(p)
+		return r.readCached(ref.Hash, ref.Len, p, off)
 	}
-	hashes, ok := r.pieces.Get(ref.Hash)
+	hashes, ok := r.pieces.Get(legacyKey{ref.Hash, ref.Len})
 	if !ok {
 		return false
 	}
 	for len(p) > 0 {
 		i, in := off/chunkcache.MaxChunkSize, off%chunkcache.MaxChunkSize
 		part := p[:min(int64(len(p)), chunkcache.MaxChunkSize-in)]
-		if n, _ := r.o.Cache.ReadAt(hashes[i], part, in); n != len(part) {
+		if !r.readCached(hashes[i], min(ref.Len-off+in, chunkcache.MaxChunkSize), part, in) {
 			return false
 		}
 		p, off = p[len(part):], off+int64(len(part))
 	}
 	return true
+}
+
+var errNotCached = errors.New("readpath: not cached")
+
+// readCached reads from a chunk in the cache. Only ReadOrFill compares the length,
+// and a record with a wrong one must not depend on what is cached.
+func (r *Fetcher) readCached(h pack.Hash, size int64, p []byte, off int64) bool {
+	if !r.o.Cache.Contains(h) { // a fill costs a goroutine
+		return false
+	}
+	n, _ := r.o.Cache.ReadOrFill(context.Background(), h, size, p, off, func(context.Context) ([]byte, error) {
+		return nil, errNotCached
+	})
+	return n == len(p)
 }
 
 // waitForRoom waits until at most limit bytes are queued for the cache.

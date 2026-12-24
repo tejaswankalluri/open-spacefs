@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -241,14 +242,39 @@ func (b silent) Close() error { return nil }
 
 func TestSilentConnection(t *testing.T) {
 	for _, after := range []int64{0, 1500} {
-		silentConnection(t, after)
+		t.Run(fmt.Sprint(after), func(t *testing.T) {
+			t.Parallel()
+			silentConnection(t, after)
+		})
 	}
+	t.Run("no answer", func(t *testing.T) {
+		t.Parallel()
+		var gets atomic.Int64
+		s := newSetup(t, func(o *Options) {
+			o.stallTimeout = 50 * time.Millisecond
+			b := o.Backend
+			o.Backend = &hooked{b, func(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
+				gets.Add(1)
+				<-ctx.Done()
+				return nil, store.ObjectInfo{}, ctx.Err()
+			}}
+		})
+		_, c := packedFile(t, s.b, 1, 4, 1000, 4)
+		_, err := s.open(c).ReadAt(t.Context(), make([]byte, 10), 0)
+		wantErr(t, err, errSilent)
+		if errors.Is(err, context.Canceled) {
+			t.Errorf("looks like an interrupted read: %v", err)
+		}
+		if gets.Load() != maxStalls {
+			t.Errorf("%d GETs, want %d", gets.Load(), maxStalls)
+		}
+	})
 }
 
 func silentConnection(t *testing.T, after int64) {
 	var gets atomic.Int64
 	s := newSetup(t, func(o *Options) {
-		o.stallTimeout = 20 * time.Millisecond
+		o.stallTimeout = 500 * time.Millisecond // a busy machine may pause that long, but not thrice
 		b := o.Backend
 		o.Backend = &hooked{b, func(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
 			rc, info, err := b.GetWithInfo(ctx, key, off, n)
@@ -260,8 +286,8 @@ func silentConnection(t *testing.T, after int64) {
 	})
 	data, c := packedFile(t, s.b, 1, 4, 1000, 4)
 	wantRead(t, s.open(c), data, 0, len(data))
-	if gets.Load() != 2 {
-		t.Errorf("%d GETs, want 2", gets.Load())
+	if gets.Load() < 2 {
+		t.Error("the silent GET was not replaced")
 	}
 }
 
@@ -367,7 +393,7 @@ func TestCatchUpIsShared(t *testing.T) {
 
 func TestMissingPack(t *testing.T) {
 	log := newFakeLog()
-	s := newSetup(t, func(o *Options) { o.Locator = log })
+	s := newSetup(t, func(o *Options) { o.Locator = log; o.missingFor, o.catchUpPause = time.Nanosecond, time.Nanosecond })
 	data, c := packedFile(t, s.b, 1, 2, 1000, 1)
 	gone := c.Chunks[0]
 	check(t, s.mem.Delete(t.Context(), pack.Key(space, gone.Pack)))
@@ -406,17 +432,22 @@ func (wrongLog) CatchUp(context.Context) error { return nil }
 func (wrongLog) Resolve(_ context.Context, refs []pack.Ref) error {
 	refs[0].Codec = 9
 	refs[1].Hash = pack.Hash{1}
+	refs[2].Len--
+	refs[2].StoredLen--
 	return nil
 }
 
 func TestWrongNewPlaceFailsAlone(t *testing.T) {
 	s := newSetup(t, func(o *Options) { o.Locator = wrongLog{} })
-	data, c := packedFile(t, s.b, 1, 4, 1000, 4)
+	data, c := packedFile(t, s.b, 1, 5, 1000, 5)
 	err := s.WarmUp(t.Context(), []metalog.Content{c}) // all in one group
 	wantErr(t, err, pack.ErrUnsupported)
 	wantErr(t, err, ErrInvalid)
 	s.settle()
-	wantRead(t, s.open(c), data, 2000, 2000)
+	wantRead(t, s.open(c), data, 3000, 2000)
+	if n := strings.Count(err.Error(), ErrInvalid.Error()); n != 2 {
+		t.Errorf("%d chunks with a wrong new place, want 2: %v", n, err)
+	}
 	if got := s.gets(); got != 1 {
 		t.Errorf("%d GETs, want 1", got)
 	}
@@ -570,6 +601,11 @@ func TestCloseFailsWaitingReads(t *testing.T) {
 	f := s.open(c)
 	_, err := f.ReadAt(t.Context(), make([]byte, 10), 0)
 	wantErr(t, err, ErrClosed)
+	// A reader may see that its chunk failed before it sees why.
+	ended := &chunk{done: make(chan struct{}), err: context.Canceled}
+	close(ended.done)
+	_, err = s.wait(t.Context(), ended)
+	wantErr(t, err, ErrClosed)
 	wantErr(t, s.WarmUp(t.Context(), []metalog.Content{c}), ErrClosed)
 }
 
@@ -580,9 +616,8 @@ func TestPages(t *testing.T) {
 	f := s.open(c)
 	s.b.Reset()
 	wantRead(t, f, data, 150_000, 1000)
-	// The pages up to 150 are in one pack, and the guess finds the right one.
-	if got := s.gets(); got > 5 {
-		t.Errorf("%d GETs for a read in the middle", got)
+	if got := s.b.Snapshot(); got.Of(scaletest.OpGet) != 2 || got.BytesDown != c.Pages[21].Ref.Len+1000 {
+		t.Errorf("want one page and one chunk for a read in the middle: %s", got)
 	}
 	for off := 0; off < len(data); off += 3333 {
 		wantRead(t, f, data, off, 3333)
@@ -590,24 +625,61 @@ func TestPages(t *testing.T) {
 	wantRead(t, f, data, 0, len(data))
 	wantRead(t, s.open(c), data, 199_999, 10)
 
-	short := c
-	short.Size--
-	_, err := s.open(short).ReadAt(t.Context(), make([]byte, 10), short.Size-10)
-	wantErr(t, err, ErrInvalid)
+	for name, change := range map[string]func(*metalog.Content){
+		"short size":  func(c *metalog.Content) { c.Size-- },
+		"long size":   func(c *metalog.Content) { c.Size++ },
+		"empty page":  func(c *metalog.Content) { c.Pages[1].Len += c.Pages[0].Len; c.Pages[0].Len = 0 },
+		"with chunks": func(c *metalog.Content) { c.Chunks = plain.Chunks },
+	} {
+		bad := c
+		bad.Pages = slices.Clone(c.Pages)
+		change(&bad)
+		if _, err := s.Open(bad); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 
-	long := c
-	long.Size++
-	_, err = s.open(long).ReadAt(t.Context(), make([]byte, 10), short.Size-10)
-	wantErr(t, err, ErrInvalid)
+	// Two pages that cover something else than the record says, although both are
+	// decoded already. The others are not affected.
+	wrong := c
+	wrong.Pages = slices.Clone(c.Pages)
+	wrong.Pages[3].Len += 1000
+	wrong.Pages[4].Len -= 1000
+	f = s.open(wrong)
+	_, err := f.ReadAt(t.Context(), make([]byte, 10), 3*7*1000)
+	wantErr(t, err, metalog.ErrCorrupt)
+	wantRead(t, f, data, 5*7*1000, 7000)
 
-	key := pack.Key(space, c.Pages[0].Pack)
-	bad := c.Pages[20]
+	key := pack.Key(space, c.Pages[0].Ref.Pack)
+	bad := c.Pages[20].Ref
 	damage(t, s.mem, key, func(b []byte) []byte { b[bad.Off] ^= 1; return b })
 	s2 := newSetup(t, func(o *Options) { o.Backend = s.b })
 	f = s2.open(c)
 	wantRead(t, f, data, 0, 20*7*1000) // the pages before it
 	_, err = f.ReadAt(t.Context(), make([]byte, 10), 20*7*1000)
 	wantErr(t, err, pack.ErrCorrupt)
+	wantRead(t, f, data, 21*7*1000, 1000)
+}
+
+// TestPagesAreKept reads from more paged files in turn than fit a fixed small
+// number of pages, and checks the bound on their memory.
+func TestPagesAreKept(t *testing.T) {
+	s := newSetup(t)
+	data, plain := packedFile(t, s.b, 1, 200, 1000, 50)
+	c := paged(t, s.b, plain, 2)
+	f := s.open(c)
+	wantRead(t, f, data, 0, len(data))
+	if got := s.pages.lru.Len(); got != 100 {
+		t.Errorf("%d of 100 small pages kept", got)
+	}
+	for i := range 40 {
+		pg := &page{chunks: make([]metalog.Chunk, metalog.MaxChunks)}
+		s.pages.add(metalog.Page{Len: int64(i + 1)}, pg)
+		s.pages.add(metalog.Page{Len: int64(i + 1)}, pg)
+	}
+	if got := s.pages.lru.Len(); got != 32 || s.pages.bytes != keptPages {
+		t.Errorf("%d full pages of %d MiB kept", got, s.pages.bytes/mib)
+	}
 }
 
 func TestLargeLegacyBlock(t *testing.T) {

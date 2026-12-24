@@ -184,21 +184,12 @@ func (r *Fetcher) finishAll(cs []*chunk, err error) {
 	}
 }
 
-func (r *Fetcher) wanted(c *chunk) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return c.holds > 0
-}
-
 // place looks up where chunks of f are now and queues the GETs for them.
 func (r *Fetcher) place(f *fetch, chunks []*chunk) {
 	defer f.cancel() // the chunks are in other fetches by then
 	var packed []*chunk
 	var ready [][]*chunk
 	for _, c := range chunks {
-		if !r.wanted(c) {
-			continue
-		}
 		if isLegacy(c.ref) {
 			ready = append(ready, []*chunk{c})
 			continue
@@ -209,9 +200,6 @@ func (r *Fetcher) place(f *fetch, chunks []*chunk) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
-		return // waiting reads end with r.ctx
-	}
 	for _, group := range ready {
 		kept := group[:0]
 		for _, c := range group {
@@ -243,7 +231,8 @@ func (r *Fetcher) plan(f *fetch, chunks []*chunk) [][]*chunk {
 		locs[i] = c.ref
 	}
 	if r.o.Locator != nil {
-		if err := r.o.Locator.Resolve(f.ctx, locs); err != nil {
+		err := guard("log state", func() error { return r.o.Locator.Resolve(f.ctx, locs) })
+		if err != nil {
 			r.finishAll(chunks, fmt.Errorf("find its place: %w", err))
 			return nil
 		}
@@ -263,6 +252,7 @@ func (r *Fetcher) plan(f *fetch, chunks []*chunk) [][]*chunk {
 			err = fmt.Errorf("%w: the log names chunk %s as its new place", ErrInvalid, c.loc.Hash)
 		case lost && c.loc == old:
 			err = fmt.Errorf("%w, and the log knows no other place", ErrMissing)
+			r.missing.Add(c.loc.Pack, time.Now())
 		}
 		if err != nil {
 			r.finish(c, nil, chunkError(c.loc, err))
@@ -371,24 +361,107 @@ func (r *Fetcher) run(f *fetch) {
 	r.place(f, again)
 }
 
-// follow catches up with the log, unless somebody has begun to since the given
-// time and succeeded.
+// catchUp is one run of Locator.CatchUp, shared by all who wait for it.
+type catchUp struct {
+	start   time.Time
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	err     error // set before done is closed
+	waiters int   // guarded by Fetcher.mu
+}
+
+// follow makes sure that the log was read since the given time. Who comes while
+// somebody else reads it shares the outcome. A success counts only if it began
+// late enough, a failure always, because the next attempt would hardly do better.
+// Only after one that hung there is a second attempt.
 func (r *Fetcher) follow(ctx context.Context, since time.Time) error {
+	for hung := false; ; {
+		r.mu.Lock()
+		if r.caughtUp.After(since) {
+			r.mu.Unlock()
+			return nil
+		}
+		if time.Now().Before(r.catchAgain) {
+			defer r.mu.Unlock()
+			return r.catchError
+		}
+		a := r.catching
+		if a == nil {
+			if r.closed {
+				r.mu.Unlock()
+				return ErrClosed
+			}
+			a = &catchUp{start: time.Now(), done: make(chan struct{})}
+			a.ctx, a.cancel = context.WithTimeout(r.ctx, r.o.catchUpLimit)
+			r.catching = a
+			r.wg.Add(1)
+			go r.runCatchUp(a)
+		}
+		a.waiters++
+		r.mu.Unlock()
+
+		var err error
+		select {
+		case <-a.done:
+			err = a.err
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		r.mu.Lock()
+		if a.waiters--; a.waiters == 0 {
+			a.cancel()
+			if r.catching == a { // nobody may join it any more
+				r.catching = nil
+			}
+		}
+		r.mu.Unlock()
+		if errors.Is(err, errHung) && !hung {
+			hung = true
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (r *Fetcher) runCatchUp(a *catchUp) {
+	defer r.wg.Done()
+	result := make(chan error, 1)
+	r.wg.Add(1)
+	go func() { // on its own, in case it ignores its context
+		defer r.wg.Done()
+		result <- guard("log", func() error { return r.o.Locator.CatchUp(a.ctx) })
+	}()
 	select {
-	case r.catchUp <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	case a.err = <-result:
+	case <-a.ctx.Done():
+		a.err = a.ctx.Err()
 	}
-	defer func() { <-r.catchUp }()
-	if r.caughtUp.After(since) {
-		return nil
+	if a.err != nil && errors.Is(a.ctx.Err(), context.DeadlineExceeded) {
+		a.err = fmt.Errorf("%w for %v", errHung, r.o.catchUpLimit)
 	}
-	start := time.Now()
-	if err := r.o.Locator.CatchUp(ctx); err != nil {
-		return err
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.catching == a { // otherwise it was given up
+		r.catching = nil
+		switch {
+		case a.err == nil:
+			r.caughtUp = a.start
+		case !errors.Is(a.err, errHung):
+			r.catchError, r.catchAgain = a.err, time.Now().Add(r.o.catchUpPause)
+		}
 	}
-	r.caughtUp = start
-	return nil
+	close(a.done)
+}
+
+// notFound reports whether a pack was missing a moment ago, and the log knew no
+// other place. Then the log is not read again. The GET is, since it costs little
+// and may work.
+func (r *Fetcher) notFound(id pack.ID) bool {
+	at, ok := r.missing.Get(id)
+	return ok && time.Since(at) < r.o.missingFor
 }
 
 // stream reads the range of a fetch and finishes its chunks as they arrive.
@@ -406,13 +479,19 @@ type stream struct {
 	goneAt  time.Time
 }
 
-// errBroken marks a body that ended early although the object goes on.
-var errBroken = errors.New("connection broke")
+var (
+	// errBroken marks a body that ended early although the object goes on.
+	errBroken = errors.New("connection broke")
+	// errSilent marks a request that got no answer, or no more data.
+	errSilent = errors.New("no data")
+	// errHung marks a catch-up that did not end in time.
+	errHung = errors.New("no end of the log")
+)
 
 func (s *stream) read() {
-	drops := 0
+	drops, stalls := 0, 0
 	for resumes := 0; ; resumes++ {
-		err := s.attempt(resumes > 0)
+		err := guard("backend", func() error { return s.attempt(resumes > 0) })
 		if err == nil {
 			return
 		}
@@ -430,7 +509,10 @@ func (s *stream) read() {
 		}
 		drops++
 		s.got = 0
-		if !errors.Is(err, errBroken) || drops > maxDrops || resumes >= maxResumes {
+		if errors.Is(err, errSilent) {
+			stalls++
+		}
+		if !errors.Is(err, errBroken) || drops > maxDrops || stalls >= maxStalls || resumes >= maxResumes {
 			s.r.finishAll(rest, err)
 			return
 		}
@@ -445,7 +527,7 @@ func (s *stream) read() {
 func (s *stream) lost(rest []*chunk, err error) {
 	s.goneAt = time.Now()
 	for _, c := range rest {
-		if isLegacy(c.ref) || s.r.o.Locator == nil || c.moves >= maxMoves {
+		if isLegacy(c.ref) || s.r.o.Locator == nil || c.moves >= maxMoves || s.r.notFound(c.loc.Pack) {
 			s.r.finish(c, nil, chunkError(c.loc, fmt.Errorf("%w: %w", ErrMissing, err)))
 			continue
 		}
@@ -473,27 +555,33 @@ func (s *stream) attempt(resumed bool) error {
 
 	ctx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
+	// The client waits a minute for an answer, ten times over, and has no limit on
+	// the time between two pieces of a body. So a server that says nothing would
+	// hold up the read, and one of the few GETs, for very long.
+	timer := time.AfterFunc(r.o.stallTimeout, cancel)
+	defer timer.Stop()
+	silent := func() bool { return ctx.Err() != nil && f.ctx.Err() == nil }
 	start := time.Now()
 	body, info, err := r.o.Backend.GetWithInfo(ctx, key, pos, end-pos)
 	if errors.Is(err, store.ErrOutOfRange) {
 		return s.tooShort(pos)
 	}
 	if err != nil {
+		if silent() { // err is only our own cancellation, which readers must not see
+			err = fmt.Errorf("%w: %w for %v from %s", errBroken, errSilent, r.o.stallTimeout, key)
+		}
 		return err
 	}
 	defer body.Close()
-	// The client has no limit on the time between two pieces of a body, so a
-	// connection that died silently would hang the read.
-	timer := time.AfterFunc(r.o.stallTimeout, cancel)
-	defer timer.Stop()
+	r.missing.Remove(first.Pack) // if it was remembered, that was a wrong answer
 	in := &watched{r: body, timer: timer, limit: r.o.stallTimeout, first: func() { r.noteLatency(time.Since(start)) }}
 
 	fail := func(err error) error {
 		switch {
 		case err == io.EOF && pos >= info.Size:
 			return s.tooShort(pos)
-		case f.ctx.Err() == nil && ctx.Err() != nil:
-			err = fmt.Errorf("no data for %v", r.o.stallTimeout)
+		case silent():
+			err = fmt.Errorf("%w for %v", errSilent, r.o.stallTimeout)
 		case err == io.EOF:
 			err = io.ErrUnexpectedEOF
 		}
@@ -501,10 +589,6 @@ func (s *stream) attempt(resumed bool) error {
 	}
 	for s.next < len(f.chunks) {
 		c := f.chunks[s.next]
-		if s.have == 0 && !r.wanted(c) {
-			s.next++ // its bytes are skipped with the gap before the next chunk
-			continue
-		}
 		n, err := io.CopyN(io.Discard, in, c.loc.Off+int64(s.have)-pos)
 		pos += n
 		s.got += n

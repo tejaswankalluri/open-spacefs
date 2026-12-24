@@ -28,17 +28,19 @@
 // Every byte returned was checked against the hash in the file record. Otherwise
 // the read fails, and ReadAt reports how much before the bad place is good.
 //
-//   - The connection breaks in the middle of a body, or no data comes for
-//     stallTimeout: the missing rest is requested again, a few times. No other
-//     layer does this.
+//   - The connection breaks in the middle of a body, or neither an answer nor data
+//     comes for stallTimeout: the missing rest is requested again, a few times. No
+//     other layer does this.
 //   - The request itself fails: no repetition, the store client has done that.
 //   - A chunk does not match its hash: it is read once more. If that does not
 //     help, this chunk fails with pack.ErrCorrupt; its neighbours do not.
 //   - The pack is gone: garbage collection may have moved the chunk. The Locator
 //     catches up with the log and the chunk is read from its new place. Without
 //     one the read fails with ErrMissing.
+//   - The backend or the Locator panics: the reads that need it fail.
 //
-// Failures are not remembered. The next read tries again.
+// The next read tries again. Only looking for a missing pack costs a LIST each
+// time, so that is not repeated for a few seconds.
 //
 // # Limits
 //
@@ -53,10 +55,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -85,15 +91,17 @@ const (
 
 	// A GET that breaks off is resumed until maxDrops attempts in a row made
 	// little progress, or maxResumes in total.
+	// Silence takes stallTimeout each time, so it gets fewer attempts.
 	maxDrops   = 5
 	maxResumes = 20
+	maxStalls  = 3
 	progress   = 256 << 10
 	// maxMoves is how often one fetch follows a chunk to another pack.
 	maxMoves = 4
 
-	keptPages = 16      // decoded chunk list pages, about 4 MiB each
-	keptSpans = 1 << 14 // sizes of the file parts that pages cover
-	keptSplit = 1 << 12 // large legacy chunks whose pieces are known
+	keptPages   = 128 << 20 // bytes of decoded chunk list pages, up to 4 MiB each
+	keptSplit   = 1 << 12   // large legacy chunks whose pieces are known
+	keptMissing = 1 << 10   // packs that were not found
 )
 
 var (
@@ -124,6 +132,10 @@ type Options struct {
 	stallTimeout time.Duration
 	retryDelay   time.Duration
 	idleAfter    time.Duration
+	catchUpLimit time.Duration // for one catch-up
+	catchUpPause time.Duration // after one that failed
+	missingFor   time.Duration // how long the log is not asked again for a missing pack
+	warmWait     time.Duration
 	beforeInsert func() // called where the cache may hang
 }
 
@@ -140,17 +152,21 @@ type Fetcher struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // fetches and plans; Add only under mu while not closed
 
-	catchUp  chan struct{} // held while the Locator catches up
-	caughtUp time.Time     // start of the last successful catch-up; guarded by catchUp
-	warm     chan struct{} // held by a running WarmUp
+	warm chan struct{} // held by a running WarmUp
 
-	pages  *lru.Cache[pack.Hash, *page]
-	spans  *lru.Cache[pack.Hash, int64]
-	pieces *lru.Cache[pack.Hash, []pack.Hash] // see splitLegacy
+	pages   pageCache
+	pieces  *lru.Cache[legacyKey, []pack.Hash] // see splitLegacy
+	missing *lru.Cache[pack.ID, time.Time]     // when a pack was not found
 
 	mu     sync.Mutex
 	closed bool
 	table  map[pack.Ref]*chunk // by the place in the file record
+
+	// See follow.
+	catching   *catchUp  // the running one
+	caughtUp   time.Time // start of the last one that succeeded
+	catchError error     // of the last one that failed
+	catchAgain time.Time // before that nobody tries again
 
 	// Scheduler, see fetch.go.
 	urgent, background  list.List // of *fetch
@@ -205,10 +221,13 @@ func New(o Options) (*Fetcher, error) {
 	setDefault(&o.stallTimeout, 30*time.Second)
 	setDefault(&o.retryDelay, 100*time.Millisecond)
 	setDefault(&o.idleAfter, time.Second)
+	setDefault(&o.catchUpLimit, 15*time.Second)
+	setDefault(&o.catchUpPause, 5*time.Second)
+	setDefault(&o.missingFor, 10*time.Second)
+	setDefault(&o.warmWait, 2*time.Second)
 
 	r := &Fetcher{
 		o:           o,
-		catchUp:     make(chan struct{}, 1),
 		warm:        make(chan struct{}, 1),
 		table:       map[pack.Ref]*chunk{},
 		runs:        map[*run]struct{}{},
@@ -218,9 +237,9 @@ func New(o Options) (*Fetcher, error) {
 		inserterEnd: make(chan struct{}),
 	}
 	// These fail only for a size below 1.
-	r.pages, _ = lru.New[pack.Hash, *page](keptPages)
-	r.spans, _ = lru.New[pack.Hash, int64](keptSpans)
-	r.pieces, _ = lru.New[pack.Hash, []pack.Hash](keptSplit)
+	r.pages.lru, _ = simplelru.NewLRU[metalog.Page, *page](math.MaxInt, nil)
+	r.pieces, _ = lru.New[legacyKey, []pack.Hash](keptSplit)
+	r.missing, _ = lru.New[pack.ID, time.Time](keptMissing)
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	go r.inserter()
 	return r, nil
@@ -259,7 +278,8 @@ type Locator interface {
 	// Resolve replaces every ref by the present place of the same chunk, as far
 	// as the local state knows. It does no network access.
 	Resolve(ctx context.Context, refs []pack.Ref) error
-	// CatchUp brings the local state to the end of the log.
+	// CatchUp brings the local state to the end of the log. Its ctx ends after
+	// catchUpLimit, or when no reader waits for it any more.
 	CatchUp(ctx context.Context) error
 }
 
@@ -307,6 +327,18 @@ func refOf(c *metalog.Chunk) (pack.Ref, error) {
 		return ref, nil
 	}
 	return pack.Ref{}, fmt.Errorf("%w: chunk kind %d", metalog.ErrUnsupported, c.Kind)
+}
+
+// guard turns a panic in foreign code into an error, so that it fails the reads
+// that need the result and not the whole mount.
+func guard(what string, f func() error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("panic in the read path", "in", what, "panic", p, "stack", string(debug.Stack()))
+			err = fmt.Errorf("readpath: panic in the %s: %v", what, p)
+		}
+	}()
+	return f()
 }
 
 func isLegacy(ref pack.Ref) bool { return ref.Pack.IsZero() }

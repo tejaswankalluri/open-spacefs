@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
+
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
@@ -21,11 +23,11 @@ const maxPart = 32 << 20
 type File struct {
 	r      *Fetcher
 	c      metalog.Content
-	direct *page // the chunk list, nil if it is in pages
+	direct *page   // the chunk list, nil if it is in pages
+	starts []int64 // offsets of the pages, and the end of the last one
 
 	mu     sync.Mutex
 	closed bool
-	starts []int64 // offsets of the pages, and the end of the last one known
 	run    *run
 }
 
@@ -56,6 +58,9 @@ func (p *page) size() int64 {
 	return p.ends[len(p.ends)-1]
 }
 
+// memory estimates what p takes: a Chunk and an offset for each entry.
+func (p *page) memory() int64 { return int64(len(p.chunks)) * 128 }
+
 // find returns the chunk that holds the byte at off.
 func (p *page) find(off int64) int {
 	return sort.Search(len(p.ends), func(i int) bool { return p.ends[i] > off })
@@ -65,10 +70,22 @@ func (p *page) find(off int64) int {
 // request. It fails if c contradicts itself; a chunk that cannot be read only
 // fails the reads that need it.
 func (r *Fetcher) Open(c metalog.Content) (*File, error) {
-	f := &File{r: r, c: c, starts: []int64{0}}
+	f := &File{r: r, c: c}
 	if len(c.Pages) > 0 {
-		if len(c.Chunks) > 0 || c.Size < 1 {
-			return nil, fmt.Errorf("%w: paged content of size %d with %d direct chunks", ErrInvalid, c.Size, len(c.Chunks))
+		if len(c.Chunks) > 0 {
+			return nil, fmt.Errorf("%w: paged content with %d direct chunks", ErrInvalid, len(c.Chunks))
+		}
+		f.starts = make([]int64, 1, len(c.Pages)+1)
+		end := int64(0)
+		for i, p := range c.Pages {
+			if p.Len < 1 || p.Len > c.Size-end {
+				return nil, fmt.Errorf("%w: page %d covers %d bytes at %d of %d", ErrInvalid, i, p.Len, end, c.Size)
+			}
+			end += p.Len
+			f.starts = append(f.starts, end)
+		}
+		if end != c.Size {
+			return nil, fmt.Errorf("%w: size %d, pages cover %d", ErrInvalid, c.Size, end)
 		}
 		return f, nil
 	}
@@ -294,105 +311,75 @@ func (r *Fetcher) local(q *request) bool {
 }
 
 // pageFor returns the page that holds the byte at off, and where it starts.
-//
-// The record does not say which part of the file a page covers. All pages before
-// it have to be read once, therefore; what they cover is remembered.
 func (f *File) pageFor(ctx context.Context, off int64) (*page, int64, error) {
 	if f.direct != nil {
 		return f.direct, 0, nil
 	}
-	pages := f.c.Pages
-	for {
-		if err := f.learn(); err != nil {
-			return nil, 0, err
-		}
-		f.mu.Lock()
-		known := len(f.starts) - 1
-		i := sort.Search(known, func(i int) bool { return f.starts[i+1] > off })
-		start := f.starts[i]
-		f.mu.Unlock()
-		if i < known {
-			got, err := f.r.loadPages(ctx, pages[i:i+1])
-			if err != nil {
-				return nil, 0, err
-			}
-			return got[0], start, nil
-		}
-		if known == len(pages) {
-			return nil, 0, fmt.Errorf("%w: no chunk at offset %d", ErrInvalid, off)
-		}
-		// Load up to the likely page at once instead of one after the other.
-		guess := int(float64(off) / float64(f.c.Size) * float64(len(pages)))
-		to := min(max(guess, known), known+keptPages/2-1, len(pages)-1) + 1
-		if got, err := f.r.loadPages(ctx, pages[known:to]); len(got) == 0 {
-			return nil, 0, err
-		}
-	}
+	i := f.pageAt(off)
+	pg, err := f.r.loadPage(ctx, f.c.Pages[i])
+	return pg, f.starts[i], err
 }
 
-// learn extends starts by all pages whose size is known.
-func (f *File) learn() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for known := len(f.starts) - 1; known < len(f.c.Pages); known++ {
-		size, ok := f.r.spans.Get(f.c.Pages[known].Hash)
-		if !ok {
-			return nil
-		}
-		end := f.starts[known] + size
-		if end > f.c.Size || (known == len(f.c.Pages)-1) != (end == f.c.Size) {
-			return fmt.Errorf("%w: size %d, chunks up to page %d add up to %d", ErrInvalid, f.c.Size, known, end)
-		}
-		f.starts = append(f.starts, end)
-	}
-	return nil
+// pageAt returns the index of the page that holds the byte at off, or the number
+// of pages if off is the end of the file.
+func (f *File) pageAt(off int64) int {
+	return sort.Search(len(f.c.Pages), func(i int) bool { return f.starts[i+1] > off })
 }
 
-// loadPages returns decoded pages. With an error it returns those before the
-// first bad one.
-func (r *Fetcher) loadPages(ctx context.Context, refs []pack.Ref) ([]*page, error) {
-	out := make([]*page, len(refs))
-	var reqs []request
-	var at []int
-	for i, ref := range refs {
-		if p, ok := r.pages.Get(ref.Hash); ok {
-			out[i] = p
-			continue
-		}
-		q := request{ref: ref}
-		if err := ref.Validate(); err != nil {
-			q.err = chunkError(ref, err)
-		} else {
-			q.dst = make([]byte, ref.Len)
-		}
-		reqs = append(reqs, q)
-		at = append(at, i)
+func (r *Fetcher) loadPage(ctx context.Context, p metalog.Page) (*page, error) {
+	if pg := r.pages.get(p); pg != nil {
+		return pg, nil
 	}
-	r.read(ctx, reqs, nil)
-	for j := range reqs {
-		err := reqs[j].err
-		if err == nil {
-			out[at[j]], err = r.decodePage(refs[at[j]], reqs[j].dst)
-		}
-		if err != nil {
-			return out[:at[j]], fmt.Errorf("chunk list: %w", err)
-		}
+	if err := p.Ref.Validate(); err != nil {
+		return nil, fmt.Errorf("chunk list: %w", chunkError(p.Ref, err))
 	}
-	return out, nil
+	q := []request{{ref: p.Ref, dst: make([]byte, p.Ref.Len)}}
+	r.read(ctx, q, nil)
+	if q[0].err != nil {
+		return nil, fmt.Errorf("chunk list: %w", q[0].err)
+	}
+	return r.decodePage(p, q[0].dst)
 }
 
-func (r *Fetcher) decodePage(ref pack.Ref, data []byte) (*page, error) {
-	chunks, err := metalog.DecodePage(data)
+func (r *Fetcher) decodePage(p metalog.Page, data []byte) (*page, error) {
+	chunks, err := p.Decode(data)
 	if err != nil {
-		return nil, chunkError(ref, err)
+		return nil, fmt.Errorf("chunk list: %w", chunkError(p.Ref, err))
 	}
-	p, err := newPage(chunks)
+	pg, err := newPage(chunks)
 	if err != nil {
-		return nil, chunkError(ref, err)
+		return nil, fmt.Errorf("chunk list: %w", chunkError(p.Ref, err))
 	}
-	r.pages.Add(ref.Hash, p)
-	r.spans.Add(ref.Hash, p.size())
-	return p, nil
+	r.pages.add(p, pg)
+	return pg, nil
+}
+
+// pageCache keeps decoded pages up to keptPages bytes. The key is all the record
+// says about a page, so that a wrong record is not served from a good one's page.
+type pageCache struct {
+	mu    sync.Mutex
+	lru   *simplelru.LRU[metalog.Page, *page]
+	bytes int64
+}
+
+func (c *pageCache) get(p metalog.Page) *page {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pg, _ := c.lru.Get(p)
+	return pg
+}
+
+func (c *pageCache) add(p metalog.Page, pg *page) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru.Contains(p) {
+		return
+	}
+	c.lru.Add(p, pg)
+	for c.bytes += pg.memory(); c.bytes > keptPages && c.lru.Len() > 1; {
+		_, old, _ := c.lru.RemoveOldest()
+		c.bytes -= old.memory()
+	}
 }
 
 // peek returns the chunk after the window of rn, without waiting. The ref is
@@ -402,14 +389,14 @@ func (r *Fetcher) decodePage(ref pack.Ref, data []byte) (*page, error) {
 func (f *File) peek(rn *run) (aheadChunk, bool) {
 	pg, base := f.direct, int64(0)
 	if pg == nil {
-		i := sort.Search(len(f.starts)-1, func(i int) bool { return f.starts[i+1] > rn.ahead })
+		i := f.pageAt(rn.ahead)
 		if i == len(f.c.Pages) {
 			return aheadChunk{}, false
 		}
-		ref := f.c.Pages[i]
+		p := f.c.Pages[i]
+		ref := p.Ref
 		base = f.starts[i]
-		var ok bool
-		if pg, ok = f.r.pages.Get(ref.Hash); !ok {
+		if pg = f.r.pages.get(p); pg == nil {
 			if ref.Validate() != nil {
 				return aheadChunk{}, false
 			}
@@ -425,7 +412,7 @@ func (f *File) peek(rn *run) (aheadChunk, bool) {
 				return aheadChunk{}, false
 			}
 			var err error
-			if pg, err = f.r.decodePage(ref, q.dst); err != nil {
+			if pg, err = f.r.decodePage(p, q.dst); err != nil {
 				return aheadChunk{}, false // the reader will get the error
 			}
 		}

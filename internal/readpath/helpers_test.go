@@ -129,12 +129,18 @@ func packedFile(t testing.TB, b store.Backend, seed uint64, n, size, perPack int
 // paged moves the chunk list of c into pages of perPage chunks.
 func paged(t testing.TB, b store.Backend, c metalog.Content, perPage int) metalog.Content {
 	t.Helper()
-	var pages [][]byte
+	var parts [][]byte
+	var pages []metalog.Page
 	for i := 0; i < len(c.Chunks); i += perPage {
-		pages = append(pages, must[[][]byte](t)(metalog.SplitPages(c.Chunks[i:min(i+perPage, len(c.Chunks))]))...)
+		for _, p := range must[[]metalog.EncodedPage](t)(metalog.SplitPages(c.Chunks[i:min(i+perPage, len(c.Chunks))])) {
+			parts = append(parts, p.Data)
+			pages = append(pages, metalog.Page{Len: p.Len})
+		}
 	}
-	refs := putPack(t, b, pack.KindMeta, pages...)
-	return metalog.NewPagedContent(c.Chunks, refs)
+	for i, ref := range putPack(t, b, pack.KindMeta, parts...) {
+		pages[i].Ref = ref
+	}
+	return metalog.NewPagedContent(c.Chunks, pages)
 }
 
 // setup is a Fetcher over an instrumented memory store.
