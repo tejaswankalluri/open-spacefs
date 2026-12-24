@@ -375,11 +375,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 
 ## Discovered Tasks
 
-- [ ] T6-D1 Conditional-write check follow-ups (`internal/store/condcheck.go`).
-  **Blocks T6-16.** Over a network the create race rarely catches a check-then-write
-  server: open the connections first (parallel reads plus a short pause caught 20/20).
-  Also: name stale reads in the verdict, say when the race was skipped, keep real
-  backoff in live integration runs, test the "winner was overwritten" branch.
+- [x] T6-D1 Conditional-write check follow-ups (`internal/store/condcheck.go`).
+  → **Done 2026-12-25**: every racer connects before any sends; a two-step server with a
+  1-20 ms gap was caught in every run, also with slow connects. Passed twice on live R2.
+  Left for T6-16: shorten the clean-up limit after a cancel (up to 10 s on a dead
+  network), and log how many racers won, lost or failed.
 - [ ] T6-D2 v1 manifests are written with an unconditional PUT (`putManifest`,
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
