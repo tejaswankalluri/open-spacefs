@@ -446,8 +446,23 @@ func IsMountPoint(dir string) bool {
 	if err != nil {
 		return false
 	}
-	needle := " on " + abs + " "
-	return strings.Contains(string(data), needle)
+	return isMountPointIn(abs, string(data))
+}
+
+// isMountPointIn is the pure core of IsMountPoint (unit-tested): the kernel
+// records the mountpoint with symlinks resolved (macOS mounts under /tmp
+// appear as /private/tmp/...), while callers typically pass the unresolved
+// path — so both spellings are accepted. Before this, a healthy loopback
+// mount under /tmp read as "externally unmounted" and the daemon unmounted
+// its own mount ~2 s after startup (T5-D2).
+func isMountPointIn(abs, mountOutput string) bool {
+	if strings.Contains(mountOutput, " on "+abs+" ") {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil && resolved != abs {
+		return strings.Contains(mountOutput, " on "+resolved+" ")
+	}
+	return false
 }
 
 // LogPathFor returns the log file path for a space.
