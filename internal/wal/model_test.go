@@ -7,6 +7,7 @@ import (
 	"flag"
 	"maps"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -250,6 +251,10 @@ func (m *model) restart() {
 			m.fs.fuse = 1 + m.rng.IntN(20) // crash during recovery
 			m.fs.mu.Unlock()
 		}
+		var found map[uint64]SalvagedRecord
+		if m.rng.IntN(4) == 0 {
+			found = m.salvage(power)
+		}
 		l, err := Open("/wal", m.o)
 		if m.fs.isDead() {
 			continue
@@ -264,6 +269,9 @@ func (m *model) restart() {
 		m.fs.fuse = 0
 		m.fs.mu.Unlock()
 		m.l, m.failed = l, false
+		if found != nil {
+			m.compareSalvage(found)
+		}
 		break
 	}
 	m.compare(power)
@@ -382,3 +390,73 @@ func testModel(t *testing.T, runs int, faults bool) {
 
 func TestModel(t *testing.T)       { testModel(t, *modelRuns, false) }
 func TestModelFaults(t *testing.T) { testModel(t, 3**modelRuns, true) }
+
+// salvage examines the crashed log as it is, and a damaged copy of it.
+func (m *model) salvage(power bool) map[uint64]SalvagedRecord {
+	m.fs.mu.Lock()
+	empty, fuse := len(m.fs.names) == 0, m.fs.fuse
+	m.fs.fuse = 0
+	m.fs.mu.Unlock()
+	defer func() {
+		m.fs.mu.Lock()
+		m.fs.fuse = fuse
+		m.fs.mu.Unlock()
+	}()
+	if empty {
+		return nil
+	}
+	damaged := m.fs.clone()
+	was := damaged.files()
+	hit := damageFiles(damaged, m.rng)
+	is := damaged.files()
+	vanished := false
+	for path := range hit {
+		vanished = vanished || marksVanished(was[path], is[path])
+	}
+	check := func(fs *simFS) map[uint64]SalvagedRecord {
+		s, err := openSalvage("/wal", readOnlyFS{fs, m.t})
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // nothing there but the lock
+		}
+		noErr(m.t, err)
+		defer s.Close()
+		found := salvaged(m.t, s)
+		for seq, r := range found {
+			want := m.recs[seq]
+			if want == nil {
+				if want = m.cut; want == nil || seq <= m.max {
+					m.t.Fatalf("salvage: false record %d", seq)
+				}
+			}
+			if b, err := s.Read(r); err != nil || r.Header != want.hdr || !bytes.Equal(b, want.payload) {
+				m.t.Fatalf("salvage: record %d differs, %v", seq, err)
+			}
+			if want.stored && !power && r.State == StateLive && !(vanished && fs == damaged) {
+				m.t.Fatalf("salvage: released record %d reported as live", seq)
+			}
+			if !want.released && r.State == StateReleased {
+				m.t.Fatalf("salvage: live record %d reported as released", seq)
+			}
+		}
+		return found
+	}
+	check(damaged)
+	return check(m.fs)
+}
+
+// compareSalvage checks what salvage found against what Open made of it.
+func (m *model) compareSalvage(found map[uint64]SalvagedRecord) {
+	live := map[uint64]bool{}
+	for _, r := range m.l.Live() {
+		live[r.Seq] = true
+		if f, ok := found[r.Seq]; !ok || f.State == StateReleased {
+			m.t.Fatalf("salvage: live record %d: found %v, %+v", r.Seq, ok, f)
+		}
+	}
+	for seq, r := range found {
+		// Open also drops what follows a torn record.
+		if r.State == StateLive && !live[seq] && m.l.Stats().TornBytes == 0 {
+			m.t.Fatalf("salvage: record %d is not live: %+v", seq, r)
+		}
+	}
+}

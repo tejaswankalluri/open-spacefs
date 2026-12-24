@@ -18,8 +18,9 @@ type fsys interface {
 	Rename(from, to string) error
 	Remove(path string) error
 	SyncDir(dir string) error
-	// Lock takes an exclusive lock, or fails with ErrLocked.
-	Lock(path string) (io.Closer, error)
+	// Lock takes an exclusive lock, or fails with ErrLocked. Unless create is
+	// set, the lock file must exist and nothing is modified.
+	Lock(path string, create bool) (io.Closer, error)
 }
 
 type file interface {
@@ -130,8 +131,12 @@ func (osFS) SyncDir(dir string) error {
 	return d.Sync() // F_FULLFSYNC on darwin
 }
 
-func (osFS) Lock(path string) (io.Closer, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+func (osFS) Lock(path string, create bool) (io.Closer, error) {
+	flag := os.O_RDONLY
+	if create {
+		flag = os.O_RDWR | os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flag, 0o600)
 	if err != nil {
 		return nil, err
 	}

@@ -310,7 +310,7 @@ type closerFunc func() error
 
 func (f closerFunc) Close() error { return f() }
 
-func (s *simFS) Lock(string) (io.Closer, error) {
+func (s *simFS) Lock(string, bool) (io.Closer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.locked {

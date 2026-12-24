@@ -138,4 +138,12 @@
 // Damage to records that had not been synced looks the same as a torn write, so
 // there everything from the bad record on is dropped; Stats.TornBytes says how
 // much.
+//
+// # Damage
+//
+// One damaged record of which the loss would matter keeps the whole log from
+// being opened. OpenSalvage reads such a log without changing it, finds every
+// intact record, and says what is lost and which records may already have been
+// released. Rewrite puts the chosen ones into a new log. Salvage describes the
+// steps for a program that does this.
 package wal
