@@ -719,3 +719,45 @@ A new version number. Readers of v1 refuse it cleanly as unsupported.
 − One damaged old record blocks the whole log; a salvage tool is needed before v3 is
   the default (T6-D5)
 − Not yet run on a real Mac, a really full disk, btrfs or APFS
+
+---
+
+## ADR-023: Metadata log format v1 and amendments to ADR-020
+
+**Date:** 2026-12-25 · **Status:** accepted
+**Amends:** ADR-020 §2, §4, §6, §7, §10 and its commit-rate estimate.
+
+### Decision
+
+1. The segment and ROOT formats are frozen as specified in the `internal/metalog` package
+   doc and pinned by a fixture from an independent encoder. Readers stop at a record type
+   they don't know. Type 14 is reserved for voiding a transaction (T6-D7).
+2. **Ambiguous PUT:** the writer repeats the same key and bytes until the result is known.
+   It never moves on while an earlier attempt could still land.
+3. **ROOT** also holds the log id, a revision, the nonces of recent updates, the log floor
+   with its time, and the checkpoint nonce.
+4. **Truncation:** raise the log floor first, never above the checkpoint; keep segments
+   below it for at least 48 h; then delete from the start.
+5. **Orphan packs** are retired through the log (added → retiring → deleted), so a late
+   commit can't refer to a pack that is being deleted.
+6. **Conflict copies** keep their extension: `report (conflict <host> <date>).txt`. A file
+   id and version are never published under a second transaction id.
+7. **Records carry the place of the inode they change**, so a machine with only some
+   folders loaded can apply every segment. A writer loads what it needs before it decides.
+8. **Paged content** stores the length each page covers, so a random read goes straight to
+   its page.
+9. **A segment that doesn't fit stops the reader.** It is never skipped: partly loaded
+   machines can't see every misfit and would silently diverge.
+
+### Consequences
+
++ No acknowledged change was lost or applied twice in the simulated crash, late-PUT and
+  partition worlds of two reviews
+− About 1 commit/s on the owner's R2 link (measured), not the 10-20/s ADR-020 estimated.
+  Throughput comes from batching: 1,000 creates took 10 PUTs and 9.9 s
+− With 10 busy writers a much slower one can wait minutes for its turn
+− A machine with a damaged local index could publish a segment that all others refuse.
+  Guards before v3 holds real data: check neighbouring rows on every miss (T6-08), rebuild
+  the local state before blaming the log and check it before writing a checkpoint
+  (T6-11), and a repair command (T6-D7)
+− Log deletion needs the server's time from the store API first (T6-D8)

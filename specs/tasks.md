@@ -359,14 +359,18 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   rounds; damaged files were always a miss, never wrong data.
 
 **Wave 2 — metadata and write path**
-- [ ] T6-07 Log records, segment codec, conditional append, catch-up, conflicts. Owns
+- [x] T6-07 Log records, segment codec, conditional append, catch-up, conflicts. Owns
   `internal/metalog/`. Needs T6-03, T6-04. *Verify: N concurrent writers, no lost commit.*
+  → **Done 2026-12-25**: two review rounds, format v1 frozen (ADR-023). Live R2: 1,000
+  creates in 10 PUTs and 9.9 s; three writers converged at 0.68 commits/s.
 - [ ] T6-08 Dedup index and local namespace DB. Owns `internal/nsdb/`. Needs T6-07 record types.
 - [ ] T6-09 Streaming ingest: WAL → FastCDC → parallel packs → group commit. Owns
   `internal/ingest/`. Needs T6-04, T6-05, T6-07, T6-08.
 
 **Wave 3 — scale-out**
 - [ ] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
+  A machine runs the full index check before it writes a checkpoint, and stores the state
+  digest in it. On a divergence it rebuilds its local state before it blames the log.
 - [ ] T6-12 Read path: file record → chunk cache → merged range reads. Needs T6-06, T6-07.
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
 - [ ] T6-14 Import of v1/v2 manifests. Needs T6-07.
@@ -392,6 +396,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
+- [ ] T6-D7 Repair of a poisoned log. **Before v3 holds real data (T6-16).** Record type 14
+  voids a transaction that healthy machines refuse, and judges its operations again so the
+  save survives as a conflict copy. Only a freshly rebuilt, complete replica may write it.
+  Prototype: `TestR07VoidRecord` in the T6-07 review tests.
+- [ ] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
+  **Before log deletion is enabled (T6-11, T6-13).**
 - [ ] T6-D6 Keep enough R2 connections open. The client keeps 16 idle connections per host
   (minio default, `store/s3.go`), but the v3 read path runs 32 GETs at once, so the rest
   reconnect. Raise it to cover reads plus uploads. **Before T6-16.**
