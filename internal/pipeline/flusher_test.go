@@ -7,20 +7,17 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
-
-// transientErr matches store.IsTransient via the Code() string contract.
-type transientErr struct{}
-
-func (transientErr) Error() string { return "store: SlowDown (simulated)" }
-func (transientErr) Code() string  { return "SlowDown" }
 
 // recording wraps a Backend with test instrumentation.
 type recording struct {
@@ -30,9 +27,8 @@ type recording struct {
 	inflight  int
 	maxInflct int
 
-	transientLeft atomic.Int64  // remaining transient failures before success
-	gate          chan struct{} // if non-nil, each Put waits for it (once)
-	gateArmed     atomic.Bool
+	gate      chan struct{} // if non-nil, each Put waits for it (once)
+	gateArmed atomic.Bool
 }
 
 func newRecording(inner store.Backend) *recording {
@@ -54,9 +50,6 @@ func (r *recording) Put(ctx context.Context, key string, body io.Reader, size in
 
 	if r.gateArmed.Load() && r.gate != nil {
 		<-r.gate
-	}
-	if left := r.transientLeft.Add(-1); left >= 0 {
-		return transientErr{}
 	}
 	return r.inner.Put(ctx, key, body, size)
 }
@@ -181,11 +174,38 @@ func TestFlushAllUploadsContentAddressed(t *testing.T) {
 	st.Forget(s)
 }
 
-func TestTransientRetriesThenSucceeds(t *testing.T) {
-	mem := store.NewMemory()
-	rec := newRecording(mem)
-	rec.transientLeft.Store(2) // fail twice with a transient error
-	f, err := NewFlusher(rec, 1, nil)
+// openFlakyS3 returns the real S3 adapter on a server that fails the first n
+// requests, alternating 503s and dropped connections (n < 0: all, with 503),
+// and accepts the rest. requests counts everything the server saw.
+func openFlakyS3(t *testing.T, n int64) (b store.Backend, requests *atomic.Int64) {
+	t.Helper()
+	requests = new(atomic.Int64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		i := requests.Add(1)
+		switch {
+		case n >= 0 && i > n:
+			w.Header().Set("ETag", `"e"`)
+		case n >= 0 && i%2 == 0:
+			panic(http.ErrAbortHandler) // drops the connection
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, err := store.OpenS3(config.Storage{
+		Endpoint: srv.URL, Bucket: "bkt", Region: "us-east-1",
+		AccessKeyID: "test", SecretAccessKey: "test-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, requests
+}
+
+func TestTransientFailuresRetriedThenSucceed(t *testing.T) {
+	b, requests := openFlakyS3(t, 5)
+	f, err := NewFlusher(b, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,17 +213,46 @@ func TestTransientRetriesThenSucceeds(t *testing.T) {
 
 	st := newTestStaging(t, 1<<20)
 	s, _ := st.Open("sp", "retry", "retry.bin", testBlockSize, 0)
-	payload := blockPayload(t, 3, testBlockSize)
-	if _, err := s.WriteAt(payload, 0); err != nil {
+	if _, err := s.WriteAt(blockPayload(t, 3, testBlockSize), 0); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := f.FlushAll(ctx, s); err != nil {
 		t.Fatalf("FlushAll with transient failures: %v", err)
 	}
-	if f.Stats().Failures != 0 || f.Stats().Uploads != 1 {
-		t.Errorf("stats = %+v, want uploads=1 failures=0", f.Stats())
+	if f.Stats().Failures != 0 || f.Stats().Uploads != 1 || requests.Load() != 6 {
+		t.Errorf("stats = %+v after %d requests, want uploads=1 failures=0 after 6", f.Stats(), requests.Load())
+	}
+}
+
+// Only the store adapter retries. A second loop here would multiply attempts
+// and hammer a store that is down.
+func TestPutBlockTotalAttemptsAgainstFailingS3(t *testing.T) {
+	b, requests := openFlakyS3(t, -1)
+	f, err := NewFlusher(b, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.PutBlock(t.Context(), "sp", []byte("x")); !store.IsTransient(err) {
+		t.Fatalf("err = %v, want a transient failure", err)
+	}
+	if got := requests.Load(); got != 10 {
+		t.Fatalf("%d PUTs for one block, want 10", got)
+	}
+}
+
+// The manifest PUT inside Commit has no loop of its own; if it gave up during a
+// brief outage, close() would return EIO.
+func TestManifestPutSurvivesFailureBurst(t *testing.T) {
+	b, requests := openFlakyS3(t, 6)
+	c := &Committer{b: b}
+	if err := c.putManifest(t.Context(), &proto.Manifest{Space: "sp", FileUUID: "u"}); err != nil {
+		t.Fatalf("putManifest: %v", err)
+	}
+	if got := requests.Load(); got != 7 {
+		t.Fatalf("%d requests, want 7", got)
 	}
 }
 

@@ -83,6 +83,9 @@ func (m *Memory) putIf(ctx context.Context, key string, body []byte, ok func(eta
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("store: put %s: %w", key, err)
 	}
+	if err := checkKey(key, key); err != nil {
+		return "", err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -100,7 +103,10 @@ func (m *Memory) Get(ctx context.Context, key string, off, length int64) (io.Rea
 	return rc, err
 }
 
-func (m *Memory) GetWithInfo(_ context.Context, key string, off, length int64) (io.ReadCloser, ObjectInfo, error) {
+func (m *Memory) GetWithInfo(ctx context.Context, key string, off, length int64) (io.ReadCloser, ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ObjectInfo{}, fmt.Errorf("store: get %s: %w", key, err)
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	data, ok := m.objects[key]
@@ -151,7 +157,10 @@ func (m *Memory) List(ctx context.Context, prefix string) ([]ObjectInfo, error) 
 	return m.ListAfter(ctx, prefix, "", 0)
 }
 
-func (m *Memory) ListAfter(_ context.Context, prefix, after string, limit int) ([]ObjectInfo, error) {
+func (m *Memory) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("store: list %s: %w", prefix, err)
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	keys := make([]string, 0, len(m.objects))

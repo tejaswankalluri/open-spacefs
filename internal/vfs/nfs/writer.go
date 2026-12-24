@@ -8,7 +8,6 @@ import (
 	"context"
 	"io"
 	"syscall"
-	"time"
 
 	billy "github.com/go-git/go-billy/v5"
 
@@ -35,15 +34,8 @@ func (b *backend) CommittedReader(p string) *cache.CachedReader {
 		return nil
 	}
 	cr, cerr := b.readers.getOrAdd(p, func() (*cache.CachedReader, error) {
-		var r *fscore.FileReader
-		var rerr error
-		for attempt := 0; attempt < 4; attempt++ {
-			r, rerr = fscore.OpenReader(context.Background(), b.backend, node.File)
-			if rerr == nil || !store.IsTransient(rerr) {
-				break
-			}
-			time.Sleep(time.Duration(250*(attempt+1)) * time.Millisecond)
-		}
+		// The store adapter retries transient failures itself.
+		r, rerr := fscore.OpenReader(context.Background(), b.backend, node.File)
 		if rerr != nil {
 			return nil, rerr
 		}

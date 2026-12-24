@@ -664,3 +664,32 @@ outlive their commit. Target: ≤10 machines, ~1M files and ~10 TB per space.
 
 v1/v2 objects are imported, not rewritten, and kept until the owner approves removal.
 Before that point rollback loses only changes made after migration.
+
+---
+
+## ADR-021: Pack format v1 and the full chunk reference
+
+**Date:** 2026-12-24 · **Status:** accepted
+**Amends:** ADR-020 §4 (fields a file record embeds per chunk).
+
+### Decision
+
+1. Pack format v1 is frozen as specified in the `internal/pack` package doc, including a
+   48-byte trailer whose frame never changes, so any reader can tell damage from a pack
+   written by a newer build.
+2. A chunk reference has seven fields: hash, pack, offset, stored length, logical length,
+   codec, cipher. File records persist all of them. Codec and cipher must be 0 in v1.
+3. The hash always covers logical (plain) bytes, so dedup survives future compression.
+4. Read planning merges ranges up to 512 KiB apart: a 4 KiB GET on the owner's R2 bucket
+   took about 450 ms (median).
+
+### Consequences
+
++ Compression or per-chunk encryption can be added without moving existing data
+− Builds without a codec cannot read any chunk of a pack that uses it
+− Footers list plain SHA-256 hashes, so bucket access reveals whether a known file is
+  stored, even if encryption is added; hiding that needs format v2
+
+### Reversibility
+
+A new version number. Readers of v1 refuse it cleanly as unsupported.

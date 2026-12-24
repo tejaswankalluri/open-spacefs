@@ -9,6 +9,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 )
 
 var (
@@ -17,8 +19,8 @@ var (
 	// ErrOutOfRange is returned when a requested byte range starts past EOF.
 	ErrOutOfRange = errors.New("store: range out of bounds")
 	// ErrPreconditionFailed is returned by PutIfAbsent when the key exists and
-	// by PutIfMatch when the object is missing or has another ETag. The failed
-	// call did not write anything.
+	// by PutIfMatch when the object is missing or has another ETag. The object
+	// in the way can still be the caller's own; see Backend.
 	ErrPreconditionFailed = errors.New("store: precondition failed")
 	// ErrConditionalConflict is returned when the server gave up on a
 	// conditional PUT because of a concurrent operation on the key (S3's 409
@@ -46,12 +48,19 @@ type ObjectInfo struct {
 // Get semantics: length <= 0 means "to end of object". An offset equal to the
 // object size returns an empty reader; an offset beyond size returns ErrOutOfRange.
 //
-// Conditional PUT results (PutIfAbsent, PutIfMatch). Each call sends the PUT at
-// most once; there are no hidden retries. The outcome is one of:
+// Conditional PUTs (PutIfAbsent, PutIfMatch) are only as good as the server: it
+// must honour If-None-Match and If-Match atomically. One that ignores them
+// answers 200 and overwrites, silently losing commits. Run
+// CheckConditionalWrites before relying on them.
+//
+// The adapter sends each conditional PUT at most once. The outcome is one of:
 //
 //   - nil: stored, and the returned ETag is the new object's.
-//   - ErrPreconditionFailed: this call stored nothing. If an earlier call for
-//     the same key was ambiguous, the object in the way may be that call's.
+//   - ErrPreconditionFailed: the condition did not hold. Usually another writer
+//     won, but the object in the way may be the caller's own: from an earlier
+//     ambiguous call, or from this one if a proxy or the service itself repeated
+//     the request. Always compare writer id and nonce before treating it as a
+//     lost race.
 //   - ErrConditionalConflict: this call stored nothing; repeat it.
 //   - ErrAmbiguousWrite: unknown (lost response, timeout, cancelled context,
 //     5xx). The write may even land after this call returns.
@@ -143,6 +152,17 @@ func clampRange(key string, off, length, size int64) (int64, int64, error) {
 		length = size - off
 	}
 	return off, off + length, nil
+}
+
+// checkKey rejects keys no server would accept. full is key as sent.
+func checkKey(key, full string) error {
+	if strings.Trim(key, "/ ") == "" {
+		return fmt.Errorf("store: empty key %q", key)
+	}
+	if err := s3utils.CheckValidObjectName(full); err != nil {
+		return fmt.Errorf("store: invalid key %q: %w", key, err)
+	}
+	return nil
 }
 
 // checkMatchETag rejects ETags that could never match or would match anything.

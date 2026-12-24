@@ -334,11 +334,13 @@ by the tasks below. Integration branch: `m6-scale`.
 - [ ] T6-02 Scale harness. Owns `internal/scaletest/`. Counting/latency/fault-injecting
   Backend wrapper; request-count baselines for today's paths; v3 budgets as skipped tests.
   *Verify: reproduces 5 requests/small file and 2 GETs/file at mount.*
-- [ ] T6-03 Store. Owns `internal/store/`. Conditional PUT (`If-None-Match`, `If-Match`),
+- [x] T6-03 Store. Owns `internal/store/`. Conditional PUT (`If-None-Match`, `If-Match`),
   ETag reads, paged listing after a key, GET without the extra HEAD.
   *Verify: shared conformance tests on memory + S3 adapter against a fake HTTP server.*
-- [ ] T6-04 Pack format. Owns `internal/pack/`. Builder, footer index, range planning,
+  → **Done 2026-12-24**: two review rounds; live R2 run passed (one winner per key in 5 races of 10).
+- [x] T6-04 Pack format. Owns `internal/pack/`. Builder, footer index, range planning,
   corruption detection. *Verify: round-trip, fuzzed footer, truncation and bit-flip tests.*
+  → **Done 2026-12-24**: two review rounds; format v1 frozen (ADR-021).
 - [ ] T6-05 Local WAL. Owns `internal/wal/`. Append, group fsync, replay, torn-tail
   handling, space reclaim, disk cap with backpressure.
   *Verify: kill -9 subprocess test; every synced record survives.*

@@ -122,15 +122,8 @@ func (b *backend) openRO(filename string) (billy.File, error) {
 		}
 	}
 	cr, err := b.readers.getOrAdd(clean, func() (*cache.CachedReader, error) {
-		var r *fscore.FileReader
-		var rerr error
-		for attempt := 0; attempt < 4; attempt++ {
-			r, rerr = fscore.OpenReader(context.Background(), b.backend, n.File)
-			if rerr == nil || !store.IsTransient(rerr) {
-				break
-			}
-			time.Sleep(time.Duration(250*(attempt+1)) * time.Millisecond)
-		}
+		// The store adapter retries transient failures itself.
+		r, rerr := fscore.OpenReader(context.Background(), b.backend, n.File)
 		if rerr != nil {
 			slog.Error("ospacefs-nfs: open reader", "path", clean, "err", rerr)
 			if store.IsNotFound(rerr) {
