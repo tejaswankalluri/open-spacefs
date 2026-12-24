@@ -41,6 +41,10 @@ type Want struct {
 // Refs may name several packs and may repeat; every ref appears in exactly one
 // Want. Ranges are ordered by the earliest ref they serve, so a sequential
 // reader can start with the first. Empty chunks never cause or widen a read.
+//
+// Plan is strict: one ref that fails Ref.Validate fails the whole call. A
+// caller reading several files should validate the refs itself first, fail only
+// the files with a bad ref, and plan the rest.
 func Plan(refs []Ref, maxGap, maxRange int64) ([]Range, error) {
 	if maxGap < 0 || maxRange <= 0 {
 		return nil, fmt.Errorf("%w: max gap %d, max range %d", ErrInvalid, maxGap, maxRange)

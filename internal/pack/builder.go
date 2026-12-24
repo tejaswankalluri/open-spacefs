@@ -63,6 +63,10 @@ func (b *Builder) Refs() []Ref { return append([]Ref(nil), b.refs...) }
 // Add copies data into the pack and returns its location. A chunk already in
 // the pack is not stored again; its existing location is returned, even when
 // the pack is otherwise full. ErrFull leaves the Builder unchanged.
+//
+// Add returns ErrInvalid if an earlier AddHashed stored different bytes under
+// the hash of data. The pack then holds a wrongly named chunk and must be
+// discarded; the same data can be added to a new one.
 func (b *Builder) Add(data []byte) (Ref, error) {
 	if len(data) > MaxChunkLen { // before paying for the hash
 		return Ref{}, tooLong(len(data))

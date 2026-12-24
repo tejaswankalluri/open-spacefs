@@ -159,6 +159,24 @@ func TestGoldenV1(t *testing.T) {
 	}
 }
 
+// TestPermanentLimits spells the limits out as numbers. They are part of the
+// format: existing packs and other builds depend on them.
+func TestPermanentLimits(t *testing.T) {
+	for name, tc := range map[string]struct{ got, want int }{
+		"pack target":         {TargetSize, 16_777_216},
+		"logical chunk":       {MaxChunkLen, 4_194_304},
+		"stored chunk":        {MaxStoredLen, 4_259_840},
+		"chunks per pack":     {MaxChunks, 16_384},
+		"largest object read": {MaxPackSize, 67_108_864},
+		"footer, any version": {maxFrameFooter, 4_194_304},
+		"trailer":             {trailerSize, 48},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: %d, want %d", name, tc.got, tc.want)
+		}
+	}
+}
+
 func TestBuilderDedup(t *testing.T) {
 	b := newBuilder(t, KindData)
 	first, _ := b.Add([]byte("same"))

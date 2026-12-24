@@ -63,7 +63,8 @@
 //
 // # Reader rules
 //
-// A reader applies these in order and stops at the first that fails:
+// A reader applies rules 1 to 4 in order and stops at the first that fails.
+// Rules 5 and 6 have no order: a footer that breaks both may give either error.
 //
 //  1. An object over 64 MiB is ErrUnsupported, without reading it. One too
 //     short to hold a trailer and a footer is ErrCorrupt.
@@ -83,6 +84,11 @@
 // ErrUnsupported therefore means "upgrade", never "damaged": such a pack must
 // not be deleted or repaired. Rule 6 leaves exactly one valid encoding of a
 // chunk sequence, without overlaps, gaps or stray data.
+//
+// For that to hold, a newer build must never write a version 1 footer that
+// breaks rule 6. New kinds, codecs and ciphers may be added within version 1
+// only if the footer keeps its shape. Any change to the size or shape of the
+// footer, its fixed part or its entries must raise the version.
 //
 // The header is outside the checksum. Readers work from the tail and normally
 // never see it; it is compared with the footer only when the bytes given to
