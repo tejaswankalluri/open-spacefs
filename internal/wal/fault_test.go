@@ -716,7 +716,8 @@ func TestUnsupportedFormat(t *testing.T) {
 			b[relFirstMark+4] = 9
 			reseal(b, relFirstMark, relFirstMark+4, relFirstMark+relSlotSize)
 		}},
-		"hint version": {"/wal/synced", func(b []byte) { b[12]++; reseal(b, 8, 12, syncedSize) }},
+		"rel with gaps": {rel, func(b []byte) { b[56] = 1; reseal(b, 8, 12, segHeaderSize+idRangeSize) }},
+		"hint version":  {"/wal/synced", func(b []byte) { b[12]++; reseal(b, 8, 12, syncedSize) }},
 		"frame reserved 1": {seg1, func(b []byte) {
 			b[segHeaderSize+42] = 1
 			reseal(b, segHeaderSize+4, segHeaderSize+8, segHeaderSize+frameHeaderSize)
@@ -801,11 +802,15 @@ func TestTailChangesDuringRecovery(t *testing.T) {
 		if l := mustOpen(t, undisturbed, 4<<20, 1<<30); len(l.Live()) != 2 {
 			t.Fatal("tail lost without eviction")
 		}
-		if _, err := Open("/wal", Options{SegmentSize: 4 << 20, fs: &evictingFS{simFS: fs, from: c.from}}); !errors.Is(err, errChanged) {
-			t.Fatalf("stale bytes accepted: %v", err)
+		// Open notices, reads again, and finds that the record is gone.
+		evicting := &evictingFS{simFS: fs, from: c.from}
+		l, err := Open("/wal", Options{SegmentSize: 4 << 20, fs: evicting})
+		noErr(t, err)
+		if !evicting.done || len(l.Live()) != 1 || l.Stats().TornBytes == 0 {
+			t.Fatalf("stale bytes accepted: %d records, %+v", len(l.Live()), l.Stats())
 		}
-		if l = mustOpen(t, fs, 4<<20, 1<<30); len(l.Live()) != 1 {
-			t.Fatalf("%d records", len(l.Live()))
+		if _, err := Open("/wal", Options{fs: fs}); !errors.Is(err, ErrLocked) {
+			t.Fatalf("not locked after the second attempt: %v", err)
 		}
 	}
 }
@@ -974,5 +979,241 @@ func TestConcurrentCrash(t *testing.T) {
 			}
 		}
 		l.Close()
+	}
+}
+
+// gapLog returns a crashed log of one 300-byte record per 512-byte segment in
+// which segment 2 is deleted. The gap is explained by its .rel file, or, if
+// explained is set, only by the header of segment 4.
+func gapLog(t *testing.T, explained bool) *simFS {
+	fs := newSimFS()
+	l := mustOpen(t, fs, 512, 1<<20)
+	for range 3 {
+		mustAppend(t, l, fill(300, 'a'))
+	}
+	noErr(t, l.Release(2))
+	if explained {
+		mustAppend(t, l, fill(300, 'a'))
+		noErr(t, l.Release()) // prunes
+	}
+	if fs.names["/wal/"+segName(2)] != nil || (fs.names["/wal/"+relName(2)] == nil) != explained {
+		t.Fatal("setup")
+	}
+	fs.processCrash()
+	return fs
+}
+
+func TestShortenedSegmentBeforeGap(t *testing.T) {
+	for _, explained := range []bool{false, true} {
+		fs := gapLog(t, explained)
+		fs.set(seg1, fs.get(seg1)[:segHeaderSize])
+		if _, err := Open("/wal", Options{SegmentSize: 512, fs: fs}); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("explained by header %v: %v", explained, err)
+		}
+	}
+}
+
+func TestInvalidGaps(t *testing.T) {
+	path := "/wal/" + segName(4)
+	for name, c := range map[string]struct {
+		low  uint64
+		gaps []idRange
+		ok   bool
+	}{
+		"as written":          {1, []idRange{{2, 1, 1}}, true},
+		"empty":               {1, []idRange{{2, 0, 1}}, false},
+		"empty after valid":   {1, []idRange{{2, 1, 1}, {3, 0, 2}}, false},
+		"below low":           {2, []idRange{{1, 2, 0}}, false},
+		"beyond the end":      {1, []idRange{{2, 3, 1}}, false},
+		"starts at itself":    {1, []idRange{{2, 1, 1}, {4, 1, 3}}, false},
+		"overflow":            {1, []idRange{{2, 1<<64 - 1, 1}}, false},
+		"starts after itself": {1, []idRange{{2, 1, 1}, {5, 1, 4}}, false},
+		"overlapping":         {1, []idRange{{2, 1, 1}, {2, 1, 1}}, false},
+		"descending":          {1, []idRange{{3, 1, 2}, {2, 1, 1}}, false},
+	} {
+		fs := gapLog(t, true)
+		b := fs.get(path)
+		h, _, _ := decodeSegHeader(b, segMagic)
+		frames := b[h.size():]
+		h.low, h.absent = c.low, c.gaps
+		fs.set(path, append(h.encode(segMagic), frames...))
+		done := make(chan error, 1)
+		go func() {
+			_, err := Open("/wal", Options{SegmentSize: 512, fs: fs})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if c.ok && err != nil || !c.ok && !errors.Is(err, ErrCorrupt) {
+				t.Errorf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: Open hangs", name)
+		}
+	}
+}
+
+// A segment that was being deleted no longer matters, whatever is in it.
+func TestCondemnedSegmentIsNotRead(t *testing.T) {
+	garbage := func(b []byte) []byte { return append(b[:segHeaderSize:segHeaderSize], fill(200, '?')...) }
+	seg2 := "/wal/" + segName(2)
+	check := func(name string, fs *simFS) {
+		t.Helper()
+		l, err := Open("/wal", Options{SegmentSize: 512, fs: fs})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if isLive(l, 2) || !isLive(l, 1) || !isLive(l, 3) || fs.names[seg2] != nil {
+			t.Fatalf("%s: live %+v, segment 2 there: %v", name, l.Live(), fs.names[seg2] != nil)
+		}
+	}
+	whole := newSimFS()
+	l := mustOpen(t, whole, 512, 1<<20)
+	for range 3 {
+		mustAppend(t, l, fill(300, 'a'))
+	}
+	content := whole.get(seg2)
+	whole.onRemove = func(string) error { return syscall.EROFS }
+	if err := l.Release(2); !errors.Is(err, syscall.EROFS) {
+		t.Fatal(err)
+	}
+	whole.onRemove = nil
+	whole.processCrash()
+	whole.set(seg2, garbage(content))
+	check("marked dead", whole)
+
+	// The header of a newer segment is enough.
+	fs := gapLog(t, true)
+	id, _, _, _ := decodeSynced(fs.get("/wal/synced"))
+	h := segHeader{logID: id, id: 2, first: 2, prevLast: 1, low: 1}
+	fs.set(seg2, garbage(h.encode(segMagic)))
+	check("explained as a gap", fs)
+}
+
+func TestFailedRelocationKeepsRecordCount(t *testing.T) {
+	fs := newSimFS()
+	l := mustOpen(t, fs, 512, 1<<20)
+	for range 2 {
+		mustAppend(t, l, fill(300, 'a'))
+	}
+	used := l.Stats().UsedBytes
+	fs.onWrite = halfWrites
+	for range 3 {
+		if err := l.Relocate(bg, 1); !errors.Is(err, syscall.EIO) {
+			t.Fatal(err)
+		}
+	}
+	fs.onWrite = nil
+	if u := l.Stats().UsedBytes; l.recs != 2 || u != used {
+		t.Fatalf("%d records counted, %d bytes used, want 2 and %d", l.recs, u, used)
+	}
+}
+
+// Marks that do not fit on the disk must not keep a dead segment from being
+// deleted: that is what frees the disk.
+func TestFullDiskDeletesSegmentWithoutMarks(t *testing.T) {
+	fs := newSimFS()
+	l := mustOpen(t, fs, 64<<10, 1<<20)
+	var odd, even []uint64
+	for i := range 400 {
+		if seq := mustAppend(t, l, nil).Seq; i%2 == 1 {
+			odd = append(odd, seq)
+		} else {
+			even = append(even, seq)
+		}
+	}
+	mustAppend(t, l, fill(40<<10, 'x')) // segment 2
+	fs.capacity = fs.usedBytes()
+	if err := l.Release(odd...); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatal(err)
+	}
+	noErr(t, l.Release(even...))
+	if fs.names[seg1] != nil {
+		t.Fatal("dead segment not deleted")
+	}
+	fs.processCrash()
+	if l = mustOpen(t, fs, 64<<10, 1<<20); len(l.Live()) != 1 {
+		t.Fatalf("%d live", len(l.Live()))
+	}
+}
+
+// Compact must reach a state in which it has nothing more to do.
+func TestCompactSettles(t *testing.T) {
+	fs := newSimFS()
+	l := mustOpen(t, fs, 1024, 1<<20)
+	for i := range 21 { // ten gaps
+		seq := mustAppend(t, l, fill(800, 'a')).Seq
+		if i%2 == 1 {
+			noErr(t, l.Release(seq))
+		}
+	}
+	mustAppend(t, l, nil) // a segment with gaps in its header and only live data
+	mustAppend(t, l, fill(800, 'a'))
+	if moved, err := l.Compact(bg, 1); err != nil || moved != 0 {
+		t.Fatalf("moved %d bytes of segments without dead data, %v", moved, err)
+	}
+}
+
+func TestCompactIgnoresRecordWaiters(t *testing.T) {
+	fs := newSimFS()
+	l, err := Open("/wal", Options{SegmentSize: 4096, MaxRecords: 2, fs: fs})
+	noErr(t, err)
+	mustAppend(t, l, nil)
+	noErr(t, l.Release(mustAppend(t, l, nil).Seq))
+	mustAppend(t, l, nil)
+	errc := blockedAppend(t, l, bg, 0)
+	if moved, err := l.Compact(bg, 1); err != nil || moved != 0 || l.Stats().Segments != 1 {
+		t.Fatalf("moved %d, %+v, %v", moved, l.Stats(), err)
+	}
+	noErr(t, l.Release(1))
+	noErr(t, result(t, errc))
+}
+
+// The remains of a failed append must not come back as part of the next one,
+// which has the same Seq.
+func TestFailedAppendStaysGoneAfterPowerLoss(t *testing.T) {
+	fs := newSimFS()
+	l := mustOpen(t, fs, 4096, 1<<20)
+	mustAppend(t, l, []byte("first"))
+	noErr(t, l.Sync(bg))
+	ino := fs.names[seg1]
+
+	// All but the last zeros are written, and reach the disk by themselves.
+	fs.onWrite = func(path string, n int) (int, error) {
+		if strings.HasPrefix(path, seg1) { // it may still have its .tmp name
+			return n - 50, syscall.EIO
+		}
+		return n, nil
+	}
+	fs.onTrunc = func(string) error {
+		ino.disk = append([]byte(nil), ino.cache...)
+		return nil
+	}
+	if _, err := l.Append(bg, Header{Type: 7}, make([]byte, 100)); !errors.Is(err, syscall.EIO) {
+		t.Fatal(err)
+	}
+	fs.heal()
+	mustAppend(t, l, fill(300, 'b'))
+
+	// Power loss. Of the second append only the new file size was stored.
+	disk := make([]byte, len(ino.cache))
+	copy(disk, ino.disk)
+	fs.processCrash()
+	fs.set(seg1, disk)
+	l = mustOpen(t, fs, 4096, 1<<20)
+	if live := l.Live(); len(live) != 1 || live[0].Seq != 1 {
+		t.Fatalf("failed append came back: %+v", live)
+	}
+}
+
+// If the remains cannot be removed durably, Append says that the log failed.
+func TestFailedAppendReportsFailedLog(t *testing.T) {
+	fs := newSimFS()
+	l := mustOpen(t, fs, 4096, 1<<20)
+	mustAppend(t, l, nil)
+	fs.onWrite = halfWrites
+	fs.onSync = func(string) error { return syscall.EIO }
+	if _, err := l.Append(bg, Header{}, fill(100, 'a')); !errors.Is(err, ErrSyncFailed) {
+		t.Fatal(err)
 	}
 }

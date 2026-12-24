@@ -67,6 +67,21 @@ type idRange struct {
 	prevLast uint64
 }
 
+// valid checks what the checksum cannot: that the fields make sense together.
+func (h *segHeader) valid() bool {
+	if h.logID == 0 || h.first <= h.prevLast || h.low == 0 || h.low > h.id {
+		return false
+	}
+	next := h.low
+	for _, r := range h.absent {
+		if r.first < next || r.first >= h.id || r.count == 0 || r.count > h.id-r.first {
+			return false
+		}
+		next = r.first + r.count
+	}
+	return true
+}
+
 func (h *segHeader) size() int64 { return segHeaderSize + int64(len(h.absent))*idRangeSize }
 
 // gapAt returns the recorded gap that starts at segment id.
@@ -232,6 +247,9 @@ func decodeRelFile(b []byte, id uint64) (relFile, bool, error) {
 	h, ok, err := decodeSegHeader(b, relMagic)
 	if err != nil || !ok || h.id != id {
 		return relFile{}, false, err
+	}
+	if len(h.absent) > 0 {
+		return relFile{}, false, errVersion
 	}
 	r := relFile{hdr: h, end: relFirstMark}
 	var zero [relSlotSize]byte

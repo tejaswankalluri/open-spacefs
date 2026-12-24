@@ -17,15 +17,16 @@ func (l *Log) Compact(ctx context.Context, maxLive float64) (moved int64, err er
 	defer l.compactMu.Unlock()
 
 	qualifies := func(seg *segment) bool { // needs mu
-		dead := seg.size - segHeaderSize - seg.liveBytes
+		dead := seg.size - seg.hdr.size() - seg.liveBytes
 		return dead > 0 && seg.live > 0 && float64(seg.liveBytes) <= maxLive*float64(seg.size)
 	}
 
-	// The active segment is only worth sealing early if appends are stuck.
+	// The active segment is only worth sealing early if appends wait for disk
+	// space.
 	l.wmu.Lock()
 	if err = l.usable(); err == nil {
 		l.mu.Lock()
-		seal := l.active != nil && len(l.waiters) > 0 && qualifies(l.active)
+		seal := l.active != nil && l.needSpace() && qualifies(l.active)
 		l.mu.Unlock()
 		if seal {
 			err = l.rotate()

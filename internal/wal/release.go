@@ -159,7 +159,7 @@ func (l *Log) tryMakeRoom() error {
 	stuck := func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		return len(l.waiters) > 0 && l.used+l.waiters[0].need > l.maxBytes && l.newest != nil &&
+		return l.needSpace() && l.newest != nil &&
 			l.newest.live == 0 && l.newest.records > 0 && l.newest.hold == 0
 	}
 	if !stuck() {

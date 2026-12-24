@@ -59,21 +59,28 @@ func Open(dir string, o Options) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Log{
-		dir: dir, fs: o.fs, segSize: o.SegmentSize, maxBytes: o.MaxBytes, maxRecs: o.MaxRecords, lock: lock,
-		flushEvery: o.flushEvery,
-		syncSem:    make(chan struct{}, 1),
-		segs:       map[uint64]*segment{},
-		index:      map[uint64]*record{},
-	}
-	if err := l.recover(); err != nil {
+	for try := 0; ; try++ {
+		l := &Log{
+			dir: dir, fs: o.fs, segSize: o.SegmentSize, maxBytes: o.MaxBytes, maxRecs: o.MaxRecords, lock: lock,
+			flushEvery: o.flushEvery,
+			syncSem:    make(chan struct{}, 1),
+			segs:       map[uint64]*segment{},
+			index:      map[uint64]*record{},
+		}
+		err := l.recover()
+		if err == nil {
+			return l, nil
+		}
 		for _, seg := range l.segs {
 			seg.relPending = nil
 		}
 		l.closeFiles()
-		return nil, err
+		// Once read again, the tail is what is really on disk.
+		if try > 0 || !errors.Is(err, errChanged) {
+			lock.Close()
+			return nil, err
+		}
 	}
-	return l, nil
 }
 
 // recover rebuilds the state from disk. Everything is checked before anything
@@ -299,8 +306,8 @@ func (l *Log) recover() error {
 	_ = writeFull(l.syncedFile, 0, encodeSynced(l.logID, last))
 
 	// Housekeeping. Marks inferred from other segments must be stored before
-	// those segments go. If the disk is
-	// full, the next Release or blocked Append retries.
+	// those segments go. If the disk is full, the next Release or blocked Append
+	// retries.
 	if l.flushAllMarks() == nil {
 		_ = l.makeRoom()
 	}
@@ -417,7 +424,7 @@ func (l *Log) openSegment(id uint64) (*segment, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", seg.path, err)
 	}
-	if !ok || hdr.id != id || hdr.first <= hdr.prevLast || hdr.low == 0 || hdr.low > id {
+	if !ok || hdr.id != id || !hdr.valid() {
 		return nil, &CorruptError{seg.path, 0, "invalid segment header"}
 	}
 	seg.hdr = hdr
@@ -547,7 +554,7 @@ func (l *Log) laterProof(seg *segment, off int64, bad uint64) (bool, error) {
 	return false, nil
 }
 
-var errChanged = errors.New("contents changed during recovery; open again")
+var errChanged = errors.New("contents changed during recovery")
 
 // rewrite writes the frames in [from, to), the first of which has the given
 // LSN, back in place. It checks the very bytes it writes: a page that is clean

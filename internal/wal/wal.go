@@ -265,9 +265,12 @@ func (l *Log) write(r *record, payload [][]byte) (Location, error) {
 	bufs = append(append(bufs, l.hdrBuf[:]), payload...)
 	if err := writeFull(seg.f, seg.size, bufs...); err != nil {
 		l.dirtyTail = true
-		// If this fails too, the next append retries it before writing.
-		_ = l.cleanTail()
-		return Location{}, fmt.Errorf("wal: append: %w", err)
+		err = fmt.Errorf("wal: append: %w", err)
+		// If only the truncation fails, the next append retries it.
+		if cleanErr := l.cleanTail(); errors.Is(cleanErr, ErrSyncFailed) {
+			err = errors.Join(err, cleanErr)
+		}
+		return Location{}, err
 	}
 	l.next++
 
@@ -289,6 +292,11 @@ func (l *Log) write(r *record, payload [][]byte) (Location, error) {
 }
 
 // cleanTail removes what a failed write left behind. Needs wmu.
+//
+// The next frame gets the same LSN and place, so the removal has to be durable
+// first. Otherwise a power loss could combine the new file size with the old
+// bytes. If the part that was never written is all zeros, that is an intact
+// frame: a record whose Append failed, under the Seq of another.
 func (l *Log) cleanTail() error {
 	if !l.dirtyTail {
 		return nil
@@ -296,10 +304,16 @@ func (l *Log) cleanTail() error {
 	if err := l.active.f.Truncate(l.active.size); err != nil {
 		return fmt.Errorf("wal: remove partial record: %w", err)
 	}
-	l.dirtyTail = false
 	l.mu.Lock()
 	l.truncated = true
 	l.mu.Unlock()
+	l.syncSem <- struct{}{}
+	err := l.flush()
+	<-l.syncSem
+	if err != nil {
+		return err
+	}
+	l.dirtyTail = false
 	return nil
 }
 
@@ -593,6 +607,12 @@ func (l *Log) unreserve(n int64, recs int) {
 // fits reports whether a new record of n bytes is within the caps. Needs mu.
 func (l *Log) fits(n int64) bool { return l.used+n <= l.maxBytes && l.recs < l.maxRecs }
 
+// needSpace reports whether the next waiting append lacks disk space, rather
+// than only a record. Needs mu.
+func (l *Log) needSpace() bool {
+	return len(l.waiters) > 0 && l.used+l.waiters[0].need > l.maxBytes
+}
+
 // grant admits waiting appends in order. Needs mu.
 func (l *Log) grant() {
 	for len(l.waiters) > 0 {
@@ -667,10 +687,12 @@ func (l *Log) Close() error {
 	defer func() { <-l.syncSem }()
 
 	err := l.flush()
-	return errors.Join(err, l.closeFiles())
+	l.closeFiles()
+	return errors.Join(err, l.lock.Close())
 }
 
-func (l *Log) closeFiles() error {
+// closeFiles closes everything but the lock.
+func (l *Log) closeFiles() {
 	segs := l.segments()
 	l.mu.Lock()
 	l.segs = nil
@@ -688,5 +710,4 @@ func (l *Log) closeFiles() error {
 	if l.syncedFile != nil {
 		l.syncedFile.Close()
 	}
-	return l.lock.Close()
 }
