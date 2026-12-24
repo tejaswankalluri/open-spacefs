@@ -37,7 +37,8 @@ const (
 	fetchBytes      = 32 << 20 // stored bytes of segments fetched but not applied
 	fetchTimeout    = 2 * time.Minute
 	maxFloorsPerSeg = 1000
-	maxMissing      = 256 // loaded at once
+	maxMissing      = 256    // loaded at once
+	maxLoads        = 10_000 // for one segment
 )
 
 // Config says which log to open and where the local state is.
@@ -117,7 +118,8 @@ type Request struct {
 	// Resubmit says that this ID was submitted before, by this process or an
 	// earlier one, and that the outcome is not known. Without it a failure would
 	// be reported as definite although the earlier attempt may have landed or
-	// still be on its way. It makes only refusals more expensive.
+	// still be on its way. It makes refusals more expensive, and a partly loaded
+	// State has to look up the inodes the request creates.
 	Resubmit bool
 }
 
@@ -646,19 +648,26 @@ func (l *Log) chase(ctx context.Context) error {
 }
 
 // buildLoaded is build for a state that may lack parts. Nothing is judged
-// without them: it loads what is missing and starts again.
+// without them: it loads what is missing and starts again. That ends, because a
+// state must keep what it was asked to load. If it does not know that much
+// later, it never will.
 func (l *Log) buildLoaded(ctx context.Context) (*batch, error) {
-	var last NotLoadedError
-	for {
+	asked := map[NotLoadedError]bool{}
+	for rounds := 0; ; rounds++ {
 		b, missing, err := l.build(ctx)
 		if err != nil || len(missing) == 0 {
 			return b, err
 		}
 		loader, ok := l.state.(Loader)
-		if !ok || *missing[0] == last { // it does not know more than before
+		if !ok {
 			return nil, missing[0]
 		}
-		last = *missing[0]
+		if asked[*missing[0]] || rounds == maxLoads {
+			return nil, fmt.Errorf("metalog: after loading %d times: %w", rounds, missing[0])
+		}
+		for _, m := range missing {
+			asked[*m] = true
+		}
 		if err := loader.Load(ctx, missing); err != nil {
 			return nil, fmt.Errorf("metalog: load: %w", err)
 		}
@@ -713,7 +722,10 @@ func (l *Log) build(ctx context.Context) (b *batch, missing []*NotLoadedError, e
 				if len(missing) == 0 || m.Entries && !slices.ContainsFunc(missing, func(o *NotLoadedError) bool { return *o == *m }) {
 					missing = append(missing, m)
 				}
-				if len(missing) == maxMissing {
+				if t.req.Resubmit {
+					missing = appendNumbers(missing, state, t.req.Ops)
+				}
+				if len(missing) >= maxMissing {
 					return nil
 				}
 				continue
@@ -750,6 +762,23 @@ func (l *Log) build(ctx context.Context) (b *batch, missing []*NotLoadedError, e
 		return nil
 	})
 	return b, missing, err
+}
+
+// appendNumbers adds the inodes that ops create to missing if the state cannot
+// say whether they exist. After a restart there may be thousands, too many to
+// load one by one.
+func appendNumbers(missing []*NotLoadedError, v View, ops []Op) []*NotLoadedError {
+	for _, op := range ops {
+		c, ok := op.(*Create)
+		if !ok || len(missing) >= maxMissing {
+			continue
+		}
+		var m *NotLoadedError
+		if _, err := v.Inode(c.Inode.Ino); errors.As(err, &m) && *m != *missing[0] {
+			missing = append(missing, m)
+		}
+	}
+	return missing
 }
 
 // take marks t as sent, so that its caller can no longer withdraw it. It
@@ -818,6 +847,7 @@ func (l *Log) admit(state *layer, enc *encoder, req Request, seq uint64) (out ou
 		return outcome{res: Result{Seq: old, Duplicate: true}}, true, nil
 	}
 	r := newResolver(l.host, time.Now(), state)
+	r.resubmit = req.Resubmit
 	effects, err := r.run(req.Ops)
 	if err != nil {
 		var rej *RejectError

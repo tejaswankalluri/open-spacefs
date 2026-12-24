@@ -36,7 +36,9 @@ type Effect struct {
 
 type (
 	// Create adds a file, directory or symlink. Inode is complete except for
-	// Origin; numbers come from NewIno and NewVersion.
+	// Origin; numbers come from NewIno and NewVersion. The inode number belongs
+	// to this transaction for good and must never be submitted under another
+	// TxnID, see "Commit identity" in the package doc.
 	Create struct {
 		Inode Inode
 		// ParentName is what the parent directory is called. It names the
@@ -112,7 +114,9 @@ type (
 
 	// Relocate tells where the chunks of a file are after they were moved.
 	// Content holds the same chunks in the same order. It is refused with
-	// ErrChanged if the file is no longer at version Ver.
+	// ErrChanged if the file is no longer at version Ver. Of a chunk list in pages
+	// only the total size is compared, so the caller must make sure itself that
+	// the new pages list the same chunks.
 	Relocate struct {
 		Ino, Ver uint64
 		Content  Content
@@ -134,7 +138,10 @@ type resolver struct {
 	host string
 	now  time.Time
 	tx   *layer // over the state just before this transaction
-	recs []Record
+	// resubmit says that the transaction is not new, so its inode numbers may be
+	// in use and have to be looked up.
+	resubmit bool
+	recs     []Record
 }
 
 func newResolver(host string, now time.Time, base View) *resolver {
@@ -396,7 +403,8 @@ func (o *Create) resolve(r *resolver) (Effect, error) {
 	if n.Origin != 0 {
 		return Effect{}, fmt.Errorf("%w: origin is set by the log", ErrInvalid)
 	}
-	if old, err := r.tx.Inode(n.Ino); err != nil && !errors.Is(err, ErrNotLoaded) {
+	// This covers the alias of a merged folder, too.
+	if old, err := r.tx.Inode(n.Ino); err != nil && (r.resubmit || !errors.Is(err, ErrNotLoaded)) {
 		return Effect{}, err
 	} else if old != nil {
 		return Effect{}, fmt.Errorf("%w: %d", ErrInodeExists, n.Ino)

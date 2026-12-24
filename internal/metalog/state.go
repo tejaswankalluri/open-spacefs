@@ -474,8 +474,10 @@ func (a applier) remove(n *Inode, ino uint64, at Place) error {
 		return a.tx.Patch(ino, &Change{Seq: a.seq, At: at, Removed: true})
 	}
 	if n.Type == TypeDir {
-		if c, err := a.tx.ChildCount(ino); err != nil && !a.skip(err) {
-			return err
+		if c, err := a.tx.ChildCount(ino); err != nil {
+			if !a.skip(err) {
+				return err
+			}
 		} else if c != 0 {
 			return diverged("directory %d has %d entries", ino, c)
 		}
