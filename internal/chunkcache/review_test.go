@@ -3,6 +3,7 @@ package chunkcache
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -255,7 +256,7 @@ func TestRequeueBound(t *testing.T) {
 			requeued[seg] = true
 		}
 	}
-	if n := len(requeued); n == 0 || n > maxRequeues {
+	if n := len(requeued); n == 0 || n > 16 {
 		t.Errorf("%d segments requeued by one insert", n)
 	}
 }
@@ -411,17 +412,20 @@ func TestUnreadableSegmentsAreKept(t *testing.T) {
 			}
 			c.Close()
 
-			// They give way when the budget is needed.
-			set(point(fs), syscall.EIO)
+			// When space is needed they go before any readable segment does.
+			set(point(fs), syscall.EACCES)
 			c = mustOpen(t, o)
 			set(point(fs), nil)
-			for i := range 600 {
+			for i := 0; len(c.disk.unread) > 0; i++ {
+				if i == 2000 {
+					t.Fatal("unreadable files block the cache")
+				}
 				mustServe(t, c, []Chunk{chunkOf(uint64(5000+i), 4000)})
 			}
-			checkInvariants(t, c)
-			if last := chunkOf(5599, 4000); readAll(c, last) != nil {
-				t.Error("unreadable files blocked the cache")
+			if n := c.Stats().DiskEvictions; n != 0 {
+				t.Errorf("%d live chunks evicted first", n)
 			}
+			checkInvariants(t, c)
 		})
 	}
 }
@@ -489,9 +493,11 @@ func TestReadersDoNotWaitForDisk(t *testing.T) {
 	gate := make(chan struct{})
 	fs.gate.Store(&gate)
 
+	c.queueWait = time.Hour
+
 	// All of these finish although nothing can reach the disk.
 	const size = 1 << 20
-	n := maxQueued / (size + flightOverhead)
+	n := bigQueueBytes / (size + flightOverhead)
 	var chunks []Chunk
 	for i := range n + 1 {
 		chunks = append(chunks, chunkOf(uint64(i), size))
@@ -525,7 +531,9 @@ func TestReadersDoNotWaitForDisk(t *testing.T) {
 
 	// Small chunks still have room.
 	small := chunkOf(1000, 4000)
-	if _, err := c.GetOrFill(context.Background(), small.Hash, 4000, fillFrom(small)); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.GetOrFill(ctx, small.Hash, 4000, fillFrom(small)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -558,6 +566,154 @@ func TestCloseWaitsForInserts(t *testing.T) {
 	}
 	c.inserts.Done()
 	<-closed
+}
+
+// A fill may take its buffer back as soon as the read returns. If it does so even
+// earlier, the read fails and nothing is cached.
+func TestFillReusesBuffer(t *testing.T) {
+	o, fs := faultOpts(t)
+	o.RAMBytes = 1 << 20
+	c := mustOpen(t, o)
+	gate := make(chan struct{})
+	fs.gate.Store(&gate)
+	var chunks []Chunk
+	pool := make([]byte, 1<<20) // the chunks are pieces of one big buffer
+	for i := range 6 {
+		ch := chunkOf(uint64(i), 9000*(1+i))
+		chunks = append(chunks, ch)
+		_, err := c.GetOrFill(context.Background(), ch.Hash, int64(len(ch.Data)), func(context.Context) ([]byte, error) {
+			return pool[:copy(pool, ch.Data)], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(pool)
+		if err := readAll(c, ch); err != nil {
+			t.Errorf("chunk %d while queued: %v", i, err)
+		}
+	}
+	close(gate)
+	c.inserts.Wait()
+	for i, ch := range chunks {
+		if err := readAll(c, ch); err != nil {
+			t.Errorf("chunk %d from RAM or disk: %v", i, err)
+		}
+	}
+	if n := c.Stats().DiskCorrupt; n != 0 {
+		t.Errorf("%d corrupt", n)
+	}
+
+	early := chunkOf(100, 5000)
+	_, err := c.GetOrFill(context.Background(), early.Hash, 5000, func(context.Context) ([]byte, error) {
+		defer clear(pool)
+		return pool[:copy(pool, early.Data)], nil
+	})
+	if !errors.Is(err, ErrIntegrity) || c.Contains(early.Hash) {
+		t.Errorf("buffer reused too early: %v", err)
+	}
+}
+
+// With a disk that hangs, reads get their data and abandoned ones leave nothing
+// behind but the bounded queue.
+func TestHangingDisk(t *testing.T) {
+	const size = 4 << 20
+	o, fs := faultOpts(t)
+	o.segmentBytes, o.DiskBytes = 0, 1<<30
+	c := mustOpen(t, o)
+	gate := make(chan struct{})
+	fs.gate.Store(&gate)
+	defer close(gate)
+	base := runtime.NumGoroutine()
+
+	ch := chunkOf(1, size)
+	read := func(ctx context.Context, i int) error {
+		b := bytes.Clone(ch.Data)
+		b[0], b[1] = byte(i), byte(i>>8)
+		_, err := c.ReadOrFill(ctx, sha256.Sum256(b), size, make([]byte, 4096), 0, func(context.Context) ([]byte, error) { return b, nil })
+		return err
+	}
+	inQueue := bigQueueBytes / (size + flightOverhead)
+	for i := range inQueue {
+		if err := read(context.Background(), i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.queueWait = time.Hour
+	for i := range 20 {
+		ctx, cancel := context.WithCancel(context.Background())
+		got := make(chan error, 1)
+		fills := c.Stats().Fills
+		go func() { got <- read(ctx, 100+i) }()
+		waitFor(t, func() bool { return c.Stats().Fills > fills })
+		cancel()
+		if err := <-got; err != context.Canceled {
+			t.Fatalf("read with full queue: %v", err)
+		}
+	}
+	waitFor(t, func() bool { return runtime.NumGoroutine() <= base+inQueue })
+	// The abandoned flights are done with c.queueWait once they are all counted.
+	waitFor(t, func() bool { return c.Stats().DiskSkipped == 20 })
+
+	// Patient readers get through as well, and only the first one waits.
+	c.queueWait = 20 * time.Millisecond
+	if err := read(context.Background(), 200); err != nil {
+		t.Fatal(err)
+	}
+	c.queueWait = time.Hour
+	for i := range 5 {
+		if err := read(context.Background(), 201+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := c.Stats().DiskSkipped; n != 26 {
+		t.Errorf("%d chunks skipped", n)
+	}
+}
+
+// An insert that completes between a reader's look at the tiers and at the queue
+// must not turn a cached chunk into a miss.
+func TestLookupDuringInsertCompletion(t *testing.T) {
+	o, fs := faultOpts(t)
+	c := mustOpen(t, o)
+	gate := make(chan struct{})
+	fs.gate.Store(&gate)
+	ch := chunkOf(1, 4000)
+	if _, err := c.GetOrFill(context.Background(), ch.Hash, 4000, fillFrom(ch)); err != nil {
+		t.Fatal(err)
+	}
+	c.flightMu.Lock() // readers get past the tiers and stop at the queue
+	read, contains := make(chan error, 1), make(chan bool, 1)
+	go func() { read <- readAll(c, ch) }()
+	go func() { contains <- c.Contains(ch.Hash) }()
+	time.Sleep(50 * time.Millisecond)
+	close(gate)
+	waitFor(t, func() bool { _, ok := c.disk.idx.get(&ch.Hash); return ok })
+	delete(c.inserting, ch.Hash) // what the insert is about to do
+	c.flightMu.Unlock()
+	if err := <-read; err != nil {
+		t.Errorf("ReadAt: %v", err)
+	}
+	if !<-contains {
+		t.Error("Contains: false")
+	}
+}
+
+func TestFullDiskGivesBackSpace(t *testing.T) {
+	for _, errno := range []error{syscall.ENOSPC, syscall.EIO} {
+		o, fs := faultOpts(t)
+		c := mustOpen(t, o)
+		fillSmall(t, c, 200)
+		before := c.Stats()
+		set(&fs.write, errno)
+		ch := chunkOf(9999, 100)
+		if err := c.Put(ch.Hash, ch.Data); err != nil {
+			t.Fatal(err)
+		}
+		after := c.Stats()
+		if shrunk := after.DiskEvictions > 0 && after.DiskBytes < before.DiskBytes; shrunk != (errno == syscall.ENOSPC) {
+			t.Errorf("%v: %d -> %d bytes, %d evictions", errno, before.DiskBytes, after.DiskBytes, after.DiskEvictions)
+		}
+	}
 }
 
 // Reads served while the insert is queued count for eviction afterwards.

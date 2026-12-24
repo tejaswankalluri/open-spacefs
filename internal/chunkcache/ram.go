@@ -6,8 +6,8 @@ import (
 )
 
 const (
-	// ramEntryOverhead is charged per entry for its struct and map slot, so that
-	// tiny chunks cannot overrun the budget.
+	// ramEntryOverhead is charged per entry for its struct, map slot and share of
+	// the ghost, so that tiny chunks cannot overrun the budget.
 	ramEntryOverhead = 256
 	ramShardBytes    = 16 << 20
 	maxRAMShards     = 16
@@ -75,7 +75,7 @@ func newRAMTier(budget int64) *ramTier {
 		s := &r.shards[i]
 		s.budget = budget / n
 		s.entries = map[Hash]*ramEntry{}
-		s.ghost = newGhost(int(min(s.budget/4096, 1<<14)), s.budget)
+		s.ghost = newGhost(s.budget)
 	}
 	return r
 }

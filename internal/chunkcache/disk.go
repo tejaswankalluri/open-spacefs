@@ -101,7 +101,7 @@ func openDisk(dir string, budget, segSize int64, fs fileSystem, backoff time.Dur
 	if d.segSize == 0 {
 		d.segSize = segmentSizeFor(d.limit)
 	}
-	d.ghost = newGhost(int(min(max(budget/(64<<10), 1024), 1<<20)), d.limit)
+	d.ghost = newGhost(d.limit)
 	d.segs.Store(&map[uint32]*segment{})
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -195,7 +195,8 @@ func (d *diskTier) load() error {
 			// Out of descriptors says nothing about the file: let the caller decide.
 			return fmt.Errorf("chunkcache: load segment: %w", l.err)
 		default:
-			// Perhaps a passing problem. Keep the file for the next start.
+			// Perhaps a passing problem. Keep the file for the next start, unless
+			// evictOne needs the space.
 			d.ioErrors.Add(1)
 			d.charge(cost)
 			d.unread = append(d.unread, zombie{s.path, cost})
@@ -652,8 +653,16 @@ const maxRequeues = 16
 
 // evictOne processes the oldest sealed segment of the queue that is over its
 // share, normally deleting it. It reports false when there is no segment left.
+// Files that could not be read at startup go first: they serve nobody, and may
+// stay unreadable for good.
 func (d *diskTier) evictOne(mode keepMode) bool {
 	d.retryZombies()
+	if len(d.unread) > 0 {
+		z := d.unread[0]
+		d.unread = d.unread[1:]
+		d.unlink(z.path, z.charge)
+		return true
+	}
 	var probation int64
 	for _, s := range d.sealed[kindProbation] {
 		probation += s.charge
@@ -664,14 +673,7 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 		kind = kindMain
 	}
 	if len(d.sealed[kind]) == 0 {
-		// The budget comes before files that a later start might be able to read.
-		if len(d.unread) == 0 {
-			return false
-		}
-		z := d.unread[0]
-		d.unread = d.unread[1:]
-		d.unlink(z.path, z.charge)
-		return true
+		return false
 	}
 	v := d.sealed[kind][0]
 	d.sealed[kind] = slices.Delete(d.sealed[kind], 0, 1)

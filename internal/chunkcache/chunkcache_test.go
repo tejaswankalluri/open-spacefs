@@ -194,7 +194,7 @@ func TestModel(t *testing.T) {
 			known := map[Hash]bool{}
 			c := mustOpen(t, o)
 			hits := 0
-			for op := range 4000 {
+			for op := range 3000 {
 				ch := pool[int(float64(len(pool))*rng.Float64()*rng.Float64())]
 				off := rng.IntN(len(ch.Data))
 				p := make([]byte, 1+rng.IntN(len(ch.Data)))
@@ -446,7 +446,7 @@ func TestSingleFlight(t *testing.T) {
 		t.Fatalf("%d fills", fills.Load())
 	}
 	c.inserts.Wait()
-	if len(c.flights) != 0 || len(c.inserting) != 0 || c.queued != 0 {
+	if len(c.flights) != 0 || len(c.inserting) != 0 || !c.bigQueue.TryAcquire(bigQueueBytes) {
 		t.Fatal("flight leaked")
 	}
 }

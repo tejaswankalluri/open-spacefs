@@ -15,13 +15,17 @@
 // # Failure
 //
 // The disk is an optimisation. Read errors count as misses, write errors pause
-// caching for a while, and in both cases reads are served from the fill.
+// caching for a while, and in both cases reads are served from the fill. Filled
+// chunks are written after their readers were served, through a bounded queue.
+// When it is full readers wait for room, but not for long: a disk that hangs costs
+// the caching, not the read.
 //
 // There is no pinning: a read holds its segment open while copying, so eviction
 // cannot pull bytes from under it.
 package chunkcache
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -30,6 +34,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 // Hash is a chunk's SHA-256.
@@ -96,9 +102,14 @@ type Chunk struct {
 	Data []byte
 }
 
-// FillFunc fetches a chunk's bytes. The cache keeps using the slice for a while,
-// so it must not be modified after the return. ctx carries the
-// first caller's values and is cancelled when no caller is waiting any more.
+// FillFunc fetches a chunk's bytes. The cache copies them as soon as fill returns,
+// so the result may be a piece of a larger buffer without keeping that alive. The
+// buffer may be reused once the call that supplied fill has returned its data; if
+// that call was cancelled, it must be left alone. Reuse that comes too early can
+// fail reads with an IntegrityError, but nothing wrong is served or cached.
+//
+// ctx carries the first caller's values and is cancelled when no caller is waiting
+// any more.
 type FillFunc func(ctx context.Context) ([]byte, error)
 
 // Cache is safe for concurrent use.
@@ -113,10 +124,15 @@ type Cache struct {
 	flightMu  sync.Mutex // also held to set closed
 	flights   map[flightKey]*flight
 	inserting map[Hash]*flight // done, but not yet in the tiers
-	queued    int64            // cost of the flights in inserting
 	inserts   sync.WaitGroup   // counts the flights in inserting
 
-	ramHits, diskHits, misses, shared, fills, fillErrors, rejected atomic.Int64
+	// Room in the insert queue, in bytes. Small chunks have their own, so that a
+	// bulk read does not hold up small files.
+	bigQueue, smallQueue *semaphore.Weighted
+	queueWait            time.Duration
+	queueStuck           atomic.Int64 // unix nanos until which nobody waits for room
+
+	ramHits, diskHits, misses, shared, fills, fillErrors, rejected, diskSkipped atomic.Int64
 }
 
 // Open opens the cache, creating Dir if needed and picking up what an earlier
@@ -138,7 +154,14 @@ func Open(o Options) (*Cache, error) {
 	if o.backoff == 0 {
 		o.backoff = minBackoff
 	}
-	c := &Cache{ramMaxChunk: o.RAMMaxChunk, flights: map[flightKey]*flight{}, inserting: map[Hash]*flight{}}
+	c := &Cache{
+		ramMaxChunk: o.RAMMaxChunk,
+		bigQueue:    semaphore.NewWeighted(bigQueueBytes),
+		smallQueue:  semaphore.NewWeighted(smallQueueBytes),
+		queueWait:   maxQueueWait,
+		flights:     map[flightKey]*flight{},
+		inserting:   map[Hash]*flight{},
+	}
 	if o.RAMBytes > 0 {
 		c.ram, c.ramBytes = newRAMTier(o.RAMBytes), o.RAMBytes
 	}
@@ -287,8 +310,9 @@ func (c *Cache) lookupTiers(h *Hash, size int64, p []byte, off int64) (n int, to
 	return n, total, true
 }
 
-// Put checks data against h and caches it. data is not retained. The only errors
-// are bad input and ErrClosed: failing to store is not an error.
+// Put checks data against h and caches it. data is not retained, but must not be
+// modified during the call. The only errors are bad input and ErrClosed: failing to
+// store is not an error.
 func (c *Cache) Put(h Hash, data []byte) error {
 	return c.PutBatch([]Chunk{{h, data}})
 }
@@ -324,10 +348,14 @@ func (c *Cache) check(h *Hash, size int64, data []byte) error {
 	return nil
 }
 
-// insert stores verified chunks in both tiers. Chunks the disk did not take go to
-// RAM whatever their size, or a reader would fetch them again for every piece.
+// insert stores verified chunks in both tiers.
 func (c *Cache) insert(chunks []Chunk) {
-	onDisk := c.disk.put(chunks)
+	c.insertRAM(chunks, c.disk.put(chunks))
+}
+
+// insertRAM stores verified chunks in RAM. Chunks the disk did not take go there
+// whatever their size, or a reader would fetch them again for every piece.
+func (c *Cache) insertRAM(chunks []Chunk, onDisk bool) {
 	for i := range chunks {
 		if ch := &chunks[i]; !onDisk || int64(len(ch.Data)) <= c.ramMaxChunk {
 			c.ram.put(&ch.Hash, ch.Data)
@@ -402,13 +430,13 @@ type flight struct {
 }
 
 const (
-	// maxQueued bounds the fetched data that readers no longer wait for but that
-	// is not on disk yet. Beyond it readers wait for the disk again.
-	maxQueued = 32 << 20
-	// smallQueued more may be queued by chunks up to smallFlight, so that a bulk
-	// read that fills the queue does not hold up small files.
-	smallQueued = 16 << 20
-	smallFlight = 256 << 10
+	// The insert queue holds fetched data that is not on disk yet.
+	bigQueueBytes   = 32 << 20
+	smallQueueBytes = 16 << 20
+	smallFlight     = 256 << 10 // largest chunk in the small queue
+	// maxQueueWait is how long readers wait for room in the queue before the chunk
+	// is kept off the disk. After one such timeout nobody waits for a while.
+	maxQueueWait = time.Second
 	// flightOverhead is charged per queued flight on top of its data.
 	flightOverhead = 4 << 10
 )
@@ -479,6 +507,9 @@ func (c *Cache) runFlight(k flightKey, f *flight, fill FillFunc) {
 	c.fills.Add(1)
 	data, err := callFill(f.ctx, fill)
 	if err == nil {
+		if int64(len(data)) == k.size {
+			data = bytes.Clone(data) // the caller's buffer may be reused; see FillFunc
+		}
 		err = c.check(&k.hash, k.size, data)
 	}
 	if err != nil {
@@ -486,41 +517,53 @@ func (c *Cache) runFlight(k flightKey, f *flight, fill FillFunc) {
 		return
 	}
 	f.data, f.err = data, nil
+	chunk := []Chunk{{k.hash, data}}
 
-	// Serve the readers now if the queue has room, and store the chunk after.
-	cost, room := k.size+flightOverhead, int64(maxQueued)
+	// Get room in the queue. This gives up early once nobody waits for the chunk,
+	// so a hanging disk cannot make abandoned flights pile up.
+	queue, cost := c.bigQueue, k.size+flightOverhead
 	if k.size <= smallFlight {
-		room += smallQueued
+		queue = c.smallQueue
 	}
-	c.flightMu.Lock()
-	queue := !c.closed.Load() && c.queued+cost <= room
-	if queue {
-		c.queued += cost
-		c.inserts.Add(1)
-		c.inserting[k.hash] = f
-		release()
+	queued := c.disk != nil && queue.TryAcquire(cost)
+	if !queued && c.disk != nil && time.Now().UnixNano() >= c.queueStuck.Load() {
+		ctx, cancel := context.WithTimeout(f.ctx, c.queueWait)
+		queued = queue.Acquire(ctx, cost) == nil
+		cancel()
+		if !queued && f.ctx.Err() == nil {
+			c.queueStuck.Store(time.Now().Add(maxBackoff).UnixNano())
+		}
 	}
-	c.flightMu.Unlock()
+	if queued {
+		defer queue.Release(cost)
+		c.flightMu.Lock()
+		if queued = !c.closed.Load(); queued {
+			c.inserts.Add(1)
+			defer c.inserts.Done()
+			c.inserting[k.hash] = f
+			release()
+		}
+		c.flightMu.Unlock()
+	} else if c.disk != nil {
+		c.diskSkipped.Add(1)
+	}
+	if !queued {
+		c.insertRAM(chunk, false)
+		f.inserted = true
+		return
+	}
 
-	c.insert([]Chunk{{k.hash, data}})
-
+	// The readers are served; now store the chunk.
+	c.insert(chunk)
 	c.flightMu.Lock()
 	f.inserted = true
 	early := f.usage
-	if queue {
-		c.queued -= cost
-		if c.inserting[k.hash] == f {
-			delete(c.inserting, k.hash)
-		}
+	if c.inserting[k.hash] == f {
+		delete(c.inserting, k.hash)
 	}
 	c.flightMu.Unlock()
 	c.ram.absorb(&k.hash, early)
-	if c.disk != nil {
-		c.disk.idx.absorb(&k.hash, early)
-	}
-	if queue {
-		c.inserts.Done()
-	}
+	c.disk.idx.absorb(&k.hash, early)
 }
 
 func callFill(ctx context.Context, fill FillFunc) (data []byte, err error) {
@@ -564,6 +607,7 @@ type Stats struct {
 
 	DiskRewritten int64 // payload bytes copied to keep re-used chunks
 	DiskCorrupt   int64 // chunks dropped by verification
+	DiskSkipped   int64 // chunks not stored because the insert queue stayed full
 	DiskErrors    int64
 	DiskPaused    bool // caching to disk is suspended after a write error
 }
@@ -573,7 +617,7 @@ func (c *Cache) Stats() Stats {
 	s := Stats{
 		RAMHits: c.ramHits.Load(), DiskHits: c.diskHits.Load(), Misses: c.misses.Load(),
 		Shared: c.shared.Load(), Fills: c.fills.Load(), FillErrors: c.fillErrors.Load(),
-		Rejected: c.rejected.Load(), RAMBudget: c.ramBytes, DiskBudget: c.diskBytes,
+		Rejected: c.rejected.Load(), DiskSkipped: c.diskSkipped.Load(), RAMBudget: c.ramBytes, DiskBudget: c.diskBytes,
 	}
 	if c.ram != nil {
 		s.RAMEntries, s.RAMBytes = c.ram.usage()

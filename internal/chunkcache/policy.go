@@ -101,70 +101,62 @@ func pageTag(size, off, n int64) uint8 {
 	return uint8(1 + page%63)
 }
 
-// ghost remembers fingerprints of chunks dropped from probation, in fixed memory
-// (8 bytes per slot). A chunk that returns while remembered goes straight to
-// main. A fingerprint collision only misplaces a chunk.
+// ghost remembers chunks dropped from probation. A chunk that returns while
+// remembered goes straight to main; that is the only way for a new working set
+// larger than probation to replace an old one that main still holds.
 //
 // Chunks are forgotten once window more bytes have left probation. The window is
 // the size of the main queue: a chunk that returns later than that would not have
 // survived there either, and promoting it would let a repeated scan flush main.
+//
+// There is no limit on the count, since any limit low enough to matter breaks the
+// rule for small files. Memory is about 14 bytes per remembered chunk, and at most
+// 1.5 windows of chunks are held, against some 130 bytes for each indexed chunk.
 type ghost struct {
-	slots   []uint64 // fingerprint<<32 | clock when dropped; 0 is empty
-	dropped uint64   // bytes that left probation
-	window  uint32   // in clock units
+	// gens maps fingerprints to the clock when dropped, newest generation first.
+	// Expired entries go away with their generation. A fingerprint collision only
+	// misplaces a chunk.
+	gens    [3]map[uint32]uint32
+	dropped uint64 // bytes that left probation
+	started uint32 // clock when gens[0] was started
+	window  uint32 // in clock units; a generation lasts half of it
 }
 
-const (
-	ghostWays  = 4
-	ghostShift = 12 // the clock counts 4 KiB units
-)
+const ghostShift = 12 // the clock counts 4 KiB units
 
-// newGhost returns a ghost with at least the given number of slots, for a pair of
-// queues sharing budget.
-func newGhost(slots int, budget int64) ghost {
-	n := ghostWays
-	for n < slots {
-		n *= 2
+// newGhost returns a ghost for a pair of queues sharing budget.
+func newGhost(budget int64) ghost {
+	g := ghost{window: uint32((budget - budget/probationShare) >> ghostShift)}
+	for i := range g.gens {
+		g.gens[i] = map[uint32]uint32{}
 	}
-	window := (budget - budget/probationShare) >> ghostShift
-	return ghost{slots: make([]uint64, n), dropped: 1 << ghostShift, window: uint32(window)}
+	return g
 }
 
 func (g *ghost) clock() uint32 { return uint32(g.dropped >> ghostShift) }
 
-func (g *ghost) bucket(h *Hash) ([]uint64, uint32) {
-	i := int(binary.LittleEndian.Uint32(h[8:])) & (len(g.slots) - 1) &^ (ghostWays - 1)
-	return g.slots[i : i+ghostWays], binary.LittleEndian.Uint32(h[12:])
-}
+func fingerprint(h *Hash) uint32 { return binary.LittleEndian.Uint32(h[8:]) }
 
 // drop notes that a chunk left probation, and remembers it if it had been read.
 // Chunks that were only prefetched get no credit.
 func (g *ghost) drop(h *Hash, size int64, wasRead bool) {
 	g.dropped += uint64(size)
-	if !wasRead {
-		return
+	if g.clock()-g.started > g.window/2 {
+		g.gens[2], g.gens[1], g.gens[0] = g.gens[1], g.gens[0], map[uint32]uint32{}
+		g.started = g.clock()
 	}
-	b, fp := g.bucket(h)
-	oldest, oldestAge := 0, uint32(0)
-	for i, s := range b {
-		if s == 0 || uint32(s>>32) == fp {
-			oldest = i
-			break
-		}
-		if age := g.clock() - uint32(s); age >= oldestAge {
-			oldest, oldestAge = i, age
-		}
+	if wasRead {
+		g.gens[0][fingerprint(h)] = g.clock()
 	}
-	b[oldest] = uint64(fp)<<32 | uint64(g.clock())
 }
 
 // take reports whether h is remembered, and forgets it.
 func (g *ghost) take(h *Hash) bool {
-	b, fp := g.bucket(h)
-	for i, s := range b {
-		if s != 0 && uint32(s>>32) == fp {
-			b[i] = 0
-			return g.clock()-uint32(s) <= g.window
+	fp := fingerprint(h)
+	for _, gen := range g.gens {
+		if at, ok := gen[fp]; ok {
+			delete(gen, fp)
+			return g.clock()-at <= g.window
 		}
 	}
 	return false

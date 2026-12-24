@@ -433,21 +433,31 @@ func TestUsage(t *testing.T) {
 }
 
 func TestGhost(t *testing.T) {
-	const size = 64 << 10
-	g := newGhost(1<<14, 1000*size) // window: 900 chunks
-	var hs []Hash
-	for i := range 5000 {
-		hs = append(hs, chunkOf(uint64(i), 8).Hash)
-		g.drop(&hs[i], size, i%2 == 0)
-	}
-	for i := range hs {
-		want := i%2 == 0 && i >= 5000-900
-		if got := g.take(&hs[i]); got != want && i != 5000-901 {
-			t.Fatalf("chunk %d: remembered=%v", i, got)
+	for _, size := range []int64{100, 4 << 10, 64 << 10} {
+		const window = 900
+		g := newGhost(1000 * size)
+		slack := 1 + 4096/int(size) // the clock is this coarse
+		var hs []Hash
+		for i := range 5000 {
+			hs = append(hs, chunkOf(uint64(i), 8).Hash)
+			g.drop(&hs[i], size, i%2 == 0)
 		}
-	}
-	if g.take(&hs[4998]) {
-		t.Error("take did not forget")
+		if n := len(g.gens[0]) + len(g.gens[1]) + len(g.gens[2]); n > window*3/4+slack {
+			t.Errorf("size %d: %d chunks held", size, n)
+		}
+		for i := range hs {
+			age := len(hs) - 1 - i
+			got := g.take(&hs[i])
+			if i%2 == 1 && got || age > window+slack && got {
+				t.Fatalf("size %d: chunk of age %d remembered", size, age)
+			}
+			if i%2 == 0 && age < window-slack && !got {
+				t.Fatalf("size %d: chunk of age %d forgotten", size, age)
+			}
+		}
+		if g.take(&hs[4998]) {
+			t.Error("take did not forget")
+		}
 	}
 }
 
@@ -532,28 +542,41 @@ func TestScanResistance(t *testing.T) {
 	}
 }
 
-// A working set that repeats must win its way in even though the cache starts
-// full of cold data.
+// TestAdaptsToNewWorkingSet makes one set of small files hot, abandons it, and
+// then reads another over and over. The dead set must give way.
 func TestAdaptsToNewWorkingSet(t *testing.T) {
-	o := smallOpts(t.TempDir())
-	c := mustOpen(t, o)
-	for i := range 2000 {
-		mustServe(t, c, []Chunk{chunkOf(uint64(i), 4000)})
-	}
-	var set []Chunk
-	for i := range 200 { // 40% of the budget
-		set = append(set, chunkOf(uint64(5000+i), 4000))
-	}
-	for i := range 4 {
-		mustServe(t, c, set)
-		for j := range 200 {
-			mustServe(t, c, []Chunk{chunkOf(uint64(10_000+i*200+j), 4000)})
+	const budget = 64 << 20
+	for _, size := range []int{4 << 10, 8 << 10} {
+		c := mustOpen(t, Options{Dir: t.TempDir(), DiskBytes: budget, RAMBytes: -1})
+		set := func(seed, bytes int) (chunks []Chunk) {
+			for i := range bytes / size {
+				chunks = append(chunks, chunkOf(uint64(seed+i), size))
+			}
+			return chunks
 		}
-	}
-	before := c.Stats().Fills
-	mustServe(t, c, set)
-	if n := c.Stats().Fills - before; n > 20 {
-		t.Errorf("%d of 200 working-set chunks missing", n)
+		old, fresh := set(0, budget*6/10), set(1<<20, budget/2)
+		p := make([]byte, size)
+		pass := func(chunks []Chunk) int {
+			before := c.Stats().Fills
+			for _, ch := range chunks {
+				if _, err := c.ReadOrFill(context.Background(), ch.Hash, int64(size), p, 0, fillFrom(ch)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.inserts.Wait()
+			return int(c.Stats().Fills-before) * 100 / len(chunks)
+		}
+		for range 3 {
+			pass(old)
+		}
+		var misses []int
+		for range 4 {
+			misses = append(misses, pass(fresh))
+		}
+		t.Logf("%d-byte files: %d%% misses by pass", size, misses)
+		if misses[0] != 100 || misses[3] > 1 {
+			t.Errorf("%d-byte files: %d%% misses by pass", size, misses)
+		}
 	}
 }
 
