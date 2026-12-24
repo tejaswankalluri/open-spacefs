@@ -14,6 +14,10 @@ import (
 const (
 	DefaultSegmentSize = 64 << 20
 	DefaultMaxBytes    = 8 << 30
+	DefaultMaxRecords  = 1 << 20
+
+	// defaultFlushEvery limits how much unsynced data a rotation can find.
+	defaultFlushEvery = 4 << 20
 
 	minSegmentSize = 512
 	maxSegmentSize = 1 << 30
@@ -29,6 +33,9 @@ var (
 	ErrSyncFailed = errors.New("wal: disk sync failed")
 	// ErrCorrupt is matched by every *CorruptError.
 	ErrCorrupt = errors.New("wal: corrupt")
+	// ErrUnsupported: the files are intact but were written by a newer build.
+	// They must not be deleted or repaired.
+	ErrUnsupported = errors.New("wal: unsupported format")
 	// ErrReleased: the record is no longer live, so its data must be read from
 	// wherever it was committed.
 	ErrReleased = errors.New("wal: record released")
@@ -54,11 +61,15 @@ type Options struct {
 	SegmentSize int64
 	// MaxBytes caps the segment files; Append blocks when it is reached. It must
 	// be at least two segments. Compact may exceed it by about one segment and
-	// Relocate by two, since they need room to free room. Release marks (at most 32 bytes per
-	// record) are not counted.
+	// Relocate by two, since they need room to free room. Not counted are the
+	// release marks: per segment file 4 KiB, plus at most 32 bytes per record.
 	MaxBytes int64
+	// MaxRecords caps the live records in the same way, because each takes about
+	// 100 bytes of memory. Many tiny records reach it long before MaxBytes.
+	MaxRecords int
 
-	fs fsys
+	fs         fsys
+	flushEvery int64
 }
 
 // Header is the typed part of a record. The log stores it without interpreting it.
@@ -93,6 +104,7 @@ type segment struct {
 
 	// Guarded by Log.mu. size only changes while Log.wmu is also held.
 	size      int64
+	last      uint64 // last LSN, once sealed; 0 if never scanned
 	records   int
 	live      int
 	liveBytes int64 // frames of live records
@@ -103,24 +115,22 @@ type segment struct {
 	rel        file
 	relOff     int64
 	relPending []relEntry
-	relFailed  bool
 }
 
 type record struct {
 	hdr Header
 	seq uint64
-	lsn uint64
 	seg *segment
 	off int64 // payload offset
-	len int64
+	len uint32
 	crc uint32
 }
 
 func (r *record) location() Location {
-	return Location{Seq: r.seq, Segment: r.seg.id, Offset: r.off, Length: r.len}
+	return Location{Seq: r.seq, Segment: r.seg.id, Offset: r.off, Length: int64(r.len)}
 }
 
-func (r *record) frameSize() int64 { return frameHeaderSize + r.len }
+func (r *record) frameSize() int64 { return frameHeaderSize + int64(r.len) }
 
 type waiter struct {
 	need    int64
@@ -137,6 +147,7 @@ type Log struct {
 	fs       fsys
 	segSize  int64
 	maxBytes int64
+	maxRecs  int
 	lock     io.Closer
 	logID    uint64
 	torn     int64
@@ -149,6 +160,9 @@ type Log struct {
 	nextSegID uint64
 	dirtyTail bool // a failed write may have left bytes after active.size
 	hdrBuf    [frameHeaderSize]byte
+
+	flushEvery int64
+	background sync.WaitGroup // started under wmu
 
 	syncSem    chan struct{} // held during any segment sync; see flush
 	syncedFile file
@@ -165,9 +179,19 @@ type Log struct {
 	issued   uint64 // no Seq above this was ever handed out; >= appended after Open
 	synced   uint64 // last LSN known durable
 	used     int64  // bytes of segment files, including reservations
-	waiters  []*waiter
-	syncs    uint64
+	recs     int    // live records, including reservations
+	// truncated: the active segment was cut back and that is not yet synced.
+	truncated bool
+	flushing  bool  // a background flush is running
+	flushFrom int64 // active.size when the last one started
+	waiters   []*waiter
+	syncs     uint64
 }
+
+// ID identifies this log for as long as its directory lives. If the directory is
+// lost and created anew, Seqs start over under a different ID, so callers that
+// remember committed records must remember (ID, Seq).
+func (l *Log) ID() uint64 { return l.logID }
 
 func segName(id uint64) string { return fmt.Sprintf("%016x.wal", id) }
 func relName(id uint64) string { return fmt.Sprintf("%016x.rel", id) }
@@ -181,20 +205,23 @@ func (l *Log) Append(ctx context.Context, h Header, payload ...[]byte) (Location
 	if err := ctx.Err(); err != nil {
 		return Location{}, err
 	}
-	r := &record{hdr: h}
+	n := int64(0)
 	for _, p := range payload {
-		r.len += int64(len(p))
-		r.crc = crc32.Update(r.crc, castagnoli, p)
+		n += int64(len(p))
 	}
-	if r.frameSize() > l.segSize-segHeaderSize {
-		return Location{}, fmt.Errorf("%w: %d bytes, limit %d", ErrTooLarge, r.len, l.MaxPayload())
+	if n > l.MaxPayload() {
+		return Location{}, fmt.Errorf("%w: %d bytes, limit %d", ErrTooLarge, n, l.MaxPayload())
+	}
+	r := &record{hdr: h, len: uint32(n)}
+	for _, p := range payload {
+		r.crc = crc32.Update(r.crc, castagnoli, p)
 	}
 	if err := l.reserve(ctx, r.frameSize()); err != nil {
 		return Location{}, err
 	}
 	loc, err := l.write(r, payload)
 	if err != nil {
-		l.unreserve(r.frameSize())
+		l.unreserve(r.frameSize(), 1)
 		return Location{}, err
 	}
 	return loc, nil
@@ -214,22 +241,23 @@ func (l *Log) write(r *record, payload [][]byte) (Location, error) {
 	if err := l.cleanTail(); err != nil {
 		return Location{}, err
 	}
-	if l.active == nil || l.active.size+r.frameSize() > l.segSize {
+	if l.active == nil || l.active.records > 0 && l.active.size+r.frameSize() > l.segSize {
 		if err := l.rotate(); err != nil {
 			return Location{}, err
 		}
 	}
 	seg := l.active
 	relocated := r.seq != 0
-	r.lsn, r.seg, r.off = l.next, seg, seg.size+frameHeaderSize
+	lsn := l.next
+	r.seg, r.off = seg, seg.size+frameHeaderSize
 	if !relocated {
-		r.seq = r.lsn
+		r.seq = lsn
 	}
 	l.mu.Lock()
 	synced := l.synced
 	l.mu.Unlock()
 	fh := frameHeader{
-		lsn: r.lsn, seq: r.seq, synced: synced, length: uint32(r.len),
+		lsn: lsn, seq: r.seq, synced: synced, length: r.len,
 		payloadCRC: r.crc, hdr: r.hdr, logID: l.logID,
 	}
 	fh.encode(l.hdrBuf[:])
@@ -249,9 +277,13 @@ func (l *Log) write(r *record, payload [][]byte) (Location, error) {
 	seg.records++
 	seg.live++
 	seg.liveBytes += r.frameSize()
-	l.appended, l.issued = r.lsn, r.lsn
+	l.appended, l.issued = lsn, lsn
 	if !relocated {
 		l.index[r.seq] = r
+	}
+	if !l.flushing && seg.size-l.flushFrom >= l.flushEvery {
+		l.flushing, l.flushFrom = true, seg.size
+		l.background.Go(l.flushAhead)
 	}
 	return r.location(), nil
 }
@@ -265,7 +297,22 @@ func (l *Log) cleanTail() error {
 		return fmt.Errorf("wal: remove partial record: %w", err)
 	}
 	l.dirtyTail = false
+	l.mu.Lock()
+	l.truncated = true
+	l.mu.Unlock()
 	return nil
+}
+
+// flushAhead syncs what has been written so far, so that rotation, which has to
+// sync while appends wait, finds little left to do. A failure is sticky, as for
+// any other sync.
+func (l *Log) flushAhead() {
+	l.syncSem <- struct{}{}
+	_ = l.flush()
+	<-l.syncSem
+	l.mu.Lock()
+	l.flushing = false
+	l.mu.Unlock()
 }
 
 // rotate seals the active segment and starts a new one. Needs wmu.
@@ -279,35 +326,62 @@ func (l *Log) rotate() error {
 	}
 	l.syncSem <- struct{}{}
 	err := l.flush()
+	if err == nil {
+		// Without this a power loss could leave no trace of what was synced.
+		if err = l.syncedFile.Sync(); err != nil {
+			err = l.fail(err)
+		}
+	}
 	<-l.syncSem
 	if err != nil {
 		return err
 	}
 
 	l.mu.Lock()
-	h := segHeader{
-		logID: l.logID, id: l.nextSegID, first: l.next, prevLast: l.appended, low: l.nextSegID,
-	}
-	for id := range l.segs {
-		h.low = min(h.low, id)
+	h := segHeader{logID: l.logID, id: l.nextSegID, first: l.next, prevLast: l.appended, low: l.nextSegID}
+	if l.newest != nil {
+		l.newest.last = l.appended
 	}
 	l.mu.Unlock()
+	// The newest segment is never deleted, so all gaps are between existing ones.
+	var prev *segment
+	for _, seg := range l.segments() {
+		if prev == nil {
+			h.low = seg.id
+		} else if gap := prev.id + 1; seg.id > gap {
+			h.absent = append(h.absent, idRange{gap, seg.id - gap, prev.last})
+		}
+		prev = seg
+	}
 
 	seg := &segment{
-		id: h.id, hdr: h, size: segHeaderSize, refs: 1,
+		id: h.id, hdr: h, size: h.size(), refs: 1, relOff: relFirstMark,
 		path:    filepath.Join(l.dir, segName(h.id)),
 		relPath: filepath.Join(l.dir, relName(h.id)),
 	}
-	if seg.rel, err = l.createFile(seg.relPath, relInitial(h)); err != nil {
+	// Whatever may need disk space comes before the first rename. After it there
+	// is no way back: a segment that might exist on disk must not be forgotten,
+	// as more records could follow in the old one.
+	if seg.rel, err = l.prepareFile(seg.relPath, relInitial(h)); err != nil {
 		return fmt.Errorf("wal: new segment: %w", err)
 	}
-	seg.relOff = segHeaderSize + relSlotSize
-	if seg.f, err = l.createFile(seg.path, h.encode(segMagic)); err != nil {
+	if seg.f, err = l.prepareFile(seg.path, h.encode(segMagic)); err != nil {
 		seg.rel.Close()
-		_ = l.fs.Remove(seg.relPath) // if it stays, the retry replaces it
+		_ = l.fs.Remove(seg.relPath + tmpSuffix)
 		return fmt.Errorf("wal: new segment: %w", err)
 	}
-	if err := l.fs.SyncDir(l.dir); err != nil {
+	// The .rel file appears only once the .wal file is durable. A .rel file
+	// without its .wal file therefore always means that the latter was lost.
+	err = l.fs.Rename(seg.path+tmpSuffix, seg.path)
+	if err == nil {
+		err = l.fs.SyncDir(l.dir)
+	}
+	if err == nil {
+		// Not synced here. This entry only has to be durable by the time the
+		// segment is deleted, and that takes another rotation or Open.
+		err = l.fs.Rename(seg.relPath+tmpSuffix, seg.relPath)
+	}
+	if err != nil {
 		seg.rel.Close()
 		seg.f.Close()
 		return l.fail(err)
@@ -315,38 +389,28 @@ func (l *Log) rotate() error {
 	l.nextSegID++
 
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.segs[seg.id] = seg
 	l.active, l.newest = seg, seg
-	l.used += segHeaderSize
-	var prune []uint64
-	keep := l.tombs[:0]
-	for _, id := range l.tombs {
-		if id < h.low {
-			prune = append(prune, id)
-		} else {
-			keep = append(keep, id)
-		}
-	}
-	l.tombs = keep
-	l.mu.Unlock()
-	// The new header's low bound now explains these absences. Leftovers are
-	// removed by the next Open.
-	for _, id := range prune {
-		_ = l.fs.Remove(filepath.Join(l.dir, relName(id)))
-	}
+	l.used += seg.size
+	l.flushFrom = seg.size
 	return nil
 }
 
+const tmpSuffix = ".tmp"
+
+// relInitial is the content of a new .rel file. Its header does not repeat the
+// absent ranges, which only matter in the newest segment.
 func relInitial(h segHeader) []byte {
+	h.absent = nil
 	b := make([]byte, relInitialSize)
 	copy(b, h.encode(relMagic))
 	return b
 }
 
-// createFile makes a file appear under path with durable contents. The caller
-// syncs the directory.
-func (l *Log) createFile(path string, content []byte) (file, error) {
-	tmp := path + ".tmp"
+// prepareFile creates path+tmpSuffix with durable contents, ready to be renamed.
+func (l *Log) prepareFile(path string, content []byte) (file, error) {
+	tmp := path + tmpSuffix
 	f, err := l.fs.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return nil, err
@@ -354,9 +418,6 @@ func (l *Log) createFile(path string, content []byte) (file, error) {
 	err = writeFull(f, 0, content)
 	if err == nil {
 		err = f.Sync()
-	}
-	if err == nil {
-		err = l.fs.Rename(tmp, path)
 	}
 	if err != nil {
 		f.Close()
@@ -417,10 +478,13 @@ func (l *Log) flush() error {
 		return l.failed
 	}
 	seg, lsn := l.active, l.appended
-	if l.synced >= lsn {
+	// A truncated tail matters even when all records are synced: if the bytes
+	// came back after a power loss, they would be damage in a sealed segment.
+	if l.synced >= lsn && !l.truncated {
 		l.mu.Unlock()
 		return nil
 	}
+	l.truncated = false
 	seg.refs++
 	l.mu.Unlock()
 
@@ -468,7 +532,7 @@ func (l *Log) unref(seg *segment) {
 	}
 }
 
-// reserve takes n bytes of the disk cap, first come first served.
+// reserve takes n bytes of the disk cap and one record, first come first served.
 func (l *Log) reserve(ctx context.Context, n int64) error {
 	l.mu.Lock()
 	if l.closed || l.failed != nil {
@@ -478,8 +542,9 @@ func (l *Log) reserve(ctx context.Context, n int64) error {
 		}
 		return l.failed
 	}
-	if len(l.waiters) == 0 && l.used+n <= l.maxBytes {
+	if len(l.waiters) == 0 && l.fits(n) {
 		l.used += n
+		l.recs++
 		l.mu.Unlock()
 		return nil
 	}
@@ -517,21 +582,26 @@ func (l *Log) reserve(ctx context.Context, n int64) error {
 	return err
 }
 
-func (l *Log) unreserve(n int64) {
+func (l *Log) unreserve(n int64, recs int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.used -= n
+	l.recs -= recs
 	l.grant()
 }
+
+// fits reports whether a new record of n bytes is within the caps. Needs mu.
+func (l *Log) fits(n int64) bool { return l.used+n <= l.maxBytes && l.recs < l.maxRecs }
 
 // grant admits waiting appends in order. Needs mu.
 func (l *Log) grant() {
 	for len(l.waiters) > 0 {
 		w := l.waiters[0]
-		if l.used+w.need > l.maxBytes {
+		if !l.fits(w.need) {
 			return
 		}
 		l.used += w.need
+		l.recs++
 		l.waiters = l.waiters[1:]
 		w.granted = true
 		close(w.ready)
@@ -554,8 +624,9 @@ type Stats struct {
 	MaxBytes    int64
 	LiveBytes   int64 // the part of UsedBytes still needed
 	LiveRecords int
+	MaxRecords  int
 	Blocked     int    // appends waiting for space
-	Syncs       uint64 // disk syncs done for Sync and rotation
+	Syncs       uint64 // syncs of segment data, for any reason
 	TornBytes   int64  // unsynced, incomplete tail dropped by Open
 }
 
@@ -564,7 +635,7 @@ func (l *Log) Stats() Stats {
 	defer l.mu.Unlock()
 	s := Stats{
 		Segments: len(l.segs), UsedBytes: l.used, MaxBytes: l.maxBytes,
-		LiveRecords: len(l.index), Blocked: len(l.waiters), Syncs: l.syncs, TornBytes: l.torn,
+		LiveRecords: len(l.index), MaxRecords: l.maxRecs, Blocked: len(l.waiters), Syncs: l.syncs, TornBytes: l.torn,
 	}
 	for _, seg := range l.segs {
 		s.LiveBytes += seg.liveBytes
@@ -591,6 +662,7 @@ func (l *Log) Close() error {
 	defer l.relMu.Unlock()
 	l.wmu.Lock()
 	defer l.wmu.Unlock()
+	l.background.Wait()
 	l.syncSem <- struct{}{}
 	defer func() { <-l.syncSem }()
 

@@ -30,11 +30,18 @@ func mustOpen(t testing.TB, fs *simFS, seg, limit int64) *Log {
 
 func mustAppend(t testing.TB, l *Log, payload []byte) Location {
 	t.Helper()
-	loc, err := l.Append(bg, Header{Type: 1, Offset: int64(len(payload))}, payload)
+	loc, err := l.Append(soon(t), Header{Type: 1, Offset: int64(len(payload))}, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return loc
+}
+
+// soon is a context that turns an append that hangs into a failure.
+func soon(t testing.TB) context.Context {
+	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
 }
 
 func noErr(t testing.TB, err error) {

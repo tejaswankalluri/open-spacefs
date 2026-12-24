@@ -125,7 +125,7 @@ func (l *Log) relocateBatch(ctx context.Context, seqs []uint64) (moved int64, re
 			l.used += cp.frameSize() // not subject to the cap
 			l.mu.Unlock()
 			if _, err = l.write(cp, [][]byte{payload}); err != nil {
-				l.unreserve(cp.frameSize())
+				l.unreserve(cp.frameSize(), 0)
 			}
 		}
 		l.unref(src.seg)

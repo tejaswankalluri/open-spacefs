@@ -3,17 +3,23 @@ package wal
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 )
 
 const (
 	segHeaderSize   = 64
 	frameHeaderSize = 80
+	idRangeSize     = 24
 	relSlotSize     = 32
-	// relInitialSize is written in full when a segment is created, so that
-	// marking the segment deletable never needs a new disk block: reclaim must
-	// work on a full disk.
+	// relInitialSize is written in full when a segment is created. On
+	// filesystems that overwrite in place (ext4, xfs) marking the segment dead
+	// then needs no new block, so space can be reclaimed on a full disk. On
+	// copy-on-write ones (btrfs, APFS) every write needs a block. They usually
+	// keep some in reserve; if not, reclaim fails with ENOSPC, nothing is lost,
+	// and later calls succeed once something else frees space.
 	relInitialSize = 4096
+	relFirstMark   = segHeaderSize + relSlotSize // slot 0 is for relDead
 	syncedSize     = 32
 
 	formatVersion = 1
@@ -33,17 +39,61 @@ var (
 	castagnoli = crc32.MakeTable(crc32.Castagnoli)
 )
 
-// segHeader starts both files of a segment (with different magics).
+// errVersion reports an intact file written by a newer build.
+var errVersion = fmt.Errorf("%w: unknown version or reserved field", ErrUnsupported)
+
+// segHeader starts both files of a segment (with different magics). In the
+// .wal file it is followed by the absent ranges.
+//
+// Later versions must keep the magic, the checksum over [12, 64+24n) and the
+// place of the version and of n, so that older builds can tell a newer file from
+// a damaged one.
 type segHeader struct {
 	logID    uint64
 	id       uint64
 	first    uint64 // LSN of the first frame
 	prevLast uint64 // last LSN of segment id-1: detects a shortened predecessor
 	low      uint64 // oldest segment that still existed at creation
+	// absent lists the segments between low and id that had been deleted by
+	// then. Together with low it explains every gap, so that a segment that is
+	// missing for any other reason is noticed.
+	absent []idRange
+}
+
+type idRange struct {
+	first, count uint64
+	// prevLast is the last LSN of segment first-1, or 0 if unknown. It replaces
+	// the prevLast in the header of the deleted segment that followed.
+	prevLast uint64
+}
+
+func (h *segHeader) size() int64 { return segHeaderSize + int64(len(h.absent))*idRangeSize }
+
+// gapAt returns the recorded gap that starts at segment id.
+func (h *segHeader) gapAt(id uint64) (idRange, bool) {
+	for _, r := range h.absent {
+		if r.first == id {
+			return r, true
+		}
+	}
+	return idRange{}, false
+}
+
+// explains reports whether segment id was already deleted when h was written.
+func (h *segHeader) explains(id uint64) bool {
+	if id < h.low {
+		return true
+	}
+	for _, r := range h.absent {
+		if id >= r.first && id-r.first < r.count {
+			return true
+		}
+	}
+	return false
 }
 
 func (h segHeader) encode(magic string) []byte {
-	b := make([]byte, segHeaderSize)
+	b := make([]byte, h.size())
 	copy(b, magic)
 	le.PutUint32(b[12:], formatVersion)
 	le.PutUint64(b[16:], h.logID)
@@ -51,23 +101,47 @@ func (h segHeader) encode(magic string) []byte {
 	le.PutUint64(b[32:], h.first)
 	le.PutUint64(b[40:], h.prevLast)
 	le.PutUint64(b[48:], h.low)
+	le.PutUint32(b[56:], uint32(len(h.absent)))
+	for i, r := range h.absent {
+		e := b[segHeaderSize+i*idRangeSize:]
+		le.PutUint64(e, r.first)
+		le.PutUint64(e[8:], r.count)
+		le.PutUint64(e[16:], r.prevLast)
+	}
 	le.PutUint32(b[8:], crc32.Checksum(b[12:], castagnoli))
 	return b
 }
 
-func decodeSegHeader(b []byte, magic string) (segHeader, bool) {
-	if len(b) < segHeaderSize || string(b[:8]) != magic ||
-		le.Uint32(b[8:]) != crc32.Checksum(b[12:segHeaderSize], castagnoli) ||
-		le.Uint32(b[12:]) != formatVersion {
-		return segHeader{}, false
+// segHeaderLen returns the full length of the header starting with b, which the
+// checksum has yet to confirm.
+func segHeaderLen(b []byte) int64 {
+	return segHeaderSize + int64(le.Uint32(b[56:]))*idRangeSize
+}
+
+// decodeSegHeader returns ok = false for damage and errVersion for an intact
+// header it does not understand.
+func decodeSegHeader(b []byte, magic string) (h segHeader, ok bool, err error) {
+	if len(b) < segHeaderSize || string(b[:8]) != magic {
+		return h, false, nil
 	}
-	return segHeader{
+	n := segHeaderLen(b)
+	if int64(len(b)) < n || le.Uint32(b[8:]) != crc32.Checksum(b[12:n], castagnoli) {
+		return h, false, nil
+	}
+	if le.Uint32(b[12:]) != formatVersion || le.Uint32(b[60:]) != 0 {
+		return h, false, errVersion
+	}
+	h = segHeader{
 		logID:    le.Uint64(b[16:]),
 		id:       le.Uint64(b[24:]),
 		first:    le.Uint64(b[32:]),
 		prevLast: le.Uint64(b[40:]),
 		low:      le.Uint64(b[48:]),
-	}, true
+	}
+	for off := int64(segHeaderSize); off < n; off += idRangeSize {
+		h.absent = append(h.absent, idRange{le.Uint64(b[off:]), le.Uint64(b[off+8:]), le.Uint64(b[off+16:])})
+	}
+	return h, true, nil
 }
 
 type frameHeader struct {
@@ -78,6 +152,7 @@ type frameHeader struct {
 	payloadCRC uint32
 	hdr        Header
 	logID      uint64
+	reserved   bool // a field that must be zero is not
 }
 
 func (h *frameHeader) encode(b []byte) {
@@ -110,6 +185,7 @@ func decodeFrameHeader(b []byte) (h frameHeader, ok bool) {
 	copy(h.hdr.File[:], b[48:64])
 	h.hdr.Offset = int64(le.Uint64(b[64:]))
 	h.logID = le.Uint64(b[72:])
+	h.reserved = le.Uint16(b[42:]) != 0 || le.Uint32(b[44:]) != 0
 	return h, true
 }
 
@@ -146,18 +222,18 @@ func decodeRelEntry(b []byte, segID uint64) (relEntry, bool) {
 // relFile is a decoded .rel file. Damaged marks are dropped: forgetting a
 // release only replays a record again, which callers must handle anyway.
 type relFile struct {
-	hdr     segHeader
+	hdr     segHeader // absent is not set
 	dead    bool
 	entries []relEntry
 	end     int64 // where the next mark goes
 }
 
-func decodeRelFile(b []byte, id uint64) (relFile, bool) {
-	h, ok := decodeSegHeader(b, relMagic)
-	if !ok || h.id != id {
-		return relFile{}, false
+func decodeRelFile(b []byte, id uint64) (relFile, bool, error) {
+	h, ok, err := decodeSegHeader(b, relMagic)
+	if err != nil || !ok || h.id != id {
+		return relFile{}, false, err
 	}
-	r := relFile{hdr: h, end: segHeaderSize + relSlotSize}
+	r := relFile{hdr: h, end: relFirstMark}
 	var zero [relSlotSize]byte
 	for off := segHeaderSize; off+relSlotSize <= len(b); off += relSlotSize {
 		slot := b[off : off+relSlotSize]
@@ -174,24 +250,30 @@ func decodeRelFile(b []byte, id uint64) (relFile, bool) {
 			r.dead = e.kind == relDead
 		case e.kind == relReleased || e.kind == relMoved:
 			r.entries = append(r.entries, e)
+		default:
+			return relFile{}, false, errVersion
 		}
 	}
-	return r, true
+	return r, true, nil
 }
 
 func encodeSynced(logID, lsn uint64) []byte {
 	b := make([]byte, syncedSize)
 	copy(b, syncedMagic)
+	le.PutUint32(b[12:], formatVersion)
 	le.PutUint64(b[16:], logID)
 	le.PutUint64(b[24:], lsn)
 	le.PutUint32(b[8:], crc32.Checksum(b[12:], castagnoli))
 	return b
 }
 
-func decodeSynced(b []byte) (logID, lsn uint64, ok bool) {
+func decodeSynced(b []byte) (logID, lsn uint64, ok bool, err error) {
 	if len(b) < syncedSize || string(b[:8]) != syncedMagic ||
 		le.Uint32(b[8:]) != crc32.Checksum(b[12:syncedSize], castagnoli) {
-		return 0, 0, false
+		return 0, 0, false, nil
 	}
-	return le.Uint64(b[16:]), le.Uint64(b[24:]), true
+	if le.Uint32(b[12:]) != formatVersion {
+		return 0, 0, false, errVersion
+	}
+	return le.Uint64(b[16:]), le.Uint64(b[24:]), true, nil
 }

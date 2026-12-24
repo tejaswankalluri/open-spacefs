@@ -33,6 +33,7 @@ type simFS struct {
 	syncDelay time.Duration
 	syncs     atomic.Int64 // segment file syncs
 	onSync    func(path string) error
+	synced    func(path string)                     // after a successful sync, without the lock
 	onWrite   func(path string, n int) (int, error) // limits a write
 	onTrunc   func(path string) error
 	onRemove  func(path string) error
@@ -128,6 +129,84 @@ func (s *simFS) powerLoss(rng *rand.Rand) {
 	s.names, s.durable = after, maps.Clone(after)
 	s.locked, s.dead, s.fuse = false, false, 0
 	s.gen++
+}
+
+// writeback stores a random part of the dirty state, as the kernel may do at any
+// time. What it stores stays dirty, so a later sync or powerLoss is unaffected
+// except that the older contents are gone.
+func (s *simFS) writeback(rng *rand.Rand) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range slices.Sorted(maps.Keys(s.names)) {
+		ino := s.names[name]
+		if rng.IntN(3) == 0 {
+			s.durable[name] = ino
+		}
+		if rng.IntN(2) == 0 {
+			disk := make([]byte, len(ino.cache))
+			copy(disk, ino.disk)
+			ino.disk = disk
+		}
+		for _, sec := range slices.Sorted(maps.Keys(ino.dirty)) {
+			from := sec * simSector
+			if rng.IntN(2) == 0 && from < len(ino.disk) && from < len(ino.cache) {
+				copy(ino.disk[from:min(len(ino.disk), from+simSector)], ino.cache[from:])
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.durable)) {
+		if s.names[name] == nil && rng.IntN(3) == 0 {
+			delete(s.durable, name)
+		}
+	}
+}
+
+// inject arms one randomly chosen kind of fault; hooks use their own source of
+// randomness because they may run on other goroutines.
+func (s *simFS) inject(seed uint64) (kind string) {
+	s.heal()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rng := rand.New(rand.NewPCG(seed, 99))
+	oneIn := func(n int, err error) error {
+		if rng.IntN(n) == 0 {
+			return err
+		}
+		return nil
+	}
+	switch rng.IntN(8) {
+	case 0:
+		s.onSync = func(string) error { return oneIn(12, syscall.EIO) }
+		return "sync"
+	case 1:
+		s.onSyncDir = func() error { return oneIn(6, syscall.EIO) }
+		return "syncdir"
+	case 2:
+		s.onRemove = func(string) error { return oneIn(3, syscall.EROFS) }
+		return "remove"
+	case 3:
+		s.onWrite = func(_ string, n int) (int, error) {
+			switch rng.IntN(6) {
+			case 0:
+				return rng.IntN(n), syscall.EIO
+			case 1:
+				return 1 + rng.IntN(n), nil // short
+			}
+			return n, nil
+		}
+		s.onTrunc = func(string) error { return oneIn(2, syscall.EIO) }
+		return "write"
+	case 4, 5:
+		s.capacity = s.usedBytes() + int64(rng.IntN(9000))
+		return "full"
+	}
+	return "none"
+}
+
+func (s *simFS) heal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSync, s.onSyncDir, s.onRemove, s.onWrite, s.onTrunc, s.capacity = nil, nil, nil, nil, nil, 0
 }
 
 // processCrash keeps the page cache but ends all handles and the lock.
@@ -394,6 +473,11 @@ func (f *simFile) Sync() error {
 		}
 	}
 	f.ino.disk, f.ino.dirty = disk, map[int]bool{}
+	if f.s.synced != nil {
+		f.s.mu.Unlock()
+		f.s.synced(f.path)
+		f.s.mu.Lock()
+	}
 	return nil
 }
 

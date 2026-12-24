@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"slices"
 )
 
@@ -12,7 +13,8 @@ import (
 //
 // The records are released even if an error is returned. The error then means
 // that the marks could not be stored, so a restart may replay the records, or
-// that space could not be freed. Both are retried by later calls.
+// that space could not be freed. Both are retried by later calls: once Release
+// returns nil, everything released so far is stored.
 func (l *Log) Release(seqs ...uint64) error {
 	l.relMu.Lock()
 	defer l.relMu.Unlock()
@@ -38,7 +40,9 @@ func (l *Log) Release(seqs ...uint64) error {
 		r.seg.live--
 		r.seg.liveBytes -= r.frameSize()
 		bySeg[r.seg] = append(bySeg[r.seg], seq)
+		l.recs--
 	}
+	l.grant()
 	l.mu.Unlock()
 	for seg, s := range bySeg {
 		seg.mark(relReleased, s)
@@ -79,12 +83,41 @@ func (l *Log) flushMarks(seg *segment) error {
 	return nil
 }
 
+// flushAllMarks stores the queued marks of all segments. Needs relMu.
 func (l *Log) flushAllMarks() error {
 	var errs []error
 	for _, seg := range l.segments() {
 		errs = append(errs, l.flushMarks(seg))
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	l.pruneTombs()
+	return nil
+}
+
+// pruneTombs removes .rel files of deleted segments that are no longer needed.
+// Needs relMu, and no queued marks: a release stored in one of these files may
+// also be what keeps a copy in another segment dead until that segment has a
+// mark of its own.
+func (l *Log) pruneTombs() {
+	l.mu.Lock()
+	tombs, newest := l.tombs, l.newest
+	l.mu.Unlock()
+	var keep []uint64
+	for _, id := range tombs {
+		// The newest header must explain the absence from now on.
+		if newest.hdr.explains(id) {
+			err := l.fs.Remove(filepath.Join(l.dir, relName(id)))
+			if err == nil || errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+		}
+		keep = append(keep, id)
+	}
+	l.mu.Lock()
+	l.tombs = keep
+	l.mu.Unlock()
 }
 
 // segments lists the current segments, oldest first.
@@ -104,16 +137,29 @@ func (l *Log) segments() []*segment {
 	return out
 }
 
-// makeRoom deletes dead segments. If appends are still waiting and the newest
-// segment is dead too, it is rotated out so that it can go as well. Needs relMu.
+// makeRoom deletes dead segments, and fails the waiting appends if it cannot:
+// nothing else might ever wake them, as there may be no records left to release.
+// Needs relMu.
 func (l *Log) makeRoom() error {
+	err := l.tryMakeRoom()
+	if err != nil {
+		l.mu.Lock()
+		l.failWaiters(err)
+		l.mu.Unlock()
+	}
+	return err
+}
+
+// tryMakeRoom deletes dead segments. If appends still wait for space and the
+// newest segment is dead too, it is rotated out so that it can go as well.
+func (l *Log) tryMakeRoom() error {
 	if err := l.deleteDead(); err != nil {
 		return err
 	}
 	stuck := func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		return len(l.waiters) > 0 && l.newest != nil &&
+		return len(l.waiters) > 0 && l.used+l.waiters[0].need > l.maxBytes && l.newest != nil &&
 			l.newest.live == 0 && l.newest.records > 0 && l.newest.hold == 0
 	}
 	if !stuck() {
@@ -126,10 +172,6 @@ func (l *Log) makeRoom() error {
 	}
 	l.wmu.Unlock()
 	if err != nil {
-		// Nothing else would wake them: there may be no records left to release.
-		l.mu.Lock()
-		l.failWaiters(err)
-		l.mu.Unlock()
 		return err
 	}
 	return l.deleteDead()
@@ -142,8 +184,16 @@ func (l *Log) deleteDead() error {
 		l.mu.Lock()
 		dead := seg.live == 0 && seg.hold == 0 && seg != l.newest
 		l.mu.Unlock()
-		if !dead || seg.relFailed {
+		if !dead {
 			continue
+		}
+		// Normally these marks go away with the segment. But if a relocation
+		// failed to sync, copies of its records exist elsewhere, and only these
+		// marks say that they are released.
+		if err := l.flushMarks(seg); err != nil {
+			if l.usable() != nil {
+				return err
+			}
 		}
 		// The mark must be durable first. Otherwise a power loss could leave the
 		// segment missing with nothing to show that it was deleted on purpose.
@@ -152,7 +202,7 @@ func (l *Log) deleteDead() error {
 			return fmt.Errorf("wal: reclaim: %w", err)
 		}
 		if err := seg.rel.Sync(); err != nil {
-			seg.relFailed = true // a second fsync could falsely succeed
+			// Trying again is sound, as it writes the mark again.
 			return l.fail(err)
 		}
 		if err := l.fs.Remove(seg.path); err != nil && !errors.Is(err, fs.ErrNotExist) {

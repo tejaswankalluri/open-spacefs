@@ -12,8 +12,11 @@ import (
 // ReadAt reads from the payload of a live record, starting off bytes into it,
 // with the semantics of io.ReaderAt. It is safe against concurrent appends,
 // relocation and reclaim: it returns the record's bytes or ErrReleased, never
-// anything else's. The checksum is verified only when p covers the whole
-// payload.
+// anything else's.
+//
+// The checksum is verified only when p covers the whole payload; a partial read
+// can return damaged data without noticing. Data to be uploaded must be read
+// with Read, or damage on the local disk would be committed for good.
 func (l *Log) ReadAt(loc Location, p []byte, off int64) (int, error) {
 	r, err := l.pin(loc.Seq)
 	if err != nil {
@@ -61,15 +64,16 @@ func (r *record) readAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errors.New("wal: negative offset")
 	}
-	if off >= r.len {
+	size := int64(r.len)
+	if off >= size {
 		if len(p) == 0 {
 			return 0, nil
 		}
 		return 0, io.EOF
 	}
-	atEnd := int64(len(p)) > r.len-off
+	atEnd := int64(len(p)) > size-off
 	if atEnd {
-		p = p[:r.len-off]
+		p = p[:size-off]
 	}
 	n, err := r.seg.f.ReadAt(p, r.off+off)
 	if n < len(p) {
@@ -78,7 +82,7 @@ func (r *record) readAt(p []byte, off int64) (int, error) {
 		}
 		return n, err
 	}
-	if int64(n) == r.len && crc32.Checksum(p, castagnoli) != r.crc {
+	if int64(n) == size && crc32.Checksum(p, castagnoli) != r.crc {
 		return 0, r.corrupt("payload checksum mismatch")
 	}
 	if atEnd {
