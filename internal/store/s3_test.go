@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -108,6 +109,26 @@ func TestS3Integration(t *testing.T) {
 	}
 	if _, err := b.Get(ctx, key, size+1, 5); err == nil {
 		t.Fatal("expected error for offset past EOF")
+	}
+
+	empty := prefix + "-empty"
+	t.Cleanup(func() { _ = b.Delete(context.Background(), empty) })
+	if err := b.Put(ctx, empty, bytes.NewReader(nil), 0); err != nil {
+		t.Fatalf("put empty: %v", err)
+	}
+	for _, length := range []int64{0, 10} { // full read, ranged read
+		rc, info, err := b.GetWithInfo(ctx, empty, 0, length)
+		if err != nil {
+			t.Fatalf("get empty (0,%d): %v", length, err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || len(got) != 0 || info.Size != 0 {
+			t.Fatalf("get empty (0,%d) = %d bytes, %+v, %v", length, len(got), info, err)
+		}
+	}
+	if _, err := b.Get(ctx, empty, 1, 5); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("empty object past EOF = %v, want ErrOutOfRange", err)
 	}
 
 	info, err := b.Stat(ctx, key)
