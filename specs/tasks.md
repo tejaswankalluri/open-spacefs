@@ -392,6 +392,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
+- [ ] T6-D6 Keep enough R2 connections open. The client keeps 16 idle connections per host
+  (minio default, `store/s3.go`), but the v3 read path runs 32 GETs at once, so the rest
+  reconnect. Raise it to cover reads plus uploads. **Before T6-16.**
 - [ ] T6-D5 Write log salvage tool. **Before T6-16 makes v3 the default.** One damaged old
   record stops Open; give the owner a way to save every readable record and carry on.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
