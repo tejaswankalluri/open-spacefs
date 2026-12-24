@@ -219,19 +219,67 @@ func TestS3GetObjectChangesDuringFallback(t *testing.T) {
 	}
 }
 
-func TestS3UnconditionalAttemptsAreBounded(t *testing.T) {
+// The adapter is the only retry layer for these calls, whether the server
+// answers 503 or drops the connection.
+func TestS3UnconditionalAttempts(t *testing.T) {
+	failures := map[string]func(http.ResponseWriter){
+		"503":     func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) },
+		"dropped": dropConn,
+	}
+	calls := map[string]func(context.Context, *S3) error{
+		"put":    func(ctx context.Context, b *S3) error { return b.Put(ctx, "k", strings.NewReader("x"), 1) },
+		"get":    func(ctx context.Context, b *S3) error { _, err := b.Get(ctx, "k", 0, 0); return err },
+		"stat":   func(ctx context.Context, b *S3) error { _, err := b.Stat(ctx, "k"); return err },
+		"list":   func(ctx context.Context, b *S3) error { _, err := b.List(ctx, ""); return err },
+		"delete": func(ctx context.Context, b *S3) error { return b.Delete(ctx, "k") },
+	}
+	for failure, fail := range failures {
+		for name, call := range calls {
+			t.Run(failure+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				f := newFakeS3(t)
+				var n atomic.Int64
+				f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+					_, _ = io.Copy(io.Discard, r.Body)
+					n.Add(1)
+					fail(w)
+					return true
+				}
+				if err := call(t.Context(), f.open("")); !IsTransient(err) {
+					t.Errorf("err = %v, want a transient error", err)
+				}
+				if n.Load() != 10 {
+					t.Errorf("%d attempts, want 10", n.Load())
+				}
+			})
+		}
+	}
+}
+
+// Cancelling must interrupt the adapter's backoff, not wait it out.
+func TestS3CancelInterruptsBackoff(t *testing.T) {
 	f := newFakeS3(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var n atomic.Int64
+	var cancelled atomic.Int64
 	f.hook = func(w http.ResponseWriter, r *http.Request, _ string) bool {
 		_, _ = io.Copy(io.Discard, r.Body)
-		dropConn(w)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if n.Add(1) == 4 { // backoff is up to 1 s from here on
+			time.AfterFunc(20*time.Millisecond, func() {
+				cancelled.Store(time.Now().UnixNano())
+				cancel()
+			})
+		}
 		return true
 	}
-	err := f.open("").Put(t.Context(), "k", strings.NewReader("x"), 1)
-	if !IsTransient(err) {
-		t.Errorf("dropped connections: %v is not transient, so callers would give up", err)
+	err := f.open("").Put(ctx, "k", strings.NewReader("x"), 1)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-	if n := len(f.take()); n != maxAttempts {
-		t.Errorf("%d attempts, want %d", n, maxAttempts)
+	if d := time.Since(time.Unix(0, cancelled.Load())); d > 500*time.Millisecond {
+		t.Errorf("returned %v after cancellation", d)
 	}
 }
 

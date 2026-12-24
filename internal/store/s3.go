@@ -20,10 +20,11 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 )
 
-// maxAttempts is how often minio-go sends an unconditional request. It covers
-// brief hiccups; longer outages belong to callers, which retry on IsTransient.
-// minio-go's default of 10 multiplies with those loops.
-const maxAttempts = 3
+// maxAttempts is how often minio-go sends an unconditional request that fails
+// with a throttle, a 5xx or a network error, with backoff up to 1 s between
+// attempts. This is the retry layer for Put, Get, Stat, List and Delete:
+// callers should not wrap them in loops of their own, which would multiply it.
+const maxAttempts = 10
 
 // S3 is a Backend over any S3-compatible API (R2, AWS, Wasabi, MinIO).
 type S3 struct {

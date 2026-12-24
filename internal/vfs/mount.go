@@ -159,15 +159,8 @@ func (h *fuseHost) CommittedReader(p string) *cache.CachedReader {
 		return nil
 	}
 	cr, cerr := h.readers.getOrAdd(p, func() (*cache.CachedReader, error) {
-		var r *fscore.FileReader
-		var rerr error
-		for attempt := 0; attempt < 4; attempt++ {
-			r, rerr = fscore.OpenReader(context.Background(), h.store, node.File)
-			if rerr == nil || !store.IsTransient(rerr) {
-				break
-			}
-			time.Sleep(time.Duration(250*(attempt+1)) * time.Millisecond)
-		}
+		// The store adapter retries transient failures itself.
+		r, rerr := fscore.OpenReader(context.Background(), h.store, node.File)
 		if rerr != nil {
 			return nil, rerr
 		}
