@@ -801,12 +801,22 @@ func TestConcurrent(t *testing.T) {
 
 // While a release races with relocation, either copy might survive a crash.
 func TestReleaseDuringRelocation(t *testing.T) {
+	t.Run("one", func(t *testing.T) { testReleaseDuringRelocation(t, false) })
+	// The old segment is then dead, but deleting it would forget the release.
+	t.Run("all", func(t *testing.T) { testReleaseDuringRelocation(t, true) })
+}
+
+func testReleaseDuringRelocation(t *testing.T, all bool) {
 	for crashAfter := 0; crashAfter < 40; crashAfter++ {
 		fs := newSimFS()
 		l := mustOpen(t, fs, 512, 1<<20)
 		loc := mustAppend(t, l, fill(100, 'a'))
 		other := mustAppend(t, l, fill(100, 'b'))
-		mustAppend(t, l, fill(300, 'c')) // segment 2
+		last := mustAppend(t, l, fill(300, 'c')) // segment 2
+		seqs, want := []uint64{loc.Seq}, []uint64{other.Seq, last.Seq}
+		if all {
+			seqs, want = []uint64{loc.Seq, other.Seq}, []uint64{last.Seq}
+		}
 		released := false
 		fs.onSync = func(path string) error {
 			l.mu.Lock()
@@ -815,7 +825,7 @@ func TestReleaseDuringRelocation(t *testing.T) {
 			if !released && copied && strings.Contains(path, ".wal") {
 				released = true
 				fs.mu.Unlock() // the copy exists but is not yet synced
-				if err := l.Release(loc.Seq); err != nil {
+				if err := l.Release(seqs...); err != nil {
 					t.Error(err)
 				}
 				fs.mu.Lock()
@@ -835,7 +845,7 @@ func TestReleaseDuringRelocation(t *testing.T) {
 			fs.processCrash()
 			l = mustOpen(t, fs, 512, 1<<20)
 			live := l.Live()
-			if len(live) != 2+i || live[0].Seq != other.Seq {
+			if len(live) != len(want)+i || live[0].Seq != want[0] {
 				t.Fatalf("crash after %d, reopen %d: live %+v", crashAfter, i, live)
 			}
 			// Starts a segment, which discards the marks of the deleted one.
