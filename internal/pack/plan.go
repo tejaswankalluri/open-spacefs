@@ -8,10 +8,13 @@ import (
 	"slices"
 )
 
-// Defaults for Plan. At typical object-store latency and bandwidth, reading
-// 256 KiB of unwanted bytes costs less than another request.
 const (
-	DefaultMaxGap   = 256 << 10
+	// DefaultMaxGap is a sensible maxGap for Plan. A 4 KiB GET against the
+	// project's R2 bucket takes about 450 ms at the median, so a request
+	// costs far more than reading 512 KiB of unwanted bytes, which takes as
+	// long only on a link of about 1 MiB/s.
+	DefaultMaxGap = 512 << 10
+	// DefaultMaxRange is a sensible maxRange for Plan.
 	DefaultMaxRange = 8 << 20
 )
 
@@ -53,9 +56,9 @@ func Plan(refs []Ref, maxGap, maxRange int64) ([]Range, error) {
 	slices.SortFunc(wants, func(a, b Want) int {
 		return cmp.Or(
 			bytes.Compare(a.Ref.Pack[:], b.Ref.Pack[:]),
-			cmp.Compare(min(a.Ref.Len, 1), min(b.Ref.Len, 1)),
+			cmp.Compare(min(a.Ref.StoredLen, 1), min(b.Ref.StoredLen, 1)),
 			cmp.Compare(a.Ref.Off, b.Ref.Off),
-			cmp.Compare(a.Ref.Len, b.Ref.Len),
+			cmp.Compare(a.Ref.StoredLen, b.Ref.StoredLen),
 			cmp.Compare(a.Index, b.Index),
 		)
 	})
@@ -72,7 +75,7 @@ func Plan(refs []Ref, maxGap, maxRange int64) ([]Range, error) {
 		}
 		start = i
 		out = append(out, Range{
-			Pack: w.Ref.Pack, Off: w.Ref.Off, Len: w.Ref.Len,
+			Pack: w.Ref.Pack, Off: w.Ref.Off, Len: w.Ref.StoredLen,
 			Wants: wants[i : i+1 : i+1],
 		})
 	}
@@ -83,14 +86,14 @@ func Plan(refs []Ref, maxGap, maxRange int64) ([]Range, error) {
 // join extends r to cover ref, which sorts after everything in r, if the
 // limits allow it.
 func (r *Range) join(ref Ref, maxGap, maxRange int64) bool {
-	if ref.Pack != r.Pack || (ref.Len == 0) != (r.Len == 0) {
+	if ref.Pack != r.Pack || (ref.StoredLen == 0) != (r.Len == 0) {
 		return false
 	}
-	if ref.Len == 0 {
+	if ref.StoredLen == 0 {
 		return true
 	}
 	end := r.Off + r.Len
-	newLen := max(end, ref.Off+ref.Len) - r.Off
+	newLen := max(end, ref.Off+ref.StoredLen) - r.Off
 	if ref.Off-end > maxGap || (newLen > r.Len && newLen > maxRange) {
 		return false
 	}
@@ -107,6 +110,10 @@ func (r *Range) first() int {
 }
 
 // Read fetches the bytes of the range. They are not verified; Chunk does that.
+//
+// On ErrCorrupt the object ends inside the range, but chunks before that point
+// may be intact: fall back to ReadChunk for each of Wants, so that only the
+// chunks really missing fail.
 func (r *Range) Read(ctx context.Context, src ReaderAt) ([]byte, error) {
 	if r.Len < 0 || r.Len > MaxPackSize {
 		return nil, fmt.Errorf("%w: range length %d", ErrInvalid, r.Len)
@@ -127,9 +134,9 @@ func (r *Range) Chunk(i int, data []byte) ([]byte, error) {
 	}
 	ref := r.Wants[i].Ref
 	var chunk []byte
-	if ref.Len > 0 {
+	if ref.StoredLen > 0 {
 		off := ref.Off - r.Off
-		chunk = data[off : off+ref.Len : off+ref.Len]
+		chunk = data[off : off+ref.StoredLen : off+ref.StoredLen]
 	}
 	if err := ref.Check(chunk); err != nil {
 		return nil, err

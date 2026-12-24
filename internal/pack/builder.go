@@ -1,6 +1,7 @@
 package pack
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -21,6 +22,12 @@ type Builder struct {
 }
 
 // NewBuilder returns an empty Builder with a fresh pack ID.
+//
+// Builders must be pooled and reused through Reset, not created per pack: each
+// costs a 16 MiB buffer on its first Add, however little is added. A Builder
+// must not be Reset or returned to the pool while anything may still read its
+// sealed bytes. That includes a cancelled upload: wait until the upload call
+// and any goroutine it started have finished with the body.
 func NewBuilder(kind Kind) (*Builder, error) {
 	if !kind.valid() {
 		return nil, fmt.Errorf("%w: %s", ErrInvalid, kind)
@@ -63,8 +70,14 @@ func (b *Builder) Add(data []byte) (Ref, error) {
 	return b.AddHashed(Sum(data), data)
 }
 
-// AddHashed is Add for a caller that already knows the hash. The hash is not
-// checked: a wrong one stores a chunk that every reader will reject.
+// AddHashed is Add for a caller that already knows the hash.
+//
+// The hash is trusted, because checking it would hash every chunk twice. h must
+// be Sum(data), computed from these very bytes. If it is not, the chunk is lost:
+// it is stored under a name its content does not match, every reader rejects
+// it, and nothing here reports it. The one exception is a hash added twice:
+// the bytes are compared, and ErrInvalid is returned if they differ. At least
+// one of the two callers was then wrong, so the pack must be discarded.
 func (b *Builder) AddHashed(h Hash, data []byte) (Ref, error) {
 	if b.sealed {
 		return Ref{}, ErrSealed
@@ -73,11 +86,11 @@ func (b *Builder) AddHashed(h Hash, data []byte) (Ref, error) {
 		return Ref{}, tooLong(len(data))
 	}
 	if i, ok := b.byHash[h]; ok {
-		if b.refs[i].Len != int64(len(data)) {
-			return Ref{}, fmt.Errorf("%w: hash %s given for lengths %d and %d",
-				ErrInvalid, h, b.refs[i].Len, len(data))
+		ref := b.refs[i]
+		if !bytes.Equal(b.buf[ref.Off:ref.Off+ref.StoredLen], data) {
+			return Ref{}, fmt.Errorf("%w: hash %s given for two different chunks", ErrInvalid, h)
 		}
-		return b.refs[i], nil
+		return ref, nil
 	}
 	if !b.Fits(len(data)) {
 		return Ref{}, ErrFull
@@ -88,7 +101,8 @@ func (b *Builder) AddHashed(h Hash, data []byte) (Ref, error) {
 	if len(b.buf) == 0 {
 		b.buf = appendHeader(b.buf, b.kind)
 	}
-	ref := Ref{Hash: h, Pack: b.id, Off: int64(len(b.buf)), Len: int64(len(data))}
+	n := int64(len(data))
+	ref := Ref{Hash: h, Pack: b.id, Off: int64(len(b.buf)), StoredLen: n, Len: n}
 	b.buf = append(b.buf, data...)
 	b.byHash[h] = len(b.refs)
 	b.refs = append(b.refs, ref)
@@ -100,9 +114,8 @@ func tooLong(n int) error {
 }
 
 // Seal finishes the pack and returns the object bytes. They alias the
-// Builder's buffer and are valid until Reset, so an upload, retries included,
-// must be over before Reset is called. Calling Seal again returns the same
-// bytes.
+// Builder's buffer and are valid until Reset; see NewBuilder. Calling Seal
+// again returns the same bytes.
 func (b *Builder) Seal() ([]byte, error) {
 	if b.sealed {
 		return b.buf, nil
@@ -140,9 +153,10 @@ func appendTail(dst []byte, kind Kind, id ID, refs []Ref) []byte {
 	for i := range refs {
 		r := &refs[i]
 		dst = append(dst, r.Hash[:]...)
-		dst = le.AppendUint64(dst, uint64(r.Off))
+		dst = le.AppendUint32(dst, uint32(r.Off))
+		dst = le.AppendUint32(dst, uint32(r.StoredLen))
 		dst = le.AppendUint32(dst, uint32(r.Len))
-		dst = le.AppendUint32(dst, 0) // flags
+		dst = append(dst, byte(r.Codec), byte(r.Cipher), 0, 0)
 	}
 	footerLen := len(dst) - start
 	dst = append(dst, make([]byte, checksumSize)...)

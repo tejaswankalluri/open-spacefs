@@ -9,7 +9,7 @@ import (
 )
 
 func TestPlanMergesByGapAndSize(t *testing.T) {
-	at := func(off, n int64) Ref { return Ref{Pack: testID, Off: off, Len: n} }
+	at := func(off, n int64) Ref { return Ref{Pack: testID, Off: off, StoredLen: n, Len: n} }
 	for name, tc := range map[string]struct {
 		refs        []Ref
 		gap, size   int64
@@ -22,6 +22,8 @@ func TestPlanMergesByGapAndSize(t *testing.T) {
 		"gap too wide":       {[]Ref{at(100, 10), at(116, 10)}, 5, 100, [][2]int64{{100, 10}, {116, 10}}},
 		"unsorted repeats":   {[]Ref{at(110, 10), at(100, 10), at(110, 10)}, 0, 20, [][2]int64{{100, 20}}},
 		"oversized repeated": {[]Ref{at(100, 50), at(100, 50)}, 0, 20, [][2]int64{{100, 50}}},
+		"overlap, contained": {[]Ref{at(100, 50), at(110, 10)}, 0, 90, [][2]int64{{100, 50}}},
+		"overlap, partial":   {[]Ref{at(100, 50), at(110, 60)}, 0, 90, [][2]int64{{100, 70}}},
 		"caller order":       {[]Ref{at(500, 10), at(100, 10)}, 0, 20, [][2]int64{{500, 10}, {100, 10}}},
 		"empty apart":        {[]Ref{at(100, 10), at(112, 0), at(114, 10)}, 2, 90, [][2]int64{{100, 10}, {112, 0}, {114, 10}}},
 	} {
@@ -128,6 +130,9 @@ func TestPlanAgainstBruteForce(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if cap(got) != len(got) {
+					t.Fatalf("round %d: append to one chunk could overwrite the next", round)
+				}
 				if !bytes.Equal(got, objects[rg.Pack][w.Ref.Off:w.Ref.Off+w.Ref.Len]) {
 					t.Fatalf("round %d: wrong bytes", round)
 				}
@@ -199,7 +204,8 @@ func FuzzPlan(f *testing.F) {
 		var refs []Ref
 		for ; len(raw) >= 3; raw = raw[3:] {
 			refs = append(refs, Ref{
-				Pack: ID{1 + raw[0]%3}, Off: HeaderSize + int64(raw[1])*7, Len: int64(raw[2]) * 5,
+				Pack: ID{1 + raw[0]%3}, Off: HeaderSize + int64(raw[1])*7,
+				StoredLen: int64(raw[2]) * 5, Len: int64(raw[2]) * 5,
 			})
 		}
 		ranges, err := Plan(refs, int64(gap), int64(size)+1)
