@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -173,10 +174,15 @@ func TestUpdateRoot(t *testing.T) {
 	set := func(seq, floor uint64) func(*Root) error {
 		return func(r *Root) error {
 			r.Checkpoint = &Checkpoint{Seq: seq, Nonce: fill16(1), Root: testRef(fill16(5), "p", 9)}
-			r.LogFloor = floor
+			if floor != r.LogFloor {
+				r.LogFloor = floor
+				r.LogFloorAt += (TruncateGrace + time.Hour).Milliseconds()
+			}
 			return nil
 		}
 	}
+	_, err = UpdateRoot(ctx, b, testSpace, cur, func(r *Root) error { _ = set(5, 5)(r); r.LogFloorAt = 0; return nil })
+	wantErr(t, err, ErrInvalid) // the first floor needs a time, too
 	_, err = UpdateRoot(ctx, b, testSpace, cur, set(5, 6))
 	wantErr(t, err, ErrInvalid)
 	cur = must[*StoredRoot](t)(UpdateRoot(ctx, b, testSpace, cur, set(5, 5)))
@@ -184,6 +190,24 @@ func TestUpdateRoot(t *testing.T) {
 	wantErr(t, err, ErrInvalid)
 	_, err = UpdateRoot(ctx, b, testSpace, cur, set(4, 4))
 	wantErr(t, err, ErrInvalid)
+
+	// The floor may rise again only when the segments below it can be gone.
+	raise := func(floor uint64, later time.Duration) func(*Root) error {
+		return func(r *Root) error {
+			r.Checkpoint.Seq, r.LogFloor, r.LogFloorAt = 9, floor, r.LogFloorAt+later.Milliseconds()
+			return nil
+		}
+	}
+	for name, change := range map[string]func(*Root) error{
+		"without a new time":   raise(6, 0),
+		"too soon":             raise(6, TruncateGrace-time.Second),
+		"new time, same floor": raise(5, 2*TruncateGrace),
+	} {
+		if _, err := UpdateRoot(ctx, b, testSpace, cur, change); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	must[*StoredRoot](t)(UpdateRoot(ctx, b, testSpace, cur, raise(6, TruncateGrace)))
 	_, err = LoadRoot(ctx, b, "nowhere")
 	wantErr(t, err, ErrNoLog)
 }

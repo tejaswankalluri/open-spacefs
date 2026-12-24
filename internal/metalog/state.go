@@ -2,7 +2,9 @@ package metalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
@@ -17,9 +19,16 @@ type Position struct {
 // View reads one consistent version of the namespace. Absent things are nil or
 // zero, not errors; an error means the state itself failed. Returned inodes are
 // shared and must not be modified.
+//
+// A State that holds only a part of the namespace answers with a *NotLoadedError
+// where it does not know. Only Inode, Content, Child and ChildCount may do that;
+// everything else has to be complete.
 type View interface {
 	Position() (Position, error)
+	// Inode returns an inode without its content: of Content only Size is set.
 	Inode(ino uint64) (*Inode, error)
+	// Content returns the content of a file, nil if there is no such file.
+	Content(ino uint64) (*Content, error)
 	Child(parent uint64, name string) (ino uint64, err error)
 	// ChildCount is only asked when a directory is removed or replaced.
 	ChildCount(ino uint64) (int64, error)
@@ -32,6 +41,9 @@ type View interface {
 	// TxnSeq is the segment that holds the transaction, 0 if none or if it is
 	// below the stream's floor.
 	TxnSeq(id TxnID) (uint64, error)
+	// HasTxn reports whether TxnSeq knows a transaction of stream whose N is at
+	// least from.
+	HasTxn(stream ID, from uint64) (bool, error)
 }
 
 // Tx is a View that can be changed. Reads see earlier writes.
@@ -39,7 +51,9 @@ type Tx interface {
 	View
 	SetPosition(Position) error
 	// PutInode adds n or replaces the inode of the same number, and moves its
-	// directory entry if Parent or Name differ. The name is free.
+	// directory entry if Parent or Name differ. The name is free. If the stored
+	// inode has the same Ver, n.Content is not set and the stored content stays.
+	// An inode that is not known is new, and a new directory is empty.
 	PutInode(n *Inode) error
 	DeleteInode(ino uint64) error
 	PutAlias(ino, to uint64) error
@@ -48,6 +62,21 @@ type Tx interface {
 	PutTxn(id TxnID, seq uint64) error
 	// SetFloor also forgets the stream's transactions below n.
 	SetFloor(stream ID, n uint64) error
+
+	// MoveContent replaces the content of a file and keeps Ver: the same bytes
+	// are at other places now.
+	MoveContent(ino uint64, c Content) error
+	// DeletePack forgets a pack and all remaps from it.
+	DeletePack(id pack.ID) error
+	DeleteAlias(ino uint64) error
+	// DeleteStream forgets the floor of a stream, which is then 0 again. The
+	// stream has no transactions left.
+	DeleteStream(stream ID) error
+
+	// Patch notes a change to an inode for which Inode answered ErrNotLoaded. See
+	// Patch for what to do with it. States that are always complete never get
+	// this call and can return an error.
+	Patch(ino uint64, c *Change) error
 }
 
 // State is the local copy of the namespace. All it stores is what Tx names; the
@@ -135,8 +164,9 @@ func applyTxn(tx Tx, t *Txn, seq uint64) error {
 	} else if old != 0 {
 		return diverged("transaction is already in segment %d", old)
 	}
+	a := applier{tx: tx, seq: seq, lenient: true}
 	for i, r := range t.Records {
-		if err := applyRecord(tx, r); err != nil {
+		if err := a.record(r); err != nil {
 			return fmt.Errorf("record %d: %w", i, err)
 		}
 	}
@@ -147,18 +177,52 @@ func diverged(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrDiverged, fmt.Sprintf(format, args...))
 }
 
-// applyRecord performs r. It checks everything the writer had to ensure, so a
+// applier performs records of one segment.
+type applier struct {
+	tx  Tx
+	seq uint64
+	// lenient skips the checks a partly loaded state cannot make. Readers do that:
+	// the writer has made all of them. A writer must not.
+	lenient bool
+}
+
+// skip reports whether a check that failed with err is to be left out.
+func (a applier) skip(err error) bool { return a.lenient && errors.Is(err, ErrNotLoaded) }
+
+// inode returns a private copy of the inode a record changes. It is nil if the
+// inode is not loaded.
+func (a applier) inode(ino uint64, at Place) (*Inode, error) {
+	n, err := existing(a.tx, ino)
+	if a.skip(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n.place() != at {
+		return nil, diverged("inode %d is at %+v, not %+v", ino, n.place(), at)
+	}
+	return n, nil
+}
+
+// record performs r. It checks everything the writer had to ensure, so a
 // writer that runs it before publishing cannot publish what readers refuse.
-func applyRecord(tx Tx, r Record) error {
+func (a applier) record(r Record) error {
+	tx := a.tx
 	switch r := r.(type) {
 	case *CreateRecord:
 		n := r.Inode
-		if old, err := tx.Inode(n.Ino); err != nil {
+		// Numbers are random, so nobody has to load anything to see that this one
+		// is new. Who knows better checks it.
+		if old, err := tx.Inode(n.Ino); err != nil && !errors.Is(err, ErrNotLoaded) {
 			return err
 		} else if old != nil {
 			return diverged("create: inode %d exists", n.Ino)
 		}
-		if err := checkPlace(tx, n.Parent, n.Name); err != nil {
+		if err := a.checkPlace(n.Parent, n.Name); err != nil {
+			return err
+		}
+		if err := checkCopy(tx, n.Origin, n.Ver); err != nil {
 			return err
 		}
 		if err := checkPacks(tx, &n.Content); err != nil {
@@ -167,23 +231,32 @@ func applyRecord(tx Tx, r Record) error {
 		return tx.PutInode(&n)
 
 	case *WriteRecord:
-		n, err := existing(tx, r.Ino)
+		if err := checkPacks(tx, &r.Content); err != nil {
+			return err
+		}
+		n, err := a.inode(r.Ino, r.At)
 		if err != nil {
 			return err
+		}
+		if n == nil {
+			return tx.Patch(r.Ino, &Change{Seq: a.seq, At: r.At, Mtime: &r.Mtime, Ver: r.Ver, Content: &r.Content})
 		}
 		if n.Type != TypeFile || n.Ver != r.Base {
 			return diverged("write: inode %d has type %d and version %d, want %d", n.Ino, n.Type, n.Ver, r.Base)
 		}
-		if err := checkPacks(tx, &r.Content); err != nil {
+		if err := checkCopy(tx, n.Origin, r.Ver); err != nil {
 			return err
 		}
 		n.Ver, n.Mtime, n.Content = r.Ver, r.Mtime, r.Content
 		return tx.PutInode(n)
 
 	case *AttrRecord:
-		n, err := existing(tx, r.Ino)
+		n, err := a.inode(r.Ino, r.At)
 		if err != nil {
 			return err
+		}
+		if n == nil {
+			return tx.Patch(r.Ino, &Change{Seq: a.seq, At: r.At, Mode: r.Mode, Mtime: r.Mtime})
 		}
 		if r.Mode != nil {
 			n.Mode = *r.Mode
@@ -194,27 +267,31 @@ func applyRecord(tx Tx, r Record) error {
 		return tx.PutInode(n)
 
 	case *RenameRecord:
-		n, err := existing(tx, r.Ino)
+		n, err := a.inode(r.Ino, r.At)
 		if err != nil {
 			return err
 		}
+		to := Place{r.Parent, r.Name}
 		if r.Replaced != 0 {
-			old, err := existing(tx, r.Replaced)
+			old, err := a.inode(r.Replaced, to)
 			if err != nil {
 				return err
 			}
-			if old.Parent != r.Parent || old.Name != r.Name || (old.Type == TypeDir) != (n.Type == TypeDir) {
+			if old != nil && n != nil && (old.Type == TypeDir) != (n.Type == TypeDir) {
 				return diverged("rename: inode %d cannot replace %d", n.Ino, old.Ino)
 			}
-			if err := removeInode(tx, old); err != nil {
+			if err := a.remove(old, r.Replaced, to); err != nil {
 				return err
 			}
 		}
-		if err := checkPlace(tx, r.Parent, r.Name); err != nil {
+		if err := a.checkPlace(r.Parent, r.Name); err != nil {
 			return err
 		}
+		if n == nil {
+			return tx.Patch(r.Ino, &Change{Seq: a.seq, At: r.At, To: &to})
+		}
 		if n.Type == TypeDir {
-			if below, err := isBelow(tx, r.Parent, n.Ino); err != nil {
+			if below, err := isBelow(tx, r.Parent, n.Ino); err != nil && !a.skip(err) {
 				return err
 			} else if below {
 				return diverged("rename: directory %d into itself", n.Ino)
@@ -224,23 +301,21 @@ func applyRecord(tx Tx, r Record) error {
 		return tx.PutInode(n)
 
 	case *RemoveRecord:
-		n, err := existing(tx, r.Ino)
+		n, err := a.inode(r.Ino, r.At)
 		if err != nil {
 			return err
 		}
-		return removeInode(tx, n)
+		return a.remove(n, r.Ino, r.At)
 
 	case *AliasRecord:
-		if old, err := tx.Inode(r.Ino); err != nil {
+		if old, err := tx.Inode(r.Ino); err != nil && !errors.Is(err, ErrNotLoaded) {
 			return err
 		} else if old != nil {
 			return diverged("alias: inode %d exists", r.Ino)
 		}
-		to, err := existing(tx, r.To)
-		if err != nil {
+		if to, err := existing(tx, r.To); err != nil && !a.skip(err) {
 			return err
-		}
-		if to.Type != TypeDir {
+		} else if err == nil && to.Type != TypeDir {
 			return diverged("alias: inode %d is not a directory", r.To)
 		}
 		return tx.PutAlias(r.Ino, r.To)
@@ -280,11 +355,63 @@ func applyRecord(tx Tx, r Record) error {
 			return diverged("remap from pack %s to %s", r.From, r.To.Pack)
 		}
 		return tx.PutRemap(r.From, r.To)
+
+	case *RelocateRecord:
+		if err := checkPacks(tx, &r.Content); err != nil {
+			return err
+		}
+		n, err := a.inode(r.Ino, r.At)
+		if err != nil {
+			return err
+		}
+		if n == nil {
+			return tx.Patch(r.Ino, &Change{Seq: a.seq, At: r.At, Ver: r.Ver, Content: &r.Content})
+		}
+		if n.Type != TypeFile || n.Ver != r.Ver {
+			return diverged("relocate: inode %d has type %d and version %d, not %d", n.Ino, n.Type, n.Ver, r.Ver)
+		}
+		if c, err := tx.Content(r.Ino); err != nil && !a.skip(err) {
+			return err
+		} else if err == nil && !sameBytes(c, &r.Content) {
+			return diverged("relocate: inode %d holds other chunks", n.Ino)
+		}
+		return tx.MoveContent(n.Ino, r.Content)
+
+	case *ForgetPackRecord:
+		// Not a barred one: its owner may still come.
+		if p, err := tx.Pack(r.Pack); err != nil {
+			return err
+		} else if p == nil || p.State != PackDeleted {
+			return diverged("forget: pack %s is not a deleted pack", r.Pack)
+		}
+		return tx.DeletePack(r.Pack)
+
+	case *DropAliasRecord:
+		if to, err := tx.Alias(r.Ino); err != nil {
+			return err
+		} else if to == 0 {
+			return diverged("inode %d has no alias", r.Ino)
+		}
+		return tx.DeleteAlias(r.Ino)
+
+	case *DropStreamRecord:
+		floor, err := tx.Floor(r.Stream)
+		if err != nil {
+			return err
+		}
+		open, err := tx.HasTxn(r.Stream, floor)
+		if err != nil {
+			return err
+		}
+		if floor == 0 || open {
+			return diverged("stream %s has floor %d and open transactions: %v", r.Stream, floor, open)
+		}
+		return tx.DeleteStream(r.Stream)
 	}
 	return fmt.Errorf("%w: record %T", ErrUnsupported, r)
 }
 
-// existing returns a private copy of an inode that must exist.
+// existing returns a private copy of an inode that must exist, without content.
 func existing(v View, ino uint64) (*Inode, error) {
 	n, err := v.Inode(ino)
 	if err != nil {
@@ -298,34 +425,62 @@ func existing(v View, ino uint64) (*Inode, error) {
 }
 
 // checkPlace checks that parent is a directory in which name is free.
-func checkPlace(v View, parent uint64, name string) error {
-	p, err := existing(v, parent)
-	if err != nil {
-		return err
-	}
-	if p.Type != TypeDir {
+func (a applier) checkPlace(parent uint64, name string) error {
+	if p, err := existing(a.tx, parent); err != nil {
+		if !a.skip(err) {
+			return err
+		}
+	} else if p.Type != TypeDir {
 		return diverged("parent %d is not a directory", parent)
 	}
-	if ino, err := v.Child(parent, name); err != nil {
-		return err
+	if ino, err := a.tx.Child(parent, name); err != nil {
+		if !a.skip(err) {
+			return err
+		}
 	} else if ino != 0 {
 		return diverged("name %q in %d is taken by inode %d", name, parent, ino)
 	}
 	return nil
 }
 
-func removeInode(tx Tx, n *Inode) error {
-	if n.Ino == RootIno {
+// checkCopy checks that View.CopyOf will have one answer.
+func checkCopy(v View, origin, ver uint64) error {
+	if origin == 0 {
+		return nil
+	}
+	if ino, err := v.CopyOf(origin, ver); err != nil {
+		return err
+	} else if ino != 0 {
+		return diverged("inode %d already holds version %d of %d", ino, ver, origin)
+	}
+	return nil
+}
+
+// sameBytes reports whether a and b can be the same file. Of chunks that are
+// listed in pages it sees only the total size.
+func sameBytes(a, b *Content) bool {
+	if a.Size != b.Size || len(a.Pages)+len(b.Pages) > 0 {
+		return a.Size == b.Size
+	}
+	return slices.EqualFunc(a.Chunks, b.Chunks, func(x, y Chunk) bool { return x.Hash == y.Hash && x.Len == y.Len })
+}
+
+// remove deletes inode ino at a place. n is nil if it is not loaded.
+func (a applier) remove(n *Inode, ino uint64, at Place) error {
+	if ino == RootIno {
 		return diverged("remove of the top directory")
 	}
+	if n == nil {
+		return a.tx.Patch(ino, &Change{Seq: a.seq, At: at, Removed: true})
+	}
 	if n.Type == TypeDir {
-		if c, err := tx.ChildCount(n.Ino); err != nil {
+		if c, err := a.tx.ChildCount(ino); err != nil && !a.skip(err) {
 			return err
 		} else if c != 0 {
-			return diverged("directory %d has %d entries", n.Ino, c)
+			return diverged("directory %d has %d entries", ino, c)
 		}
 	}
-	return tx.DeleteInode(n.Ino)
+	return a.tx.DeleteInode(ino)
 }
 
 // isBelow reports whether dir is ino or inside it.
@@ -367,8 +522,8 @@ func checkPacks(v View, c *Content) error {
 			}
 		}
 	}
-	for _, r := range c.Pages {
-		if err := check(r.Pack, pack.KindMeta); err != nil {
+	for _, p := range c.Pages {
+		if err := check(p.Ref.Pack, pack.KindMeta); err != nil {
 			return err
 		}
 	}

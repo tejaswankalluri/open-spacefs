@@ -54,7 +54,8 @@ var (
 	// ErrNoLog means the space has no ROOT.
 	ErrNoLog = errors.New("metalog: space has no metadata log")
 	// ErrNeedCheckpoint means the segments after the state's position may have
-	// been deleted. Load the checkpoint named by ROOT into the state first.
+	// been deleted. Load the checkpoint named by ROOT into the State, replacing
+	// all it holds in one atomic step. An open Log then goes on from there.
 	ErrNeedCheckpoint = errors.New("metalog: state is behind the truncated log, load a checkpoint")
 	// ErrGap means a segment is missing although it was never truncated.
 	ErrGap = errors.New("metalog: gap in the log")
@@ -69,6 +70,16 @@ var (
 	// ErrOutcomeUnknown means a transaction may or may not be in the log, now
 	// or later. Submit it again with the same TxnID and Resubmit to find out.
 	ErrOutcomeUnknown = errors.New("metalog: commit outcome unknown")
+	// ErrNotLoaded means that a partly loaded State cannot answer. It comes as a
+	// *NotLoadedError.
+	ErrNotLoaded = errors.New("metalog: this part of the state is not loaded")
+	// ErrOutOfOrder means that an earlier transaction of the stream failed and
+	// has to be submitted again before this one, which was not sent. See Submit.
+	ErrOutOfOrder = errors.New("metalog: an earlier transaction of the stream failed")
+	// ErrTxnSettled means that Settled was called for a transaction, by whoever
+	// noted its outcome. It may have landed; this submission changed nothing. It
+	// is no RejectError.
+	ErrTxnSettled = errors.New("metalog: transaction was already settled")
 	// ErrClosed means the Log was closed.
 	ErrClosed = errors.New("metalog: log closed")
 	// ErrRootChanged means another writer updated ROOT first.
@@ -79,9 +90,8 @@ var (
 var (
 	ErrInvalid     = errors.New("metalog: invalid operation")
 	ErrTooLarge    = errors.New("metalog: transaction does not fit one segment")
-	ErrTxnSettled  = errors.New("metalog: transaction was already settled")
 	ErrInodeExists = errors.New("metalog: inode number is taken")
-	ErrNotFound    = errors.New("metalog: no such inode")
+	ErrNotFound    = errors.New("metalog: not found")
 	ErrNotDir      = errors.New("metalog: not a directory")
 	ErrNotEmpty    = errors.New("metalog: directory not empty")
 	ErrChanged     = errors.New("metalog: file has content the writer has not seen")
@@ -89,6 +99,7 @@ var (
 	ErrPackExists  = errors.New("metalog: pack is already in the log")
 	ErrPackNotLive = errors.New("metalog: content refers to a pack that is not live")
 	ErrPackState   = errors.New("metalog: pack state does not allow this")
+	ErrStreamInUse = errors.New("metalog: stream has transactions that are not settled")
 )
 
 // RejectError reports that one transaction was refused. Nothing of it is in
@@ -185,7 +196,8 @@ type Inode struct {
 	Mtime  int64  // Unix nanoseconds
 
 	// Files only. Content changes only together with Ver, so a State may skip
-	// rewriting it when Ver is unchanged.
+	// rewriting it when Ver is unchanged. The one exception is Tx.MoveContent.
+	// An Inode that comes from a View has only Content.Size; see View.Content.
 	Ver     uint64
 	Origin  uint64 // for a conflict copy: the inode the writer meant to change
 	Content Content
@@ -312,8 +324,16 @@ type Content struct {
 	// Pages locate encoded chunk lists in meta packs, in file order. PagePacks
 	// are all packs the listed chunks are in, sorted and without repeats, so
 	// that commits and GC see every pack a file needs without reading pages.
-	Pages     []pack.Ref
+	Pages     []Page
 	PagePacks []pack.ID
+}
+
+// Page is one part of a chunk list that is stored on its own.
+type Page struct {
+	Ref pack.Ref // where the encoded list is
+	// Len is how many bytes of the file its chunks hold, so that a reader finds
+	// the page for an offset without reading the ones before.
+	Len int64
 }
 
 // NewContent returns the Content of a file made of chunks.
@@ -326,8 +346,9 @@ func NewContent(chunks ...Chunk) Content {
 }
 
 // NewPagedContent returns the Content of a file whose chunk list was split with
-// SplitPages. pages are the places the encoded pages were stored at.
-func NewPagedContent(chunks []Chunk, pages []pack.Ref) Content {
+// SplitPages. pages are all of its pages in order, with their Len from there and
+// the places they were stored at.
+func NewPagedContent(chunks []Chunk, pages []Page) Content {
 	c := Content{Pages: pages}
 	seen := map[pack.ID]struct{}{}
 	for _, ch := range chunks {
@@ -371,10 +392,18 @@ func (c *Content) validate() error {
 	if len(c.Pages) > MaxPages {
 		return fmt.Errorf("%w: %d pages", ErrTooLarge, len(c.Pages))
 	}
-	for i, ref := range c.Pages {
-		if err := checkRef(ref); err != nil {
+	left := c.Size
+	for i, p := range c.Pages {
+		if err := checkRef(p.Ref); err != nil {
 			return fmt.Errorf("page %d: %w", i, err)
 		}
+		if p.Len < 1 || p.Len > left {
+			return fmt.Errorf("%w: page %d covers %d bytes of the last %d", ErrInvalid, i, p.Len, left)
+		}
+		left -= p.Len
+	}
+	if left > 0 {
+		return fmt.Errorf("%w: no page covers the last %d of %d bytes", ErrInvalid, left, c.Size)
 	}
 	for i, id := range c.PagePacks {
 		if id.IsZero() || i > 0 && comparePacks(c.PagePacks[i-1], id) >= 0 {
@@ -394,6 +423,9 @@ const (
 	PackRetiring PackState = 2
 	// PackDeleted packs may be gone from the bucket.
 	PackDeleted PackState = 3
+	// PackBarred packs were deleted before their owner announced them. They are
+	// remembered for good, so that AddPack stays refused.
+	PackBarred PackState = 4
 )
 
 // PackInfo describes one pack.
@@ -418,6 +450,17 @@ func checkNumber(what string, n, min uint64) error {
 		return fmt.Errorf("%w: %s %d", ErrInvalid, what, n)
 	}
 	return nil
+}
+
+// check checks the place of inode ino. Only the top directory has none.
+func (p Place) check(ino uint64) error {
+	if ino == RootIno {
+		if p != (Place{}) {
+			return fmt.Errorf("%w: the top directory at %+v", ErrInvalid, p)
+		}
+		return nil
+	}
+	return errors.Join(checkNumber("parent", p.Parent, RootIno), checkName(p.Name))
 }
 
 // validate checks everything about n that does not depend on a state. The root

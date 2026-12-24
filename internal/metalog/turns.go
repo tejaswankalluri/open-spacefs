@@ -13,15 +13,21 @@ import (
 //     a free slot: everyone who had at least a quarter of a fair share of the
 //     recent segments stays out for slotRounds rounds, or until someone used
 //     the slot. In simulations a writer with twice the latency of nine others
-//     never got a segment in without this.
+//     never got a segment in without this. A writer that sees no other one
+//     leaves the slot only every loneSlotEvery-th segment. It cannot leave it out
+//     for good: whoever is slower than it would stay invisible.
 //   - The losers of a race have to read the new segment, while the winner can go
 //     on at once. So while others are active, a winner gives them the time of
 //     one read, and more if it had more than its share. This costs about a fifth
 //     of the commits per second under contention, which larger batches make up
 //     for. In exchange two writers get equal shares and wait less long at worst.
+//
+// No measurement counts for more than maxPause and no pause is longer, so that
+// one slow request or a stalled network cannot hold up a writer for long.
 type turns struct {
 	putTime, getTime time.Duration // moving averages
 	recent           []landing     // newest last
+	limit            time.Duration // changed by simulations only; 0 means maxPause
 }
 
 type landing struct {
@@ -35,10 +41,20 @@ const (
 	recentLandings = 128
 	activeRounds   = 40 // a writer not seen for this long is not active
 	slotEvery      = 32
+	loneSlotEvery  = 128
 	slotRounds     = 4
+	maxPause       = 10 * time.Second
 )
 
-func average(avg *time.Duration, d time.Duration) {
+func (t *turns) most() time.Duration {
+	if t.limit > 0 {
+		return t.limit
+	}
+	return maxPause
+}
+
+func (t *turns) average(avg *time.Duration, d time.Duration) {
+	d = min(d, t.most())
 	if *avg == 0 {
 		*avg = d
 	} else {
@@ -46,8 +62,8 @@ func average(avg *time.Duration, d time.Duration) {
 	}
 }
 
-func (t *turns) put(d time.Duration) { average(&t.putTime, d) }
-func (t *turns) get(d time.Duration) { average(&t.getTime, d) }
+func (t *turns) put(d time.Duration) { t.average(&t.putTime, d) }
+func (t *turns) get(d time.Duration) { t.average(&t.getTime, d) }
 
 // linger is how long to collect transactions before a batch is closed. It
 // matters after a commit, when all its callers come back at once.
@@ -94,8 +110,12 @@ func (t *turns) pause(now time.Time) time.Duration {
 			wait += time.Duration(n-2) * round
 		}
 	}
-	if last.seq%slotEvery == 0 && 4*won(recentLandings)*max(len(active), 1) >= len(t.recent) {
+	every := uint64(slotEvery)
+	if len(active) < 2 {
+		every = loneSlotEvery
+	}
+	if last.seq%every == 0 && 4*won(recentLandings)*max(len(active), 1) >= len(t.recent) {
 		wait = max(wait, slotRounds*round)
 	}
-	return max(0, wait-now.Sub(last.at))
+	return max(0, min(wait, t.most())-now.Sub(last.at))
 }

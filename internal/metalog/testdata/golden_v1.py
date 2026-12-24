@@ -47,6 +47,12 @@ def folder(ino):
     return b"\x01" + u64(ino)
 
 
+def place(d, name):
+    """Where an inode is before the change."""
+    return folder(d) + s(name.encode())
+
+
+COPY, CAFE = "empty (conflict h 2026-12-25)", "caf\u00e9.txt"
 lines = []
 
 
@@ -83,15 +89,16 @@ out(b"\x01" + folder(1) + s(b"empty (conflict h 2026-12-25)") + u64(102) + b"\x0
     + u64(0x2222) + b"\x01" + u64(55) + b"\0" + uv(0), "create empty file 102, a copy of 55")
 out(b"\x01" + folder(1) + s(b"link") + u64(103) + b"\x03" + uv(0o777) + u64(5) + s(b"../x"),
     "create symlink 103")
-out(b"\x02" + u64(102) + u64(0x2222) + u64(0x3333) + u64(9) + b"\x01" + uv(70000000000)
-    + uv(2) + ref(uv(1), 16, 1000, b"p0") + ref(uv(1), 1016, 900, b"p1")
+out(b"\x02" + u64(102) + place(1, COPY) + u64(0x2222) + u64(0x3333) + u64(9) + b"\x01" + uv(70000000000)
+    + uv(2) + ref(uv(1), 16, 1000, b"p0") + uv(34359738368)
+    + ref(uv(1), 1016, 900, b"p1") + uv(35640261632)
     + uv(2) + DATA + NEW, "write 102: paged content, 2 pages, 2 packs")
-out(b"\x03" + u64(101) + b"\x03" + uv(0o600) + u64(12), "attr 101: mode and mtime")
+out(b"\x03" + u64(101) + place(100, CAFE) + b"\x03" + uv(0o600) + u64(12), "attr 101: mode and mtime")
 out(b"\x03" + u64(1) + b"\x01" + uv(0o700), "attr of the top directory: mode")
-out(b"\x04" + u64(103) + folder(1) + s(b"new") + b"\0", "rename 103 to new")
-out(b"\x04" + u64(103) + folder(100) + s("caf\u00e9.txt".encode()) + b"\x01" + u64(101),
+out(b"\x04" + u64(103) + place(1, "link") + folder(1) + s(b"new") + b"\0", "rename 103 to new")
+out(b"\x04" + u64(103) + place(1, "new") + folder(100) + s("caf\u00e9.txt".encode()) + b"\x01" + u64(101),
     "rename 103 over 101")
-out(b"\x05" + u64(103), "remove 103")
+out(b"\x05" + u64(103) + place(100, CAFE), "remove 103")
 out(b"\x06" + u64(200) + u64(100), "alias 200 to 100")
 
 # Transaction 3: pack life cycle
@@ -101,6 +108,18 @@ out(b"\x09" + uv(0) + ref(uv(2), 16, 1048576, b"one"), "remap chunk one from pac
 
 # Transaction 4: nothing to do
 out(uv(1) + uv(8) + uv(0), "txn: stream 1, n 8, no records")
+
+# Transaction 5: forgetting. These types were added before any release.
+out(uv(0) + uv(302) + uv(7), "txn: stream 0, n 302, 7 records")
+out(b"\x0a" + u64(101) + place(100, CAFE) + u64(0x1111) + b"\0" + uv(2), "relocate 101 at version 0x1111, 2 chunks")
+out(b"\x01" + ref(uv(2), 16, 1048576, b"one"), "chunk: packed")
+out(b"\x02" + s(b"hello"), "chunk: inline")
+out(b"\x08" + uv(0) + b"\x03", "pack 0 is deleted")
+out(b"\x0b" + uv(0), "forget pack 0")
+out(b"\x08" + uv(1) + b"\x04", "pack 1 is barred")
+out(b"\x0c" + u64(200), "drop alias 200")
+out(b"\x0d" + uv(2) + bid(0xC3), "drop stream 2 = C")
+out(b"\x0d" + uv(1), "drop stream 1")
 
 body = b"".join(b for b, _ in lines)
 head = (b"OSFSMLOG" + struct.pack("<HBBI", 1, 0, 0, len(body)) + u64(0x1122334455)

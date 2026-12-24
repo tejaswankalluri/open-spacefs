@@ -27,8 +27,11 @@ type Effect struct {
 	// Diverted is set if the change did not end up at the inode, folder or name
 	// the caller asked for.
 	Diverted bool
-	Parent   uint64
-	Name     string
+	// Unseen is set if an attribute change or rename was applied to a file that
+	// has content the caller has not seen.
+	Unseen bool
+	Parent uint64
+	Name   string
 }
 
 type (
@@ -58,14 +61,23 @@ type (
 	// SetAttr changes attributes; nil fields stay as they are.
 	SetAttr struct {
 		Ino, Seen uint64
+		SeenInLog bool // as in Rename
 		Mode      *uint32
 		Mtime     *int64
 	}
 
 	// Rename moves an inode to Parent and Name. Replace is the inode the caller
 	// saw under that name and wants gone, with its version, or 0.
+	//
+	// SeenInLog says that Seen is a version the State showed for Ino, and not an
+	// edit of the caller's own that has no outcome yet. Then Ino is the file the
+	// caller means, whatever others have written to it since. Without it, Seen
+	// could have gone to a conflict copy, and if neither Ino nor a copy of it is
+	// at version Seen, the operation is refused (ErrChanged): read the State and
+	// decide again.
 	Rename struct {
 		Ino, Seen            uint64
+		SeenInLog            bool
 		Parent               uint64
 		Name, ParentName     string
 		Replace, ReplaceSeen uint64
@@ -82,7 +94,7 @@ type (
 		Kind pack.Kind
 	}
 
-	// SetPackState moves a pack from live to retiring or from there to deleted.
+	// SetPackState moves a pack to the state after its current one.
 	SetPackState struct {
 		Pack  pack.ID
 		State PackState
@@ -94,6 +106,27 @@ type (
 		From pack.ID
 		To   pack.Ref
 	}
+
+	// The remaining operations keep the state from growing forever. "Forgetting"
+	// in the package doc says when each is safe.
+
+	// Relocate tells where the chunks of a file are after they were moved.
+	// Content holds the same chunks in the same order. It is refused with
+	// ErrChanged if the file is no longer at version Ver.
+	Relocate struct {
+		Ino, Ver uint64
+		Content  Content
+	}
+
+	// ForgetPack removes a pack in state PackDeleted and the remaps from it.
+	ForgetPack struct{ Pack pack.ID }
+
+	// DropAlias removes the alias of a dead directory.
+	DropAlias struct{ Ino uint64 }
+
+	// DropStream removes the floor of a stream. It is refused with ErrStreamInUse
+	// while a transaction of the stream is not settled.
+	DropStream struct{ Stream ID }
 )
 
 // resolver turns the operations of one transaction into records.
@@ -132,7 +165,7 @@ func (r *resolver) run(ops []Op) ([]Effect, error) {
 func isReason(err error) bool {
 	for _, r := range []error{
 		ErrInvalid, ErrTooLarge, ErrInodeExists, ErrNotFound, ErrNotDir, ErrNotEmpty, ErrChanged, ErrCycle,
-		ErrPackExists, ErrPackNotLive, ErrPackState, ErrUnsupported, ErrDiverged,
+		ErrPackExists, ErrPackNotLive, ErrPackState, ErrStreamInUse, ErrUnsupported, ErrDiverged,
 	} {
 		if errors.Is(err, r) {
 			return true
@@ -146,11 +179,19 @@ func (r *resolver) emit(rec Record) error {
 	if err := rec.validate(); err != nil {
 		return err
 	}
-	if err := applyRecord(r.tx, rec); err != nil {
+	if err := (applier{tx: r.tx}).record(rec); err != nil {
 		return err
 	}
 	r.recs = append(r.recs, rec)
 	return nil
+}
+
+// somewhere is a valid place for inode ino until the real one is known.
+func somewhere(ino uint64) Place {
+	if ino == RootIno {
+		return Place{}
+	}
+	return Place{RootIno, "x"}
 }
 
 func at(n *Inode, diverted bool) Effect {
@@ -178,18 +219,37 @@ func (r *resolver) find(ino, seen uint64) (n *Inode, exact bool, err error) {
 	return n, false, nil
 }
 
+// findPlace is find for a change that keeps the content.
+func (r *resolver) findPlace(ino, seen uint64, inLog bool) (n *Inode, unseen bool, err error) {
+	n, exact, err := r.find(ino, seen)
+	switch {
+	case err != nil:
+		return nil, false, err
+	case n == nil:
+		return nil, false, fmt.Errorf("%w: %d", ErrNotFound, ino)
+	case !exact && !inLog:
+		return nil, false, fmt.Errorf("%w: neither inode %d nor a copy of it has version %d", ErrChanged, ino, seen)
+	}
+	return n, !exact, nil
+}
+
 // follow returns the inode, or the directory that took the place of a dead one.
 func (r *resolver) follow(ino uint64) (*Inode, error) {
 	for range 1000 {
-		n, err := r.tx.Inode(ino)
-		if n != nil || err != nil {
-			return n, err
+		n, missing := r.tx.Inode(ino)
+		if n != nil || missing != nil && !errors.Is(missing, ErrNotLoaded) {
+			return n, missing
 		}
 		// An alias is set only from a dead inode to a live one and numbers are
 		// not reused, so writers of this build never make a cycle.
-		if ino, err = r.tx.Alias(ino); ino == 0 || err != nil {
+		to, err := r.tx.Alias(ino)
+		if err != nil {
 			return nil, err
 		}
+		if to == 0 {
+			return nil, missing
+		}
+		ino = to
 	}
 	return nil, diverged("aliases of inode %d have no end", ino)
 }
@@ -213,7 +273,7 @@ func (r *resolver) dir(ino uint64, name string) (dir uint64, diverted bool, err 
 	if checkName(name) != nil {
 		name = "recovered folder"
 	}
-	name, err = r.conflictName(RootIno, name)
+	name, err = r.conflictName(RootIno, name, TypeDir)
 	if err != nil {
 		return 0, false, err
 	}
@@ -224,9 +284,13 @@ func (r *resolver) dir(ino uint64, name string) (dir uint64, diverted bool, err 
 	return d.Ino, true, r.emit(&AliasRecord{Ino: ino, To: d.Ino})
 }
 
-// conflictName returns a free name of the form "name (conflict host date)",
+// conflictName returns a free name of the form "name (conflict host date).ext",
 // with a number if that is taken too.
-func (r *resolver) conflictName(dir uint64, name string) (string, error) {
+func (r *resolver) conflictName(dir uint64, name string, typ FileType) (string, error) {
+	stem, ext := name, ""
+	if typ != TypeDir {
+		stem, ext = splitName(name)
+	}
 	date := r.now.UTC().Format(time.DateOnly)
 	for i := 1; ; i++ {
 		suffix := fmt.Sprintf(" (conflict %s %s)", r.host, date)
@@ -236,20 +300,46 @@ func (r *resolver) conflictName(dir uint64, name string) (string, error) {
 		case i > 1:
 			suffix = fmt.Sprintf(" (conflict %s %s %d)", r.host, date, i)
 		}
-		full := cutName(name, MaxName-len(suffix)) + suffix
+		suffix += ext
+		full := cutName(stem, MaxName-len(suffix)) + suffix
 		if ino, err := r.tx.Child(dir, full); err != nil || ino == 0 {
 			return full, err
 		}
 	}
 }
 
-// cutName shortens s to n bytes without splitting a character.
+// maxExt is the longest file name extension, with its dot. What is longer is
+// more likely part of a sentence.
+const maxExt = 16
+
+// splitName takes the extension off a file name, so that a conflict copy still
+// opens in the right program. ".tar.gz" and the like count as one, and the dot
+// at the start of a hidden file begins no extension.
+func splitName(name string) (stem, ext string) {
+	cut := func(s string) int { // where the extension of s begins
+		i := strings.LastIndexByte(s, '.')
+		if i < 0 || strings.Trim(s[:i], ".") == "" || i == len(s)-1 || len(s)-i > maxExt || strings.ContainsAny(s[i:], " \t") {
+			return len(s)
+		}
+		return i
+	}
+	i := cut(name)
+	if j := cut(name[:i]); strings.EqualFold(name[j:i], ".tar") {
+		i = j
+	}
+	return name[:i], name[i:]
+}
+
+// cutName shortens s to n bytes without splitting a character. Names need not
+// be UTF-8, so it looks back no further than a character can reach.
 func cutName(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
+	for i := n; i > 0 && i > n-utf8.UTFMax; i-- {
+		if utf8.RuneStart(s[i]) {
+			return s[:i]
+		}
 	}
 	return s[:n]
 }
@@ -306,7 +396,7 @@ func (o *Create) resolve(r *resolver) (Effect, error) {
 	if n.Origin != 0 {
 		return Effect{}, fmt.Errorf("%w: origin is set by the log", ErrInvalid)
 	}
-	if old, err := r.tx.Inode(n.Ino); err != nil {
+	if old, err := r.tx.Inode(n.Ino); err != nil && !errors.Is(err, ErrNotLoaded) {
 		return Effect{}, err
 	} else if old != nil {
 		return Effect{}, fmt.Errorf("%w: %d", ErrInodeExists, n.Ino)
@@ -332,7 +422,7 @@ func (o *Create) resolve(r *resolver) (Effect, error) {
 			// Two machines made the same folder: share it.
 			return at(other, true), r.emit(&AliasRecord{Ino: n.Ino, To: taken})
 		}
-		if n.Name, err = r.conflictName(dir, n.Name); err != nil {
+		if n.Name, err = r.conflictName(dir, n.Name, n.Type); err != nil {
 			return Effect{}, err
 		}
 		diverted = true
@@ -341,8 +431,8 @@ func (o *Create) resolve(r *resolver) (Effect, error) {
 }
 
 func (o *Write) resolve(r *resolver) (Effect, error) {
-	w := &WriteRecord{Ino: o.Ino, Base: o.Base, Ver: o.Ver, Mtime: o.Mtime, Content: o.Content}
-	if err := errors.Join(w.validate(), checkName(o.Name), checkNumber("parent", o.Parent, RootIno)); err != nil {
+	w := &WriteRecord{Ino: o.Ino, At: Place{o.Parent, o.Name}, Base: o.Base, Ver: o.Ver, Mtime: o.Mtime, Content: o.Content}
+	if err := w.validate(); err != nil {
 		return Effect{}, err
 	}
 	var err error
@@ -357,7 +447,7 @@ func (o *Write) resolve(r *resolver) (Effect, error) {
 		return Effect{}, fmt.Errorf("%w: inode %d is not a file", ErrInvalid, o.Ino)
 	}
 	if n != nil && exact {
-		w.Ino = n.Ino
+		w.Ino, w.At = n.Ino, n.place()
 		return at(n, n.Ino != o.Ino), r.emit(w)
 	}
 
@@ -368,7 +458,7 @@ func (o *Write) resolve(r *resolver) (Effect, error) {
 	}
 	if n != nil {
 		c.Parent, c.Mode = n.Parent, n.Mode
-		c.Name, err = r.conflictName(n.Parent, n.Name)
+		c.Name, err = r.conflictName(n.Parent, n.Name, TypeFile)
 	} else {
 		if c.Parent, _, err = r.dir(o.Parent, o.ParentName); err != nil {
 			return Effect{}, err
@@ -376,7 +466,7 @@ func (o *Write) resolve(r *resolver) (Effect, error) {
 		c.Name = o.Name
 		var taken uint64
 		if taken, err = r.tx.Child(c.Parent, c.Name); err == nil && taken != 0 {
-			c.Name, err = r.conflictName(c.Parent, c.Name)
+			c.Name, err = r.conflictName(c.Parent, c.Name, TypeFile)
 		}
 	}
 	if err != nil {
@@ -386,38 +476,34 @@ func (o *Write) resolve(r *resolver) (Effect, error) {
 }
 
 func (o *SetAttr) resolve(r *resolver) (Effect, error) {
-	rec := &AttrRecord{Ino: o.Ino, Mode: o.Mode, Mtime: o.Mtime}
+	rec := &AttrRecord{Ino: o.Ino, At: somewhere(o.Ino), Mode: o.Mode, Mtime: o.Mtime}
 	if err := rec.validate(); err != nil {
 		return Effect{}, err
 	}
-	n, _, err := r.find(o.Ino, o.Seen)
+	n, unseen, err := r.findPlace(o.Ino, o.Seen, o.SeenInLog)
 	if err != nil {
 		return Effect{}, err
 	}
-	if n == nil {
-		return Effect{}, fmt.Errorf("%w: %d", ErrNotFound, o.Ino)
-	}
-	rec.Ino = n.Ino
-	return at(n, n.Ino != o.Ino), r.emit(rec)
+	rec.Ino, rec.At = n.Ino, n.place()
+	e := at(n, n.Ino != o.Ino)
+	e.Unseen = unseen
+	return e, r.emit(rec)
 }
 
 func (o *Rename) resolve(r *resolver) (Effect, error) {
-	rec := &RenameRecord{Ino: o.Ino, Parent: o.Parent, Name: o.Name, Replaced: o.Replace}
+	rec := &RenameRecord{Ino: o.Ino, At: somewhere(o.Ino), Parent: o.Parent, Name: o.Name, Replaced: o.Replace}
 	if err := rec.validate(); err != nil {
 		return Effect{}, err
 	}
-	n, _, err := r.find(o.Ino, o.Seen)
+	n, unseen, err := r.findPlace(o.Ino, o.Seen, o.SeenInLog)
 	if err != nil {
 		return Effect{}, err
-	}
-	if n == nil {
-		return Effect{}, fmt.Errorf("%w: %d", ErrNotFound, o.Ino)
 	}
 	dir, diverted, err := r.dir(o.Parent, o.ParentName)
 	if err != nil {
 		return Effect{}, err
 	}
-	rec.Ino, rec.Parent, rec.Replaced = n.Ino, dir, 0
+	rec.Ino, rec.At, rec.Parent, rec.Replaced = n.Ino, n.place(), dir, 0
 	diverted = diverted || n.Ino != o.Ino
 	if n.Type == TypeDir {
 		if below, err := isBelow(r.tx, dir, n.Ino); err != nil {
@@ -427,8 +513,7 @@ func (o *Rename) resolve(r *resolver) (Effect, error) {
 		}
 	}
 
-	// The caller may have seen its own conflict copy under the name, while the
-	// name itself belongs to someone else's version. Then replace the copy.
+	// What the caller wants gone, if it has seen all of it.
 	var old *Inode
 	if o.Replace != 0 {
 		var exact bool
@@ -438,19 +523,27 @@ func (o *Rename) resolve(r *resolver) (Effect, error) {
 		if !exact {
 			old = nil
 		}
-		if old != nil && old.Ino != o.Replace && old.Type == TypeFile && old.Ino != n.Ino && n.Type != TypeDir {
-			rec.Parent, rec.Name, rec.Replaced = old.Parent, old.Name, old.Ino
-			return Effect{Ino: rec.Ino, Diverted: true, Parent: rec.Parent, Name: rec.Name}, r.emit(rec)
-		}
 	}
-
 	taken, err := r.tx.Child(dir, o.Name)
 	if err != nil {
 		return Effect{}, err
 	}
+	// It need not be under the name any more: an earlier save may have become a
+	// conflict copy, or been given a conflict name, because the name belongs to
+	// someone else's version. This one belongs in the same place. Otherwise every
+	// save of an editor that writes a new file and renames it would leave another
+	// copy.
+	if old != nil && old.Type != TypeDir && n.Type != TypeDir && old.Ino != n.Ino && taken != old.Ino && taken != n.Ino &&
+		(taken != 0 || old.Ino != o.Replace) {
+		rec.Parent, rec.Name, rec.Replaced = old.Parent, old.Name, old.Ino
+		return Effect{Ino: rec.Ino, Diverted: true, Unseen: unseen, Parent: rec.Parent, Name: rec.Name}, r.emit(rec)
+	}
+
 	switch {
 	case taken == n.Ino: // already there
-		return at(n, diverted), nil
+		e := at(n, diverted)
+		e.Unseen = unseen
+		return e, nil
 	case taken == 0:
 	default:
 		replace := old != nil && old.Ino == taken && (old.Type == TypeDir) == (n.Type == TypeDir)
@@ -466,16 +559,16 @@ func (o *Rename) resolve(r *resolver) (Effect, error) {
 			break
 		}
 		// The name holds something the caller has not seen: keep both.
-		if rec.Name, err = r.conflictName(dir, o.Name); err != nil {
+		if rec.Name, err = r.conflictName(dir, o.Name, n.Type); err != nil {
 			return Effect{}, err
 		}
 		diverted = true
 	}
-	return Effect{Ino: rec.Ino, Diverted: diverted, Parent: rec.Parent, Name: rec.Name}, r.emit(rec)
+	return Effect{Ino: rec.Ino, Diverted: diverted, Unseen: unseen, Parent: rec.Parent, Name: rec.Name}, r.emit(rec)
 }
 
 func (o *Remove) resolve(r *resolver) (Effect, error) {
-	rec := &RemoveRecord{Ino: o.Ino}
+	rec := &RemoveRecord{Ino: o.Ino, At: somewhere(o.Ino)}
 	if err := rec.validate(); err != nil {
 		return Effect{}, err
 	}
@@ -496,7 +589,7 @@ func (o *Remove) resolve(r *resolver) (Effect, error) {
 			return Effect{}, fmt.Errorf("%w: %d has %d entries", ErrNotEmpty, n.Ino, c)
 		}
 	}
-	rec.Ino = n.Ino
+	rec.Ino, rec.At = n.Ino, n.place()
 	return at(n, n.Ino != o.Ino), r.emit(rec)
 }
 
@@ -515,6 +608,57 @@ func (o *SetPackState) resolve(r *resolver) (Effect, error) {
 
 func (o *RemapChunk) resolve(r *resolver) (Effect, error) {
 	return Effect{}, packReason(r.emit(&RemapRecord{From: o.From, To: o.To}))
+}
+
+func (o *Relocate) resolve(r *resolver) (Effect, error) {
+	rec := &RelocateRecord{Ino: o.Ino, Ver: o.Ver}
+	var err error
+	if rec.Content, err = r.moveRefs(o.Content); err != nil {
+		return Effect{}, err
+	}
+	n, err := r.tx.Inode(o.Ino)
+	switch {
+	case err != nil:
+		return Effect{}, err
+	case n == nil:
+		return Effect{}, fmt.Errorf("%w: %d", ErrNotFound, o.Ino)
+	case n.Type != TypeFile:
+		return Effect{}, fmt.Errorf("%w: inode %d is not a file", ErrInvalid, o.Ino)
+	case n.Ver != o.Ver:
+		return Effect{}, fmt.Errorf("%w: inode %d has version %d, not %d", ErrChanged, n.Ino, n.Ver, o.Ver)
+	}
+	if c, err := r.tx.Content(o.Ino); err != nil {
+		return Effect{}, err
+	} else if !sameBytes(c, &rec.Content) {
+		return Effect{}, fmt.Errorf("%w: other chunks than inode %d has", ErrInvalid, n.Ino)
+	}
+	rec.At = n.place()
+	return at(n, false), r.emit(rec)
+}
+
+func (o *ForgetPack) resolve(r *resolver) (Effect, error) {
+	return Effect{}, packReason(r.emit(&ForgetPackRecord{Pack: o.Pack}))
+}
+
+func (o *DropAlias) resolve(r *resolver) (Effect, error) {
+	err := r.emit(&DropAliasRecord{Ino: o.Ino})
+	if errors.Is(err, ErrDiverged) {
+		err = fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return Effect{}, err
+}
+
+func (o *DropStream) resolve(r *resolver) (Effect, error) {
+	if floor, err := r.tx.Floor(o.Stream); err != nil {
+		return Effect{}, err
+	} else if floor == 0 {
+		return Effect{}, fmt.Errorf("%w: stream %s has no floor", ErrNotFound, o.Stream)
+	}
+	err := r.emit(&DropStreamRecord{Stream: o.Stream})
+	if errors.Is(err, ErrDiverged) {
+		err = fmt.Errorf("%w: %w", ErrStreamInUse, err)
+	}
+	return Effect{}, err
 }
 
 func packReason(err error) error {
