@@ -85,10 +85,13 @@ func (e *IntegrityError) Is(target error) bool { return target == ErrIntegrity }
 
 // Options configures Open. Zero values select the defaults.
 type Options struct {
-	Dir         string // disk tier directory, used by one process at a time; "" for RAM only
-	DiskBytes   int64  // hard cap on the directory's size, overhead included
-	RAMBytes    int64  // RAM tier budget; negative disables the tier
-	RAMMaxChunk int64  // largest chunk normally kept in RAM
+	Dir       string // disk tier directory, used by one process at a time; "" for RAM only
+	DiskBytes int64  // hard cap on the directory's size, overhead included
+	// RAMBytes is the RAM tier's budget; negative disables the tier. Without it, a
+	// chunk that a slow or failing disk did not take is kept nowhere, and is fetched
+	// again for every piece read from it.
+	RAMBytes    int64
+	RAMMaxChunk int64 // largest chunk normally kept in RAM
 
 	// Test hooks.
 	segmentBytes int64
@@ -107,6 +110,10 @@ type Chunk struct {
 // buffer may be reused once the call that supplied fill has returned its data; if
 // that call was cancelled, it must be left alone. Reuse that comes too early can
 // fail reads with an IntegrityError, but nothing wrong is served or cached.
+//
+// If several fills cut their pieces from one shared range read, its buffer is free
+// only after every call that supplied one of them has returned its data, and never
+// if one was cancelled. The simplest rule is not to pool such buffers.
 //
 // ctx carries the first caller's values and is cancelled when no caller is waiting
 // any more.
@@ -180,7 +187,8 @@ func Open(o Options) (*Cache, error) {
 
 // Close finishes queued inserts and releases the directory. Reads already waiting
 // for a fill still complete, uncached; later calls return ErrClosed. Close is
-// idempotent.
+// idempotent. It waits for the disk without a time limit, so it blocks for as long
+// as a hanging disk does.
 func (c *Cache) Close() error {
 	c.flightMu.Lock()
 	c.closed.Store(true) // under the lock, so that inserts cannot grow any more
@@ -313,13 +321,18 @@ func (c *Cache) lookupTiers(h *Hash, size int64, p []byte, off int64) (n int, to
 // Put checks data against h and caches it. data is not retained, but must not be
 // modified during the call. The only errors are bad input and ErrClosed: failing to
 // store is not an error.
+//
+// Put waits for the disk without a time limit. Do not call it where a reader waits
+// for the outcome; ReadOrFill stores what it fetched after serving its readers.
 func (c *Cache) Put(h Hash, data []byte) error {
 	return c.PutBatch([]Chunk{{h, data}})
 }
 
 // PutBatch inserts many chunks with few writes, for the neighbours that arrive
 // with one ranged GET. Chunks that fail their check are skipped and reported in
-// the joined error; the others are cached.
+// the joined error; the others are cached. Like Put it may wait for the disk
+// without limit, so a fill must not call it before returning its own chunk; do it
+// in a separate goroutine.
 func (c *Cache) PutBatch(chunks []Chunk) error {
 	if c.closed.Load() {
 		return ErrClosed
@@ -535,11 +548,15 @@ func (c *Cache) runFlight(k flightKey, f *flight, fill FillFunc) {
 		}
 	}
 	if queued {
-		defer queue.Release(cost)
+		defer func() {
+			queue.Release(cost)
+			if queued {
+				c.inserts.Done() // last: Wait means that everything is released
+			}
+		}()
 		c.flightMu.Lock()
 		if queued = !c.closed.Load(); queued {
 			c.inserts.Add(1)
-			defer c.inserts.Done()
 			c.inserting[k.hash] = f
 			release()
 		}
