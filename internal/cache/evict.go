@@ -71,7 +71,9 @@ func (c *Cache) evictOne(b meta.CachedBlock) error {
 	if b.BlockSize <= 0 {
 		// Legacy row without recorded block size: cannot locate bytes.
 		// Drop bookkeeping only; orphaned bytes are reclaimed by M3 GC.
-	} else if err := punchHole(f, b.Idx*b.BlockSize, b.Len); err != nil {
+		// (Pre-v7 rows carry a backfilled off, but block_size 0 still marks
+		// rows whose placement was never trustworthy.)
+	} else if err := punchHole(f, b.Off, b.Len); err != nil {
 		return fmt.Errorf("evict: punch: %w", err)
 	}
 	if err := c.db.DropBlock(b.Space, b.FileUUID, b.Idx); err != nil {

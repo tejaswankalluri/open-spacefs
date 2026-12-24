@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
@@ -58,10 +59,9 @@ func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {
 
 	total := 0
 	for len(p) > 0 && off < size {
-		idx := off / r.man.BlockSize
-		spanOff, spanLen, ok := r.man.BlockSpan(idx)
+		idx, spanOff, spanLen, ok := r.ChunkAt(off)
 		if !ok {
-			return total, fmt.Errorf("fscore: block %d out of range", idx)
+			return total, fmt.Errorf("fscore: no chunk covers offset %d", off)
 		}
 		rel := off - spanOff
 		want := int64(len(p))
@@ -115,6 +115,23 @@ func (r *FileReader) ReadBlock(ctx context.Context, idx int64) ([]byte, error) {
 
 // BlockCount exposes how many blocks cover the file.
 func (r *FileReader) BlockCount() int64 { return int64(len(r.man.Blocks)) }
+
+// ChunkAt maps a file offset to its chunk (index, file offset, length) by
+// binary search over stored chunk offsets. Valid for fixed and
+// content-defined manifests alike (v1 offsets derive at decode).
+func (r *FileReader) ChunkAt(off int64) (idx, coff, clen int64, ok bool) {
+	blocks := r.man.Blocks
+	if off < 0 || off >= r.man.Size || len(blocks) == 0 {
+		return 0, 0, 0, false
+	}
+	i := sort.Search(len(blocks), func(i int) bool {
+		return blocks[i].Off+blocks[i].Len > off
+	})
+	if i >= len(blocks) || off < blocks[i].Off {
+		return 0, 0, 0, false // gap: only possible in an unvalidated manifest
+	}
+	return int64(i), blocks[i].Off, blocks[i].Len, true
+}
 
 // BlockSize exposes the manifest block size.
 func (r *FileReader) BlockSize() int64 { return r.man.BlockSize }

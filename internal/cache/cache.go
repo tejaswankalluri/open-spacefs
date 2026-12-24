@@ -151,20 +151,23 @@ func (c *Cache) maybeTouchLRU() {
 	go func() { _ = c.db.TouchAllStale() }() // best-effort, off the read path
 }
 
-// ReadBlock returns cached bytes for (space,uuid,idx) at the expected manifest
+// ReadBlock returns cached bytes for one chunk at the expected manifest
 // version, or ErrNotCached on miss/staleness. The returned slice is owned by
-// the caller. blockSize must be the manifest's block size.
-func (c *Cache) ReadBlock(space, uuid string, idx int64, blockSize, expectVersion int64) ([]byte, error) {
-	return c.ReadRange(space, uuid, idx, blockSize, 0, blockSize, expectVersion)
+// the caller. chunkOff is the chunk's byte offset in the file; length caps
+// the read (final chunks may be short on disk).
+func (c *Cache) ReadBlock(space, uuid string, idx, chunkOff, length, expectVersion int64) ([]byte, error) {
+	return c.ReadRange(space, uuid, idx, chunkOff, 0, length, expectVersion)
 }
 
-// ReadRange serves [off, off+n) within one cached block without materializing
+// ReadRange serves [off, off+n) within one cached chunk without materializing
 // the rest of it. NFS transports deliver small READ RPCs (macOS negotiates
-// rsize=32KiB); reading whole multi-MiB blocks per RPC dominated served-path
-// latency until this existed. Staleness semantics match ReadBlock.
-func (c *Cache) ReadRange(space, uuid string, idx int64, blockSize, off, n, expectVersion int64) ([]byte, error) {
-	if off < 0 || n < 0 || off+n > blockSize {
-		return nil, fmt.Errorf("cache: range [%d,%d) outside block %d", off, off+n, blockSize)
+// rsize=32KiB); reading whole multi-MiB chunks per RPC dominated served-path
+// latency until this existed. chunkOff is the chunk's file offset (sparse
+// position); off is relative to the chunk start. Staleness semantics match
+// ReadBlock. Callers clamp to the chunk length; short tails read short.
+func (c *Cache) ReadRange(space, uuid string, idx, chunkOff, off, n, expectVersion int64) ([]byte, error) {
+	if off < 0 || n < 0 || chunkOff < 0 {
+		return nil, fmt.Errorf("cache: negative range [%d+%d,%d)", chunkOff, off, n)
 	}
 	ok, err := c.db.IsBlockCached(space, uuid, idx, expectVersion)
 	if err != nil {
@@ -181,9 +184,9 @@ func (c *Cache) ReadRange(space, uuid string, idx int64, blockSize, off, n, expe
 	}
 	defer f.Close()
 
-	// Final block may be short; read up to n and tolerate a short tail.
+	// Final chunk may be short; read up to n and tolerate a short tail.
 	buf := make([]byte, n)
-	rn, err := f.ReadAt(buf, idx*blockSize+off)
+	rn, err := f.ReadAt(buf, chunkOff+off)
 	if rn == 0 || (err != nil && !errors.Is(err, io.EOF)) {
 		c.misses.Add(1)
 		return nil, ErrNotCached
@@ -193,10 +196,12 @@ func (c *Cache) ReadRange(space, uuid string, idx int64, blockSize, off, n, expe
 	return buf[:rn], nil
 }
 
-// WriteBlock stores block bytes at idx*blockSize in the sparse backing file
-// and records presence + budget accounting. data length may be short for the
-// final block.
-func (c *Cache) WriteBlock(space, uuid string, idx int64, blockSize int64, data []byte, version int64) error {
+// WriteBlock stores chunk bytes at the chunk's file offset in the sparse
+// backing file and records presence + budget accounting. data length may be
+// short for the final chunk. blockSize carries the manifest scale for
+// legacy-row detection continuity (block size for fixed rows, chunking
+// target for CDC rows); placement comes from off alone.
+func (c *Cache) WriteBlock(space, uuid string, idx, off, blockSize int64, data []byte, version int64) error {
 	p := c.FilePath(space, uuid)
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -209,14 +214,14 @@ func (c *Cache) WriteBlock(space, uuid string, idx int64, blockSize int64, data 
 	}
 	defer f.Close()
 
-	if _, err := f.WriteAt(data, idx*blockSize); err != nil {
+	if _, err := f.WriteAt(data, off); err != nil {
 		return fmt.Errorf("cache: write %s#%d: %w", uuid, idx, err)
 	}
 	wasPresent, err := c.db.IsBlockCached(space, uuid, idx, version)
 	if err != nil {
 		return err
 	}
-	if err := c.db.MarkBlockCached(space, uuid, idx, blockSize, int64(len(data)), version); err != nil {
+	if err := c.db.MarkBlockCached(space, uuid, idx, off, blockSize, int64(len(data)), version); err != nil {
 		return err
 	}
 	if !wasPresent {

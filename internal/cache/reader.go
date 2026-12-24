@@ -16,9 +16,17 @@ import (
 // satisfies it; defining the interface here keeps this package free of
 // internal/fscore and internal/store dependencies (dependency direction:
 // transports adapt both layers together).
+//
+// Chunk geometry is explicit: ChunkAt maps a file offset to its chunk, so
+// fixed blocks (chunk i at i×size) and content-defined chunks (stored
+// offsets) share one code path. BlockSize remains as the manifest scale
+// (readahead byte budget, fill-size continuity).
 type BlockSource interface {
 	Size() int64
 	BlockSize() int64
+	// ChunkAt returns the index, file offset, and length of the chunk
+	// containing off. ok is false past EOF or on invalid offsets.
+	ChunkAt(off int64) (idx, coff, clen int64, ok bool)
 	ReadBlock(ctx context.Context, idx int64) ([]byte, error)
 }
 
@@ -101,15 +109,15 @@ func (cr *CachedReader) ReadAt(p []byte, off int64) (int, error) {
 
 	total := 0
 	for cur := off; cur < end; {
-		bs := cr.src.BlockSize()
-		idx := cur / bs
-		blockOff := cur - idx*bs
-
-		want := bs - blockOff
+		idx, coff, clen, ok := cr.src.ChunkAt(cur)
+		if !ok {
+			return total, fmt.Errorf("cache: no chunk covers offset %d", cur)
+		}
+		want := coff + clen - cur
 		if rem := end - cur; want > rem {
 			want = rem
 		}
-		data, err := cr.block(idx, blockOff, want)
+		data, err := cr.block(idx, coff, clen, cur-coff, want)
 		if err != nil {
 			return total, fmt.Errorf("cache: block %d: %w", idx, err)
 		}
@@ -147,20 +155,21 @@ func (cr *CachedReader) Release() error {
 	return nil
 }
 
-// block serves [off, off+n) of one block: exact range from the disk cache on
-// hit (small RPCs must not pay whole-block reads), or a full-block network
-// fetch under singleflight with the requested window sliced out on fill.
-func (cr *CachedReader) block(idx, off, n int64) ([]byte, error) {
-	bs := cr.src.BlockSize()
-	if data, err := cr.c.ReadRange(cr.space, cr.uuid, idx, bs, off, n, cr.version); err == nil {
+// block serves [off, off+n) of one chunk (off relative to the chunk start
+// coff): exact range from the disk cache on hit (small RPCs must not pay
+// whole-chunk reads), or a full-chunk network fetch under singleflight with
+// the requested window sliced out on fill.
+func (cr *CachedReader) block(idx, coff, clen, off, n int64) ([]byte, error) {
+	if data, err := cr.c.ReadRange(cr.space, cr.uuid, idx, coff, off, n, cr.version); err == nil {
 		return data, nil
 	} else if !errors.Is(err, ErrNotCached) {
 		return nil, err
 	}
 
 	v, err, _ := cr.sfg.Do(fmt.Sprintf("%d", idx), func() (any, error) {
-		// Double-check: a concurrent flight may have filled it.
-		if data, err := cr.c.ReadBlock(cr.space, cr.uuid, idx, bs, cr.version); err == nil {
+		// Double-check the exact window: a concurrent flight may have
+		// filled it between our miss and this call.
+		if data, err := cr.c.ReadRange(cr.space, cr.uuid, idx, coff, off, n, cr.version); err == nil {
 			return data, nil
 		} else if !errors.Is(err, ErrNotCached) {
 			return nil, err
@@ -170,7 +179,7 @@ func (cr *CachedReader) block(idx, off, n int64) ([]byte, error) {
 			slog.Error("cache: fetch failed", "uuid", cr.uuid, "idx", idx, "err", err)
 			return nil, err
 		}
-		if werr := cr.c.WriteBlock(cr.space, cr.uuid, idx, bs, data, cr.version); werr != nil {
+		if werr := cr.c.WriteBlock(cr.space, cr.uuid, idx, coff, cr.src.BlockSize(), data, cr.version); werr != nil {
 			// Serve anyway: cache write failures are non-fatal.
 			slog.Warn("cache: fill failed", "uuid", cr.uuid, "idx", idx, "err", werr)
 			return data, nil
@@ -182,7 +191,7 @@ func (cr *CachedReader) block(idx, off, n int64) ([]byte, error) {
 	}
 	data := v.([]byte)
 	if off >= int64(len(data)) {
-		return nil, ErrNotCached // short final block: caller clamps via size
+		return nil, ErrNotCached // short final chunk: caller clamps via size
 	}
 	endIdx := min64(off+n, int64(len(data)))
 	return data[off:endIdx], nil
@@ -207,27 +216,48 @@ func (cr *CachedReader) trackAndPrefetch(off, end int64, totalRead int) {
 	if cr.closed.Load() || cr.window <= 1 {
 		return
 	}
-	startIdx := end / cr.src.BlockSize()
-	bs := cr.src.BlockSize()
-	lo := startIdx
-	hi := startIdx + cr.window
-	if hi*bs > cr.src.Size() {
-		hi = (cr.src.Size() + bs - 1) / bs // clamp to last block index+1
+	// Prefetch window in bytes (window × manifest scale) with a chunk-count
+	// cap of window: uniform chunks bind both equally; oversized CDC chunks
+	// bind the byte budget first.
+	if end >= cr.src.Size() {
+		return // at EOF: nothing ahead to fetch
 	}
-	present := cr.c.HasCachedRange(cr.uuid, cr.version, lo, hi)
-	for i := int64(0); i < cr.window; i++ {
-		idx := startIdx + i
-		if (idx+1)*bs > cr.src.Size() && idx*bs >= cr.src.Size() {
+	startIdx, _, _, ok := cr.src.ChunkAt(end)
+	if !ok {
+		return
+	}
+	scale := cr.src.BlockSize()
+	if scale <= 0 {
+		scale = 1 << 20
+	}
+	budget := cr.window * scale
+	type upcoming struct {
+		idx, coff, clen int64
+	}
+	var ups []upcoming
+	var nbytes int64
+	for cur := end; len(ups) < int(cr.window) && nbytes < budget; {
+		idx, coff, clen, ok := cr.src.ChunkAt(cur)
+		if !ok {
 			break
 		}
-		if present != nil && present[idx] {
-			continue // already resident: prefetch must not re-read 4MiB for it
+		ups = append(ups, upcoming{idx, coff, clen})
+		nbytes += coff + clen - cur
+		cur = coff + clen
+		if cur >= cr.src.Size() {
+			break
+		}
+	}
+	present := cr.c.HasCachedRange(cr.uuid, cr.version, startIdx, startIdx+int64(len(ups)))
+	for _, u := range ups {
+		if present != nil && present[u.idx] {
+			continue // resident: prefetch must not re-read MiBs for it
 		}
 		cr.prefwg.Add(1)
-		go func(idx int64) {
+		go func(u upcoming) {
 			defer cr.prefwg.Done()
-			_, _ = cr.block(idx, 0, bs) // fill-through; errors ignored (best-effort)
-		}(idx)
+			_, _ = cr.block(u.idx, u.coff, u.clen, 0, u.clen) // fill-through; best-effort
+		}(u)
 	}
 }
 

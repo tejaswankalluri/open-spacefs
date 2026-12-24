@@ -24,6 +24,9 @@ type FileRow struct {
 	Size     int64
 	Mtime    int64
 	MVersion int64 // remote manifest version last seen locally
+	// FileHash carries the manifest's whole-file identity ("blake3-<hex>";
+	// empty for v1 manifests). Populated by the commit path (T5-06).
+	FileHash string
 }
 
 // DB wraps the SQLite handle.
@@ -96,6 +99,16 @@ var migrations = []string{
 		created_at INTEGER NOT NULL DEFAULT (unixepoch())
 	);
 	CREATE INDEX idx_journal_file ON journal(space, file_uuid);`,
+	// 7: variable-chunk geometry (M5, ADR-019). blocks_cached.off is the
+	// chunk's byte offset in the file: the sparse backing store lays chunks
+	// at off (not idx × size), so reads, fills, and hole-punches work for
+	// both fixed (off = idx × block_size) and content-defined chunks.
+	// Pre-v7 rows are all fixed-geometry, so their offsets backfill exactly;
+	// legacy block_size=0 rows keep off=0 and stay punch-exempt (evict.go).
+	// files.file_hash stages the manifest whole-file identity for T5-06.
+	`ALTER TABLE blocks_cached ADD COLUMN off INTEGER NOT NULL DEFAULT 0;
+	UPDATE blocks_cached SET off = idx * block_size;
+	ALTER TABLE files ADD COLUMN file_hash TEXT NOT NULL DEFAULT '';`,
 }
 
 // Open creates/opens the database at path and applies pending migrations.
@@ -193,19 +206,21 @@ func (d *DB) Close() error {
 // UpsertFile inserts or replaces the row identified by (space, path).
 // A uuid reappearing at a new path within the space moves the row.
 func (d *DB) UpsertFile(f FileRow) error {
-	res, err := d.execRetry(`INSERT INTO files(file_uuid, space, path, size, mtime, mversion)
-		VALUES (?,?,?,?,?,?)
+	res, err := d.execRetry(`INSERT INTO files(file_uuid, space, path, size, mtime, mversion, file_hash)
+		VALUES (?,?,?,?,?,?,?)
 		ON CONFLICT(space, path) DO UPDATE SET
 			file_uuid=excluded.file_uuid,
 			size=excluded.size,
 			mtime=excluded.mtime,
-			mversion=excluded.mversion
+			mversion=excluded.mversion,
+			file_hash=excluded.file_hash
 		ON CONFLICT(space, file_uuid) DO UPDATE SET
 			path=excluded.path,
 			size=excluded.size,
 			mtime=excluded.mtime,
-			mversion=excluded.mversion`,
-		f.FileUUID, f.Space, f.Path, f.Size, f.Mtime, f.MVersion)
+			mversion=excluded.mversion,
+			file_hash=excluded.file_hash`,
+		f.FileUUID, f.Space, f.Path, f.Size, f.Mtime, f.MVersion, f.FileHash)
 	if err != nil {
 		return fmt.Errorf("meta: upsert %s/%s: %w", f.Space, f.Path, err)
 	}
@@ -215,11 +230,11 @@ func (d *DB) UpsertFile(f FileRow) error {
 	return nil
 }
 
-const fileCols = `file_uuid, space, path, size, mtime, mversion`
+const fileCols = `file_uuid, space, path, size, mtime, mversion, file_hash`
 
 func scanFile(row interface{ Scan(...any) error }) (FileRow, error) {
 	var f FileRow
-	err := row.Scan(&f.FileUUID, &f.Space, &f.Path, &f.Size, &f.Mtime, &f.MVersion)
+	err := row.Scan(&f.FileUUID, &f.Space, &f.Path, &f.Size, &f.Mtime, &f.MVersion, &f.FileHash)
 	if err == sql.ErrNoRows {
 		return FileRow{}, ErrNotFound
 	}
@@ -295,11 +310,14 @@ func (d *DB) KvPut(key string, value []byte) error {
 
 // --- cache bookkeeping ---
 
-// CachedBlock describes one locally-present block.
+// CachedBlock describes one locally-present block. Off is the chunk's byte
+// offset in the file (sparse-file position); for fixed-geometry rows it
+// equals Idx × BlockSize.
 type CachedBlock struct {
 	Space      string
 	FileUUID   string
 	Idx        int64
+	Off        int64
 	Len        int64
 	LastAccess int64
 	MVersion   int64
@@ -327,17 +345,21 @@ func (d *DB) IsBlockCached(space, uuid string, idx, expectVersion int64) (bool, 
 	return true, nil
 }
 
-// MarkBlockCached records presence, length, version, and touches LRU.
-func (d *DB) MarkBlockCached(space, uuid string, idx, blockSize, length, version int64) error {
+// MarkBlockCached records presence, offset, length, version, and touches
+// LRU. off is the chunk's byte offset (sparse-file position); blockSize is
+// retained for legacy-row detection and continuity (manifest block size for
+// fixed rows, chunking target for CDC rows).
+func (d *DB) MarkBlockCached(space, uuid string, idx, off, blockSize, length, version int64) error {
 	_, err := d.execRetry(`INSERT INTO blocks_cached
-		(space, file_uuid, idx, len, block_size, last_access, mversion)
-		VALUES (?,?,?,?,?,unixepoch(),?)
+		(space, file_uuid, idx, off, len, block_size, last_access, mversion)
+		VALUES (?,?,?,?,?,?,unixepoch(),?)
 		ON CONFLICT(file_uuid, idx) DO UPDATE SET
+			off=excluded.off,
 			len=excluded.len,
 			block_size=excluded.block_size,
 			last_access=unixepoch(),
 			mversion=excluded.mversion`,
-		space, uuid, idx, length, blockSize, version)
+		space, uuid, idx, off, length, blockSize, version)
 	if err != nil {
 		return fmt.Errorf("meta: mark cached %s#%d: %w", uuid, idx, err)
 	}
@@ -395,7 +417,7 @@ func (d *DB) InvalidateFileBlocks(space, uuid string) (int64, error) {
 // excluding any whose file is pinned.
 func (d *DB) EvictableBlocks(limit int, pinned map[string]bool) ([]CachedBlock, error) {
 	rows, err := d.sql.Query(
-		`SELECT space, file_uuid, idx, len, last_access, mversion, block_size
+		`SELECT space, file_uuid, idx, off, len, last_access, mversion, block_size
 		 FROM blocks_cached ORDER BY last_access ASC LIMIT ?`, limit*4)
 	if err != nil {
 		return nil, fmt.Errorf("meta: evictable query: %w", err)
@@ -404,7 +426,7 @@ func (d *DB) EvictableBlocks(limit int, pinned map[string]bool) ([]CachedBlock, 
 	var out []CachedBlock
 	for rows.Next() && len(out) < limit {
 		var cb CachedBlock
-		if err := rows.Scan(&cb.Space, &cb.FileUUID, &cb.Idx, &cb.Len, &cb.LastAccess, &cb.MVersion, &cb.BlockSize); err != nil {
+		if err := rows.Scan(&cb.Space, &cb.FileUUID, &cb.Idx, &cb.Off, &cb.Len, &cb.LastAccess, &cb.MVersion, &cb.BlockSize); err != nil {
 			return nil, fmt.Errorf("meta: evictable scan: %w", err)
 		}
 		if pinned[cb.FileUUID] {

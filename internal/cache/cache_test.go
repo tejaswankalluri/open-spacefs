@@ -38,6 +38,19 @@ func (f *fakeSrc) Size() int64 { return f.size }
 
 func (f *fakeSrc) BlockSize() int64 { return bs }
 
+func (f *fakeSrc) ChunkAt(off int64) (idx, coff, clen int64, ok bool) {
+	if off < 0 || off >= f.size {
+		return 0, 0, 0, false
+	}
+	idx = off / bs
+	coff = idx * bs
+	clen = bs
+	if coff+clen > f.size {
+		clen = f.size - coff
+	}
+	return idx, coff, clen, true
+}
+
 func (f *fakeSrc) ReadBlock(_ context.Context, idx int64) ([]byte, error) {
 	f.mu.Lock()
 	f.fetches[idx]++
@@ -96,10 +109,10 @@ func newReader(c *Cache, src BlockSource) *CachedReader {
 func TestWriteReadBlockRoundTrip(t *testing.T) {
 	c, _ := openTestCache(t, 1<<20, 0)
 	want := bytes.Repeat([]byte{0xAB}, int(bs))
-	if err := c.WriteBlock("sp", "u1", 0, bs, want, 1); err != nil {
+	if err := c.WriteBlock("sp", "u1", 0, 0, bs, want, 1); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.ReadBlock("sp", "u1", 0, bs, 1)
+	got, err := c.ReadBlock("sp", "u1", 0, 0, bs, 1)
 	if err != nil {
 		t.Fatalf("read back failed: %v", err)
 	}
@@ -126,7 +139,7 @@ func TestSubBlockCachedReadsServeExactRanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := c.WriteBlock("sp", "uuid-1", idx, bs, b, 1); err != nil {
+		if err := c.WriteBlock("sp", "uuid-1", idx, idx*bs, bs, b, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -173,20 +186,20 @@ func TestSubBlockCachedReadsServeExactRanges(t *testing.T) {
 
 func TestStaleVersionInvalidates(t *testing.T) {
 	c, _ := openTestCache(t, 1<<20, 0)
-	if err := c.WriteBlock("sp", "u1", 0, bs, []byte("v1-data"), 1); err != nil {
+	if err := c.WriteBlock("sp", "u1", 0, 0, bs, []byte("v1-data"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ReadBlock("sp", "u1", 0, bs, 1); err != nil {
+	if _, err := c.ReadBlock("sp", "u1", 0, 0, bs, 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ReadBlock("sp", "u1", 0, bs, 2); !errors.Is(err, ErrNotCached) {
+	if _, err := c.ReadBlock("sp", "u1", 0, 0, bs, 2); !errors.Is(err, ErrNotCached) {
 		t.Fatalf("stale version served: %v", err)
 	}
 	// Refill at v2 works and is visible.
-	if err := c.WriteBlock("sp", "u1", 0, bs, []byte("v2-data"), 2); err != nil {
+	if err := c.WriteBlock("sp", "u1", 0, 0, bs, []byte("v2-data"), 2); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.ReadBlock("sp", "u1", 0, bs, 2)
+	got, err := c.ReadBlock("sp", "u1", 0, 0, bs, 2)
 	if err != nil || string(got[:8]) != "v2-data:" && !bytes.HasPrefix(got, []byte("v2-data")) {
 		t.Fatalf("v2 refill = %q err=%v", got, err)
 	}
@@ -201,7 +214,7 @@ func TestEvictionHonorsLRUAndPins(t *testing.T) {
 
 	// oldest: pinned → must survive; next: evictable; then fill beyond budget.
 	write := func(uuid string, idx int64, age time.Time) error {
-		if err := c.WriteBlock("sp", uuid, idx, bs, bytes.Repeat([]byte{byte(idx)}, int(bs)), 1); err != nil {
+		if err := c.WriteBlock("sp", uuid, idx, idx*bs, bs, bytes.Repeat([]byte{byte(idx)}, int(bs)), 1); err != nil {
 			return err
 		}
 		_, err := db.SQL().Exec(`UPDATE blocks_cached SET last_access=? WHERE file_uuid=? AND idx=?`,
@@ -261,7 +274,7 @@ func TestEvictionHonorsLRUAndPins(t *testing.T) {
 func TestBudgetAccountingOnEvict(t *testing.T) {
 	c, _ := openTestCache(t, bs*2, 0)
 	for i := int64(0); i < 5; i++ {
-		if err := c.WriteBlock("sp", "u", i, bs, bytes.Repeat([]byte{byte(i)}, int(bs)), 1); err != nil {
+		if err := c.WriteBlock("sp", "u", i, i*bs, bs, bytes.Repeat([]byte{byte(i)}, int(bs)), 1); err != nil {
 			t.Fatal(err)
 		}
 		// age each older than the next so eviction order is deterministic
