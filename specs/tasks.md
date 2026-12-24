@@ -346,9 +346,11 @@ by the tasks below. Integration branch: `m6-scale`.
 - [ ] T6-05 Local WAL. Owns `internal/wal/`. Append, group fsync, replay, torn-tail
   handling, space reclaim, disk cap with backpressure.
   *Verify: kill -9 subprocess test; every synced record survives.*
-- [ ] T6-06 Chunk cache. Owns `internal/chunkcache/`. RAM + disk tiers, real LRU-class
+- [x] T6-06 Chunk cache. Owns `internal/chunkcache/`. RAM + disk tiers, real LRU-class
   eviction, single-flight fill, hash check on fill.
   *Verify: budget held under concurrent load; survives restart; race-clean.*
+  → **Done 2026-12-25**: three review rounds. Survives repeated scans and 60 kill -9
+  rounds; damaged files were always a miss, never wrong data.
 
 **Wave 2 — metadata and write path**
 - [ ] T6-07 Log records, segment codec, conditional append, catch-up, conflicts. Owns
@@ -384,6 +386,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
+- [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
+  still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
   mount with GETs faulted on metadata packs only, which must fail, so a process-wide page
   cache can't hide metadata reads. Also: raw network errors injected before a conditional
