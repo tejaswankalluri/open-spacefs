@@ -326,6 +326,10 @@ by the tasks below. Integration branch: `m6-scale`.
 5. *Merge* by the coordinator only, after the full race suite passes on the merged tree.
    Task boxes and the session log are updated by the coordinator to avoid conflicts.
 
+**Live R2 runs:** the owner's bucket is on Cloudflare's free tier (per month: 10 GB, 1M
+writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 MB and
+20,000 requests, cleaned up afterwards. Soak, load and large-file tests run on local storage.
+
 **Wave 0 — base (coordinator)**
 - [x] T6-01 Commit the M5 tree in pieces, fix the two red tests, stop the daemon enabling CDC.
   *Verify: full race suite green.* → **Done 2026-12-24**.
