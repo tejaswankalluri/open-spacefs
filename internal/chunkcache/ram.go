@@ -6,8 +6,8 @@ import (
 )
 
 const (
-	// ramEntryOverhead is charged per entry for its struct, map slot and
-	// allocator rounding, so that tiny chunks cannot overrun the budget.
+	// ramEntryOverhead is charged per entry for its struct and map slot, so that
+	// tiny chunks cannot overrun the budget.
 	ramEntryOverhead = 256
 	ramShardBytes    = 16 << 20
 	maxRAMShards     = 16
@@ -17,11 +17,11 @@ type ramEntry struct {
 	hash Hash
 	data []byte // immutable once inserted
 	next *ramEntry
-	seen uint32
-	freq uint8
+	usage
 }
 
-func (e *ramEntry) cost() int64 { return int64(len(e.data)) + ramEntryOverhead }
+// cost counts the capacity, which put makes equal to what the allocator used.
+func (e *ramEntry) cost() int64 { return int64(cap(e.data)) + ramEntryOverhead }
 
 type ramQueue struct {
 	head, tail *ramEntry
@@ -75,7 +75,7 @@ func newRAMTier(budget int64) *ramTier {
 		s := &r.shards[i]
 		s.budget = budget / n
 		s.entries = map[Hash]*ramEntry{}
-		s.ghost = newGhost(int(min(s.budget/4096, 1<<14)))
+		s.ghost = newGhost(int(min(s.budget/4096, 1<<14)), s.budget)
 	}
 	return r
 }
@@ -98,11 +98,22 @@ func (r *ramTier) get(h *Hash, off, n int64) (data []byte, first, reused bool) {
 	if e == nil {
 		return nil, false, false
 	}
-	first = e.seen == 0
-	if reused = noteRead(&e.seen, readParts(int64(len(e.data)), off, n)); reused && e.freq < maxFreq {
-		e.freq++
-	}
+	first = !e.wasRead()
+	reused = e.note(int64(len(e.data)), off, n)
 	return e.data, first, reused
+}
+
+// absorb adds reads recorded while the chunk was not in the tier yet.
+func (r *ramTier) absorb(h *Hash, u usage) {
+	if r == nil {
+		return
+	}
+	s := r.shard(h)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[*h]; e != nil {
+		e.absorb(u)
+	}
 }
 
 func (r *ramTier) contains(h *Hash) bool {
@@ -121,11 +132,15 @@ func (r *ramTier) put(h *Hash, data []byte) {
 		return
 	}
 	s := r.shard(h)
-	cost := int64(len(data)) + ramEntryOverhead
-	if cost > s.budget/2 || r.contains(h) {
+	if int64(len(data)) > s.budget/2 || r.contains(h) {
 		return
 	}
-	e := &ramEntry{hash: *h, data: append(make([]byte, 0, len(data)), data...)}
+	// Appending to nil gives a capacity of the full allocator size class.
+	e := &ramEntry{hash: *h, data: append([]byte(nil), data...)}
+	cost := e.cost()
+	if cost > s.budget/2 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries[*h] != nil {
@@ -152,14 +167,12 @@ func (r *ramTier) evictOne(s *ramShard) {
 			s.main.push(e)
 			return
 		}
-		if e.seen != 0 {
-			s.ghost.add(&e.hash)
-		}
+		s.ghost.drop(&e.hash, e.cost(), e.wasRead())
 		delete(s.entries, e.hash)
 	} else {
 		e := s.main.pop()
 		if e.freq > 0 {
-			e.freq--
+			e.decay()
 			s.main.push(e)
 			return
 		}

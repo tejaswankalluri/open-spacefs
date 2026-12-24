@@ -10,7 +10,9 @@ import (
 	"time"
 )
 
-func benchRead(b *testing.B, ramBytes int64, chunks, chunkSize, readSize int) {
+// benchRead reads random aligned pieces. shift moves them off the 4 KiB grid, as
+// chunk boundaries in the middle of a file do.
+func benchRead(b *testing.B, ramBytes int64, chunks, chunkSize, readSize, shift int) {
 	dir := b.TempDir()
 	c := mustOpen(b, Options{Dir: dir, DiskBytes: 1 << 30, RAMBytes: ramBytes})
 	set := make([]Chunk, chunks)
@@ -22,7 +24,7 @@ func benchRead(b *testing.B, ramBytes int64, chunks, chunkSize, readSize int) {
 	}
 	read := func(p []byte, rng *rand.Rand) {
 		h := set[rng.IntN(chunks)].Hash
-		off := rng.IntN(chunkSize/readSize) * readSize
+		off := rng.IntN((chunkSize-shift)/readSize)*readSize + shift
 		if n, err := c.ReadAt(h, p, int64(off)); n != readSize || err != nil {
 			b.Error(n, err)
 		}
@@ -47,9 +49,12 @@ func benchRead(b *testing.B, ramBytes int64, chunks, chunkSize, readSize int) {
 	})
 }
 
-func BenchmarkRAMHit4K(b *testing.B)    { benchRead(b, 128<<20, 2000, 16<<10, 4<<10) }
-func BenchmarkDiskHit4K(b *testing.B)   { benchRead(b, -1, 100, 1<<20, 4<<10) }
-func BenchmarkDiskHit128K(b *testing.B) { benchRead(b, -1, 100, 1<<20, 128<<10) }
+func BenchmarkRAMHit4K(b *testing.B)    { benchRead(b, 128<<20, 2000, 16<<10, 4<<10, 0) }
+func BenchmarkDiskHit4K(b *testing.B)   { benchRead(b, -1, 100, 1<<20, 4<<10, 0) }
+func BenchmarkDiskHit128K(b *testing.B) { benchRead(b, -1, 100, 1<<20, 128<<10, 0) }
+
+func BenchmarkDiskHit4KUnaligned(b *testing.B)   { benchRead(b, -1, 100, 1<<20, 4<<10, 1234) }
+func BenchmarkDiskHit128KUnaligned(b *testing.B) { benchRead(b, -1, 100, 1<<20, 128<<10, 1234) }
 
 func BenchmarkFill1M(b *testing.B) {
 	c := mustOpen(b, Options{Dir: b.TempDir(), DiskBytes: 256 << 20, RAMBytes: -1})

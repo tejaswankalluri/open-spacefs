@@ -10,12 +10,15 @@ type location struct {
 	off uint32 // payload offset in the segment file
 }
 
-// entry is one disk index value. It is kept to 16 bytes and free of pointers:
-// with the 32-byte key a slot takes 48 bytes, and the GC never scans the maps.
+// entry is one disk index value. It is kept to 20 bytes and free of pointers:
+// with the 32-byte key a slot takes 52 bytes, and the GC never scans the maps.
 type entry struct {
 	location
-	meta uint32 // length | freq<<freqShift | verifiedBit
-	seen uint32 // see readParts
+	meta uint32 // length | freq<<freqShift | verifiedBit | tag<<tagShift
+	seen uint32 // see usage
+	// sum is the CRC-32C of a chunk of one block, or the index in segment.sums of
+	// a larger chunk's first block. Only valid once verified.
+	sum uint32
 }
 
 const (
@@ -23,18 +26,30 @@ const (
 	freqShift   = 23
 	freqMask    = 3 << freqShift
 	verifiedBit = 1 << 25
+	tagShift    = 26
 )
 
 func (e *entry) size() int64    { return int64(e.meta & lenMask) }
-func (e *entry) freq() uint32   { return e.meta & freqMask >> freqShift }
 func (e *entry) verified() bool { return e.meta&verifiedBit != 0 }
 
-func (e *entry) setFreq(f uint32) { e.meta = e.meta&^freqMask | f<<freqShift }
+func (e *entry) setVerified(sum uint32) {
+	e.meta |= verifiedBit
+	e.sum = sum
+}
+
+func (e *entry) usage() usage {
+	return usage{seen: e.seen, freq: uint8(e.meta & freqMask >> freqShift), tag: uint8(e.meta >> tagShift)}
+}
+
+func (e *entry) setUsage(u usage) {
+	e.seen = u.seen
+	e.meta = e.meta&(lenMask|verifiedBit) | uint32(u.freq)<<freqShift | uint32(u.tag)<<tagShift
+}
 
 func (e *entry) decay() {
-	if f := e.freq(); f > 0 {
-		e.setFreq(f - 1)
-	}
+	u := e.usage()
+	u.decay()
+	e.setUsage(u)
 }
 
 type indexShard struct {
@@ -74,22 +89,32 @@ func (x *index) touch(h *Hash, off, n int64, force bool) (e entry, reused, ok bo
 		return e, false, false
 	}
 	before := e
-	reused = noteRead(&e.seen, readParts(e.size(), off, n)) || force
-	if f := e.freq(); reused && f < maxFreq {
-		e.setFreq(f + 1)
+	u := e.usage()
+	if reused = u.note(e.size(), off, n); force && !reused {
+		u.count()
+		reused = true
 	}
-	if e != before {
+	if e.setUsage(u); e != before {
 		s.m[*h] = e
 	}
 	return e, reused, true
 }
 
-// insert adds a new entry unless h is already present.
-func (x *index) insert(h *Hash, loc location, size uint32, verified bool) {
-	e := entry{location: loc, meta: size}
-	if verified {
-		e.meta |= verifiedBit
+// absorb adds reads recorded while the chunk was not in the index yet.
+func (x *index) absorb(h *Hash, o usage) {
+	s := x.shard(h)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.m[*h]; ok {
+		u := e.usage()
+		u.absorb(o)
+		e.setUsage(u)
+		s.m[*h] = e
 	}
+}
+
+// insert adds a new entry unless h is already present.
+func (x *index) insert(h *Hash, e entry) {
 	s := x.shard(h)
 	s.mu.Lock()
 	if _, ok := s.m[*h]; !ok {

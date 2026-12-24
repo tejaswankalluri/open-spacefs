@@ -5,12 +5,12 @@
 //
 // # Integrity
 //
-// Bytes enter the cache only after their hash was checked. Nothing is fsynced,
-// so after a crash the disk may hold torn or stale data: every chunk found at
-// startup is hashed again on its first read, and dropped if it does not match.
-// Later reads in the same process trust the local disk and check nothing more, so
-// damage to a chunk after its check (or after it was written) goes unnoticed until
-// the next start.
+// Bytes enter the cache only after their hash was checked, and every disk read is
+// checked again. CRC-32Cs of each chunk's 4 KiB blocks are taken from the hashed
+// bytes and kept in RAM only. Nothing is fsynced, so after a crash the disk may
+// hold torn or stale data: a chunk found at startup is hashed on its first read,
+// which also yields its CRCs. Bytes that fail a check are a miss, never an error,
+// and are not copied to RAM.
 //
 // # Failure
 //
@@ -96,8 +96,8 @@ type Chunk struct {
 	Data []byte
 }
 
-// FillFunc fetches a chunk's bytes. The cache keeps the slice until every waiting
-// reader is served, so it must not be modified after the return. ctx carries the
+// FillFunc fetches a chunk's bytes. The cache keeps using the slice for a while,
+// so it must not be modified after the return. ctx carries the
 // first caller's values and is cancelled when no caller is waiting any more.
 type FillFunc func(ctx context.Context) ([]byte, error)
 
@@ -110,8 +110,11 @@ type Cache struct {
 	diskBytes   int64
 	closed      atomic.Bool
 
-	flightMu sync.Mutex
-	flights  map[flightKey]*flight
+	flightMu  sync.Mutex // also held to set closed
+	flights   map[flightKey]*flight
+	inserting map[Hash]*flight // done, but not yet in the tiers
+	queued    int64            // cost of the flights in inserting
+	inserts   sync.WaitGroup   // counts the flights in inserting
 
 	ramHits, diskHits, misses, shared, fills, fillErrors, rejected atomic.Int64
 }
@@ -135,7 +138,7 @@ func Open(o Options) (*Cache, error) {
 	if o.backoff == 0 {
 		o.backoff = minBackoff
 	}
-	c := &Cache{ramMaxChunk: o.RAMMaxChunk, flights: map[flightKey]*flight{}}
+	c := &Cache{ramMaxChunk: o.RAMMaxChunk, flights: map[flightKey]*flight{}, inserting: map[Hash]*flight{}}
 	if o.RAMBytes > 0 {
 		c.ram, c.ramBytes = newRAMTier(o.RAMBytes), o.RAMBytes
 	}
@@ -152,10 +155,14 @@ func Open(o Options) (*Cache, error) {
 	return c, nil
 }
 
-// Close releases the directory. Reads already waiting for a fill still complete,
-// uncached; later calls return ErrClosed. Close is idempotent.
+// Close finishes queued inserts and releases the directory. Reads already waiting
+// for a fill still complete, uncached; later calls return ErrClosed. Close is
+// idempotent.
 func (c *Cache) Close() error {
-	c.closed.Store(true)
+	c.flightMu.Lock()
+	c.closed.Store(true) // under the lock, so that inserts cannot grow any more
+	c.flightMu.Unlock()
+	c.inserts.Wait()
 	c.disk.close()
 	return nil
 }
@@ -166,14 +173,26 @@ func (c *Cache) Contains(h Hash) bool {
 	if c.closed.Load() {
 		return false
 	}
-	if c.ram.contains(&h) {
-		return true
+	for range 2 { // see lookup
+		if c.ram.contains(&h) {
+			return true
+		}
+		if c.disk != nil {
+			if _, ok := c.disk.idx.get(&h); ok {
+				return true
+			}
+		}
+		if c.insertingFlight(&h) != nil {
+			return true
+		}
 	}
-	if c.disk == nil {
-		return false
-	}
-	_, ok := c.disk.idx.get(&h)
-	return ok
+	return false
+}
+
+func (c *Cache) insertingFlight(h *Hash) *flight {
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	return c.inserting[*h]
 }
 
 // ReadAt reads len(p) bytes of chunk h starting at off, with io.ReaderAt
@@ -201,8 +220,42 @@ func eof(n, want int) error {
 	return nil
 }
 
-// lookup serves a read from RAM or disk.
+// lookup serves a read from the tiers or from a finished fill that is still on its
+// way there. It looks twice, as that insert may complete between the two checks.
 func (c *Cache) lookup(h *Hash, size int64, p []byte, off int64) (n int, total int64, ok bool) {
+	for range 2 {
+		if n, total, ok = c.lookupTiers(h, size, p, off); ok {
+			return n, total, true
+		}
+		f := c.insertingFlight(h)
+		if f != nil && (size < 0 || int64(len(f.data)) == size) {
+			c.ramHits.Add(1)
+			c.recordRead(h, f, off, int64(len(p)))
+			if off < int64(len(f.data)) {
+				n = copy(p, f.data[off:])
+			}
+			return n, int64(len(f.data)), true
+		}
+	}
+	return 0, 0, false
+}
+
+// recordRead records a read that was served from a flight's data.
+func (c *Cache) recordRead(h *Hash, f *flight, off, n int64) {
+	c.flightMu.Lock()
+	if !f.inserted {
+		f.usage.note(int64(len(f.data)), off, n)
+		c.flightMu.Unlock()
+		return
+	}
+	c.flightMu.Unlock()
+	c.ram.get(h, off, n)
+	if c.disk != nil {
+		c.disk.idx.touch(h, off, n, false)
+	}
+}
+
+func (c *Cache) lookupTiers(h *Hash, size int64, p []byte, off int64) (n int, total int64, ok bool) {
 	data, first, reused := c.ram.get(h, off, int64(len(p)))
 	if data != nil && (size < 0 || int64(len(data)) == size) {
 		c.ramHits.Add(1)
@@ -316,17 +369,14 @@ func (c *Cache) ReadOrFill(ctx context.Context, h Hash, size int64, p []byte, of
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	data, err := c.fly(ctx, flightKey{h, size}, fill)
+	f, err := c.fly(ctx, flightKey{h, size}, fill)
 	if err != nil {
 		return 0, err
 	}
-	c.ram.get(&h, off, int64(len(p)))
-	if c.disk != nil {
-		c.disk.idx.touch(&h, off, int64(len(p)), false)
-	}
+	c.recordRead(&h, f, off, int64(len(p)))
 	n := 0
 	if off < size {
-		n = copy(p, data[off:])
+		n = copy(p, f.data[off:])
 	}
 	return n, eof(n, len(p))
 }
@@ -339,19 +389,41 @@ type flightKey struct {
 }
 
 type flight struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	waiters int // guarded by Cache.flightMu
-	done    chan struct{}
-	data    []byte // data and err are set before done is closed
-	err     error
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	data   []byte // data and err are set before done is closed
+	err    error
+
+	// Guarded by Cache.flightMu.
+	waiters  int
+	inserted bool  // the tiers have had the data offered
+	usage    usage // reads served from data before that
 }
 
-func (c *Cache) fly(ctx context.Context, k flightKey, fill FillFunc) ([]byte, error) {
+const (
+	// maxQueued bounds the fetched data that readers no longer wait for but that
+	// is not on disk yet. Beyond it readers wait for the disk again.
+	maxQueued = 32 << 20
+	// smallQueued more may be queued by chunks up to smallFlight, so that a bulk
+	// read that fills the queue does not hold up small files.
+	smallQueued = 16 << 20
+	smallFlight = 256 << 10
+	// flightOverhead is charged per queued flight on top of its data.
+	flightOverhead = 4 << 10
+)
+
+// fly returns the successful flight for k, joining or starting one.
+func (c *Cache) fly(ctx context.Context, k flightKey, fill FillFunc) (*flight, error) {
 	c.flightMu.Lock()
+	if f := c.inserting[k.hash]; f != nil && int64(len(f.data)) == k.size {
+		c.shared.Add(1)
+		c.flightMu.Unlock()
+		return f, nil
+	}
 	f := c.flights[k]
 	if f == nil {
-		f = &flight{done: make(chan struct{})}
+		f = &flight{done: make(chan struct{}), err: errors.New("chunkcache: fill did not return")}
 		f.ctx, f.cancel = context.WithCancel(context.WithoutCancel(ctx))
 		c.flights[k] = f
 		go c.runFlight(k, f, fill)
@@ -363,7 +435,7 @@ func (c *Cache) fly(ctx context.Context, k flightKey, fill FillFunc) ([]byte, er
 
 	select {
 	case <-f.done:
-		return f.data, f.err
+		return f, f.err
 	case <-ctx.Done():
 	}
 	c.flightMu.Lock()
@@ -378,30 +450,34 @@ func (c *Cache) fly(ctx context.Context, k flightKey, fill FillFunc) ([]byte, er
 }
 
 func (c *Cache) runFlight(k flightKey, f *flight, fill FillFunc) {
-	f.err = errors.New("chunkcache: fill did not return")
-	defer func() {
-		if r := recover(); r != nil {
-			f.data, f.err = nil, fmt.Errorf("chunkcache: fill panicked: %v", r)
-		}
-		if f.err != nil {
-			c.fillErrors.Add(1)
-		}
-		c.flightMu.Lock()
+	released := false
+	// release lets the waiters go. The caller holds flightMu.
+	release := func() {
 		if c.flights[k] == f {
 			delete(c.flights, k)
 		}
-		c.flightMu.Unlock()
 		close(f.done)
+		released = true
+	}
+	defer func() { // also runs if fill ends the goroutine
 		f.cancel()
+		if !released {
+			if f.err != nil {
+				c.fillErrors.Add(1)
+			}
+			c.flightMu.Lock()
+			release()
+			c.flightMu.Unlock()
+		}
 	}()
 
 	// An earlier flight may have finished between this caller's miss and now.
 	if data, ok := c.whole(&k.hash, k.size); ok {
-		f.data, f.err = data, nil
+		f.data, f.err, f.inserted = data, nil, true
 		return
 	}
 	c.fills.Add(1)
-	data, err := fill(f.ctx)
+	data, err := callFill(f.ctx, fill)
 	if err == nil {
 		err = c.check(&k.hash, k.size, data)
 	}
@@ -409,8 +485,51 @@ func (c *Cache) runFlight(k flightKey, f *flight, fill FillFunc) {
 		f.err = err
 		return
 	}
-	c.insert([]Chunk{{k.hash, data}})
 	f.data, f.err = data, nil
+
+	// Serve the readers now if the queue has room, and store the chunk after.
+	cost, room := k.size+flightOverhead, int64(maxQueued)
+	if k.size <= smallFlight {
+		room += smallQueued
+	}
+	c.flightMu.Lock()
+	queue := !c.closed.Load() && c.queued+cost <= room
+	if queue {
+		c.queued += cost
+		c.inserts.Add(1)
+		c.inserting[k.hash] = f
+		release()
+	}
+	c.flightMu.Unlock()
+
+	c.insert([]Chunk{{k.hash, data}})
+
+	c.flightMu.Lock()
+	f.inserted = true
+	early := f.usage
+	if queue {
+		c.queued -= cost
+		if c.inserting[k.hash] == f {
+			delete(c.inserting, k.hash)
+		}
+	}
+	c.flightMu.Unlock()
+	c.ram.absorb(&k.hash, early)
+	if c.disk != nil {
+		c.disk.idx.absorb(&k.hash, early)
+	}
+	if queue {
+		c.inserts.Done()
+	}
+}
+
+func callFill(ctx context.Context, fill FillFunc) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data, err = nil, fmt.Errorf("chunkcache: fill panicked: %v", r)
+		}
+	}()
+	return fill(ctx)
 }
 
 // whole returns a cached chunk without recording a read.

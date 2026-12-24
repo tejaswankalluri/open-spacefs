@@ -182,6 +182,8 @@ type faultFS struct {
 	write, read, create, remove atomic.Pointer[error]
 	partial                     atomic.Bool // failing writes first write half
 	writes                      atomic.Int64
+	open                        atomic.Pointer[error]
+	gate                        atomic.Pointer[chan struct{}] // writes wait for it to close
 }
 
 func set(p *atomic.Pointer[error], err error) {
@@ -208,6 +210,9 @@ func (fs *faultFS) Create(path string) (file, error) {
 }
 
 func (fs *faultFS) Open(path string) (file, error) {
+	if err := get(&fs.open); err != nil {
+		return nil, err
+	}
 	f, err := fs.osFS.Open(path)
 	return &faultFile{f, fs}, err
 }
@@ -226,6 +231,9 @@ type faultFile struct {
 
 func (f *faultFile) WriteAt(p []byte, off int64) (int, error) {
 	f.fs.writes.Add(1)
+	if g := f.fs.gate.Load(); g != nil {
+		<-*g
+	}
 	if err := get(&f.fs.write); err != nil {
 		n := 0
 		if f.fs.partial.Load() {
@@ -258,6 +266,7 @@ func mustServe(t testing.TB, c *Cache, chunks []Chunk) {
 			t.Fatalf("chunk %d: %v", i, err)
 		}
 	}
+	c.inserts.Wait()
 }
 
 func TestDiskFaultsPassThrough(t *testing.T) {
@@ -363,63 +372,81 @@ func TestSegmentTruncatedWhileOpen(t *testing.T) {
 
 // ---- policy ----
 
-func TestReadParts(t *testing.T) {
+func TestUsage(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 3))
-	for range 2000 {
+	for round := range 3000 {
 		size := 1 + rng.Int64N(MaxChunkSize)
 		if rng.IntN(2) == 0 {
 			size = 1 + rng.Int64N(20_000)
 		}
-		// Cut the chunk into pieces and read them in random order: no re-use.
+		// Cut the chunk into pieces, as one pass over it might read them.
+		piece := []int64{1000, 4096, 5000, 128 << 10, size}[rng.IntN(5)]
 		var cuts [][2]int64
 		for off := int64(0); off < size; {
-			n := 1 + rng.Int64N(max(size/10, 1)+4096)
+			n := piece
+			if round%2 == 0 {
+				n = 1 + rng.Int64N(2*piece)
+			}
 			cuts = append(cuts, [2]int64{off, n})
 			off += n
 		}
-		rng.Shuffle(len(cuts), func(i, j int) { cuts[i], cuts[j] = cuts[j], cuts[i] })
-		var seen uint32
+		// Readahead swaps neighbouring reads.
+		for i := 0; i+4 <= len(cuts); i += 4 {
+			rng.Shuffle(4, func(a, b int) { cuts[i+a], cuts[i+b] = cuts[i+b], cuts[i+a] })
+		}
+		var u usage
 		pass := func() (reused int) {
 			for _, c := range cuts {
-				if noteRead(&seen, readParts(size, c[0], c[1])) {
+				if u.note(size, c[0], c[1]) {
 					reused++
 				}
 			}
 			return reused
 		}
 		if n := pass(); n != 0 {
-			t.Fatalf("size %d: one pass counted %d re-uses", size, n)
+			t.Fatalf("size %d piece %d: one pass counted %d re-uses", size, piece, n)
 		}
-		if seen == 0 {
+		if !u.wasRead() {
 			t.Fatalf("size %d: pass left no trace", size)
 		}
-		if n := pass(); n != 1 {
-			t.Fatalf("size %d: second pass counted %d re-uses", size, n)
+		// Swapped reads at the start of a pass may add one.
+		if n := pass(); n != 1 && n != 2 {
+			t.Fatalf("size %d piece %d: second pass counted %d re-uses", size, piece, n)
 		}
+	}
+	for _, off := range []int64{4096, 1<<20 - 4096, 1<<20 - 100, 500_000} {
+		var u usage
+		for range 3 {
+			u.note(1<<20, off, 4096)
+		}
+		if u.freq != 2 {
+			t.Errorf("hot read at %d counted %d times, want 2", off, u.freq)
+		}
+	}
+	// Reads split between a flight and the tiers add up to the same.
+	var u usage
+	u.note(1000, 0, 1000)
+	u.absorb(usage{seen: 1, freq: 1})
+	if u.freq != 2 {
+		t.Errorf("absorbed freq %d", u.freq)
 	}
 }
 
 func TestGhost(t *testing.T) {
-	g := newGhost(1000)
+	const size = 64 << 10
+	g := newGhost(1<<14, 1000*size) // window: 900 chunks
 	var hs []Hash
 	for i := range 5000 {
 		hs = append(hs, chunkOf(uint64(i), 8).Hash)
-		g.add(&hs[i])
+		g.drop(&hs[i], size, i%2 == 0)
 	}
-	recent, old := 0, 0
 	for i := range hs {
-		if g.take(&hs[i]) {
-			if i >= 4500 {
-				recent++
-			} else if i < 3900 {
-				old++
-			}
+		want := i%2 == 0 && i >= 5000-900
+		if got := g.take(&hs[i]); got != want && i != 5000-901 {
+			t.Fatalf("chunk %d: remembered=%v", i, got)
 		}
 	}
-	if recent < 450 || old != 0 {
-		t.Errorf("remembered %d/500 recent and %d expired", recent, old)
-	}
-	if g.take(&hs[4999]) {
+	if g.take(&hs[4998]) {
 		t.Error("take did not forget")
 	}
 }
@@ -445,51 +472,61 @@ func (l *lru) read(ch Chunk) {
 	}
 }
 
-// TestScanResistance reads a hot set of small files a few times, then one file
-// ten times the cache's size in kernel-sized pieces, and counts the survivors.
+// TestScanResistance reads a hot set of small files a few times, then passes
+// three times over data three times the cache's size in kernel-sized pieces, and
+// counts the survivors after each pass.
 func TestScanResistance(t *testing.T) {
-	const budget = 4 << 20
-	for name, o := range map[string]Options{
-		"disk": {Dir: t.TempDir(), DiskBytes: budget, RAMBytes: -1, segmentBytes: 128 << 10},
-		"ram":  {RAMBytes: budget},
+	const budget = 16 << 20
+	for name, tc := range map[string]struct {
+		o     Options
+		chunk int
+	}{
+		"disk": {Options{Dir: t.TempDir(), DiskBytes: budget, RAMBytes: -1, segmentBytes: 512 << 10}, 256 << 10},
+		"ram":  {Options{RAMBytes: budget}, 128 << 10},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := mustOpen(t, o)
+			c := mustOpen(t, tc.o)
 			ref := &lru{budget: budget, at: map[Hash]*list.Element{}}
+			p := make([]byte, 64<<10)
 			read := func(ch Chunk) {
-				for off := 0; off < len(ch.Data); off += 8 << 10 {
-					p := make([]byte, 8<<10)
+				for off := 0; off < len(ch.Data); off += len(p) {
 					_, err := c.ReadOrFill(context.Background(), ch.Hash, int64(len(ch.Data)), p, int64(off), fillFrom(ch))
 					if err != nil && err != io.EOF {
 						t.Fatal(err)
 					}
 				}
+				c.inserts.Wait()
 				ref.read(ch)
 			}
-			var hot []Chunk
-			for i := range 300 {
-				hot = append(hot, chunkOf(uint64(i), 4000))
+			var hot, scan []Chunk
+			for i := range 500 {
+				hot = append(hot, chunkOf(uint64(i), 8000))
+			}
+			for i := range 3 * budget / tc.chunk {
+				scan = append(scan, chunkOf(uint64(10_000+i), tc.chunk))
 			}
 			for range 3 {
 				for _, ch := range hot {
 					read(ch)
 				}
 			}
-			for i := range 10 * budget / (64 << 10) {
-				read(chunkOf(uint64(10_000+i), 64<<10))
-			}
-			kept, keptLRU := 0, 0
-			for _, ch := range hot {
-				if c.Contains(ch.Hash) {
-					kept++
+			for pass := range 3 {
+				for _, ch := range scan {
+					read(ch)
 				}
-				if ref.at[ch.Hash] != nil {
-					keptLRU++
+				kept, keptLRU := 0, 0
+				for _, ch := range hot {
+					if c.Contains(ch.Hash) {
+						kept++
+					}
+					if ref.at[ch.Hash] != nil {
+						keptLRU++
+					}
 				}
-			}
-			t.Logf("hot files kept: %d/300, plain LRU %d/300", kept, keptLRU)
-			if kept < 285 || keptLRU != 0 {
-				t.Errorf("kept %d, LRU %d", kept, keptLRU)
+				t.Logf("pass %d: hot files kept %d/500, plain LRU %d/500", pass+1, kept, keptLRU)
+				if kept < 490 || keptLRU != 0 {
+					t.Errorf("pass %d: kept %d, LRU %d", pass+1, kept, keptLRU)
+				}
 			}
 		})
 	}
@@ -553,6 +590,11 @@ func TestRequeue(t *testing.T) {
 	d.wmu.Unlock()
 	if n := c.Stats().DiskEvictions + c.Stats().DiskRewritten; n != 0 {
 		t.Errorf("evicted or copied %d", n)
+	}
+	for _, r := range chunks {
+		if e, _ := d.idx.get(&r.Hash); e.seg == first.id && e.usage().freq != 1 {
+			t.Errorf("requeued entry has freq %d, want 2-1", e.usage().freq)
+		}
 	}
 	o.Dir = crashCopy(t, o.Dir)
 	c = mustOpen(t, o)

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 )
 
 // Segment file format, integers little-endian, checksums CRC-32C:
@@ -33,6 +34,11 @@ const (
 
 	segPrefix = "seg-"
 	segSuffix = ".dat"
+)
+
+var (
+	errBadFormat = errors.New("chunkcache: bad segment format")
+	errCorrupt   = errors.New("chunkcache: chunk corrupt on disk")
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -105,6 +111,12 @@ type segment struct {
 	mu   sync.RWMutex
 	dead bool
 
+	// sums holds CRC-32Cs of the blocks of chunks larger than one block, computed
+	// when a chunk is written or first verified. The slice only grows and its
+	// elements never change, so readers need no lock.
+	sumMu sync.Mutex // serialises addSums
+	sums  atomic.Pointer[[]uint32]
+
 	// The rest is guarded by disk.wmu.
 	charge  int64    // bytes counted against the budget
 	end     int64    // end of the flushed records
@@ -115,12 +127,112 @@ type segment struct {
 
 type pendingRecord struct {
 	record
-	moved bool // copied by eviction from the location below
+	sum   uint32 // see entry.sum
+	moved bool   // copied by eviction from the location below
 	from  location
 }
 
 func segPath(dir string, id uint32) string {
 	return filepath.Join(dir, fmt.Sprintf("%s%08x%s", segPrefix, id, segSuffix))
+}
+
+// sumBlock is the unit of checksums on reads. It is the page size: small reads
+// then check little more than they return, for 1/1024 of the data size in RAM.
+const sumBlock = 4096
+
+func appendSums(sums []uint32, data []byte) []uint32 {
+	for len(data) > 0 {
+		n := min(len(data), sumBlock)
+		sums = append(sums, crc32.Checksum(data[:n], crcTable))
+		data = data[n:]
+	}
+	return sums
+}
+
+// addSums stores a chunk's block checksums and returns its entry.sum.
+func (s *segment) addSums(sums []uint32) uint32 {
+	if len(sums) == 1 {
+		return sums[0]
+	}
+	s.sumMu.Lock()
+	defer s.sumMu.Unlock()
+	var all []uint32
+	if p := s.sums.Load(); p != nil {
+		all = *p
+	}
+	first := uint32(len(all))
+	all = append(all, sums...)
+	s.sums.Store(&all)
+	return first
+}
+
+// readBlocks reads p from a chunk at a block-aligned offset and checks it. p
+// must end at a block boundary or at the end of the chunk.
+func (s *segment) readBlocks(e *entry, p []byte, off int64) error {
+	if err := readFull(s.f, p, int64(e.off)+off); err != nil {
+		return err
+	}
+	if e.size() <= sumBlock {
+		if crc32.Checksum(p, crcTable) != e.sum {
+			return errCorrupt
+		}
+		return nil
+	}
+	sums := (*s.sums.Load())[int64(e.sum)+off/sumBlock:]
+	for i := 0; len(p) > 0; i++ {
+		n := min(len(p), sumBlock)
+		if crc32.Checksum(p[:n], crcTable) != sums[i] {
+			return errCorrupt
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+type scratch [64 << 10]byte
+
+var scratches = sync.Pool{New: func() any { return new(scratch) }}
+
+// read fills p, which must lie within the chunk, with checked bytes at off. The
+// caller holds s.mu shared. After an error p holds garbage.
+func (s *segment) read(e *entry, p []byte, off int64) error {
+	if len(p) == 0 {
+		return nil
+	}
+	end := off + int64(len(p))
+	start := off / sumBlock * sumBlock
+	stop := min((end+sumBlock-1)/sumBlock*sumBlock, e.size())
+	if start == off && stop == end {
+		return s.readBlocks(e, p, off)
+	}
+	tmp := scratches.Get().(*scratch)
+	defer scratches.Put(tmp)
+	if stop-start <= int64(len(tmp)) {
+		b := tmp[:stop-start]
+		if err := s.readBlocks(e, b, start); err != nil {
+			return err
+		}
+		copy(p, b[off-start:])
+		return nil
+	}
+	// Long read: only the partial blocks at either end need a detour.
+	if start < off {
+		if err := s.readBlocks(e, tmp[:sumBlock], start); err != nil {
+			return err
+		}
+		n := copy(p, tmp[off-start:sumBlock])
+		p, off = p[n:], off+int64(n)
+	}
+	if stop != end {
+		last := end / sumBlock * sumBlock
+		b := tmp[:stop-last]
+		if err := s.readBlocks(e, b, last); err != nil {
+			return err
+		}
+		copy(p[last-off:], b)
+		p = p[:last-off]
+	}
+	return s.readBlocks(e, p, off)
 }
 
 // fits reports whether a payload of n bytes plus the footer stays within limit.
@@ -142,7 +254,7 @@ func parseSegHeader(b []byte, id uint32) (segKind, error) {
 	kind := segKind(binary.LittleEndian.Uint32(b[12:]))
 	if string(b[:8]) != segMagic || binary.LittleEndian.Uint32(b[8:]) != id || kind >= numKinds ||
 		binary.LittleEndian.Uint32(b[16:]) != crc32.Checksum(b[:16], crcTable) {
-		return 0, errors.New("bad segment header")
+		return 0, errBadFormat
 	}
 	return kind, nil
 }
@@ -176,11 +288,11 @@ func appendFooter(b []byte, id uint32, recs []record, dataEnd int64) []byte {
 	return append(b, footMagic...)
 }
 
-// readFooter returns a sealed segment's records and where they end.
+// readFooter returns a sealed segment's records and where they end, or
+// errBadFormat if there is no valid footer.
 func readFooter(f file, id uint32, fileSize int64) ([]record, int64, error) {
-	bad := errors.New("no valid footer")
 	if fileSize < segHeaderSize+footTailSize {
-		return nil, 0, bad
+		return nil, 0, errBadFormat
 	}
 	var tail [footTailSize]byte
 	if err := readFull(f, tail[:], fileSize-footTailSize); err != nil {
@@ -190,14 +302,14 @@ func readFooter(f file, id uint32, fileSize int64) ([]record, int64, error) {
 	dataEnd := int64(binary.LittleEndian.Uint32(tail[4:]))
 	if string(tail[16:]) != footMagic || binary.LittleEndian.Uint32(tail[8:]) != id ||
 		dataEnd < segHeaderSize || dataEnd+count*footEntrySize+footTailSize != fileSize {
-		return nil, 0, bad
+		return nil, 0, errBadFormat
 	}
 	b := make([]byte, count*footEntrySize)
 	if err := readFull(f, b, dataEnd); err != nil {
 		return nil, 0, err
 	}
 	if crc32.Update(crc32.Checksum(b, crcTable), crcTable, tail[:12]) != binary.LittleEndian.Uint32(tail[12:]) {
-		return nil, 0, bad
+		return nil, 0, errBadFormat
 	}
 	recs := make([]record, count)
 	for i := range recs {
@@ -208,7 +320,7 @@ func readFooter(f file, id uint32, fileSize int64) ([]record, int64, error) {
 		r.size = binary.LittleEndian.Uint32(e[36:])
 		if r.size == 0 || r.size > MaxChunkSize || r.off < segHeaderSize+recHeaderSize ||
 			int64(r.off)+int64(r.size) > dataEnd {
-			return nil, 0, bad
+			return nil, 0, errBadFormat
 		}
 	}
 	return recs, dataEnd, nil
@@ -216,7 +328,7 @@ func readFooter(f file, id uint32, fileSize int64) ([]record, int64, error) {
 
 // scanRecords walks record headers from the start and stops at the first one
 // that is invalid or runs past the end of the file.
-func scanRecords(f file, id uint32, fileSize int64) ([]record, int64) {
+func scanRecords(f file, id uint32, fileSize int64) ([]record, int64, error) {
 	var recs []record
 	window := make([]byte, 256<<10)
 	var winOff, winLen int64
@@ -224,8 +336,8 @@ func scanRecords(f file, id uint32, fileSize int64) ([]record, int64) {
 	for pos+recHeaderSize < fileSize {
 		if pos < winOff || pos+recHeaderSize > winOff+winLen {
 			winOff, winLen = pos, min(int64(len(window)), fileSize-pos)
-			if readFull(f, window[:winLen], winOff) != nil {
-				break
+			if err := readFull(f, window[:winLen], winOff); err != nil {
+				return nil, 0, err
 			}
 		}
 		b := window[pos-winOff:][:recHeaderSize]
@@ -239,7 +351,7 @@ func scanRecords(f file, id uint32, fileSize int64) ([]record, int64) {
 		recs = append(recs, r)
 		pos += recHeaderSize + int64(size)
 	}
-	return recs, pos
+	return recs, pos, nil
 }
 
 // readFull treats a short read as an error even when the file reports io.EOF

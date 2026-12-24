@@ -53,6 +53,7 @@ type diskTier struct {
 	lock    *os.File
 	segSize int64
 	limit   int64 // most bytes that may ever be charged
+	maxCopy int64 // see maxSurvivors; tests lower it
 
 	idx  *index
 	segs atomic.Pointer[map[uint32]*segment] // copy-on-write; written under wmu
@@ -64,6 +65,7 @@ type diskTier struct {
 	sealed  [numKinds][]*segment // oldest first
 	charged int64
 	zombies []zombie // files that could not be deleted, still charged
+	unread  []zombie // files that could not be read at startup, still charged
 	ghost   ghost
 	failed  time.Duration // current backoff; 0 when healthy
 
@@ -93,13 +95,13 @@ func segmentSizeFor(limit int64) int64 {
 
 func openDisk(dir string, budget, segSize int64, fs fileSystem, backoff time.Duration) (*diskTier, error) {
 	d := &diskTier{
-		dir: dir, fs: fs, limit: budget - diskReserve, segSize: segSize, idx: newIndex(),
+		dir: dir, fs: fs, limit: budget - diskReserve, segSize: segSize, idx: newIndex(), maxCopy: maxSurvivors,
 		nextID: 1, firstBackoff: backoff,
 	}
 	if d.segSize == 0 {
 		d.segSize = segmentSizeFor(d.limit)
 	}
-	d.ghost = newGhost(int(min(max(budget/(64<<10), 1024), 1<<20)))
+	d.ghost = newGhost(int(min(max(budget/(64<<10), 1024), 1<<20)), d.limit)
 	d.segs.Store(&map[uint32]*segment{})
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -136,8 +138,7 @@ type loaded struct {
 	recs   []record
 	size   int64
 	footer bool
-	path   string
-	drop   bool
+	err    error
 }
 
 func (d *diskTier) load() error {
@@ -157,8 +158,7 @@ func (d *diskTier) load() error {
 		}
 		d.nextID = max(d.nextID, uint32(id)+1)
 		found = append(found, &loaded{
-			path: filepath.Join(d.dir, de.Name()),
-			seg:  &segment{id: uint32(id), path: filepath.Join(d.dir, de.Name())},
+			seg: &segment{id: uint32(id), path: filepath.Join(d.dir, de.Name())},
 		})
 	}
 	slices.SortFunc(found, func(a, b *loaded) int { return int(int64(a.seg.id) - int64(b.seg.id)) })
@@ -170,30 +170,45 @@ func (d *diskTier) load() error {
 		slots <- struct{}{}
 		go func() {
 			defer func() { <-slots; wg.Done() }()
-			d.loadSegment(l)
+			l.err = d.loadSegment(l)
 		}()
 	}
 	wg.Wait()
 
 	table := map[uint32]*segment{}
+	for _, l := range found {
+		if l.err == nil {
+			table[l.seg.id] = l.seg
+		}
+	}
+	d.segs.Store(&table) // from here on close() closes the files
 	newest := [numKinds]*loaded{}
 	for _, l := range found {
-		if l.drop {
-			d.charge(sealedCost(l.size))
-			d.unlink(l.path, sealedCost(l.size))
+		s, cost := l.seg, sealedCost(l.size)
+		switch {
+		case l.err == nil:
+		case errors.Is(l.err, errBadFormat):
+			d.charge(cost)
+			d.unlink(s.path, cost)
+			continue
+		case l.size < 0, errors.Is(l.err, syscall.EMFILE), errors.Is(l.err, syscall.ENFILE):
+			// Out of descriptors says nothing about the file: let the caller decide.
+			return fmt.Errorf("chunkcache: load segment: %w", l.err)
+		default:
+			// Perhaps a passing problem. Keep the file for the next start.
+			d.ioErrors.Add(1)
+			d.charge(cost)
+			d.unread = append(d.unread, zombie{s.path, cost})
 			continue
 		}
-		s := l.seg
 		if !l.footer {
 			s.records = l.recs
 		}
-		s.charge = sealedCost(l.size)
-		d.charge(s.charge)
-		table[s.id] = s
+		s.charge = cost
+		d.charge(cost)
 		d.sealed[s.kind] = append(d.sealed[s.kind], s)
 		newest[s.kind] = l
 	}
-	d.segs.Store(&table)
 
 	// The budget may have been lowered since the last run.
 	for d.charged > d.limit && d.evictOne(keepNone) {
@@ -214,46 +229,52 @@ func (d *diskTier) load() error {
 	return nil
 }
 
-func (d *diskTier) loadSegment(l *loaded) {
-	l.drop = true
+// loadSegment opens a segment and indexes its records. Only errBadFormat means
+// that the file is worthless. l.size is negative if it could not be determined.
+func (d *diskTier) loadSegment(l *loaded) (err error) {
 	s := l.seg
-	f, err := d.fs.Open(l.path)
+	l.size = -1
+	st, err := os.Stat(s.path)
 	if err != nil {
-		d.ioErrors.Add(1)
-		if st, err := os.Stat(l.path); err == nil {
-			l.size = st.Size()
-		}
-		return
+		return err
+	}
+	l.size = st.Size()
+	f, err := d.fs.Open(s.path)
+	if err != nil {
+		return err
 	}
 	defer func() {
-		if l.drop {
+		if err != nil {
 			f.Close()
 		}
 	}()
-	if l.size, err = f.Size(); err != nil || l.size < segHeaderSize || l.size > maxSegment {
-		return
+	if l.size < segHeaderSize || l.size > maxSegment {
+		return errBadFormat
 	}
 	var hdr [segHeaderSize]byte
-	if readFull(f, hdr[:], 0) != nil {
-		return
+	if err := readFull(f, hdr[:], 0); err != nil {
+		return err
 	}
 	if s.kind, err = parseSegHeader(hdr[:], s.id); err != nil {
-		return
+		return err
 	}
-	if l.recs, s.end, err = readFooter(f, s.id, l.size); err == nil {
-		l.footer = true
-	} else {
-		l.recs, s.end = scanRecords(f, s.id, l.size)
+	l.recs, s.end, err = readFooter(f, s.id, l.size)
+	if l.footer = err == nil; errors.Is(err, errBadFormat) {
+		l.recs, s.end, err = scanRecords(f, s.id, l.size)
+	}
+	if err != nil {
+		return err
 	}
 	if len(l.recs) == 0 {
-		return
+		return errBadFormat
 	}
-	s.f, l.drop = f, false
+	s.f = f
 	for i := range l.recs {
 		r := &l.recs[i]
-		// Not yet verified: the first read checks the hash.
-		d.idx.insert(&r.hash, location{s.id, r.off}, r.size, false)
+		// Not marked verified: the first read checks the hash.
+		d.idx.insert(&r.hash, entry{location: location{s.id, r.off}, meta: r.size})
 	}
+	return nil
 }
 
 // resume reopens the newest segment of a queue for appending, so that restarts
@@ -310,17 +331,20 @@ func (d *diskTier) read(h *Hash, size int64, p []byte, off int64, touch bool) (n
 			continue
 		}
 		want := max(min(int64(len(p)), e.size()-off), 0)
-		err := d.verify(h, e, s)
-		if err == nil && want > 0 {
-			if err = readFull(s.f, p[:want], int64(e.off)+off); err != nil {
-				d.ioErrors.Add(1)
-			}
+		e, err := d.verify(h, e, s)
+		if err == nil {
+			err = s.read(&e, p[:want], off)
 		}
 		s.mu.RUnlock()
 		if err == errMoved {
 			continue
 		}
 		if err != nil {
+			if err == errCorrupt {
+				d.corrupt.Add(1)
+			} else {
+				d.ioErrors.Add(1)
+			}
 			d.idx.remove(h, e.location)
 			return 0, 0, false, false
 		}
@@ -331,35 +355,41 @@ func (d *diskTier) read(h *Hash, size int64, p []byte, off int64, touch bool) (n
 
 var hashBuffers = sync.Pool{New: func() any { b := make([]byte, 128<<10); return &b }}
 
-// verify checks a chunk's hash on its first read since startup. Records written
-// by this process were hashed in memory and need no check. The caller holds
-// s.mu shared.
-func (d *diskTier) verify(h *Hash, e entry, s *segment) error {
+// verify checks a chunk's hash on its first read since startup, and records the
+// block checksums that every read is checked against. Chunks written by this
+// process were hashed in memory and have them already. It returns the up-to-date
+// entry. The caller holds s.mu shared.
+func (d *diskTier) verify(h *Hash, e entry, s *segment) (entry, error) {
 	if e.verified() {
-		return nil
+		return e, nil
 	}
 	mu := &d.verifyMu[int(h[2])%len(d.verifyMu)]
 	mu.Lock()
 	defer mu.Unlock()
 	if now, ok := d.idx.get(h); !ok || now.location != e.location {
-		return errMoved
+		return e, errMoved
 	} else if now.verified() {
-		return nil
+		return now, nil
 	}
 	buf := hashBuffers.Get().(*[]byte)
 	defer hashBuffers.Put(buf)
-	sum := sha256.New()
-	if _, err := io.CopyBuffer(struct{ io.Writer }{sum},
-		struct{ io.Reader }{io.NewSectionReader(s.f, int64(e.off), e.size())}, *buf); err != nil {
-		d.ioErrors.Add(1)
-		return err
+	sha := sha256.New()
+	var sums []uint32
+	for off := int64(0); off < e.size(); {
+		b := (*buf)[:min(int64(len(*buf)), e.size()-off)] // whole blocks
+		if err := readFull(s.f, b, int64(e.off)+off); err != nil {
+			return e, err
+		}
+		sha.Write(b)
+		sums = appendSums(sums, b)
+		off += int64(len(b))
 	}
-	if Hash(sum.Sum(nil)) != *h {
-		d.corrupt.Add(1)
-		return errors.New("chunk corrupt on disk")
+	if Hash(sha.Sum(nil)) != *h {
+		return e, errCorrupt
 	}
-	d.idx.update(h, e.location, func(e *entry) { e.meta |= verifiedBit })
-	return nil
+	e.setVerified(s.addSums(sums))
+	d.idx.update(h, e.location, func(now *entry) { now.setVerified(e.sum) })
+	return e, nil
 }
 
 // ---- writing ----
@@ -442,6 +472,7 @@ func (d *diskTier) append(kind segKind, p pendingRecord, data []byte, evicting b
 		return err
 	}
 	p.size = uint32(len(data))
+	p.sum = s.addSums(appendSums(nil, data))
 	if len(data) >= directWrite {
 		if err := d.flush(s); err != nil {
 			return err
@@ -496,12 +527,14 @@ func (d *diskTier) publish(s *segment, p *pendingRecord) {
 	s.records = append(s.records, p.record)
 	loc := location{s.id, p.off}
 	if !p.moved {
-		d.idx.insert(&p.hash, loc, p.size, true)
+		e := entry{location: loc, meta: p.size}
+		e.setVerified(p.sum)
+		d.idx.insert(&p.hash, e)
 		return
 	}
 	d.idx.update(&p.hash, p.from, func(e *entry) {
 		e.location = loc
-		e.meta |= verifiedBit
+		e.setVerified(p.sum)
 		e.decay()
 	})
 	d.rewritten.Add(int64(p.size))
@@ -610,8 +643,8 @@ type keepMode int
 
 const (
 	keepNone keepMode = iota
-	keepHalf          // copy them to the main queue, up to half the segment
-	keepAll           // same, but if they fill more than half, requeue the segment as is
+	keepHalf          // copy them to the main queue, up to survivorQuota
+	keepAll           // same, but if they exceed the quota, requeue the segment as is
 )
 
 // maxRequeues bounds the segments one insert may requeue before it must free one.
@@ -631,7 +664,14 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 		kind = kindMain
 	}
 	if len(d.sealed[kind]) == 0 {
-		return false
+		// The budget comes before files that a later start might be able to read.
+		if len(d.unread) == 0 {
+			return false
+		}
+		z := d.unread[0]
+		d.unread = d.unread[1:]
+		d.unlink(z.path, z.charge)
+		return true
 	}
 	v := d.sealed[kind][0]
 	d.sealed[kind] = slices.Delete(d.sealed[kind], 0, 1)
@@ -652,13 +692,14 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 		var reused int64
 		for _, r := range recs {
 			e, ok := d.idx.get(&r.hash)
-			if !ok || e.location != (location{v.id, r.off}) || e.freq() == 0 {
+			f := e.usage().freq
+			if !ok || e.location != (location{v.id, r.off}) || f == 0 {
 				continue
 			}
-			picks[e.freq()] = append(picks[e.freq()], r)
+			picks[f] = append(picks[f], r)
 			reused += int64(r.size) + recHeaderSize
 		}
-		if mode == keepAll && reused > v.end/2 {
+		if mode == keepAll && reused > d.survivorQuota(v) {
 			d.requeue(v, recs)
 			return true
 		}
@@ -673,8 +714,8 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 			continue // moved, or dropped earlier as corrupt
 		}
 		d.evictions.Add(1)
-		if kind == kindProbation && e.seen != 0 { // prefetched but never read: forget it
-			d.ghost.add(&recs[i].hash)
+		if u := e.usage(); kind == kindProbation {
+			d.ghost.drop(&recs[i].hash, e.size(), u.wasRead())
 		}
 	}
 	d.editTable(func(t map[uint32]*segment) { delete(t, v.id) })
@@ -686,7 +727,7 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 	return true
 }
 
-// requeue moves a mostly re-used segment to the back of the main queue without
+// requeue moves a segment with many re-used chunks to the back of the main queue without
 // rewriting it. Lowering the frequencies ensures it does not go round for ever.
 func (d *diskTier) requeue(v *segment, recs []record) {
 	for i := range recs {
@@ -701,11 +742,14 @@ func (d *diskTier) requeue(v *segment, recs []record) {
 	d.sealed[kindMain] = append(d.sealed[kindMain], v)
 }
 
-// copySurvivors moves chunks to the main queue, most used first, up to half the
-// segment so that the eviction makes progress. Any failure just leaves the
-// remaining chunks to be evicted.
+// survivorQuota is how much of a segment may be copied when it is evicted: half,
+// so that the eviction makes progress, and no more than maxCopy.
+func (d *diskTier) survivorQuota(v *segment) int64 { return min(v.end/2, d.maxCopy) }
+
+// copySurvivors moves chunks to the main queue, most used first, up to the quota.
+// Any failure just leaves the remaining chunks to be evicted.
 func (d *diskTier) copySurvivors(v *segment, picks [maxFreq + 1][]record) {
-	quota := min(v.end/2, maxSurvivors)
+	quota := d.survivorQuota(v)
 	var buf []byte
 	for f := maxFreq; f > 0; f-- {
 		for _, r := range picks[f] {

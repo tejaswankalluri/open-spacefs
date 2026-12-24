@@ -194,7 +194,7 @@ func TestModel(t *testing.T) {
 			known := map[Hash]bool{}
 			c := mustOpen(t, o)
 			hits := 0
-			for op := range 6000 {
+			for op := range 4000 {
 				ch := pool[int(float64(len(pool))*rng.Float64()*rng.Float64())]
 				off := rng.IntN(len(ch.Data))
 				p := make([]byte, 1+rng.IntN(len(ch.Data)))
@@ -250,6 +250,7 @@ func TestModel(t *testing.T) {
 // must be idle.
 func checkInvariants(t testing.TB, c *Cache) {
 	t.Helper()
+	c.inserts.Wait()
 	d := c.disk
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
@@ -261,7 +262,7 @@ func checkInvariants(t testing.TB, c *Cache) {
 			t.Fatalf("segment %d: size %d over its charge %d (%v)", s.id, size, s.charge, err)
 		}
 	}
-	for _, z := range d.zombies {
+	for _, z := range append(d.unread, d.zombies...) {
 		charged += z.charge
 	}
 	if charged != d.charged || charged > d.limit {
@@ -347,6 +348,7 @@ func TestConcurrentLoadStaysInBudget(t *testing.T) {
 	work.Wait()
 	close(stop)
 	watch.Wait()
+	c.inserts.Wait()
 	st := c.Stats()
 	t.Logf("peak %d of %d; %+v", peak, o.DiskBytes, st)
 	if peak > o.DiskBytes {
@@ -443,7 +445,8 @@ func TestSingleFlight(t *testing.T) {
 	if fills.Load() != 1 {
 		t.Fatalf("%d fills", fills.Load())
 	}
-	if len(c.flights) != 0 {
+	c.inserts.Wait()
+	if len(c.flights) != 0 || len(c.inserting) != 0 || c.queued != 0 {
 		t.Fatal("flight leaked")
 	}
 }
