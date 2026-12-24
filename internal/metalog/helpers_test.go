@@ -91,9 +91,18 @@ func (m *machine) id() TxnID {
 	return TxnID{m.stream, m.n}
 }
 
+// try commits ops. If that fails without an outcome it gives the transaction
+// up, and with it the stream.
 func (m *machine) try(ops ...Op) (Result, error) {
-	return m.l.Commit(context.Background(), Request{ID: m.id(), Ops: ops})
+	r, err := m.l.Commit(context.Background(), Request{ID: m.id(), Ops: ops})
+	var rej *RejectError
+	if err != nil && !errors.As(err, &rej) {
+		m.fresh()
+	}
+	return r, err
 }
+
+func (m *machine) fresh() { m.stream, m.n = NewID(), 0 }
 
 func (m *machine) do(ops ...Op) Result {
 	m.t.Helper()
@@ -106,12 +115,22 @@ func (m *machine) sync() {
 }
 
 func (m *machine) inode(ino uint64) *Inode {
-	var n *Inode
-	check(m.t, m.st.View(context.Background(), func(v View) (err error) {
-		n, err = v.Inode(ino)
-		return err
-	}))
-	return n
+	m.st.mu.RLock()
+	defer m.st.mu.RUnlock()
+	return m.st.l.full(ino)
+}
+
+// full returns an inode of a whole state with its content.
+func (l *layer) full(ino uint64) *Inode {
+	n := l.inodes[ino]
+	if n == nil {
+		return nil
+	}
+	c := *n
+	if x := l.contents[ino]; x != nil {
+		c.Content = *x
+	}
+	return &c
 }
 
 func (m *machine) child(dir uint64, name string) uint64 {

@@ -3,10 +3,9 @@ package metalog
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"sync"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -31,15 +30,22 @@ type layer struct {
 	base View
 
 	pos    *Position
-	inodes map[uint64]*Inode
-	names  map[childKey]uint64
+	inodes map[uint64]*Inode // Content has only Size
+	// contents of files; an inode that is hidden or no file has no content.
+	contents map[uint64]*Content
+	names    map[childKey]uint64
+	// fresh are the directories that were made here. The base has no entries of
+	// them, but if it is not fully loaded it could not say so.
+	fresh  map[uint64]bool
 	counts map[uint64]int64 // change against the base
 	copies map[copyKey]uint64
 	alias  map[uint64]uint64
 	packs  map[pack.ID]*PackInfo
 	remaps map[remapKey]*pack.Ref
-	floors map[ID]uint64
-	txns   map[ID]map[uint64]uint64
+	// unmapped are packs whose remaps in the base are hidden.
+	unmapped map[pack.ID]bool
+	floors   map[ID]uint64
+	txns     map[ID]map[uint64]uint64
 }
 
 func set[K comparable, V any](m *map[K]V, k K, v V) {
@@ -71,12 +77,21 @@ func (l *layer) Inode(ino uint64) (*Inode, error) {
 	return lookup(l, l.inodes, ino, func() (*Inode, error) { return l.base.Inode(ino) })
 }
 
+func (l *layer) Content(ino uint64) (*Content, error) {
+	return lookup(l, l.contents, ino, func() (*Content, error) { return l.base.Content(ino) })
+}
+
 func (l *layer) Child(parent uint64, name string) (uint64, error) {
-	return lookup(l, l.names, childKey{parent, name}, func() (uint64, error) { return l.base.Child(parent, name) })
+	return lookup(l, l.names, childKey{parent, name}, func() (uint64, error) {
+		if l.fresh[parent] {
+			return 0, nil
+		}
+		return l.base.Child(parent, name)
+	})
 }
 
 func (l *layer) ChildCount(ino uint64) (int64, error) {
-	if l.base == nil {
+	if l.base == nil || l.fresh[ino] {
 		return l.counts[ino], nil
 	}
 	n, err := l.base.ChildCount(ino)
@@ -96,7 +111,12 @@ func (l *layer) Pack(id pack.ID) (*PackInfo, error) {
 }
 
 func (l *layer) Remap(from pack.ID, h pack.Hash) (*pack.Ref, error) {
-	return lookup(l, l.remaps, remapKey{from, h}, func() (*pack.Ref, error) { return l.base.Remap(from, h) })
+	return lookup(l, l.remaps, remapKey{from, h}, func() (*pack.Ref, error) {
+		if l.unmapped[from] {
+			return nil, nil
+		}
+		return l.base.Remap(from, h)
+	})
 }
 
 func (l *layer) Floor(stream ID) (uint64, error) {
@@ -110,12 +130,40 @@ func (l *layer) TxnSeq(id TxnID) (uint64, error) {
 	return lookup(l, l.txns[id.Stream], id.N, func() (uint64, error) { return l.base.TxnSeq(id) })
 }
 
+func (l *layer) HasTxn(stream ID, from uint64) (bool, error) {
+	floor, err := l.Floor(stream)
+	if err != nil {
+		return false, err
+	}
+	from = max(from, floor)
+	for n := range l.txns[stream] {
+		if n >= from {
+			return true, nil
+		}
+	}
+	if l.base == nil {
+		return false, nil
+	}
+	return l.base.HasTxn(stream, from)
+}
+
 func (l *layer) SetPosition(p Position) error { l.pos = &p; return nil }
 
 func (l *layer) PutInode(n *Inode) error {
-	if err := l.dropLinks(n.Ino); err != nil {
+	old, err := l.dropLinks(n.Ino)
+	if err != nil {
 		return err
 	}
+	if n.Type == TypeFile && (old == nil || old.Ver != n.Ver) {
+		c := n.Content
+		set(&l.contents, n.Ino, &c)
+	}
+	if n.Type == TypeDir && old == nil && l.base != nil {
+		set(&l.fresh, n.Ino, true)
+	}
+	bare := *n
+	bare.Content = Content{Size: n.Content.Size}
+	n = &bare
 	set(&l.inodes, n.Ino, n)
 	if n.Ino != RootIno {
 		set(&l.names, childKey{n.Parent, n.Name}, n.Ino)
@@ -128,20 +176,25 @@ func (l *layer) PutInode(n *Inode) error {
 }
 
 func (l *layer) DeleteInode(ino uint64) error {
-	if err := l.dropLinks(ino); err != nil {
+	if _, err := l.dropLinks(ino); err != nil {
 		return err
 	}
 	set(&l.inodes, ino, nil)
+	set(&l.contents, ino, nil)
 	return nil
 }
 
 func (l *layer) count(dir uint64, by int64) { set(&l.counts, dir, l.counts[dir]+by) }
 
-// dropLinks removes the index entries of the stored version of ino.
-func (l *layer) dropLinks(ino uint64) error {
+// dropLinks removes the index entries of the stored version of ino and returns
+// that. What a partly loaded base does not know is new.
+func (l *layer) dropLinks(ino uint64) (*Inode, error) {
 	old, err := l.Inode(ino)
+	if errors.Is(err, ErrNotLoaded) {
+		return nil, nil
+	}
 	if err != nil || old == nil {
-		return err
+		return nil, err
 	}
 	if ino != RootIno {
 		set(&l.names, childKey{old.Parent, old.Name}, 0)
@@ -150,7 +203,7 @@ func (l *layer) dropLinks(ino uint64) error {
 	if old.Origin != 0 {
 		set(&l.copies, copyKey{old.Origin, old.Ver}, 0)
 	}
-	return nil
+	return old, nil
 }
 
 func (l *layer) PutAlias(ino, to uint64) error { set(&l.alias, ino, to); return nil }
@@ -175,12 +228,37 @@ func (l *layer) SetFloor(stream ID, n uint64) error {
 	return nil
 }
 
+func (l *layer) MoveContent(ino uint64, c Content) error {
+	set(&l.contents, ino, &c)
+	return nil
+}
+
+func (l *layer) Patch(ino uint64, _ *Change) error {
+	return fmt.Errorf("metalog: patch of inode %d in a complete state", ino)
+}
+
+func (l *layer) DeletePack(id pack.ID) error {
+	set(&l.packs, id, nil)
+	set(&l.unmapped, id, true)
+	maps.DeleteFunc(l.remaps, func(k remapKey, _ *pack.Ref) bool { return k.from == id })
+	return nil
+}
+
+func (l *layer) DeleteAlias(ino uint64) error { set(&l.alias, ino, 0); return nil }
+
+func (l *layer) DeleteStream(stream ID) error {
+	set(&l.floors, stream, 0)
+	delete(l.txns, stream)
+	return nil
+}
+
 // mergeInto moves the differences of l into l.base, which must be to.
 func (l *layer) mergeInto(to *layer) {
 	if l.pos != nil {
 		to.pos = l.pos
 	}
 	merge(to, &to.inodes, l.inodes, func(n *Inode) bool { return n == nil })
+	merge(to, &to.contents, l.contents, func(c *Content) bool { return c == nil })
 	merge(to, &to.names, l.names, func(n uint64) bool { return n == 0 })
 	merge(to, &to.copies, l.copies, func(n uint64) bool { return n == 0 })
 	for ino, by := range l.counts {
@@ -188,12 +266,27 @@ func (l *layer) mergeInto(to *layer) {
 			delete(to.counts, ino)
 		}
 	}
-	never := func(uint64) bool { return false }
-	merge(to, &to.alias, l.alias, never)
+	merge(to, &to.alias, l.alias, func(n uint64) bool { return n == 0 })
+	for id := range l.unmapped {
+		_ = to.DeletePack(id)
+	}
 	merge(to, &to.packs, l.packs, func(p *PackInfo) bool { return p == nil })
 	merge(to, &to.remaps, l.remaps, func(r *pack.Ref) bool { return r == nil })
 	for stream, n := range l.floors {
-		_ = to.SetFloor(stream, n)
+		if n == 0 {
+			_ = to.DeleteStream(stream)
+		} else {
+			_ = to.SetFloor(stream, n)
+		}
+	}
+	if to.base != nil {
+		for ino := range l.fresh {
+			set(&to.fresh, ino, true)
+		}
+	}
+	if to.base == nil {
+		maps.DeleteFunc(to.floors, func(_ ID, n uint64) bool { return n == 0 })
+		to.unmapped = nil
 	}
 	for stream, txns := range l.txns {
 		for n, seq := range txns {
@@ -264,6 +357,7 @@ func (m *MemState) Clone() *MemState {
 	defer m.mu.RUnlock()
 	c := *m.l
 	c.inodes, c.names, c.counts = maps.Clone(c.inodes), maps.Clone(c.names), maps.Clone(c.counts)
+	c.contents = maps.Clone(c.contents)
 	c.copies, c.alias, c.packs = maps.Clone(c.copies), maps.Clone(c.alias), maps.Clone(c.packs)
 	c.remaps, c.floors, c.txns = maps.Clone(c.remaps), maps.Clone(c.floors), maps.Clone(c.txns)
 	for stream, t := range c.txns {
@@ -272,39 +366,38 @@ func (m *MemState) Clone() *MemState {
 	return &MemState{l: &c}
 }
 
-// Digest returns a hash of everything the state holds. States that applied the
-// same log have the same digest. It is slow and meant for tests.
+// Digest returns the Digest of the whole state. It is slow and meant for tests.
 func (m *MemState) Digest() [sha256.Size]byte {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	h := sha256.New()
-	pos, _ := m.l.Position()
-	fmt.Fprintf(h, "%+v\n", pos)
-	for _, ino := range slices.Sorted(maps.Keys(m.l.inodes)) {
-		n := *m.l.inodes[ino]
-		content, err := AppendContent(nil, &n.Content)
-		if err != nil {
-			fmt.Fprintf(h, "bad content: %v\n", err)
-		}
-		n.Content = Content{}
-		fmt.Fprintf(h, "%+v %x\n", n, content)
-	}
-	// The remaining maps are small or derived; fmt prints maps sorted by key,
-	// but not through pointers.
-	packs := map[pack.ID]PackInfo{}
-	for id, p := range m.l.packs {
-		packs[id] = *p
-	}
-	remaps := map[remapKey]pack.Ref{}
-	for k, r := range m.l.remaps {
-		remaps[k] = *r
-	}
-	fmt.Fprintln(h, m.l.names, m.l.counts, m.l.copies, m.l.alias, packs, remaps, m.l.floors)
-	for _, stream := range slices.SortedFunc(maps.Keys(m.l.txns), func(a, b ID) int { return slices.Compare(a[:], b[:]) }) {
-		if t := m.l.txns[stream]; len(t) > 0 {
-			_ = binary.Write(h, binary.LittleEndian, stream)
-			fmt.Fprintln(h, t)
+	return m.l.digest()
+}
+
+func (l *layer) digest() [sha256.Size]byte {
+	var d Digest
+	pos, _ := l.Position()
+	d.Position(pos)
+	for ino, n := range l.inodes {
+		if err := d.Inode(n, l.contents[ino]); err != nil {
+			panic(err) // contents are checked before they get here
 		}
 	}
-	return [sha256.Size]byte(h.Sum(nil))
+	for ino, to := range l.alias {
+		d.Alias(ino, to)
+	}
+	for _, p := range l.packs {
+		d.Pack(p)
+	}
+	for k, to := range l.remaps {
+		d.Remap(k.from, *to)
+	}
+	for stream, n := range l.floors {
+		d.Floor(stream, n)
+	}
+	for stream, txns := range l.txns {
+		for n, seq := range txns {
+			d.Txn(TxnID{stream, n}, seq)
+		}
+	}
+	return d.Sum()
 }

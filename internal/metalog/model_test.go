@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -41,11 +42,11 @@ type actor struct {
 func (a *actor) start(st *MemState) {
 	a.m = openMachine(a.t, a.b, a.name, st, func(l *Log) { l.retry.attempts = 4 })
 	a.stream, a.n = NewID(), 0
-	a.tickets = nil
+	a.tickets = make([]*Ticket, len(a.wal))
 	for i := range a.wal {
 		a.wal[i].Resubmit = true
-		a.tickets = append(a.tickets, a.m.l.Submit(a.wal[i]))
 	}
+	a.collect()
 }
 
 // crash drops everything but the wal and a state that may be old.
@@ -65,10 +66,11 @@ func (a *actor) submit(ops ...Op) {
 	req := Request{ID: TxnID{a.stream, a.n}, Ops: ops}
 	a.wal = append(a.wal, req)
 	a.sent[req.ID] = ops
-	if slices.Contains(a.tickets, nil) { // something older has to go first
+	if a.wal[0].ID.Stream != a.stream { // an old stream has to be finished first
 		a.tickets = append(a.tickets, nil)
 		return
 	}
+	// Something older may have failed this moment. The Log has to notice.
 	a.tickets = append(a.tickets, a.m.l.Submit(req))
 }
 
@@ -96,22 +98,24 @@ func (a *actor) collect() {
 			}
 			a.acked[req.ID] = x.res
 		case errors.As(x.err, &rej):
-			if errors.Is(x.err, ErrDiverged) || errors.Is(x.err, ErrInvalid) || errors.Is(x.err, ErrTxnSettled) {
+			if errors.Is(x.err, ErrDiverged) || errors.Is(x.err, ErrInvalid) {
 				a.t.Errorf("transaction %s: %v", req.ID, x.err)
 			}
 			a.rejected[req.ID] = x.err
+		case errors.Is(x.err, ErrTxnSettled):
+			a.t.Errorf("transaction %s: %v", req.ID, x.err)
+			a.rejected[req.ID] = x.err
 		default: // unknown, or not sent: stays in the wal
-			req.Resubmit = true
+			req.Resubmit = errors.Is(x.err, ErrOutcomeUnknown) || req.Resubmit
 			wal = append(wal, req)
 			tickets = append(tickets, nil)
 		}
 	}
-	// What failed goes in again, in order. If something is still queued it was
-	// submitted after the failure and has to wait for its turn, too.
+	// What failed goes in again, in order.
 	a.wal, a.tickets = wal, tickets
-	if !slices.ContainsFunc(tickets, func(x *Ticket) bool { return x != nil }) {
-		for i := range tickets {
-			a.tickets[i] = a.m.l.Submit(a.wal[i])
+	for i := range tickets {
+		if tickets[i] == nil && wal[i].ID.Stream == wal[0].ID.Stream {
+			a.tickets[i] = a.m.l.Submit(wal[i])
 		}
 	}
 	if len(a.wal) == 0 {
@@ -123,9 +127,11 @@ func (a *actor) collect() {
 func (a *actor) act() {
 	r := a.r
 	var all []*Inode
+	shown := map[uint64]uint64{} // versions in the state
 	a.m.st.mu.RLock()
 	for _, n := range a.m.st.l.inodes {
 		all = append(all, n)
+		shown[n.Ino] = n.Ver
 	}
 	a.m.st.mu.RUnlock()
 	slices.SortFunc(all, func(x, y *Inode) int { return int(x.Ino>>1) - int(y.Ino>>1) })
@@ -173,7 +179,7 @@ func (a *actor) act() {
 	case k < 9:
 		a.submit(&Remove{Ino: file.Ino, Seen: file.Ver})
 	case k < 10 && any.Ino != RootIno:
-		op := &Rename{Ino: any.Ino, Seen: any.Ver, Parent: dir, Name: name, ParentName: "moved"}
+		op := &Rename{Ino: any.Ino, Seen: any.Ver, SeenInLog: any.Ver == shown[any.Ino], Parent: dir, Name: name, ParentName: "moved"}
 		a.submit(op)
 	case k < 11: // the way editors save
 		tmp := newFile(file.Parent, "tmp"+name, body())
@@ -182,7 +188,7 @@ func (a *actor) act() {
 			Replace: file.Ino, ReplaceSeen: file.Ver,
 		})
 	default:
-		a.submit(&SetAttr{Ino: any.Ino, Seen: any.Ver, Mode: ptr(uint32(r.IntN(MaxMode)))})
+		a.submit(&SetAttr{Ino: any.Ino, Seen: any.Ver, SeenInLog: any.Ver == shown[any.Ino], Mode: ptr(uint32(r.IntN(MaxMode)))})
 	}
 }
 
@@ -273,6 +279,33 @@ func runModel(t *testing.T, seed uint64, machines, steps int) {
 		}
 	}
 
+	// Edits and creates of one stream landed before everything with a higher N,
+	// so nothing overtook what it may build on. Other changes can be refused, and
+	// if the answer to the PUT of that batch is lost, they are judged again later.
+	last := map[ID]uint64{}
+	ops := map[TxnID][]Op{}
+	for _, a := range actors {
+		maps.Copy(ops, a.sent)
+	}
+	for _, s := range readLog(t, mem) {
+		for _, x := range s.Txns {
+			refusable := slices.ContainsFunc(ops[x.ID], func(op Op) bool {
+				switch op.(type) {
+				case *Create, *Write:
+					return false
+				}
+				return true
+			})
+			if x.ID.N <= last[x.ID.Stream] {
+				if refusable {
+					continue
+				}
+				t.Errorf("transaction %s is behind number %d", x.ID, last[x.ID.Stream])
+			}
+			last[x.ID.Stream] = x.ID.N
+		}
+	}
+
 	// Every version that got in is still there, unless someone who had seen it
 	// replaced or deleted it.
 	written, gone := map[uint64]string{}, map[uint64]bool{}
@@ -299,6 +332,7 @@ func runModel(t *testing.T, seed uint64, machines, steps int) {
 		}
 	}
 	for _, n := range final.l.inodes {
+		n = final.l.full(n.Ino)
 		if want, ok := written[n.Ver]; ok {
 			if text(n) != want {
 				t.Errorf("version %d holds %q, written was %q", n.Ver, text(n), want)
@@ -340,6 +374,15 @@ func checkTree(t *testing.T, st *MemState) {
 	}
 	if len(st.l.names) != len(st.l.inodes)-1 {
 		t.Errorf("%d names for %d inodes", len(st.l.names), len(st.l.inodes))
+	}
+	for ino, n := range st.l.inodes {
+		c := st.l.contents[ino]
+		if (n.Type == TypeFile) != (c != nil) || c != nil && c.Size != n.Content.Size || len(n.Content.Chunks) > 0 {
+			t.Errorf("inode %d of type %d has content %+v, %+v", ino, n.Type, n.Content, c)
+		}
+		if n.Origin != 0 && st.l.copies[copyKey{n.Origin, n.Ver}] != ino {
+			t.Errorf("copy %d is not in the index", ino)
+		}
 	}
 	for ino, n := range st.l.counts {
 		if counts[ino] != n {
