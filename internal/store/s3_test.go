@@ -130,3 +130,62 @@ func TestS3Integration(t *testing.T) {
 		t.Fatalf("idempotent delete: %v", err)
 	}
 }
+
+// TestS3IntegrationConditional checks what the v3 metadata log relies on.
+func TestS3IntegrationConditional(t *testing.T) {
+	ctx := t.Context()
+	b := openTestBackend(t)
+	defer b.Close()
+
+	prefix := itestPrefix(t) + "/cond"
+	t.Cleanup(func() {
+		objs, _ := b.List(context.Background(), prefix+"/")
+		for _, o := range objs {
+			_ = b.Delete(context.Background(), o.Key)
+		}
+	})
+
+	key := prefix + "/a"
+	etag, err := b.PutIfAbsent(ctx, key, []byte("one"))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := b.PutIfAbsent(ctx, key, []byte("two")); !IsPreconditionFailed(err) {
+		t.Fatalf("second create = %v, want ErrPreconditionFailed", err)
+	}
+	next, err := b.PutIfMatch(ctx, key, []byte("three"), etag)
+	if err != nil {
+		t.Fatalf("cas: %v", err)
+	}
+	if _, err := b.PutIfMatch(ctx, key, []byte("four"), etag); !IsPreconditionFailed(err) {
+		t.Fatalf("stale cas = %v, want ErrPreconditionFailed", err)
+	}
+	if _, err := b.PutIfMatch(ctx, prefix+"/missing", []byte("x"), etag); !IsPreconditionFailed(err) {
+		t.Fatalf("cas on missing key = %v, want ErrPreconditionFailed", err)
+	}
+
+	for _, r := range []struct {
+		off, length int64
+		want        string
+	}{{0, 0, "three"}, {0, 5, "three"}, {0, 100, "three"}, {2, 2, "re"}, {2, 100, "ree"}, {5, 1, ""}, {5, 0, ""}} {
+		rc, info, err := b.GetWithInfo(ctx, key, r.off, r.length)
+		if err != nil {
+			t.Fatalf("get(%d,%d): %v", r.off, r.length, err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || string(got) != r.want || info.ETag != next || info.Size != 5 {
+			t.Fatalf("get(%d,%d) = %q %+v %v, want %q etag %s", r.off, r.length, got, info, err, r.want, next)
+		}
+	}
+
+	for _, k := range []string{"/b", "/c"} {
+		if _, err := b.PutIfAbsent(ctx, prefix+k, []byte(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	objs, err := b.ListAfter(ctx, prefix+"/", key, 1)
+	if err != nil || len(objs) != 1 || objs[0].Key != prefix+"/b" {
+		t.Fatalf("list after = %+v err=%v", objs, err)
+	}
+}

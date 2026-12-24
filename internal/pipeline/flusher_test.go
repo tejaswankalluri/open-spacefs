@@ -75,6 +75,22 @@ func (r *recording) List(ctx context.Context, p string) ([]store.ObjectInfo, err
 }
 func (r *recording) Close() error { return r.inner.Close() }
 
+func (r *recording) GetWithInfo(ctx context.Context, k string, o, l int64) (io.ReadCloser, store.ObjectInfo, error) {
+	return r.inner.GetWithInfo(ctx, k, o, l)
+}
+
+func (r *recording) PutIfAbsent(ctx context.Context, k string, body []byte) (string, error) {
+	return r.inner.PutIfAbsent(ctx, k, body)
+}
+
+func (r *recording) PutIfMatch(ctx context.Context, k string, body []byte, etag string) (string, error) {
+	return r.inner.PutIfMatch(ctx, k, body, etag)
+}
+
+func (r *recording) ListAfter(ctx context.Context, p, after string, limit int) ([]store.ObjectInfo, error) {
+	return r.inner.ListAfter(ctx, p, after, limit)
+}
+
 type memJournal struct {
 	mu        sync.Mutex
 	staged    map[string]string // "space/uuid/idx" -> key
