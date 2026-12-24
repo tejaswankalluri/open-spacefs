@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -179,6 +180,7 @@ func TestOpenOutcomeBlocksSeq(t *testing.T) {
 		must[string](t)(f.Backend.PutIfAbsent(t.Context(), key, []byte(body)))
 	}
 	f.onPut(nil)
+	m.fresh()
 	if r := m.do(newFile(RootIno, "h", "x")); r.Seq != 2 {
 		t.Errorf("landed at %d", r.Seq)
 	}
@@ -224,6 +226,7 @@ func TestCatchUpSettlesPending(t *testing.T) {
 	wantErr(t, err, ErrOutcomeUnknown)
 	m.l.b, f.lostAfter = f, 0
 	m.sync()
+	m.fresh()
 	wantTree(t, m.st, "f=x")
 	m.do(newFile(RootIno, "g", "x"))
 	if r := must[Result](t)(m.l.Commit(t.Context(), req)); !r.Duplicate {
@@ -327,6 +330,7 @@ func TestRefusedPutIsDefinite(t *testing.T) {
 	// An earlier process may have sent this one, so the refusal proves nothing.
 	_, err = m.l.Commit(t.Context(), Request{ID: m.id(), Ops: []Op{newFile(RootIno, "f", "x")}, Resubmit: true})
 	wantErr(t, err, ErrOutcomeUnknown)
+	m.fresh()
 	// Refused after an answer was lost: the first attempt may still land.
 	var n atomic.Int32
 	f.onPut(func(string, []byte) error {
@@ -415,7 +419,7 @@ func TestCancelDuringBuild(t *testing.T) {
 			}
 			stream := NewID()
 			ticket <- l.Submit(Request{ID: TxnID{stream, 1}, Ops: []Op{op}})
-			must[Result](t)(l.Commit(t.Context(), Request{ID: TxnID{stream, 2}, Ops: []Op{newFile(RootIno, "g", "x")}}))
+			must[Result](t)(l.Commit(t.Context(), Request{ID: TxnID{NewID(), 1}, Ops: []Op{newFile(RootIno, "g", "x")}}))
 			wantErr(t, err, context.Canceled)
 			if _, landed := txnSeqs(t, b)[TxnID{stream, 1}]; landed && !errors.Is(err, ErrOutcomeUnknown) {
 				t.Errorf("landed, although the caller got: %v", err)
@@ -442,7 +446,7 @@ func truncate(t testing.TB, b store.Backend, st *MemState, floor uint64, del boo
 	pos, _ := st.l.Position()
 	must[*StoredRoot](t)(UpdateRoot(ctx, b, testSpace, root, func(r *Root) error {
 		r.Checkpoint = &Checkpoint{Seq: pos.Seq, Nonce: pos.Nonce, Root: testRef(fill16(7), "page", 100)}
-		r.LogFloor = floor
+		r.LogFloor, r.LogFloorAt = floor, max(time.Now().UnixMilli(), r.LogFloorAt+TruncateGrace.Milliseconds())
 		return nil
 	}))
 	if del {
@@ -556,6 +560,25 @@ func TestSleeperCannotFork(t *testing.T) {
 func TestStamp(t *testing.T) {
 	a := now()
 	if d, ok := now().since(a); !ok || d < 0 || d > time.Minute {
+		t.Errorf("%v %v", d, ok)
+	}
+	back := stamp{wall: a.wall.Add(-2 * time.Hour)} // set back: nothing is certain
+	if _, ok := back.since(a); ok {
+		t.Error("a clock that went back is trusted")
+	}
+	// Only the wall clock noticed: there is no boot clock, and the monotonic one
+	// stood still. No exported call makes such a time.
+	type raw struct {
+		_    uint64
+		mono int64
+		_    *time.Location
+	}
+	noticed := stamp{wall: a.wall.Add(3 * time.Hour)}
+	(*raw)(unsafe.Pointer(&noticed.wall)).mono = (*raw)(unsafe.Pointer(&a.wall)).mono
+	if noticed.wall.Sub(a.wall) != 0 {
+		t.Fatal("time.Time looks different in this Go version")
+	}
+	if d, ok := noticed.since(stamp{wall: a.wall}); !ok || d < 3*time.Hour {
 		t.Errorf("%v %v", d, ok)
 	}
 	asleep := stamp{wall: a.wall, boot: a.boot + 3*time.Hour} // only the boot clock noticed
@@ -719,6 +742,10 @@ func TestSettled(t *testing.T) {
 	}
 	_, err := m.l.Commit(t.Context(), first)
 	wantErr(t, err, ErrTxnSettled)
+	var rej *RejectError
+	if errors.As(err, &rej) || errors.Is(err, ErrOutcomeUnknown) {
+		t.Errorf("it did land, but: %v", err)
+	}
 	if len(m.l.settled) != 0 {
 		m.do(newFile(RootIno, "i", "x"))
 	}
@@ -776,7 +803,7 @@ func TestApplyIsAtomicAndIdempotent(t *testing.T) {
 	other.Nonce = NewID()
 	wantErr(t, m.st.Apply(t.Context(), &other), ErrForked)
 	next := &Segment{Header: Header{Seq: 3, Writer: NewID(), Nonce: NewID(), Prev: segs[1].Nonce}, Txns: []Txn{
-		{TxnID{NewID(), 1}, []Record{&CreateRecord{newFile(RootIno, "h", "x").Inode}, &RemoveRecord{Ino: 55}}},
+		{TxnID{NewID(), 1}, []Record{&CreateRecord{newFile(RootIno, "h", "x").Inode}, &RemoveRecord{Ino: 55, At: Place{1, "f"}}}},
 	}}
 	wantErr(t, m.st.Apply(t.Context(), next), ErrDiverged)
 	if m.st.Digest() != before {
@@ -800,11 +827,14 @@ func TestApplyChecks(t *testing.T) {
 	dir := func(ino, parent uint64, name string) *CreateRecord {
 		return &CreateRecord{Inode{Ino: ino, Parent: parent, Name: name, Type: TypeDir}}
 	}
+	copied := func(ino, origin, ver uint64) *CreateRecord {
+		return &CreateRecord{Inode{Ino: ino, Parent: 1, Name: fmt.Sprint("copy", ino), Type: TypeFile, Ver: ver, Origin: origin}}
+	}
 	p, retiring := NewID(), NewID()
 	seg := &Segment{Header: Header{Seq: 1, Writer: NewID(), Nonce: NewID(), Prev: logID}, Txns: []Txn{{TxnID{stream, 5}, []Record{
-		dir(10, 1, "d"), dir(11, 10, "sub"), file(12, 1, "f"), file(13, 1, "g"),
+		dir(10, 1, "d"), dir(11, 10, "sub"), file(12, 1, "f"), file(13, 1, "g", InlineChunk([]byte("a"))),
 		&PackAddRecord{pack.ID(p), 100, pack.KindData}, &PackAddRecord{pack.ID(retiring), 100, pack.KindData},
-		&PackStateRecord{pack.ID(retiring), PackRetiring},
+		&PackStateRecord{pack.ID(retiring), PackRetiring}, copied(14, 60, 7), copied(15, 60, 8),
 	}}}, Floors: []Floor{{stream, 4}}}
 	check(t, st.Apply(t.Context(), seg))
 	before := st.Digest()
@@ -815,24 +845,39 @@ func TestApplyChecks(t *testing.T) {
 		})
 	}
 	for name, r := range map[string]Record{
-		"inode exists":         file(12, 1, "x"),
-		"name taken":           file(20, 1, "f"),
-		"no parent":            file(20, 99, "x"),
-		"parent is a file":     file(20, 12, "x"),
-		"unknown pack":         file(20, 1, "x", PackedChunk(testRef(fill16(9), "a", 5))),
-		"retiring pack":        file(20, 1, "x", PackedChunk(testRef(pack.ID(retiring), "a", 5))),
-		"wrong base":           &WriteRecord{Ino: 12, Base: 6, Ver: 8},
-		"write to a directory": &WriteRecord{Ino: 10, Base: 6, Ver: 8},
-		"cycle":                &RenameRecord{Ino: 10, Parent: 11, Name: "x"},
-		"rename onto another":  &RenameRecord{Ino: 12, Parent: 1, Name: "g"},
-		"replaces elsewhere":   &RenameRecord{Ino: 12, Parent: 1, Name: "x", Replaced: 13},
-		"file over directory":  &RenameRecord{Ino: 12, Parent: 10, Name: "sub", Replaced: 11},
-		"directory not empty":  &RemoveRecord{Ino: 10},
-		"alias of a live one":  &AliasRecord{Ino: 12, To: 10},
-		"alias to a file":      &AliasRecord{Ino: 50, To: 12},
-		"pack twice":           &PackAddRecord{pack.ID(p), 100, pack.KindData},
-		"pack skips a state":   &PackStateRecord{pack.ID(p), PackDeleted},
-		"remap of a live pack": &RemapRecord{pack.ID(p), testRef(fill16(9), "a", 5)},
+		"inode exists":           file(12, 1, "x"),
+		"name taken":             file(20, 1, "f"),
+		"no parent":              file(20, 99, "x"),
+		"parent is a file":       file(20, 12, "x"),
+		"unknown pack":           file(20, 1, "x", PackedChunk(testRef(fill16(9), "a", 5))),
+		"retiring pack":          file(20, 1, "x", PackedChunk(testRef(pack.ID(retiring), "a", 5))),
+		"wrong base":             &WriteRecord{Ino: 12, At: Place{1, "f"}, Base: 6, Ver: 8},
+		"write to a directory":   &WriteRecord{Ino: 10, At: Place{1, "d"}, Base: 6, Ver: 8},
+		"write elsewhere":        &WriteRecord{Ino: 12, At: Place{1, "x"}, Base: 7, Ver: 8},
+		"attr elsewhere":         &AttrRecord{Ino: 12, At: Place{10, "f"}, Mode: ptr(uint32(1))},
+		"rename elsewhere":       &RenameRecord{Ino: 12, At: Place{1, "x"}, Parent: 1, Name: "y"},
+		"remove elsewhere":       &RemoveRecord{Ino: 12, At: Place{1, "x"}},
+		"cycle":                  &RenameRecord{Ino: 10, At: Place{1, "d"}, Parent: 11, Name: "x"},
+		"rename onto another":    &RenameRecord{Ino: 12, At: Place{1, "f"}, Parent: 1, Name: "g"},
+		"replaces elsewhere":     &RenameRecord{Ino: 12, At: Place{1, "f"}, Parent: 1, Name: "x", Replaced: 13},
+		"file over directory":    &RenameRecord{Ino: 12, At: Place{1, "f"}, Parent: 10, Name: "sub", Replaced: 11},
+		"directory not empty":    &RemoveRecord{Ino: 10, At: Place{1, "d"}},
+		"alias of a live one":    &AliasRecord{Ino: 12, To: 10},
+		"alias to a file":        &AliasRecord{Ino: 50, To: 12},
+		"pack twice":             &PackAddRecord{pack.ID(p), 100, pack.KindData},
+		"pack skips a state":     &PackStateRecord{pack.ID(p), PackDeleted},
+		"second copy":            copied(20, 60, 7),
+		"copy becomes another":   &WriteRecord{Ino: 14, At: Place{1, "copy14"}, Base: 7, Ver: 8},
+		"relocate other bytes":   &RelocateRecord{Ino: 12, At: Place{1, "f"}, Ver: 7, Content: NewContent(InlineChunk([]byte("x")))},
+		"relocate, unknown pack": &RelocateRecord{Ino: 13, At: Place{1, "g"}, Ver: 7, Content: NewContent(PackedChunk(testRef(fill16(9), "a", 1)))},
+		"relocate old version":   &RelocateRecord{Ino: 12, At: Place{1, "f"}, Ver: 6},
+		"relocate a directory":   &RelocateRecord{Ino: 10, At: Place{1, "d"}, Ver: 7},
+		"forget a live pack":     &ForgetPackRecord{pack.ID(p)},
+		"forget an unknown":      &ForgetPackRecord{fill16(9)},
+		"no such alias":          &DropAliasRecord{Ino: 12},
+		"stream in use":          &DropStreamRecord{stream},
+		"unknown stream":         &DropStreamRecord{fill16(9)},
+		"remap of a live pack":   &RemapRecord{pack.ID(p), testRef(fill16(9), "a", 5)},
 	} {
 		if err := next(nil, TxnID{stream, 6}, r); !errors.Is(err, ErrDiverged) {
 			t.Errorf("%s: %v", name, err)

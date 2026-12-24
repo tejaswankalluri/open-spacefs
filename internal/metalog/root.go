@@ -44,7 +44,9 @@ type Root struct {
 	// segments, so a reader that is behind always sees a gap.
 	LogFloor uint64 `json:"log_floor"`
 	// LogFloorAt is when LogFloor was raised, in Unix milliseconds of the
-	// server's clock. Only the machine that truncates the log uses it.
+	// server's clock. Only the machine that truncates the log uses it. The floor
+	// must stay where it is for TruncateGrace after that: raising it more often
+	// would start the wait again each time, and nothing would ever be deleted.
 	LogFloorAt int64 `json:"log_floor_at,omitempty"`
 
 	// GC is the garbage collection lease, nil if nobody holds it.
@@ -227,8 +229,10 @@ func CreateRoot(ctx context.Context, b store.Backend, space string) (*StoredRoot
 
 // UpdateRoot replaces the ROOT cur by what change makes of it. LogID, Rev and
 // Updates are managed here. If another update came first it returns
-// ErrRootChanged: load ROOT and decide again. If it returns ErrOutcomeUnknown
-// the update may have landed; it can no longer land once ROOT has changed.
+// ErrRootChanged: load ROOT and decide again. Who raises LogFloor must set
+// LogFloorAt, at least TruncateGrace after the old one. If it returns
+// ErrOutcomeUnknown the update may have landed; it can no longer land once ROOT
+// has changed.
 //
 // The result may be newer than the caller's own update, if another writer built
 // on it already.
@@ -251,6 +255,15 @@ func UpdateRoot(ctx context.Context, b store.Backend, space string, cur *StoredR
 	if old, c := cur.Checkpoint, next.Checkpoint; next.LogFloor < cur.LogFloor ||
 		old != nil && (c == nil || c.Seq < old.Seq) {
 		return nil, fmt.Errorf("%w: root update moves the log floor or checkpoint back", ErrInvalid)
+	}
+	if next.LogFloor == cur.LogFloor {
+		if next.LogFloorAt != cur.LogFloorAt {
+			return nil, fmt.Errorf("%w: root update changes the time of an old log floor", ErrInvalid)
+		}
+	} else if at := time.UnixMilli(next.LogFloorAt); next.LogFloorAt <= 0 ||
+		cur.LogFloorAt > 0 && at.Sub(time.UnixMilli(cur.LogFloorAt)) < TruncateGrace {
+		return nil, fmt.Errorf("%w: log floor raised at %v, the last time was %v; wait %v in between",
+			ErrInvalid, at, time.UnixMilli(cur.LogFloorAt), TruncateGrace)
 	}
 	body, err := EncodeRoot(&next)
 	if err != nil {

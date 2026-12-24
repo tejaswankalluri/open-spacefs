@@ -21,7 +21,7 @@ func tree(st *MemState) []string {
 			if k.parent != dir {
 				continue
 			}
-			n := st.l.inodes[ino]
+			n := st.l.full(ino)
 			p := prefix + k.name
 			switch n.Type {
 			case TypeDir:
@@ -59,7 +59,7 @@ func TestConflictPairs(t *testing.T) {
 	const c = " (conflict B DATE)"
 	rm := func(n *Inode) Op { return &Remove{Ino: n.Ino, Seen: n.Ver} }
 	mv := func(n *Inode, dir uint64, name string) *Rename {
-		return &Rename{Ino: n.Ino, Seen: n.Ver, Parent: dir, Name: name, ParentName: "dir"}
+		return &Rename{Ino: n.Ino, Seen: n.Ver, SeenInLog: true, Parent: dir, Name: name, ParentName: "dir"}
 	}
 	over := func(n *Inode, old *Inode) *Rename {
 		r := mv(n, old.Parent, old.Name)
@@ -206,7 +206,7 @@ func TestConflictPairs(t *testing.T) {
 			func(world) []Op { return nil }, one(func(w world) Op { return over(w.e, w.d) }),
 			nil, "d/|d/sub/|f=f|g=g"},
 		{"attributes, edit",
-			one(func(w world) Op { return &SetAttr{Ino: w.f.Ino, Mode: ptr(uint32(0o600))} }), one(func(w world) Op { return edit(w.f, "B") }),
+			one(func(w world) Op { return &SetAttr{Ino: w.f.Ino, Seen: w.f.Ver, Mode: ptr(uint32(0o600))} }), one(func(w world) Op { return edit(w.f, "B") }),
 			nil, "f=B|g=g|d/|e/|e/sub/"},
 		{"delete, attributes",
 			one(func(w world) Op { return rm(w.f) }), one(func(w world) Op { return &SetAttr{Ino: w.f.Ino, Seen: w.f.Ver, Mtime: ptr(int64(5))} }),
@@ -312,7 +312,7 @@ func TestPackRules(t *testing.T) {
 	reject(ErrPackState, &RemapChunk{p1, testRef(p2, "one", 10)}) // p1 is not retiring
 
 	paged := newFile(RootIno, "paged", "")
-	paged.Inode.Content = NewPagedContent([]Chunk{PackedChunk(testRef(p1, "one", 10))}, []pack.Ref{testRef(meta, "page", 10)})
+	paged.Inode.Content = NewPagedContent([]Chunk{PackedChunk(testRef(p1, "one", 10))}, []Page{{testRef(meta, "page", 10), 10}})
 	m.do(paged)
 
 	m.do(&SetPackState{p1, PackRetiring})
@@ -403,4 +403,170 @@ func TestRejects(t *testing.T) {
 	if len(slices.Collect(maps.Keys(m.st.l.inodes))) != 3 {
 		t.Error("stray inodes")
 	}
+}
+
+// TestAtomicSaves: an editor that saves by writing a new file and renaming it
+// over the old one leaves one conflict copy, not one per save.
+func TestAtomicSaves(t *testing.T) {
+	b := newSpace(t)
+	A, B := newMachine(t, b, "A"), newMachine(t, b, "B")
+	f := newFile(RootIno, "report.docx", "v0")
+	A.do(f)
+	B.sync()
+	A.do(edit(&f.Inode, "from A"))
+	cur := &f.Inode
+	for i := range 5 {
+		tmp := newFile(RootIno, fmt.Sprint("~tmp", i), fmt.Sprint("save ", i))
+		B.do(tmp)
+		r := B.do(&Rename{Ino: tmp.Inode.Ino, Seen: tmp.Inode.Ver, Parent: RootIno, Name: "report.docx", Replace: cur.Ino, ReplaceSeen: cur.Ver})
+		if e := r.Effects[0]; !e.Diverted || e.Ino != tmp.Inode.Ino || e.Name == "report.docx" {
+			t.Errorf("save %d: %+v", i, e)
+		}
+		cur = &tmp.Inode
+	}
+	wantTree(t, B.st, "report.docx=from A", "report (conflict B DATE).docx=save 4")
+
+	// If the version to replace has moved and its name is free, both are kept.
+	g, h := newFile(RootIno, "g", "g"), newFile(RootIno, "h", "h")
+	B.do(g, h, &Rename{Ino: g.Inode.Ino, Seen: g.Inode.Ver, Parent: RootIno, Name: "g2"})
+	B.do(&Rename{Ino: h.Inode.Ino, Seen: h.Inode.Ver, Parent: RootIno, Name: "g", Replace: g.Inode.Ino, ReplaceSeen: g.Inode.Ver})
+	if B.child(RootIno, "g") != h.Inode.Ino || B.child(RootIno, "g2") != g.Inode.Ino {
+		t.Error(tree(B.st))
+	}
+}
+
+// TestRenameOfLostCopy: an edit of B went to a conflict copy, which others then
+// changed or deleted. What B does next to "its" file must not hit the file of A.
+func TestRenameOfLostCopy(t *testing.T) {
+	for _, how := range []string{"changed", "deleted"} {
+		t.Run(how, func(t *testing.T) {
+			b := newSpace(t)
+			A, B, C := newMachine(t, b, "A"), newMachine(t, b, "B"), newMachine(t, b, "C")
+			f := newFile(RootIno, "f", "v0")
+			A.do(f)
+			A.do(edit(&f.Inode, "from A"))
+			w := edit(&f.Inode, "from B")
+			copied := B.do(w).Effects[0].Ino
+			C.sync()
+			if n := C.inode(copied); how == "changed" {
+				C.do(edit(n, "from C"))
+			} else {
+				C.do(&Remove{Ino: n.Ino, Seen: n.Ver})
+			}
+			want := tree(C.st)
+			for _, op := range []Op{
+				&Rename{Ino: f.Inode.Ino, Seen: w.Ver, Parent: RootIno, Name: "B-final"},
+				&SetAttr{Ino: f.Inode.Ino, Seen: w.Ver, Mode: ptr(uint32(0))},
+			} {
+				_, err := B.try(op)
+				wantErr(t, err, ErrChanged)
+			}
+			wantTree(t, B.st, want...)
+			if m := B.inode(f.Inode.Ino).Mode; m != 0o644 {
+				t.Errorf("mode of A's file is %o", m)
+			}
+		})
+	}
+}
+
+// TestRenameOfChangedFile: a version from the log is enough to rename or change
+// a file that others have written to since, and the caller learns of that.
+func TestRenameOfChangedFile(t *testing.T) {
+	b := newSpace(t)
+	A, B := newMachine(t, b, "A"), newMachine(t, b, "B")
+	f := newFile(RootIno, "f", "v0")
+	A.do(f)
+	B.sync()
+	A.do(edit(&f.Inode, "from A"))
+	r := B.do(
+		&Rename{Ino: f.Inode.Ino, Seen: f.Inode.Ver, SeenInLog: true, Parent: RootIno, Name: "g"},
+		&SetAttr{Ino: f.Inode.Ino, Seen: f.Inode.Ver, SeenInLog: true, Mode: ptr(uint32(0o600))},
+		&Rename{Ino: f.Inode.Ino, Seen: f.Inode.Ver, SeenInLog: true, Parent: RootIno, Name: "g"}, // already there
+	)
+	for i, e := range r.Effects {
+		if !e.Unseen || e.Diverted || e.Ino != f.Inode.Ino {
+			t.Errorf("effect %d: %+v", i, e)
+		}
+	}
+	wantTree(t, B.st, "g=from A")
+
+	// Its own edit and then a rename, both still queued: nothing special.
+	n := B.inode(f.Inode.Ino)
+	w := edit(n, "from B")
+	r = B.do(w, &Rename{Ino: n.Ino, Seen: w.Ver, Parent: RootIno, Name: "h"})
+	if r.Effects[1].Unseen || r.Effects[1].Diverted {
+		t.Errorf("%+v", r.Effects[1])
+	}
+	wantTree(t, B.st, "h=from B")
+}
+
+// TestRenameTypeMismatch: a file cannot replace a directory or the reverse, even
+// one the caller has seen and that is empty.
+func TestRenameTypeMismatch(t *testing.T) {
+	m := newMachine(t, newSpace(t), "A")
+	f, d := newFile(RootIno, "f", "f"), newDir(RootIno, "d")
+	m.do(f, d)
+	m.do(&Rename{Ino: f.Inode.Ino, Seen: f.Inode.Ver, Parent: RootIno, Name: "d", Replace: d.Inode.Ino})
+	wantTree(t, m.st, "d/", "d (conflict A DATE)=f")
+	g := newFile(RootIno, "g", "g")
+	m.do(g, &Rename{Ino: d.Inode.Ino, Parent: RootIno, Name: "g", Replace: g.Inode.Ino, ReplaceSeen: g.Inode.Ver})
+	wantTree(t, m.st, "g (conflict A DATE)/", "d (conflict A DATE)=f", "g=g")
+}
+
+func TestConflictNameParts(t *testing.T) {
+	l := &layer{}
+	check(t, InitState(l, NewID()))
+	r := newResolver("h", time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC), l)
+	const c = " (conflict h 2026-12-25)"
+	for name, want := range map[string]string{
+		"report.txt":           "report" + c + ".txt",
+		"archive.tar.gz":       "archive" + c + ".tar.gz",
+		"archive.TAR.xz":       "archive" + c + ".TAR.xz",
+		"a.b.c":                "a.b" + c + ".c",
+		"noext":                "noext" + c,
+		".bashrc":              ".bashrc" + c,
+		".config.json":         ".config" + c + ".json",
+		"..x":                  "..x" + c,
+		"dot.":                 "dot." + c,
+		"Mr. Smith goes":       "Mr. Smith goes" + c,
+		"a.averyveryverylong":  "a.averyveryverylong" + c,
+		"x.\xff\xfe":           "x" + c + ".\xff\xfe",
+		".tar.gz":              ".tar" + c + ".gz",
+		"version 1.2 of it.md": "version 1.2 of it" + c + ".md",
+
+		strings.Repeat("n", 251) + ".doc":  strings.Repeat("n", 251-len(c)) + c + ".doc",
+		"nn" + strings.Repeat("\x80", 253): "nn" + strings.Repeat("\x80", 253-len(c)) + c,
+		strings.Repeat("\x80", 255):        strings.Repeat("\x80", 255-len(c)) + c,
+		"x" + strings.Repeat("ü", 127):     "x" + strings.Repeat("ü", (254-len(c))/2) + c,
+		strings.Repeat("\U0001F600", 63):   strings.Repeat("\U0001F600", (255-len(c))/4) + c,
+		strings.Repeat("a", 250) + ".日本":   "", // checked below only
+		strings.Repeat("ü.", 85):           "",
+		strings.Repeat("a.tar.gz.tar", 21): "",
+	} {
+		got := must[string](t)(r.conflictName(RootIno, name, TypeFile))
+		if want != "" && got != want {
+			t.Errorf("%q becomes %q, want %q", name, got, want)
+		}
+		if err := checkName(got); err != nil || !strings.Contains(got, c) || strings.HasPrefix(got, " ") {
+			t.Errorf("%q becomes %q: %v", name, got, err)
+		}
+	}
+	if got := must[string](t)(r.conflictName(RootIno, "v1.2", TypeDir)); got != "v1.2"+c {
+		t.Errorf("a folder becomes %q", got)
+	}
+}
+
+// TestMergedFolderRenames documents what happens to a folder that two machines
+// made and that each then renames: it is one folder, so the last name wins.
+func TestMergedFolderRenames(t *testing.T) {
+	b := newSpace(t)
+	A, B := newMachine(t, b, "A"), newMachine(t, b, "B")
+	da, db := newDir(RootIno, "tmp"), newDir(RootIno, "tmp")
+	A.do(da, newFile(da.Inode.Ino, "a", "A"))
+	B.do(db, newFile(db.Inode.Ino, "b", "B"))
+	A.do(&Rename{Ino: da.Inode.Ino, Parent: RootIno, Name: "projectA"})
+	if r := B.do(&Rename{Ino: db.Inode.Ino, Parent: RootIno, Name: "projectB"}); !r.Effects[0].Diverted {
+		t.Error("B is not told that this is another folder")
+	}
+	wantTree(t, B.st, "projectB/", "projectB/a=A", "projectB/b=B")
 }

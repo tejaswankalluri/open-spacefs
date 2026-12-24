@@ -148,6 +148,14 @@ func (e *encoder) parentIno(ino uint64) {
 	e.parent = ino
 }
 
+// place writes where an inode is. The top directory has no place.
+func (e *encoder) place(ino uint64, p Place) {
+	if ino != RootIno {
+		e.parentIno(p.Parent)
+		e.str(p.Name)
+	}
+}
+
 func (e *encoder) ref(r pack.Ref) {
 	e.pack(r.Pack)
 	e.byte(byte(r.Codec))
@@ -163,8 +171,9 @@ func (e *encoder) content(c *Content) {
 		e.byte(1)
 		e.uvarint(uint64(c.Size))
 		e.uvarint(uint64(len(c.Pages)))
-		for _, r := range c.Pages {
-			e.ref(r)
+		for _, p := range c.Pages {
+			e.ref(p.Ref)
+			e.uvarint(uint64(p.Len))
 		}
 		e.uvarint(uint64(len(c.PagePacks)))
 		for _, id := range c.PagePacks {
@@ -283,6 +292,7 @@ func (r *CreateRecord) encode(e *encoder) {
 
 func (r *WriteRecord) encode(e *encoder) {
 	e.u64(r.Ino)
+	e.place(r.Ino, r.At)
 	e.u64(r.Base)
 	e.u64(r.Ver)
 	e.u64(uint64(r.Mtime))
@@ -291,6 +301,7 @@ func (r *WriteRecord) encode(e *encoder) {
 
 func (r *AttrRecord) encode(e *encoder) {
 	e.u64(r.Ino)
+	e.place(r.Ino, r.At)
 	var which byte
 	if r.Mode != nil {
 		which |= 1
@@ -309,6 +320,7 @@ func (r *AttrRecord) encode(e *encoder) {
 
 func (r *RenameRecord) encode(e *encoder) {
 	e.u64(r.Ino)
+	e.place(r.Ino, r.At)
 	e.parentIno(r.Parent)
 	e.str(r.Name)
 	if r.Replaced == 0 {
@@ -319,7 +331,7 @@ func (r *RenameRecord) encode(e *encoder) {
 	e.u64(r.Replaced)
 }
 
-func (r *RemoveRecord) encode(e *encoder) { e.u64(r.Ino) }
+func (r *RemoveRecord) encode(e *encoder) { e.u64(r.Ino); e.place(r.Ino, r.At) }
 
 func (r *AliasRecord) encode(e *encoder) { e.u64(r.Ino); e.u64(r.To) }
 
@@ -332,6 +344,19 @@ func (r *PackAddRecord) encode(e *encoder) {
 func (r *PackStateRecord) encode(e *encoder) { e.pack(r.Pack); e.byte(byte(r.State)) }
 
 func (r *RemapRecord) encode(e *encoder) { e.pack(r.From); e.ref(r.To) }
+
+func (r *RelocateRecord) encode(e *encoder) {
+	e.u64(r.Ino)
+	e.place(r.Ino, r.At)
+	e.u64(r.Ver)
+	e.content(&r.Content)
+}
+
+func (r *ForgetPackRecord) encode(e *encoder) { e.pack(r.Pack) }
+
+func (r *DropAliasRecord) encode(e *encoder) { e.u64(r.Ino) }
+
+func (r *DropStreamRecord) encode(e *encoder) { e.stream(r.Stream) }
 
 // DecodeHeader checks the frame of a segment and returns its header. It works
 // for every format version, so a writer can tell whose segment it is looking
@@ -541,6 +566,13 @@ func (d *decoder) parentIno() uint64 {
 	return d.parent
 }
 
+func (d *decoder) place(ino uint64) Place {
+	if ino == RootIno {
+		return Place{}
+	}
+	return Place{Parent: d.parentIno(), Name: d.str(MaxName)}
+}
+
 func (d *decoder) ref() pack.Ref {
 	r := pack.Ref{Pack: d.pack(), Codec: pack.Codec(d.byte()), Cipher: pack.Cipher(d.byte())}
 	r.Off, r.StoredLen, r.Len = d.length(), d.length(), d.length()
@@ -552,7 +584,7 @@ func (d *decoder) ref() pack.Ref {
 const (
 	minChunk  = 3
 	minRef    = 1 + 2 + 3 + 32
-	minRecord = 3
+	minRecord = 2
 	minFloor  = 2
 )
 
@@ -560,13 +592,13 @@ func (d *decoder) content() Content {
 	var c Content
 	if d.optional() {
 		c.Size = d.length()
-		if n := d.count("pages", MaxPages, minRef); n > 0 {
-			c.Pages = make([]pack.Ref, n)
+		if n := d.count("pages", MaxPages, minRef+1); n > 0 {
+			c.Pages = make([]Page, n)
 		} else {
 			d.fail(ErrCorrupt, "paged content without pages")
 		}
 		for i := range c.Pages {
-			c.Pages[i] = d.ref()
+			c.Pages[i] = Page{d.ref(), d.length()}
 		}
 		if n := d.count("page packs", MaxBody/16, 16); n > 0 {
 			c.PagePacks = make([]pack.ID, n)
@@ -679,9 +711,11 @@ func (d *decoder) record() Record {
 		}
 		r = c
 	case tagWrite:
-		r = &WriteRecord{Ino: d.u64(), Base: d.u64(), Ver: d.u64(), Mtime: int64(d.u64()), Content: d.content()}
+		ino := d.u64()
+		r = &WriteRecord{Ino: ino, At: d.place(ino), Base: d.u64(), Ver: d.u64(), Mtime: int64(d.u64()), Content: d.content()}
 	case tagAttr:
 		a := &AttrRecord{Ino: d.u64()}
+		a.At = d.place(a.Ino)
 		which := d.byte()
 		if which > 3 {
 			d.fail(ErrUnsupported, "attribute set %#x", which)
@@ -696,7 +730,8 @@ func (d *decoder) record() Record {
 		}
 		r = a
 	case tagRename:
-		n := &RenameRecord{Ino: d.u64(), Parent: d.parentIno(), Name: d.str(MaxName)}
+		ino := d.u64()
+		n := &RenameRecord{Ino: ino, At: d.place(ino), Parent: d.parentIno(), Name: d.str(MaxName)}
 		if d.optional() {
 			if n.Replaced = d.u64(); n.Replaced == 0 {
 				d.fail(ErrCorrupt, "zero replaced inode in long form")
@@ -704,7 +739,8 @@ func (d *decoder) record() Record {
 		}
 		r = n
 	case tagRemove:
-		r = &RemoveRecord{Ino: d.u64()}
+		ino := d.u64()
+		r = &RemoveRecord{Ino: ino, At: d.place(ino)}
 	case tagAlias:
 		r = &AliasRecord{Ino: d.u64(), To: d.u64()}
 	case tagPackAdd:
@@ -713,6 +749,15 @@ func (d *decoder) record() Record {
 		r = &PackStateRecord{Pack: d.pack(), State: PackState(d.byte())}
 	case tagRemap:
 		r = &RemapRecord{From: d.pack(), To: d.ref()}
+	case tagRelocate:
+		ino := d.u64()
+		r = &RelocateRecord{Ino: ino, At: d.place(ino), Ver: d.u64(), Content: d.content()}
+	case tagForgetPack:
+		r = &ForgetPackRecord{Pack: d.pack()}
+	case tagDropAlias:
+		r = &DropAliasRecord{Ino: d.u64()}
+	case tagDropStream:
+		r = &DropStreamRecord{Stream: d.stream()}
 	default:
 		d.fail(ErrUnsupported, "record type %d", tag)
 	}
@@ -780,11 +825,17 @@ func decodeContent(b []byte, inline bool) (Content, error) {
 	return c, nil
 }
 
-// SplitPages encodes a chunk list that is too long for one Content. Store each
-// page as a chunk of a meta pack and pass the places to NewPagedContent. Inline
-// chunks are not allowed.
-func SplitPages(chunks []Chunk) ([][]byte, error) {
-	var pages [][]byte
+// EncodedPage is a page before it is stored.
+type EncodedPage struct {
+	Data []byte
+	Len  int64 // for Page.Len
+}
+
+// SplitPages encodes a chunk list that is too long for one Content. Store the
+// Data of each page as a chunk of a meta pack and pass the places to
+// NewPagedContent. Inline chunks are not allowed.
+func SplitPages(chunks []Chunk) ([]EncodedPage, error) {
+	var pages []EncodedPage
 	for start := 0; start < len(chunks); start += MaxChunks {
 		part := NewContent(chunks[start:min(start+MaxChunks, len(chunks))]...)
 		for _, ch := range part.Chunks {
@@ -796,19 +847,24 @@ func SplitPages(chunks []Chunk) ([][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		pages = append(pages, b)
+		pages = append(pages, EncodedPage{b, part.Size})
 	}
 	return pages, nil
 }
 
-// DecodePage returns the chunks of one page. The caller has checked its hash.
-func DecodePage(b []byte) ([]Chunk, error) {
+// Decode returns the chunks of page p from its stored bytes, whose hash the
+// caller has checked. They cover exactly p.Len bytes of the file, or the result
+// is ErrCorrupt.
+func (p Page) Decode(b []byte) ([]Chunk, error) {
 	c, err := decodeContent(b, false)
 	if err != nil {
 		return nil, err
 	}
 	if len(c.Chunks) == 0 {
 		return nil, fmt.Errorf("%w: page without chunks", ErrCorrupt)
+	}
+	if c.Size != p.Len {
+		return nil, fmt.Errorf("%w: page covers %d bytes, not %d", ErrCorrupt, c.Size, p.Len)
 	}
 	return c.Chunks, nil
 }

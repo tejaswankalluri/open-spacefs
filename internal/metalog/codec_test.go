@@ -50,15 +50,15 @@ func goldenSegment() *Segment {
 				}},
 				&CreateRecord{Inode{Ino: 102, Parent: 1, Name: "empty (conflict h 2026-12-25)", Type: TypeFile, Ver: 0x2222, Origin: 55}},
 				&CreateRecord{Inode{Ino: 103, Parent: 1, Name: "link", Type: TypeSymlink, Mode: 0o777, Mtime: 5, Target: "../x"}},
-				&WriteRecord{102, 0x2222, 0x3333, 9, Content{
-					Size: 70000000000, Pages: []pack.Ref{ref(meta, 16, 1000, "p0"), ref(meta, 1016, 900, "p1")},
+				&WriteRecord{102, Place{1, "empty (conflict h 2026-12-25)"}, 0x2222, 0x3333, 9, Content{
+					Size: 70000000000, Pages: []Page{{ref(meta, 16, 1000, "p0"), 1 << 35}, {ref(meta, 1016, 900, "p1"), 70000000000 - 1<<35}},
 					PagePacks: []pack.ID{data, neu},
 				}},
-				&AttrRecord{101, ptr(uint32(0o600)), ptr(int64(12))},
-				&AttrRecord{1, ptr(uint32(0o700)), nil},
-				&RenameRecord{103, 1, "new", 0},
-				&RenameRecord{103, 100, "café.txt", 101},
-				&RemoveRecord{103},
+				&AttrRecord{101, Place{100, "café.txt"}, ptr(uint32(0o600)), ptr(int64(12))},
+				&AttrRecord{1, Place{}, ptr(uint32(0o700)), nil},
+				&RenameRecord{103, Place{1, "link"}, 1, "new", 0},
+				&RenameRecord{103, Place{1, "new"}, 100, "café.txt", 101},
+				&RemoveRecord{103, Place{100, "café.txt"}},
 				&AliasRecord{200, 100},
 			}},
 			{TxnID{b, 301}, []Record{
@@ -66,6 +66,15 @@ func goldenSegment() *Segment {
 				&RemapRecord{data, ref(neu, 16, 1<<20, "one")},
 			}},
 			{ID: TxnID{a, 8}},
+			{TxnID{b, 302}, []Record{
+				&RelocateRecord{101, Place{100, "café.txt"}, 0x1111, NewContent(PackedChunk(ref(neu, 16, 1<<20, "one")), InlineChunk([]byte("hello")))},
+				&PackStateRecord{data, PackDeleted},
+				&ForgetPackRecord{data},
+				&PackStateRecord{meta, PackBarred},
+				&DropAliasRecord{200},
+				&DropStreamRecord{ID(fill16(0xc3))},
+				&DropStreamRecord{a},
+			}},
 		},
 	}
 }
@@ -166,6 +175,7 @@ func TestNewerSegment(t *testing.T) {
 		return sealBody(append(append([]byte{0, 0}, stream...), append([]byte{1, 1}, rec...)...))
 	}
 	ino := []byte{5, 0, 0, 0, 0, 0, 0, 0}
+	at := []byte{0, 1, 'a'} // in the top directory
 	create := func(rest ...byte) []byte {
 		return txn(slices.Concat([]byte{tagCreate, 0, 1, 'a'}, ino, rest)...)
 	}
@@ -173,13 +183,13 @@ func TestNewerSegment(t *testing.T) {
 	file := func(rest ...byte) []byte { return create(slices.Concat([]byte{1, 0}, mtime, ino, rest)...) }
 	for name, b := range map[string][]byte{
 		"record type 0":  txn(0, 0, 0),
-		"record type 10": txn(10, 0, 0),
+		"record type 14": txn(14, 0, 0),
 		"file type":      create(append([]byte{9, 0}, mtime...)...),
 		"mode":           create(append([]byte{2, 0x80, 0x20}, mtime...)...),
 		"origin flag":    file(2, 0, 0),
 		"content form":   file(0, 2, 0),
 		"chunk kind":     file(0, 0, 1, 9, 0, 0),
-		"attribute":      txn(slices.Concat([]byte{tagAttr}, ino, []byte{4})...),
+		"attribute":      txn(slices.Concat([]byte{tagAttr}, ino, at, []byte{4})...),
 		"pack state":     txn(slices.Concat([]byte{tagPackState, 0}, stream, []byte{9})...),
 		"pack kind":      txn(slices.Concat([]byte{tagPackAdd, 0}, stream, []byte{9, 9})...),
 		"chunk codec":    file(slices.Concat([]byte{0, 0, 1, 1, 0}, stream, []byte{1, 0, 16, 1, 1}, make([]byte, 32))...),
@@ -197,7 +207,7 @@ func TestNewerSegment(t *testing.T) {
 		"zero id":         sealBody(append([]byte{0, 0}, make([]byte, 18)...)),
 		"empty chunk":     file(0, 0, 1, 2, 0, 0),
 		"bad name":        txn(slices.Concat([]byte{tagCreate, 0, 1, '/'}, ino, []byte{2, 0}, mtime)...),
-		"no attributes":   txn(slices.Concat([]byte{tagAttr}, ino, []byte{0})...),
+		"no attributes":   txn(slices.Concat([]byte{tagAttr}, ino, at, []byte{0})...),
 		"cut record":      txn(tagRemove, 1, 2),
 	} {
 		if _, err := DecodeSegment(b, 1); !errors.Is(err, ErrCorrupt) {
@@ -271,24 +281,33 @@ func TestPages(t *testing.T) {
 		binary.LittleEndian.PutUint64(h[:], r.Uint64())
 		chunks[i] = PackedChunk(pack.Ref{Hash: h, Pack: packs[i*len(packs)/len(chunks)], Off: 16, StoredLen: 1 << 20, Len: 1 << 20})
 	}
-	pages := must[[][]byte](t)(SplitPages(chunks))
+	pages := must[[]EncodedPage](t)(SplitPages(chunks))
 	if len(pages) != 3 {
 		t.Fatalf("%d pages", len(pages))
 	}
 	var back []Chunk
-	var refs []pack.Ref
+	var stored []Page
 	meta := pack.NewID()
-	for _, p := range pages {
-		if len(p) > pack.MaxChunkLen {
-			t.Fatalf("a page of %d bytes does not fit a chunk", len(p))
+	for _, e := range pages {
+		n := int64(len(e.Data))
+		if n > pack.MaxChunkLen {
+			t.Fatalf("a page of %d bytes does not fit a chunk", n)
 		}
-		back = append(back, must[[]Chunk](t)(DecodePage(p))...)
-		refs = append(refs, pack.Ref{Hash: pack.Sum(p), Pack: meta, Off: 16, StoredLen: int64(len(p)), Len: int64(len(p))})
+		p := Page{pack.Ref{Hash: pack.Sum(e.Data), Pack: meta, Off: 16, StoredLen: n, Len: n}, e.Len}
+		back = append(back, must[[]Chunk](t)(p.Decode(e.Data))...)
+		stored = append(stored, p)
+		for _, off := range []int64{-1, 1} {
+			_, err := Page{p.Ref, p.Len + off}.Decode(e.Data)
+			wantErr(t, err, ErrCorrupt)
+		}
+	}
+	if stored[0].Len != MaxChunks<<20 || stored[2].Len != 10<<20 {
+		t.Fatalf("pages cover %d and %d bytes", stored[0].Len, stored[2].Len)
 	}
 	if !reflect.DeepEqual(back, chunks) {
 		t.Fatal("chunks differ")
 	}
-	c := NewPagedContent(chunks, refs)
+	c := NewPagedContent(chunks, stored)
 	if c.Size != int64(len(chunks))<<20 || len(c.PagePacks) != len(packs) {
 		t.Fatalf("size %d, %d packs", c.Size, len(c.PagePacks))
 	}
@@ -299,8 +318,46 @@ func TestPages(t *testing.T) {
 	_, err := SplitPages([]Chunk{InlineChunk([]byte("x"))})
 	wantErr(t, err, ErrInvalid)
 	inline := must[[]byte](t)(AppendContent(nil, ptr(NewContent(InlineChunk([]byte("x"))))))
-	_, err = DecodePage(inline)
+	_, err = Page{Len: 1}.Decode(inline)
 	wantErr(t, err, ErrUnsupported)
+	empty := must[[]byte](t)(AppendContent(nil, &Content{}))
+	_, err = Page{}.Decode(empty)
+	wantErr(t, err, ErrCorrupt)
+
+	// The lengths must be those of a file: each page some of it, together all.
+	lengths := func(size int64, lens ...int64) Content {
+		c := Content{Size: size, PagePacks: c.PagePacks}
+		for _, n := range lens {
+			c.Pages = append(c.Pages, Page{stored[0].Ref, n})
+		}
+		return c
+	}
+	for name, c := range map[string]Content{
+		"a page of nothing":      lengths(10, 10, 0),
+		"nothing first":          lengths(10, 0, 10),
+		"too short":              lengths(10, 4, 5),
+		"too long":               lengths(10, 4, 7),
+		"one page too long":      lengths(10, 11),
+		"adds up after overflow": lengths(10, maxNumber, maxNumber, 12),
+	} {
+		_, err := AppendContent(nil, &c)
+		wantErr(t, err, ErrInvalid)
+		e := newEncoder() // as a faulty writer would
+		e.byte(contentVersion)
+		e.content(&c)
+		if _, err := DecodeContent(e.buf[segHeaderSize:]); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: %v", name, err)
+		}
+		e = newEncoder()
+		e.byte(contentVersion)
+		if len(c.Pages) == 3 { // a length over 63 bits
+			c.Pages[0].Len = -1
+			e.content(&c)
+			_, err = DecodeContent(e.buf[segHeaderSize:])
+			wantErr(t, err, ErrCorrupt)
+		}
+	}
+	check(t, ptr(lengths(maxNumber, maxNumber-1, 1)).validate())
 	direct := NewContent(chunks...)
 	_, err = AppendContent(nil, &direct)
 	wantErr(t, err, ErrTooLarge)
@@ -356,4 +413,73 @@ func FuzzDecodeContent(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestRollback: a transaction that did not fit leaves nothing in the tables of
+// the encoder. What follows would otherwise go into the wrong folder or refer to
+// the wrong pack.
+func TestRollback(t *testing.T) {
+	stream, other := NewID(), NewID()
+	p, q := pack.NewID(), pack.NewID()
+	file := func(ino, parent uint64, chunks ...Chunk) *CreateRecord {
+		return &CreateRecord{Inode{Ino: ino, Parent: parent, Name: "f", Type: TypeFile, Ver: 1, Content: NewContent(chunks...)}}
+	}
+	ref := func(id pack.ID) Chunk { return PackedChunk(testRef(id, "x", 5)) }
+	good := []Txn{
+		{TxnID{stream, 1}, []Record{file(5, 40, ref(p))}},
+		{TxnID{other, 2}, []Record{file(6, 50, ref(q)), file(7, 40, ref(p), ref(q))}},
+	}
+	tooBig := []Record{file(8, 50, ref(q))}
+	for range MaxInlineBytes/MaxInlineChunk + 1 {
+		tooBig = append(tooBig, file(9, 60, InlineChunk(make([]byte, MaxInlineChunk))))
+	}
+	e := newEncoder()
+	check(t, e.floors(nil))
+	check(t, e.txn(&good[0]))
+	before := e.save()
+	wantErr(t, e.txn(&Txn{TxnID{other, 1}, tooBig}), ErrTooLarge)
+	if e.save() != before {
+		t.Errorf("%+v is left, was %+v", e.save(), before)
+	}
+	check(t, e.txn(&good[1]))
+	h := goldenSegment().Header
+	got := must[*Segment](t)(DecodeSegment(must[[]byte](t)(e.seal(h)), h.Seq))
+	if !reflect.DeepEqual(got.Txns, good) {
+		t.Errorf("got  %+v\nwant %+v", got.Txns, good)
+	}
+}
+
+// TestInlineLimitsOnDecode: a reader refuses more inline data than the format
+// allows, whoever wrote it.
+func TestInlineLimitsOnDecode(t *testing.T) {
+	segment := func(size, chunks, records int) []byte {
+		e := newEncoder()
+		check(t, e.floors(nil))
+		e.stream(fill16(9))
+		e.uvarint(1)
+		e.uvarint(uint64(records))
+		c := Content{}
+		for range chunks {
+			c.Chunks = append(c.Chunks, InlineChunk(make([]byte, size)))
+		}
+		for range records {
+			e.byte(tagWrite)
+			(&WriteRecord{Ino: 5, At: Place{1, "a"}, Base: 1, Ver: 2, Content: c}).encode(e)
+		}
+		return sealBody(e.buf[segHeaderSize:])
+	}
+	for _, tc := range []struct {
+		size, chunks, records int
+		ok                    bool
+	}{
+		{MaxInlineChunk, 16, 1, true},
+		{MaxInlineChunk, 17, 1, false},
+		{1, MaxInlineChunks / 2, 2, true},
+		{1, MaxInlineChunks/2 + 1, 2, false},
+	} {
+		_, err := DecodeSegment(segment(tc.size, tc.chunks, tc.records), 1)
+		if tc.ok != (err == nil) || !tc.ok && !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
 }

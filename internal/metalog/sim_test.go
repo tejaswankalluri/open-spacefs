@@ -51,7 +51,7 @@ func simulate(t testing.TB, writers, callers int, scale, dur, slow time.Duration
 		}
 		// cond sleeps before and after the write: 1 s in all.
 		backends[w] = &faulty{Backend: mem, putDelay: about(500 * time.Millisecond * extra), getDelay: about(450 * time.Millisecond * extra)}
-		m := newMachine(t, backends[w], fmt.Sprintf("h%d", w))
+		m := newMachine(t, backends[w], fmt.Sprintf("h%d", w), func(l *Log) { l.turns.limit = maxPause / scale })
 		ids[m.l.writer] = w
 		dir := newDir(RootIno, fmt.Sprintf("d%d", w))
 		for c := range callers {
