@@ -3,12 +3,18 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+var errMemoryClosed = errors.New("store: memory backend closed")
 
 // Memory is an in-memory Backend for unit tests and credential-free runs.
 type Memory struct {
@@ -33,7 +39,7 @@ func (m *Memory) status() error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.closed {
-		return fmt.Errorf("store: memory backend closed")
+		return errMemoryClosed
 	}
 	return nil
 }
@@ -48,42 +54,91 @@ func (m *Memory) Put(_ context.Context, key string, r io.Reader, _ int64) error 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.objects[key] = data
-	m.etags[key] = fmt.Sprintf("mem-%x", len(data))
-	m.mtimes[key] = time.Now()
+	m.setLocked(key, data)
 	return nil
 }
 
-func (m *Memory) Get(_ context.Context, key string, off, length int64) (io.ReadCloser, error) {
+// setLocked stores data. Like S3, the ETag is the MD5 of the content.
+func (m *Memory) setLocked(key string, data []byte) string {
+	sum := md5.Sum(data)
+	etag := hex.EncodeToString(sum[:])
+	m.objects[key] = data
+	m.etags[key] = etag
+	m.mtimes[key] = time.Now()
+	return etag
+}
+
+func (m *Memory) PutIfAbsent(ctx context.Context, key string, body []byte) (string, error) {
+	return m.putIf(ctx, key, body, func(_ string, exists bool) bool { return !exists })
+}
+
+func (m *Memory) PutIfMatch(ctx context.Context, key string, body []byte, etag string) (string, error) {
+	if err := checkMatchETag(key, etag); err != nil {
+		return "", err
+	}
+	return m.putIf(ctx, key, body, func(cur string, exists bool) bool { return exists && cur == etag })
+}
+
+func (m *Memory) putIf(ctx context.Context, key string, body []byte, ok func(etag string, exists bool) bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("store: put %s: %w", key, err)
+	}
+	if err := checkKey(key, key); err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return "", errMemoryClosed
+	}
+	etag, exists := m.etags[key]
+	if !ok(etag, exists) {
+		return "", fmt.Errorf("%w: put %s", ErrPreconditionFailed, key)
+	}
+	return m.setLocked(key, bytes.Clone(body)), nil
+}
+
+func (m *Memory) Get(ctx context.Context, key string, off, length int64) (io.ReadCloser, error) {
+	rc, _, err := m.GetWithInfo(ctx, key, off, length)
+	return rc, err
+}
+
+func (m *Memory) GetWithInfo(ctx context.Context, key string, off, length int64) (io.ReadCloser, ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ObjectInfo{}, fmt.Errorf("store: get %s: %w", key, err)
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	data, ok := m.objects[key]
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
+		return nil, ObjectInfo{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
 	start, end, err := clampRange(key, off, length, int64(len(data)))
 	if err != nil {
-		return nil, err
+		return nil, ObjectInfo{}, err
 	}
 	// Copy so concurrent writers cannot mutate what the reader sees.
 	snapshot := make([]byte, end-start)
 	copy(snapshot, data[start:end])
-	return io.NopCloser(bytes.NewReader(snapshot)), nil
+	return io.NopCloser(bytes.NewReader(snapshot)), m.infoLocked(key), nil
 }
 
 func (m *Memory) Stat(_ context.Context, key string) (ObjectInfo, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	data, ok := m.objects[key]
-	if !ok {
+	if _, ok := m.objects[key]; !ok {
 		return ObjectInfo{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
+	return m.infoLocked(key), nil
+}
+
+func (m *Memory) infoLocked(key string) ObjectInfo {
 	return ObjectInfo{
 		Key:     key,
-		Size:    int64(len(data)),
+		Size:    int64(len(m.objects[key])),
 		ETag:    m.etags[key],
 		ModTime: m.mtimes[key],
-	}, nil
+	}
 }
 
 func (m *Memory) Delete(_ context.Context, key string) error {
@@ -98,24 +153,29 @@ func (m *Memory) Delete(_ context.Context, key string) error {
 	return nil
 }
 
-func (m *Memory) List(_ context.Context, prefix string) ([]ObjectInfo, error) {
+func (m *Memory) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	return m.ListAfter(ctx, prefix, "", 0)
+}
+
+func (m *Memory) ListAfter(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("store: list %s: %w", prefix, err)
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	keys := make([]string, 0, len(m.objects))
 	for k := range m.objects {
-		if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
+		if strings.HasPrefix(k, prefix) && (after == "" || k > after) {
 			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
 	out := make([]ObjectInfo, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, ObjectInfo{
-			Key:     k,
-			Size:    int64(len(m.objects[k])),
-			ETag:    m.etags[k],
-			ModTime: m.mtimes[k],
-		})
+		out = append(out, m.infoLocked(k))
 	}
 	return out, nil
 }

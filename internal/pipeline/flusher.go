@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
@@ -61,18 +60,6 @@ type Flusher struct {
 }
 
 const queueDepth = 1024
-
-// maxPutAttempts bounds transient-failure retries per block; permanent errors
-// fail on first sight and surface via FlushAll/Stats.
-const maxPutAttempts = 5
-
-var backoffSteps = []time.Duration{
-	50 * time.Millisecond,
-	100 * time.Millisecond,
-	200 * time.Millisecond,
-	400 * time.Millisecond,
-	800 * time.Millisecond,
-}
 
 // NewFlusher starts workers draining submissions until Close. journal may be nil.
 func NewFlusher(b store.Backend, workers int, journal Journal) (*Flusher, error) {
@@ -157,8 +144,8 @@ func (f *Flusher) WaitIdle(ctx context.Context) error {
 }
 
 // FlushAll uploads every complete dirty block of ses and waits for them.
-// It returns the last permanent failure, if any; transient failures retry
-// internally before surfacing as permanent.
+// It returns the last permanent failure, if any; transient failures are
+// retried by the store adapter before they surface here.
 func (f *Flusher) FlushAll(ctx context.Context, ses *Session) error {
 	var err error
 	for _, idx := range ses.CompleteBlocks() {
@@ -215,22 +202,15 @@ func (f *Flusher) process(j job) {
 	}
 }
 
-// PutBlock uploads one block payload synchronously under the transient-retry
-// policy and returns its content key. Shared by background jobs and by
+// PutBlock uploads one block payload synchronously and returns its content key.
+// Transient failures are retried by the store adapter, not here: a second loop
+// would multiply the attempts. Shared by background jobs and by
 // Committer's merged/tail/zero-block composition. It does not touch session
 // state or the journal — callers own both.
 func (f *Flusher) PutBlock(ctx context.Context, space string, data []byte) (string, error) {
 	key := hashKey(data)
 	objKey := proto.BlockKey(space, key)
-	var err error
-	for attempt := 0; attempt < maxPutAttempts; attempt++ {
-		err = f.b.Put(ctx, objKey, bytes.NewReader(data), int64(len(data)))
-		if err == nil || !store.IsTransient(err) {
-			break
-		}
-		sleepBackoff(attempt)
-	}
-	if err != nil {
+	if err := f.b.Put(ctx, objKey, bytes.NewReader(data), int64(len(data))); err != nil {
 		return "", fmt.Errorf("pipeline: put %s: %w", objKey, err)
 	}
 	return key, nil
@@ -269,8 +249,4 @@ func (f *Flusher) Close() {
 func hashKey(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
-}
-
-func sleepBackoff(attempt int) {
-	time.Sleep(backoffSteps[min(attempt, len(backoffSteps)-1)])
 }
