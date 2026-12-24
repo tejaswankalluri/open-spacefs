@@ -1,0 +1,183 @@
+package chunkcache
+
+import (
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	// ramEntryOverhead is charged per entry for its struct, map slot and
+	// allocator rounding, so that tiny chunks cannot overrun the budget.
+	ramEntryOverhead = 256
+	ramShardBytes    = 16 << 20
+	maxRAMShards     = 16
+)
+
+type ramEntry struct {
+	hash Hash
+	data []byte // immutable once inserted
+	next *ramEntry
+	seen uint32
+	freq uint8
+}
+
+func (e *ramEntry) cost() int64 { return int64(len(e.data)) + ramEntryOverhead }
+
+type ramQueue struct {
+	head, tail *ramEntry
+	bytes      int64
+}
+
+func (q *ramQueue) push(e *ramEntry) {
+	e.next = nil
+	if q.tail == nil {
+		q.head = e
+	} else {
+		q.tail.next = e
+	}
+	q.tail = e
+	q.bytes += e.cost()
+}
+
+func (q *ramQueue) pop() *ramEntry {
+	e := q.head
+	if e == nil {
+		return nil
+	}
+	q.head = e.next
+	if q.head == nil {
+		q.tail = nil
+	}
+	e.next = nil
+	q.bytes -= e.cost()
+	return e
+}
+
+type ramShard struct {
+	mu        sync.Mutex
+	entries   map[Hash]*ramEntry
+	probation ramQueue
+	main      ramQueue
+	ghost     ghost
+	budget    int64
+}
+
+// ramTier holds whole chunks in memory. A nil *ramTier is a disabled tier.
+type ramTier struct {
+	shards    []ramShard
+	evictions atomic.Int64
+}
+
+func newRAMTier(budget int64) *ramTier {
+	n := min(max(budget/ramShardBytes, 1), maxRAMShards)
+	r := &ramTier{shards: make([]ramShard, n)}
+	for i := range r.shards {
+		s := &r.shards[i]
+		s.budget = budget / n
+		s.entries = map[Hash]*ramEntry{}
+		s.ghost = newGhost(int(min(s.budget/4096, 1<<14)))
+	}
+	return r
+}
+
+func (r *ramTier) shard(h *Hash) *ramShard {
+	return &r.shards[int(h[1])%len(r.shards)]
+}
+
+// get returns the chunk's immutable bytes and records a read of [off, off+n).
+// first is true for an entry's first read and reused for a repeated one; the
+// caller passes both on to the disk tier.
+func (r *ramTier) get(h *Hash, off, n int64) (data []byte, first, reused bool) {
+	if r == nil {
+		return nil, false, false
+	}
+	s := r.shard(h)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[*h]
+	if e == nil {
+		return nil, false, false
+	}
+	first = e.seen == 0
+	if reused = noteRead(&e.seen, readParts(int64(len(e.data)), off, n)); reused && e.freq < maxFreq {
+		e.freq++
+	}
+	return e.data, first, reused
+}
+
+func (r *ramTier) contains(h *Hash) bool {
+	if r == nil {
+		return false
+	}
+	s := r.shard(h)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entries[*h] != nil
+}
+
+// put inserts a private copy of data. Chunks over half a shard are refused.
+func (r *ramTier) put(h *Hash, data []byte) {
+	if r == nil {
+		return
+	}
+	s := r.shard(h)
+	cost := int64(len(data)) + ramEntryOverhead
+	if cost > s.budget/2 || r.contains(h) {
+		return
+	}
+	e := &ramEntry{hash: *h, data: append(make([]byte, 0, len(data)), data...)}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries[*h] != nil {
+		return
+	}
+	for s.probation.bytes+s.main.bytes+cost > s.budget {
+		r.evictOne(s)
+	}
+	s.entries[*h] = e
+	if s.ghost.take(h) {
+		s.main.push(e)
+	} else {
+		s.probation.push(e)
+	}
+}
+
+// evictOne takes one S3-FIFO step. Every step drops an entry, moves one out of
+// probation, or lowers a frequency, so the caller's loop ends.
+func (r *ramTier) evictOne(s *ramShard) {
+	if s.probation.head != nil && (s.probation.bytes > s.budget/probationShare || s.main.head == nil) {
+		e := s.probation.pop()
+		if e.freq > 0 {
+			e.freq = 0
+			s.main.push(e)
+			return
+		}
+		if e.seen != 0 {
+			s.ghost.add(&e.hash)
+		}
+		delete(s.entries, e.hash)
+	} else {
+		e := s.main.pop()
+		if e.freq > 0 {
+			e.freq--
+			s.main.push(e)
+			return
+		}
+		delete(s.entries, e.hash)
+	}
+	r.evictions.Add(1)
+}
+
+func (r *ramTier) usage() (entries, bytes int64) {
+	if r == nil {
+		return 0, 0
+	}
+	for i := range r.shards {
+		s := &r.shards[i]
+		s.mu.Lock()
+		entries += int64(len(s.entries))
+		bytes += s.probation.bytes + s.main.bytes
+		s.mu.Unlock()
+	}
+	return entries, bytes
+}

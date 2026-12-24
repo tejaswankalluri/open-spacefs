@@ -1,0 +1,473 @@
+// Package chunkcache is a local cache of immutable chunks keyed by their SHA-256
+// (ADR-020 §12), shared by all files and versions. It has a RAM tier for small
+// chunks and a disk tier for everything, each with a hard byte budget and a
+// scan-resistant S3-FIFO eviction policy (policy.go).
+//
+// # Integrity
+//
+// Bytes enter the cache only after their hash was checked. Nothing is fsynced,
+// so after a crash the disk may hold torn or stale data: every chunk found at
+// startup is hashed again on its first read, and dropped if it does not match.
+// Later reads in the same process trust the local disk and check nothing more, so
+// damage to a chunk after its check (or after it was written) goes unnoticed until
+// the next start.
+//
+// # Failure
+//
+// The disk is an optimisation. Read errors count as misses, write errors pause
+// caching for a while, and in both cases reads are served from the fill.
+//
+// There is no pinning: a read holds its segment open while copying, so eviction
+// cannot pull bytes from under it.
+package chunkcache
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Hash is a chunk's SHA-256.
+type Hash = [32]byte
+
+const (
+	// MaxChunkSize is the largest chunk accepted; the smallest is 1 byte.
+	MaxChunkSize = 4 << 20
+
+	DefaultDiskBytes   = 20 << 30
+	DefaultRAMBytes    = 128 << 20
+	DefaultRAMMaxChunk = 256 << 10 // FastCDC's minimum: exactly the whole small files
+
+	// MinDiskBytes is the smallest usable disk budget.
+	MinDiskBytes = 1 << 20
+
+	// Disk hits up to this size are always copied to RAM; larger ones only once
+	// re-used, because that means reading the rest of the chunk.
+	promoteAlways = 64 << 10
+)
+
+var (
+	// ErrNotCached is returned by ReadAt for an absent chunk.
+	ErrNotCached = errors.New("chunkcache: chunk not cached")
+	// ErrClosed is returned by calls made after Close.
+	ErrClosed = errors.New("chunkcache: closed")
+	// ErrLocked is returned by Open when another process uses the directory.
+	ErrLocked = errors.New("chunkcache: directory is in use")
+	// ErrIntegrity matches every *IntegrityError with errors.Is.
+	ErrIntegrity = errors.New("chunkcache: chunk does not match its hash")
+	// ErrSize is returned for a chunk length outside 1..MaxChunkSize.
+	ErrSize = errors.New("chunkcache: invalid chunk size")
+)
+
+// IntegrityError reports bytes that do not match the chunk they were given as.
+// They are neither cached nor returned.
+type IntegrityError struct {
+	Want, Got         Hash
+	WantSize, GotSize int64
+}
+
+func (e *IntegrityError) Error() string {
+	return fmt.Sprintf("chunkcache: chunk %x (%d bytes): got %x (%d bytes)", e.Want, e.WantSize, e.Got, e.GotSize)
+}
+
+func (e *IntegrityError) Is(target error) bool { return target == ErrIntegrity }
+
+// Options configures Open. Zero values select the defaults.
+type Options struct {
+	Dir         string // disk tier directory, used by one process at a time; "" for RAM only
+	DiskBytes   int64  // hard cap on the directory's size, overhead included
+	RAMBytes    int64  // RAM tier budget; negative disables the tier
+	RAMMaxChunk int64  // largest chunk normally kept in RAM
+
+	// Test hooks.
+	segmentBytes int64
+	fs           fileSystem
+	backoff      time.Duration
+}
+
+// Chunk is a chunk to insert.
+type Chunk struct {
+	Hash Hash
+	Data []byte
+}
+
+// FillFunc fetches a chunk's bytes. The cache keeps the slice until every waiting
+// reader is served, so it must not be modified after the return. ctx carries the
+// first caller's values and is cancelled when no caller is waiting any more.
+type FillFunc func(ctx context.Context) ([]byte, error)
+
+// Cache is safe for concurrent use.
+type Cache struct {
+	ram         *ramTier
+	disk        *diskTier
+	ramMaxChunk int64
+	ramBytes    int64
+	diskBytes   int64
+	closed      atomic.Bool
+
+	flightMu sync.Mutex
+	flights  map[flightKey]*flight
+
+	ramHits, diskHits, misses, shared, fills, fillErrors, rejected atomic.Int64
+}
+
+// Open opens the cache, creating Dir if needed and picking up what an earlier
+// run left there. It fails if the directory is locked or unusable; the caller
+// may then retry with Dir "" to run on RAM alone.
+func Open(o Options) (*Cache, error) {
+	if o.DiskBytes == 0 {
+		o.DiskBytes = DefaultDiskBytes
+	}
+	if o.RAMBytes == 0 {
+		o.RAMBytes = DefaultRAMBytes
+	}
+	if o.RAMMaxChunk == 0 {
+		o.RAMMaxChunk = DefaultRAMMaxChunk
+	}
+	if o.fs == nil {
+		o.fs = osFS{}
+	}
+	if o.backoff == 0 {
+		o.backoff = minBackoff
+	}
+	c := &Cache{ramMaxChunk: o.RAMMaxChunk, flights: map[flightKey]*flight{}}
+	if o.RAMBytes > 0 {
+		c.ram, c.ramBytes = newRAMTier(o.RAMBytes), o.RAMBytes
+	}
+	if o.Dir != "" {
+		if o.DiskBytes < MinDiskBytes {
+			return nil, fmt.Errorf("chunkcache: disk budget %d is below the minimum %d", o.DiskBytes, MinDiskBytes)
+		}
+		d, err := openDisk(o.Dir, o.DiskBytes, o.segmentBytes, o.fs, o.backoff)
+		if err != nil {
+			return nil, err
+		}
+		c.disk, c.diskBytes = d, o.DiskBytes
+	}
+	return c, nil
+}
+
+// Close releases the directory. Reads already waiting for a fill still complete,
+// uncached; later calls return ErrClosed. Close is idempotent.
+func (c *Cache) Close() error {
+	c.closed.Store(true)
+	c.disk.close()
+	return nil
+}
+
+// Contains reports whether h is cached, without counting as a use. A chunk left
+// by an earlier run may still fail its first-read check.
+func (c *Cache) Contains(h Hash) bool {
+	if c.closed.Load() {
+		return false
+	}
+	if c.ram.contains(&h) {
+		return true
+	}
+	if c.disk == nil {
+		return false
+	}
+	_, ok := c.disk.idx.get(&h)
+	return ok
+}
+
+// ReadAt reads len(p) bytes of chunk h starting at off, with io.ReaderAt
+// semantics: a read reaching past the end returns the bytes there are and
+// io.EOF. It returns ErrNotCached if the chunk is absent.
+func (c *Cache) ReadAt(h Hash, p []byte, off int64) (int, error) {
+	if c.closed.Load() {
+		return 0, ErrClosed
+	}
+	if off < 0 {
+		return 0, fmt.Errorf("chunkcache: negative offset %d", off)
+	}
+	n, _, ok := c.lookup(&h, -1, p, off)
+	if !ok {
+		c.misses.Add(1)
+		return 0, ErrNotCached
+	}
+	return n, eof(n, len(p))
+}
+
+func eof(n, want int) error {
+	if n < want {
+		return io.EOF
+	}
+	return nil
+}
+
+// lookup serves a read from RAM or disk.
+func (c *Cache) lookup(h *Hash, size int64, p []byte, off int64) (n int, total int64, ok bool) {
+	data, first, reused := c.ram.get(h, off, int64(len(p)))
+	if data != nil && (size < 0 || int64(len(data)) == size) {
+		c.ramHits.Add(1)
+		if c.disk != nil && (first || reused) {
+			c.disk.idx.touch(h, off, int64(len(p)), reused)
+		}
+		if off < int64(len(data)) {
+			n = copy(p, data[off:])
+		}
+		return n, int64(len(data)), true
+	}
+
+	n, total, reused, ok = c.disk.read(h, size, p, off, true)
+	if !ok {
+		return 0, 0, false
+	}
+	c.diskHits.Add(1)
+	if c.ram != nil && total <= c.ramMaxChunk && (total <= promoteAlways || reused || int64(n) == total) {
+		whole := p[:n]
+		if int64(n) != total {
+			whole = make([]byte, total)
+			if _, _, _, got := c.disk.read(h, total, whole, 0, false); !got {
+				return n, total, true
+			}
+		}
+		c.ram.put(h, whole)
+		c.ram.get(h, off, int64(len(p))) // carry this read over to the new entry
+	}
+	return n, total, true
+}
+
+// Put checks data against h and caches it. data is not retained. The only errors
+// are bad input and ErrClosed: failing to store is not an error.
+func (c *Cache) Put(h Hash, data []byte) error {
+	return c.PutBatch([]Chunk{{h, data}})
+}
+
+// PutBatch inserts many chunks with few writes, for the neighbours that arrive
+// with one ranged GET. Chunks that fail their check are skipped and reported in
+// the joined error; the others are cached.
+func (c *Cache) PutBatch(chunks []Chunk) error {
+	if c.closed.Load() {
+		return ErrClosed
+	}
+	var errs []error
+	good := make([]Chunk, 0, len(chunks))
+	for _, ch := range chunks {
+		if err := c.check(&ch.Hash, int64(len(ch.Data)), ch.Data); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		good = append(good, ch)
+	}
+	c.insert(good)
+	return errors.Join(errs...)
+}
+
+func (c *Cache) check(h *Hash, size int64, data []byte) error {
+	if size < 1 || size > MaxChunkSize {
+		return fmt.Errorf("%w: %d", ErrSize, size)
+	}
+	if got := sha256.Sum256(data); got != *h || int64(len(data)) != size {
+		c.rejected.Add(1)
+		return &IntegrityError{Want: *h, Got: got, WantSize: size, GotSize: int64(len(data))}
+	}
+	return nil
+}
+
+// insert stores verified chunks in both tiers. Chunks the disk did not take go to
+// RAM whatever their size, or a reader would fetch them again for every piece.
+func (c *Cache) insert(chunks []Chunk) {
+	onDisk := c.disk.put(chunks)
+	for i := range chunks {
+		if ch := &chunks[i]; !onDisk || int64(len(ch.Data)) <= c.ramMaxChunk {
+			c.ram.put(&ch.Hash, ch.Data)
+		}
+	}
+}
+
+// GetOrFill returns the whole chunk of the given size in a new slice, calling
+// fill on a miss. See ReadOrFill.
+func (c *Cache) GetOrFill(ctx context.Context, h Hash, size int64, fill FillFunc) ([]byte, error) {
+	if size < 1 || size > MaxChunkSize {
+		return nil, fmt.Errorf("%w: %d", ErrSize, size)
+	}
+	p := make([]byte, size)
+	if _, err := c.ReadOrFill(ctx, h, size, p, 0, fill); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// ReadOrFill reads part of chunk h, whose full length is size, into p, with the
+// semantics of ReadAt. On a miss fill supplies the whole chunk, which is checked,
+// cached and used to serve the read. Concurrent misses share one fill. A caller
+// whose ctx ends stops waiting without disturbing the others; the fill itself is
+// cancelled once nobody waits. Fill errors reach every waiter and are not cached.
+func (c *Cache) ReadOrFill(ctx context.Context, h Hash, size int64, p []byte, off int64, fill FillFunc) (int, error) {
+	switch {
+	case c.closed.Load():
+		return 0, ErrClosed
+	case size < 1 || size > MaxChunkSize:
+		return 0, fmt.Errorf("%w: %d", ErrSize, size)
+	case off < 0:
+		return 0, fmt.Errorf("chunkcache: negative offset %d", off)
+	}
+	if n, _, ok := c.lookup(&h, size, p, off); ok {
+		return n, eof(n, len(p))
+	}
+	c.misses.Add(1)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	data, err := c.fly(ctx, flightKey{h, size}, fill)
+	if err != nil {
+		return 0, err
+	}
+	c.ram.get(&h, off, int64(len(p)))
+	if c.disk != nil {
+		c.disk.idx.touch(&h, off, int64(len(p)), false)
+	}
+	n := 0
+	if off < size {
+		n = copy(p, data[off:])
+	}
+	return n, eof(n, len(p))
+}
+
+// flightKey includes the size so that a caller with wrong metadata cannot fail
+// the fill of one with the right size.
+type flightKey struct {
+	hash Hash
+	size int64
+}
+
+type flight struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	waiters int // guarded by Cache.flightMu
+	done    chan struct{}
+	data    []byte // data and err are set before done is closed
+	err     error
+}
+
+func (c *Cache) fly(ctx context.Context, k flightKey, fill FillFunc) ([]byte, error) {
+	c.flightMu.Lock()
+	f := c.flights[k]
+	if f == nil {
+		f = &flight{done: make(chan struct{})}
+		f.ctx, f.cancel = context.WithCancel(context.WithoutCancel(ctx))
+		c.flights[k] = f
+		go c.runFlight(k, f, fill)
+	} else {
+		c.shared.Add(1)
+	}
+	f.waiters++
+	c.flightMu.Unlock()
+
+	select {
+	case <-f.done:
+		return f.data, f.err
+	case <-ctx.Done():
+	}
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if f.waiters--; f.waiters == 0 {
+		f.cancel()
+		if c.flights[k] == f { // a later caller must not join a cancelled fill
+			delete(c.flights, k)
+		}
+	}
+	return nil, ctx.Err()
+}
+
+func (c *Cache) runFlight(k flightKey, f *flight, fill FillFunc) {
+	f.err = errors.New("chunkcache: fill did not return")
+	defer func() {
+		if r := recover(); r != nil {
+			f.data, f.err = nil, fmt.Errorf("chunkcache: fill panicked: %v", r)
+		}
+		if f.err != nil {
+			c.fillErrors.Add(1)
+		}
+		c.flightMu.Lock()
+		if c.flights[k] == f {
+			delete(c.flights, k)
+		}
+		c.flightMu.Unlock()
+		close(f.done)
+		f.cancel()
+	}()
+
+	// An earlier flight may have finished between this caller's miss and now.
+	if data, ok := c.whole(&k.hash, k.size); ok {
+		f.data, f.err = data, nil
+		return
+	}
+	c.fills.Add(1)
+	data, err := fill(f.ctx)
+	if err == nil {
+		err = c.check(&k.hash, k.size, data)
+	}
+	if err != nil {
+		f.err = err
+		return
+	}
+	c.insert([]Chunk{{k.hash, data}})
+	f.data, f.err = data, nil
+}
+
+// whole returns a cached chunk without recording a read.
+func (c *Cache) whole(h *Hash, size int64) ([]byte, bool) {
+	if data, _, _ := c.ram.get(h, 0, 0); int64(len(data)) == size {
+		return data, true
+	}
+	if c.disk == nil {
+		return nil, false
+	}
+	if _, ok := c.disk.idx.get(h); !ok {
+		return nil, false
+	}
+	buf := make([]byte, size)
+	_, _, _, ok := c.disk.read(h, size, buf, 0, false)
+	return buf, ok
+}
+
+// Stats is a snapshot of counters since Open and current usage.
+type Stats struct {
+	RAMHits    int64
+	DiskHits   int64
+	Misses     int64 // reads that neither tier could serve
+	Shared     int64 // misses that joined another caller's fill
+	Fills      int64
+	FillErrors int64
+	Rejected   int64 // chunks refused because their hash did not match
+
+	RAMEntries, RAMBytes, RAMBudget    int64 // bytes include overhead
+	DiskEntries, DiskBytes, DiskBudget int64 // bytes include reserved segment space
+	RAMEvictions, DiskEvictions        int64 // in chunks
+
+	DiskRewritten int64 // payload bytes copied to keep re-used chunks
+	DiskCorrupt   int64 // chunks dropped by verification
+	DiskErrors    int64
+	DiskPaused    bool // caching to disk is suspended after a write error
+}
+
+// Stats takes a brief lock per shard; it is meant for status output.
+func (c *Cache) Stats() Stats {
+	s := Stats{
+		RAMHits: c.ramHits.Load(), DiskHits: c.diskHits.Load(), Misses: c.misses.Load(),
+		Shared: c.shared.Load(), Fills: c.fills.Load(), FillErrors: c.fillErrors.Load(),
+		Rejected: c.rejected.Load(), RAMBudget: c.ramBytes, DiskBudget: c.diskBytes,
+	}
+	if c.ram != nil {
+		s.RAMEntries, s.RAMBytes = c.ram.usage()
+		s.RAMEvictions = c.ram.evictions.Load()
+	}
+	if d := c.disk; d != nil {
+		s.DiskEntries = d.idx.len()
+		s.DiskBytes = d.usedBytes.Load() + diskReserve
+		s.DiskEvictions = d.evictions.Load()
+		s.DiskRewritten = d.rewritten.Load()
+		s.DiskCorrupt = d.corrupt.Load()
+		s.DiskErrors = d.ioErrors.Load()
+		s.DiskPaused = d.retryAt.Load() > time.Now().UnixNano()
+	}
+	return s
+}
