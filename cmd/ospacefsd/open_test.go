@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -157,4 +158,29 @@ func TestStopWithOpenFile(t *testing.T) {
 			t.Errorf("%s: %d bytes are kept, or others\n%s", name, len(got[name+".incomplete"]), r.log())
 		}
 	}
+}
+
+// A signal to a program does not make its close fail.
+func TestSignalDuringClose(t *testing.T) {
+	r := newRig(t)
+	r.mount()
+	r.b.set(false, 400*time.Millisecond)
+	f, err := os.Create(r.path("a"))
+	must(t, err)
+	_, err = f.Write(noise(3000))
+	must(t, err)
+	thread, done := make(chan int), make(chan error)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		thread <- unix.Gettid()
+		done <- f.Close()
+	}()
+	id := <-thread
+	time.Sleep(100 * time.Millisecond)
+	must(t, unix.Tgkill(os.Getpid(), id, unix.SIGURG)) // the one that Go sends to itself
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	r.wantStored("a", noise(3000))
 }

@@ -130,7 +130,10 @@ func (s *server) SetInodeAttributes(ctx context.Context, op *fuseops.SetInodeAtt
 				err = s.writes.Truncate(ent, int64(*op.Size))
 			}
 		} else {
+			var cancel context.CancelFunc
+			ctx, cancel = patient(ctx)
 			ent, err = s.writes.TruncateNow(ctx, p, int64(*op.Size))
+			cancel()
 		}
 		if err != nil || ent == nil {
 			return fuseErr(err)
@@ -360,6 +363,26 @@ func (s *server) writing(ent *writes.Entry) bool {
 	return false
 }
 
+// interruptTime is how long an upload goes on that a program waits for, after a signal to
+// the program.
+const interruptTime = 30 * time.Second
+
+// patient returns a context that does not end with ctx at once. ctx ends with any signal to
+// the program, also with one that means nothing, such as the timer of git or those that Go
+// sends to itself. close would report an error although all is well. But Ctrl+C has to
+// work without a network, and the kernel does not say which signal it was.
+func patient(ctx context.Context) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-out.Done():
+		case <-time.After(interruptTime):
+			cancel()
+		}
+	})
+	return out, func() { stop(); cancel() }
+}
+
 func (s *server) FlushFile(ctx context.Context, op *fuseops.FlushFileOp) error {
 	return s.flush(ctx, op.Handle, true)
 }
@@ -377,6 +400,8 @@ func (s *server) flush(ctx context.Context, id fuseops.HandleID, closed bool) er
 	if !ok || h.ent == nil {
 		return nil
 	}
+	ctx, cancel := patient(ctx)
+	defer cancel()
 	return fuseErr(s.writes.Flush(ctx, h.ent))
 }
 
@@ -529,6 +554,9 @@ func fuseErr(err error) error {
 	}
 	if errors.Is(err, writes.ErrRemoved) {
 		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return syscall.EINTR
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
