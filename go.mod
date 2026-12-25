@@ -1,6 +1,8 @@
 module github.com/tejaswankalluri/open-spacefs
 
-go 1.26.4
+go 1.27.0
+
+toolchain go1.27.5
 
 require (
 	github.com/PlakarKorp/go-cdc-chunkers v1.1.0
