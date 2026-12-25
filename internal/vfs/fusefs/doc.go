@@ -1,0 +1,62 @@
+// Package fusefs mounts a drive.Drive with FUSE. All rules about files are in
+// package drive; this one translates requests, and keeps the caches of the kernel
+// right. It runs on Linux and compiles for darwin.
+//
+// # What the kernel caches
+//
+// Names, that a name does not exist, attributes, content, listings and the targets
+// of symlinks. All of it for as long as it is right: with a file system over a slow
+// store that is the difference between a build that works and one that does not.
+//
+// # How it is told about changes
+//
+// The Drive calls FS.Changed for each change that did not go through this kernel.
+// That only puts it into a queue. One goroutine, the notifier, takes from the queue
+// and tells the kernel.
+//
+// This cannot deadlock. The kernel may keep a notification waiting until a request
+// about the same inode is answered: it needs the lock of a folder, or of a page that
+// is being read or written back. But no request ever waits for the notifier: it holds
+// no lock while it talks to the kernel, the queue has no limit (it holds each thing
+// once), and every request has a goroutine of its own. ServeOps ends the notifier
+// before it returns, because the library stops to serve it then.
+//
+// And it cannot miss a change. An old answer could reach the kernel after the
+// notification that it is old:
+//
+//   - The request may have read the old state just before the change. So each handler
+//     takes Drive.Version before it asks. If that is another one when it answers, the
+//     answer says that it must not be cached.
+//   - The version may change after that, while the answer is on its way. For attributes
+//     and content the kernel itself takes care: it ignores attributes that were asked
+//     for before an invalidation, and an invalidation waits for the pages that are
+//     being read. For names it does not. So the notifier sends everything a second
+//     time after resend, when such an answer has long arrived.
+//   - A listing is filled over several requests. So it is kept only if nobody has
+//     changed the folder since it was begun, which is checked each time it is opened
+//     (Drive.Seq). Content is checked in the same way when a file is opened.
+//
+// A notification that fails is sent again, unless the kernel does not know the thing.
+// Should all of this fail, names and attributes expire after TTL. That also makes
+// sure that the Drive hears about it when files are used that are cached completely:
+// it asks for changes more often then.
+//
+// # Interrupts
+//
+// A signal must not break a program that did not expect it: many do not handle EINTR
+// from stat. And runtimes send signals to their own threads all the time. So an
+// interrupt only counts after a second, which ends what waits for the network, but
+// lets everything else finish.
+//
+// # What is not there
+//
+//	hard links, device files, sockets, FIFOs  EPERM
+//	extended attributes, ACLs                 EOPNOTSUPP
+//	chown to anybody but the owner            EPERM
+//	fallocate                                 EOPNOTSUPP; posix_fallocate writes zeros
+//	RENAME_NOREPLACE, RENAME_EXCHANGE         EINVAL
+//	setting atime, ctime                      ignored; both are mtime
+//
+// Locks (flock, fcntl) work between programs of this machine, not between machines.
+// The number of free bytes is made up.
+package fusefs
