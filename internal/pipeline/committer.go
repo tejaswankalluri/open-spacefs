@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,15 +57,13 @@ type CommitResult struct {
 // gives no close signal, so the application may keep writing; blocks included
 // here are marked uploaded so the next commit skips them unless rewritten.
 func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, error) {
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
-		return nil, ErrClosed
-	}
-	fv := s.freeze()
-
+	var fv *FrozenView
 	for attempt := 0; attempt < maxCommitAttempts; attempt++ {
+		if fv == nil {
+			if fv = s.freeze(); fv == nil {
+				return nil, ErrClosed
+			}
+		}
 		remote, err := c.fetchManifest(ctx, s)
 		if err != nil {
 			return nil, err
@@ -75,6 +74,10 @@ func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, erro
 		}
 
 		keys, err := c.compose(ctx, s, fv, remote)
+		if errors.Is(err, errStaleFreeze) {
+			fv = nil
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -190,13 +193,14 @@ func (c *Committer) blockBytes(ctx context.Context, s *Session, fv *FrozenView,
 	switch {
 	case staged:
 		// Current staged bytes win; post-freeze rewrites inside the frozen
-		// extent may leak in (documented skew — size stays frozen).
-		if snap, _, ok := s.snapshot(idx); ok && len(snap) > 0 {
-			data = snap
-			if int64(len(data)) > wantLen {
-				data = data[:wantLen]
-			}
+		// extent may leak in (documented skew — size stays frozen). If they are
+		// gone, by a truncate or since the daemon ends, the committed bytes must
+		// not take their place.
+		snap, _, _ := s.snapshot(idx)
+		if int64(len(snap)) < min(fv.Blocks[idx].Length, wantLen) {
+			return nil, fmt.Errorf("%w: staging block %d is gone", errStaleFreeze, idx)
 		}
+		data = snap[:min(int64(len(snap)), wantLen)]
 	case base != nil && idx < int64(len(base.Blocks)) && base.Blocks[idx].Len > 0:
 		// No staged bytes: seed from the committed block prefix.
 		take := base.Blocks[idx].Len

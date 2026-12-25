@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -236,11 +237,14 @@ func (fv *FrozenView) DirtyCount() int {
 	return n
 }
 
-// freeze captures a consistent view under the session lock. It never fails:
-// a closed session yields an empty view (Commit rejects that beforehand).
+// freeze captures a consistent view under the session lock. It is nil for a closed
+// session: without its blocks, the old ones would be taken.
 func (s *Session) freeze() *FrozenView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	fv := &FrozenView{
 		Size:     s.size,
 		BaseSize: s.baseSize,
@@ -683,6 +687,7 @@ func (s *Session) snapshot(idx int64) (data []byte, gen uint32, ok bool) {
 	}
 	raw, err := s.bytesLocked(b, idx)
 	if err != nil {
+		slog.Error("pipeline: staged bytes cannot be read", "err", err)
 		return nil, 0, false
 	}
 	cp := make([]byte, len(raw))

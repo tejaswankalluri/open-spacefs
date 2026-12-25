@@ -1,13 +1,17 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
@@ -207,5 +211,67 @@ func TestStagedFilesThatCannotBeMoved(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(inTheWay + "/sp"); len(ents) != 1 {
 		t.Errorf("an empty folder is left: %d", len(ents))
+	}
+}
+
+// duringPut calls do in the middle of the first upload.
+type duringPut struct {
+	store.Backend
+	once sync.Once
+	do   func()
+}
+
+func (b *duringPut) Put(ctx context.Context, key string, r io.Reader, n int64) error {
+	b.once.Do(b.do)
+	return b.Backend.Put(ctx, key, r, n)
+}
+
+// The staged bytes go away while they are uploaded. The bucket must not get a version
+// with old blocks in their place.
+func TestStagedBytesGoneDuringCommit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		do   func(s *Session) error
+		want string
+		err  error
+	}{
+		"end of the daemon": {(*Session).Release, "old", ErrClosed},
+		"truncate":          {func(s *Session) error { return s.Truncate(5) }, "short", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mem := store.NewMemory()
+			old := [][]byte{blockPayload(t, 1, int(cbs)), blockPayload(t, 2, int(cbs)), blockPayload(t, 3, int(cbs))}
+			seedRemote(t, mem, "sp", "u", testPath, old)
+			s, err := newTestStaging(t, 1<<22).Open("sp", "u", testPath, cbs, 3*cbs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := blockPayload(t, 4, int(3*cbs))
+			if _, err := s.WriteAt(data, 0); err != nil {
+				t.Fatal(err)
+			}
+			b := &duringPut{Backend: mem, do: func() {
+				if err := tc.do(s); err != nil {
+					t.Error(err)
+				}
+			}}
+			f, err := NewFlusher(b, 1, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			gc := NewGC(mem, 0, nil)
+			defer gc.Close()
+			c, err := NewCommitter(b, f, gc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Commit(t.Context(), s); !errors.Is(err, tc.err) {
+				t.Errorf("commit: %v, want %v", err, tc.err)
+			}
+			want := map[string][]byte{"old": slices.Concat(old...), "short": data[:5]}[tc.want]
+			if got := readAllBlocks(t, mem, "sp", fetchRemote(t, mem, "sp", "u")); !bytes.Equal(got, want) {
+				t.Errorf("the bucket has neither the old nor the new file (%d bytes, want %d)", len(got), len(want))
+			}
+		})
 	}
 }

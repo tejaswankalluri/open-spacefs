@@ -30,11 +30,11 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
-// errStaleFreeze aborts a CDC compose attempt whose staged bytes moved
+// errStaleFreeze aborts a compose attempt whose staged bytes moved
 // underneath it; CommitCDC retries with a fresh freeze (bounded, like the
 // CAS loop — sustained writes racing a commit surface as a conflict error
 // for the sweeper to retry, exactly as v1 behaves under a competing writer).
-var errStaleFreeze = errors.New("pipeline: staged bytes changed during CDC compose")
+var errStaleFreeze = errors.New("pipeline: staged bytes changed during the commit")
 
 // cdcChunk is one resolved chunk with absolute file placement.
 type cdcChunk struct {
@@ -70,14 +70,11 @@ func (c *Committer) CommitCDC(ctx context.Context, s *Session) (*CommitResult, e
 	if c.cdc == nil {
 		return nil, fmt.Errorf("pipeline: CDC commit without EnableCDC")
 	}
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
-		return nil, ErrClosed
-	}
 	for attempt := 0; attempt < maxCommitAttempts; attempt++ {
 		fv := s.freeze()
+		if fv == nil {
+			return nil, ErrClosed
+		}
 		remote, err := c.fetchManifest(ctx, s)
 		if err != nil {
 			return nil, err
