@@ -371,9 +371,14 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   `internal/ingest/`. Needs T6-04, T6-05, T6-07, T6-08.
 
 **Wave 3 — scale-out**
-- [ ] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
+- [x] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
   A machine runs the full index check before it writes a checkpoint, and stores the state
   digest in it. On a divergence it rebuilds its local state before it blames the log.
+  → **Done 2026-12-25** (`internal/checkpoint/`): two review rounds, format v1 frozen in
+  ADR-024. 1M files mount in 2.2 s with 49 requests (simulated 450 ms). First checkpoint of
+  1M files about 30 s and 880 MiB of memory. For T6-15: `Examine` says what to do about an
+  error; after a failed checkpoint pause 1 minute, doubling up to 1 hour; after
+  `NoCheckpoints` no more tries until the next mount; keep one `Truncator`.
 - [x] T6-12 Read path: file record → chunk cache → merged range reads. Needs T6-06, T6-07.
   → **Done 2026-12-25**: three review rounds. Against simulated links at least as fast as
   today's reader, about 3x for one stream at 450 ms. 1 GiB in 191 GETs; 1,000 small files
@@ -381,11 +386,26 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
   The grace period before a pack is deleted must outlast any running fetch, and remaps must
   outlive every open file handle that still holds old content.
-- [ ] T6-14 Import of v1/v2 manifests. Needs T6-07.
+  Done 2026-12-25: a paused checkpoint writer publishes no deleted packs; the planner
+  (`internal/collector/`), which reads only. Open: lease, the step that carries out a plan,
+  a way out of `ErrHistory`, an alarm that all machines obey, compaction. **Off by default**;
+  the conditions are B1-B5, T6-D17, a 21-day test drive with 3 machines and a dry run on the
+  real drive.
+- [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
+  → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
+  100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
+  problems or with exactly those accepted. Going back to the old version in two steps, never
+  once the new drive is in use. Old clients must be stopped on every machine first. For
+  T6-16: the commands of `importer.Checklist`; when mounting, open, CatchUp, then `Ready`;
+  on ErrUnsupported or ErrGap ask `importer.Removed`; new v3 spaces get the fence too.
 
 **Wave 4 — switch over**
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
 - [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
+  Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
+  `mount`, with status, sync and forget. Before the import of the real drive: `move`,
+  `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
+  are. The first mount of an imported drive ends the way back, so it must be asked for.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
@@ -404,10 +424,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
-- [ ] T6-D7 Repair of a poisoned log. **Before v3 holds real data (T6-16).** Record type 14
-  voids a transaction that healthy machines refuse, and judges its operations again so the
-  save survives as a conflict copy. Only a freshly rebuilt, complete replica may write it.
-  Prototype: `TestR07VoidRecord` in the T6-07 review tests.
+- [ ] T6-D7 Repair of a poisoned log, in two parts. Design reviewed 2026-12-25; it replaces
+  the void record (type 14) of ADR-023 by a healed checkpoint.
+  **Part A, done 2026-12-25 (metalog; the drive rules come with T6-15):** tests that today's build stops cleanly at a ROOT of a newer
+  format, keeps its write log and reports nothing as saved that isn't; ROOT is read every
+  10 minutes; in `internal/drive` no rebuild and a clear message then. No new format.
+  **Part B, after T6-16:** `ospacefs repair`: a dry run that names every affected file, then
+  freeze by raising ROOT's format, wait, write the healed checkpoint, one swap of ROOT.
+  Needs all machines updated. Covers a reused inode number and lost segments too.
 - [x] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
   → **Done 2026-12-25**: `store.WithServerTime`, `StoredRoot.ServerTime` and `MayTruncate`.
@@ -426,9 +450,15 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   so it can't land in a gap unnoticed (one class B request per commit). Checked live on R2.
   Polling rule for T6-16 in metalog's doc.go. Known limit: the loss of the newest segments,
   or of several in a row, is noticed late.
-- [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
+- [x] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+  → **Done 2026-12-25**: a checksum for every page, checked at every read; old frames in the
+  WAL are noticed; a list of all written checksums finds writes that the disk has lost.
+  Schema version 5. 2,400 trials with random damage: no wrong answer and no false alarm on
+  the last version. Stays unnoticed: an old page that is first read after a kill; a lost
+  write of the WAL header together with the frames after it; a flip in the -shm file
+  (belongs into doc.go). Idea for later: a row count and sum per table in `meta`.
 - [ ] T6-D14 Save one round trip when mounting (`internal/checkpoint/mount.go`): give the Log
   the ROOT read first if it is at most 10 s old, with its server time and that of each
   fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
@@ -438,10 +468,13 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   nothing, single-row INSERTs, 40 commits). Bulk Fill for one folder with sorted entries,
   one range query for what is known, INSERTs of about 100 rows. Goal: under 4 s.
   After T6-D10.
-- [ ] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
+- [x] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
   folder emptied, then removed and created again twice in one segment ("directory has -1
   entries"). `Log` and the resolver use the same `layer`. Found in T6-11, round 2.
   *States that disagree make machines diverge, so before T6-16.*
+  → **Done 2026-12-25**: checked with a model without layers over 1,550 histories; correct
+  logs replay the same on old and new builds. For T6-13: `Settled` followed by `DropStream`
+  of one stream before the next commit publishes the floor again (harmless).
 - [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
   be minutes old and deletes without checking again (`pipeline/recover.go`,
   `deleteOrphans`), so mounting on one machine while another saves can delete the new
@@ -453,12 +486,42 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   (killed 3,750 times, a complete log was always in place). The command comes in T6-16;
   its steps are in the `Salvage` doc comment. Small follow-up: `Rewrite` should check that
   the directory is still the one examined, or it can report losses that aren't real.
+- [ ] T6-D15 Compare chunking algorithms before v3 holds real files (T6-16); a change later
+  means that edited files find fewer of their old chunks again. `jc-v1.1.0` of the library
+  we use (go-cdc-chunkers) against `fastcdc-v1.0.0`, at 256 KiB / 1 MiB / 4 MiB. First
+  measurement on a busy laptop, 256 MiB of random data, one core: fastcdc-v1.0.0 325-380
+  MB/s, jc (legacy) 1,270-1,630 MB/s, SHA-256 460 MB/s. Not a bottleneck for uploads, so
+  switch only if reuse after edits is as good and the chunk sizes stay close to 1 MiB.
+- [ ] T6-D16 Skip versions that nobody needs (`internal/ingest/`). A file that is saved many
+  times while offline is uploaded once per save: 200 saves of 1 MiB through a temporary
+  file and rename took 200 MiB and 31 minutes, 2 MiB and 25 s when saved in place. Drop
+  versions in between that were never sent. After T6-09. Found in its second review (N9).
+- [ ] T6-D17 Ingest and packs that the collector has refused or deleted (`internal/ingest/`).
+  **Before deletion of packs is switched on (T6-13).** After a refusal keep the packs that
+  were accepted, or a slow upload starts over again and again (repro in the T6-13 design
+  review); an event after several refusals; a complete later save replaces a parked change
+  of the same file; list, save elsewhere and discard parked changes.
+- [x] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
+  (`internal/daemonctl/`): the registry knows a daemon only by its process number, which can
+  belong to another program after a restart of the computer; SIGTERM, then SIGKILL after
+  15 s. Store the start time of the process and signal only a match. In the current
+  version too. Found in the T6-16 design.
+  Later, all rare: a folder name that is not valid UTF-8 in an entry of an older build; a
+  "cannot tell" that lasts because of another user's process; one state folder shared by a
+  container and its host.
+- [ ] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
+  (`internal/vfs/mount.go`, `internal/vfs/writes`, `internal/daemonctl`): the daemon uploads
+  for at most 15 s and is killed then, `unmount` reports success, and the next mount
+  deletes the files that wait for upload. Show how much is left, wait for it, and say so
+  if something was not uploaded. Never delete staged files of a stop that was not clean.
+  v3 does not have this. Found in the review of T6-D18.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
-- [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
+- [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
   mount with GETs faulted on metadata packs only, which must fail, so a process-wide page
   cache can't hide metadata reads. Also: raw network errors injected before a conditional
   PUT should be ambiguous, cap the Gate's total hold time, keep read errors while peeking.
+  → **Done 2026-12-25** with T6-11.
 
 - [ ] T5-D1 v1 commit resurrects truncated-away bytes on shrink-then-sparse-
   regrow: fixed `compose` reuses untouched base blocks (and merges base

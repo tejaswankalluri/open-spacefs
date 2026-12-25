@@ -1,9 +1,9 @@
 package nsdb
 
-// schemaVersion covers the tables and the encoding of their values. There are no
+// schemaVersion covers the pages, the tables and the encoding of their values. There are no
 // migrations: a database of another version is moved aside and rebuilt.
 const (
-	schemaVersion = 2
+	schemaVersion = 5
 	applicationID = 0x6f73666e // "osfn"
 )
 
@@ -17,8 +17,8 @@ var schema = []string{
 	`CREATE TABLE contents (ino INTEGER PRIMARY KEY, v BLOB NOT NULL)`,
 	`CREATE TABLE copies (origin INTEGER NOT NULL, ver INTEGER NOT NULL, ino INTEGER NOT NULL, sum INTEGER NOT NULL, PRIMARY KEY (origin, ver)) WITHOUT ROWID`,
 	`CREATE UNIQUE INDEX copies_ino ON copies (ino)`,
-	`CREATE TABLE aliases (ino INTEGER PRIMARY KEY, dir INTEGER NOT NULL, sum INTEGER NOT NULL)`,
-	`CREATE TABLE dirs (ino INTEGER PRIMARY KEY, state INTEGER NOT NULL, changed INTEGER NOT NULL, sum INTEGER NOT NULL)`,
+	`CREATE TABLE aliases (ino INTEGER PRIMARY KEY, dir INTEGER NOT NULL, sum INTEGER NOT NULL) WITHOUT ROWID`,
+	`CREATE TABLE dirs (ino INTEGER PRIMARY KEY, state INTEGER NOT NULL, changed INTEGER NOT NULL, sum INTEGER NOT NULL) WITHOUT ROWID`,
 	`CREATE INDEX dirs_unloaded ON dirs (state) WHERE state = 0`,
 	`CREATE TABLE patches (ino INTEGER PRIMARY KEY, v BLOB NOT NULL)`,
 	`CREATE TABLE packs (n INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL UNIQUE, v BLOB NOT NULL)`,
@@ -28,13 +28,18 @@ var schema = []string{
 	`CREATE TABLE chunks (h INTEGER PRIMARY KEY, v BLOB NOT NULL)`,
 }
 
+// Those that alwaysThere names are written when the database is made, so that their
+// absence is damage and nothing else.
 const (
 	metaPosition = 1
 	metaReindex  = 2
 	metaBase     = 3 // the oldest checkpoint that patches fit
 	metaSuspect  = 4 // the segment that broke the database before this one
-	metaChecked  = 5 // when Check last found nothing
+	metaChecked  = 5 // when the last Check began that found nothing
+	metaPartial  = 6 // 1 if something is not loaded
 )
+
+func alwaysThere(k uint64) bool { return k == metaPosition || k == metaBase || k == metaPartial }
 
 // States in dirs. While something is not loaded, dirRemoved also marks files, as
 // a removed inode must not be loaded again.
@@ -65,10 +70,6 @@ const (
 	sEntryAdd
 	sEntrySet
 	sEntryDel
-	sEntryBefore
-	sEntryAfter
-	sInoBefore
-	sInoAfter
 	sList
 	sListUnknown
 	sCount
@@ -80,16 +81,13 @@ const (
 	sCopyByIno
 	sCopyPut
 	sCopyDel
-	sCopyBefore
-	sCopyAfter
 	sAlias
 	sAliasPut
 	sAliasDel
-	sAliasBefore
-	sAliasAfter
 	sDir
 	sDirPut
 	sUnloaded
+	sUnloadedScan
 	sUsed
 	sDirsForget
 	sPatch
@@ -100,8 +98,6 @@ const (
 	sPackAdd
 	sPackSet
 	sPackDel
-	sPackBefore
-	sPackAfter
 	sRemap
 	sRemapPut
 	sRemapsDel
@@ -109,11 +105,7 @@ const (
 	sStreamAdd
 	sStreamSet
 	sStreamDel
-	sStreamBefore
-	sStreamAfter
 	sTxnFrom
-	sTxnBefore
-	sTxnAfter
 	sTxnLast
 	sTxnPut
 	sTxnTrim
@@ -157,11 +149,6 @@ var statements = [numStmts]string{
 	sEntryAdd:    `INSERT INTO entries (parent, name, ino, v) VALUES (?, ?, ?, ?)`,
 	sEntrySet:    `UPDATE entries SET v = ? WHERE parent = ? AND name = ?`,
 	sEntryDel:    `DELETE FROM entries WHERE parent = ? AND name = ?`,
-	sEntryBefore: `SELECT parent, name, ino, v FROM entries WHERE (parent, name) < (?, ?) ORDER BY parent DESC, name DESC LIMIT 1`,
-	sEntryAfter:  `SELECT parent, name, ino, v FROM entries WHERE (parent, name) > (?, ?) ORDER BY parent, name LIMIT 1`,
-	// These two read only the index, which has all three columns.
-	sInoBefore:   `SELECT ino, parent, name FROM entries WHERE ino < ? ORDER BY ino DESC LIMIT 1`,
-	sInoAfter:    `SELECT ino, parent, name FROM entries WHERE ino >= ? ORDER BY ino LIMIT 1`,
 	sList:        `SELECT name, ino, v FROM entries WHERE parent = ? AND name > ? ORDER BY name LIMIT ?`,
 	sListUnknown: `SELECT ino FROM entries WHERE parent = ? AND substr(v, 1, 1) = x'00'`,
 	sCount:       `SELECT count(*) FROM entries WHERE parent = ?`,
@@ -171,55 +158,45 @@ var statements = [numStmts]string{
 	sContentPut: `INSERT INTO contents (ino, v) VALUES (?, ?) ON CONFLICT (ino) DO UPDATE SET v = excluded.v`,
 	sContentDel: `DELETE FROM contents WHERE ino = ?`,
 
-	sCopy:       `SELECT ino, sum FROM copies WHERE origin = ? AND ver = ?`,
-	sCopyByIno:  `SELECT origin, ver FROM copies WHERE ino = ?`,
-	sCopyPut:    `INSERT INTO copies (origin, ver, ino, sum) VALUES (?, ?, ?, ?)`,
-	sCopyDel:    `DELETE FROM copies WHERE origin = ? AND ver = ?`,
-	sCopyBefore: `SELECT origin, ver FROM copies WHERE (origin, ver) < (?, ?) ORDER BY origin DESC, ver DESC LIMIT 1`,
-	sCopyAfter:  `SELECT origin, ver FROM copies WHERE (origin, ver) > (?, ?) ORDER BY origin, ver LIMIT 1`,
+	sCopy:      `SELECT ino, sum FROM copies WHERE origin = ? AND ver = ?`,
+	sCopyByIno: `SELECT origin, ver FROM copies WHERE ino = ?`,
+	sCopyPut:   `INSERT INTO copies (origin, ver, ino, sum) VALUES (?, ?, ?, ?)`,
+	sCopyDel:   `DELETE FROM copies WHERE origin = ? AND ver = ?`,
 
-	sAlias:       `SELECT dir, sum FROM aliases WHERE ino = ?`,
-	sAliasPut:    `INSERT OR REPLACE INTO aliases (ino, dir, sum) VALUES (?, ?, ?)`,
-	sAliasDel:    `DELETE FROM aliases WHERE ino = ?`,
-	sAliasBefore: `SELECT ino FROM aliases WHERE ino < ? ORDER BY ino DESC LIMIT 1`,
-	sAliasAfter:  `SELECT ino FROM aliases WHERE ino > ? ORDER BY ino LIMIT 1`,
+	sAlias:    `SELECT dir, sum FROM aliases WHERE ino = ?`,
+	sAliasPut: `INSERT OR REPLACE INTO aliases (ino, dir, sum) VALUES (?, ?, ?)`,
+	sAliasDel: `DELETE FROM aliases WHERE ino = ?`,
 
-	sDir:        `SELECT state, changed, sum FROM dirs WHERE ino = ?`,
-	sDirPut:     `INSERT INTO dirs (ino, state, changed, sum) VALUES (?, ?, ?, ?) ON CONFLICT (ino) DO UPDATE SET state = excluded.state, changed = excluded.changed, sum = excluded.sum`,
-	sUnloaded:   `SELECT 1 FROM dirs WHERE state = 0 UNION ALL SELECT 1 FROM patches LIMIT 1`,
-	sUsed:       `SELECT 1 FROM dirs WHERE ino = ? AND state <> 2 UNION ALL SELECT 1 FROM copies WHERE ino = ? UNION ALL SELECT 1 FROM entries WHERE parent = ? LIMIT 1`,
-	sDirsForget: `DELETE FROM dirs WHERE state = 2 AND changed <= ?`,
-	sPatch:      `SELECT v FROM patches WHERE ino = ?`,
-	sPatchPut:   `INSERT INTO patches (ino, v) VALUES (?, ?) ON CONFLICT (ino) DO UPDATE SET v = excluded.v`,
-	sPatchDel:   `DELETE FROM patches WHERE ino = ?`,
+	sDir:          `SELECT state, changed, sum FROM dirs WHERE ino = ?`,
+	sDirPut:       `INSERT INTO dirs (ino, state, changed, sum) VALUES (?, ?, ?, ?) ON CONFLICT (ino) DO UPDATE SET state = excluded.state, changed = excluded.changed, sum = excluded.sum`,
+	sUnloaded:     `SELECT 1 FROM dirs WHERE state = 0 UNION ALL SELECT 1 FROM patches LIMIT 1`,
+	sUnloadedScan: `SELECT 1 FROM dirs NOT INDEXED WHERE state = 0 LIMIT 1`,
+	sUsed:         `SELECT 1 FROM dirs WHERE ino = ? AND state <> 2 UNION ALL SELECT 1 FROM copies WHERE ino = ? UNION ALL SELECT 1 FROM entries WHERE parent = ? LIMIT 1`,
+	sDirsForget:   `DELETE FROM dirs WHERE state = 2 AND changed <= ?`,
+	sPatch:        `SELECT v FROM patches WHERE ino = ?`,
+	sPatchPut:     `INSERT INTO patches (ino, v) VALUES (?, ?) ON CONFLICT (ino) DO UPDATE SET v = excluded.v`,
+	sPatchDel:     `DELETE FROM patches WHERE ino = ?`,
 
-	sPack:       `SELECT n, v FROM packs WHERE id = ?`,
-	sPackByN:    `SELECT id, v FROM packs WHERE n = ?`,
-	sPackAdd:    `INSERT INTO packs (id, v) VALUES (?, ?) RETURNING n`,
-	sPackSet:    `UPDATE packs SET v = ? WHERE n = ?`,
-	sPackDel:    `DELETE FROM packs WHERE n = ?`,
-	sPackBefore: `SELECT id FROM packs WHERE id < ? ORDER BY id DESC LIMIT 1`,
-	sPackAfter:  `SELECT id FROM packs WHERE id > ? ORDER BY id LIMIT 1`,
-	sRemap:      `SELECT v FROM remaps WHERE pack = ? AND hash = ?`,
-	sRemapPut:   `INSERT OR REPLACE INTO remaps (pack, hash, v) VALUES (?, ?, ?)`,
-	sRemapsDel:  `DELETE FROM remaps WHERE pack = ?`,
+	sPack:      `SELECT n, v FROM packs WHERE id = ?`,
+	sPackByN:   `SELECT id, v FROM packs WHERE n = ?`,
+	sPackAdd:   `INSERT INTO packs (id, v) VALUES (?, ?) RETURNING n`,
+	sPackSet:   `UPDATE packs SET v = ? WHERE n = ?`,
+	sPackDel:   `DELETE FROM packs WHERE n = ?`,
+	sRemap:     `SELECT v FROM remaps WHERE pack = ? AND hash = ?`,
+	sRemapPut:  `INSERT OR REPLACE INTO remaps (pack, hash, v) VALUES (?, ?, ?)`,
+	sRemapsDel: `DELETE FROM remaps WHERE pack = ?`,
 
-	sStream:       `SELECT n, floor, sum FROM streams WHERE id = ?`,
-	sStreamAdd:    `INSERT INTO streams (id, floor, sum) VALUES (?, ?, ?) RETURNING n`,
-	sStreamSet:    `UPDATE streams SET floor = ?, sum = ? WHERE n = ?`,
-	sStreamDel:    `DELETE FROM streams WHERE n = ?`,
-	sStreamBefore: `SELECT id FROM streams WHERE id < ? ORDER BY id DESC LIMIT 1`,
-	sStreamAfter:  `SELECT id FROM streams WHERE id > ? ORDER BY id LIMIT 1`,
+	sStream:    `SELECT n, floor, sum FROM streams WHERE id = ?`,
+	sStreamAdd: `INSERT INTO streams (id, floor, sum) VALUES (?, ?, ?) RETURNING n`,
+	sStreamSet: `UPDATE streams SET floor = ?, sum = ? WHERE n = ?`,
+	sStreamDel: `DELETE FROM streams WHERE n = ?`,
 
 	// first and last are stored as order returns them.
 	sTxnFrom: `SELECT last, first, seq, sum FROM txns WHERE stream = ? AND last >= ? ORDER BY last LIMIT 1`,
-	// These two look past the ends of the stream, see neighbours.
-	sTxnBefore: `SELECT s.id, t.last, t.first, t.seq, t.sum FROM txns t LEFT JOIN streams s ON s.n = t.stream WHERE (t.stream, t.last) < (?, ?) ORDER BY t.stream DESC, t.last DESC LIMIT 1`,
-	sTxnAfter:  `SELECT s.id, t.last, t.first, t.seq, t.sum FROM txns t LEFT JOIN streams s ON s.n = t.stream WHERE (t.stream, t.last) > (?, ?) ORDER BY t.stream, t.last LIMIT 1`,
-	sTxnLast:   `SELECT last, first, seq, sum FROM txns WHERE stream = ? ORDER BY last DESC LIMIT 1`,
-	sTxnPut:    `INSERT INTO txns (stream, last, first, seq, sum) VALUES (?, ?, ?, ?, ?)`,
-	sTxnTrim:   `DELETE FROM txns WHERE stream = ? AND last < ?`,
-	sTxnsDel:   `DELETE FROM txns WHERE stream = ?`,
+	sTxnLast: `SELECT last, first, seq, sum FROM txns WHERE stream = ? ORDER BY last DESC LIMIT 1`,
+	sTxnPut:  `INSERT INTO txns (stream, last, first, seq, sum) VALUES (?, ?, ?, ?, ?)`,
+	sTxnTrim: `DELETE FROM txns WHERE stream = ? AND last < ?`,
+	sTxnsDel: `DELETE FROM txns WHERE stream = ?`,
 
 	sChunk: `SELECT v FROM chunks WHERE h = ?`,
 	// Storing what is there already must not dirty the page.
@@ -229,7 +206,7 @@ var statements = [numStmts]string{
 
 	// For Check and Rebase.
 	sAllCopies:  `SELECT origin, ver FROM copies`,
-	sAllDirs:    `SELECT ino FROM dirs`,
+	sAllDirs:    `SELECT ino, state, changed, sum FROM dirs NOT INDEXED ORDER BY ino`,
 	sAllPatches: `SELECT ino FROM patches`,
 	sAllPacks:   `SELECT id FROM packs`,
 	sAllRemaps:  `SELECT pack, hash FROM remaps`,

@@ -59,7 +59,7 @@ func (d *deleter) Delete(ctx context.Context, key string) error {
 func (d *deleter) PutIfMatch(ctx context.Context, key string, body []byte, etag string) (string, error) {
 	if key == metalog.RootKey(space) && bytes.Contains(body, []byte(deleting)) && d.state() == reopened {
 		root := must[storedRoot](d.t)(readRoot(ctx, d.Backend, space))
-		if root.at.Sub(root.written) < 2*metalog.RootMaxAge {
+		if root.at.Sub(root.written) < removalWait {
 			d.t.Errorf("the removal begins after %v", root.at.Sub(root.written))
 		}
 	}
@@ -232,6 +232,20 @@ func TestGoBack(t *testing.T) {
 	}
 }
 
+// TestRemovalWait: by the time anything is deleted, every client has read ROOT
+// again, also the builds that trust one for longer than those of today. What such a
+// client left behind before that is so old that found.used cannot take it for work.
+func TestRemovalWait(t *testing.T) {
+	const oldest = time.Hour // builds before T6-D7, which are in use
+	longest := max(oldest, metalog.RootMaxAge)
+	if removalWait < 2*longest {
+		t.Errorf("deletes after %v, but a ROOT is trusted for up to %v", removalWait, longest)
+	}
+	if left := removalWait - longest; left <= 2*metalog.MaxClockError {
+		t.Errorf("only %v between a stray segment and the next import", left)
+	}
+}
+
 // Nothing is deleted before the time has come by the clock of the server, nor if
 // nobody can say what time it is.
 func TestGoBackTime(t *testing.T) {
@@ -241,8 +255,8 @@ func TestGoBackTime(t *testing.T) {
 		done          bool
 		want          error
 	}{
-		{2*metalog.RootMaxAge + time.Second, 2*metalog.RootMaxAge + time.Second, true, nil},
-		{2*metalog.RootMaxAge - time.Second, 2*metalog.RootMaxAge + time.Minute, false, nil},
+		{removalWait + time.Second, removalWait + time.Second, true, nil},
+		{removalWait - time.Second, removalWait + time.Minute, false, nil},
 		{0, 0, false, nil},
 		{5 * time.Hour, 0, false, metalog.ErrClock},
 		{0, 5 * time.Hour, false, metalog.ErrClock},
@@ -269,7 +283,7 @@ func TestGoBackTime(t *testing.T) {
 			m := copyOf(t, fresh)
 			m.SetClock(func() time.Time { return start.Add(c.server) })
 			r := must[*GoBackReport](t)(GoBack(context.Background(), backOptions(t, m), GoBackOptions{}))
-			if !r.Reopened || r.CleanUp.Before(start.Add(2*metalog.RootMaxAge)) {
+			if !r.Reopened || r.CleanUp.Before(start.Add(removalWait)) {
 				t.Errorf("%+v: %+v", c, r)
 			}
 		}
@@ -1353,7 +1367,7 @@ func strayAt(t testing.TB, mem store.Backend, seq uint64) string {
 	seg := must[*metalog.Segment](t)(metalog.DecodeSegment(userSegment(t), 1))
 	seg.Seq = seq
 	// It was made before its writer slept through the two hours of the removal.
-	seg.Created = time.Now().Add(-metalog.RootMaxAge).UnixMilli()
+	seg.Created = time.Now().Add(metalog.RootMaxAge - removalWait).UnixMilli()
 	put(t, mem, metalog.SegmentKey(space, seq), must[[]byte](t)(seg.Encode()))
 	return metalog.SegmentKey(space, seq)
 }

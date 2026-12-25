@@ -23,13 +23,16 @@ type conn struct {
 	stmts [numStmts]driver.Stmt
 	ctx   context.Context // of the current call
 	args  [6]driver.NamedValue
-	vals  [5]driver.Value
+	vals  [6]driver.Value
 }
 
 // openConn opens the database file, which must exist.
 func openConn(path string, pragmas ...string) (*conn, error) {
 	// A URI, because the driver cuts a plain path at the first question mark.
-	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + "?mode=rw"
+	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + fmt.Sprintf("?mode=rw&vfs=%s&%s=%d", sumVFS, listParam, listNumber(path))
+	if err := registerSums(); err != nil {
+		return nil, err
+	}
 	dc, err := new(sqlite.Driver).Open(uri)
 	if err != nil {
 		return nil, wrap(err)

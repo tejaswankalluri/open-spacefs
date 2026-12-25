@@ -13,9 +13,6 @@ import (
 // tx implements metalog.Tx in one write transaction. Changes go to SQLite at
 // once, so reads see them. Only what nearly every record asks for again is kept
 // in memory: directories, packs and streams.
-//
-// Unlike a view it does not confirm that something is missing: whoever wrote the
-// segment has done so.
 type tx struct {
 	view
 	dirs    map[uint64]*metalog.Inode
@@ -230,7 +227,7 @@ func (t *tx) putRow(r, old *row, what touch) error {
 // putCopy adds a conflict copy. That two have the same origin and version is an
 // error of the segment, or of the checkpoint, and not of the database.
 func (t *tx) putCopy(origin, ver, ino uint64) error {
-	if other, err := t.copyOf(origin, ver); err != nil {
+	if other, err := t.CopyOf(origin, ver); err != nil {
 		return err
 	} else if other != 0 {
 		return diverged("inode %d already holds version %d of %d", other, ver, origin)
@@ -416,7 +413,24 @@ func (t *tx) flush() error {
 		}
 	}
 	clear(t.touched)
-	return nil
+	return t.completed()
+}
+
+// completed notes when nothing is missing any more. After that, what is not found
+// does not exist, so it does not leave that to the index alone.
+func (t *tx) completed() error {
+	if partial, err := t.isPartial(); err != nil || !partial {
+		return err
+	}
+	if r, err := t.row(sUnloaded, 1); err != nil || r != nil {
+		return err
+	}
+	if r, err := t.row(sUnloadedScan, 1); err != nil {
+		return err
+	} else if r != nil {
+		return damaged("an unloaded directory is not in the index of them")
+	}
+	return t.setNumber(metaPartial, 0)
 }
 
 func (t *tx) putDir(ino, state, seq uint64) error {

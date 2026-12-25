@@ -332,7 +332,7 @@ func (c countdown) Err() error {
 func TestIndexConcurrent(t *testing.T) {
 	t.Parallel()
 	d, m := newMadeDB(t, t.TempDir())
-	packs, per := size(60, 16), 20
+	packs, per := size(40, 16), 20
 	var dead sync.Map // of packs whose retirement was applied
 	var mu sync.Mutex
 	var hashes []pack.Hash

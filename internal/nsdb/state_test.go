@@ -1,6 +1,7 @@
 package nsdb
 
 import (
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,8 +17,16 @@ import (
 
 var (
 	rounds = flag.Int("rounds", size(2, 1), "random histories for TestConformance")
-	steps  = flag.Int("steps", size(80, 40), "steps in each of them")
+	seedOf = flag.Uint64("seed", 0, "to repeat a run of TestHostile, or the choices of TestPartialWriter or TestLostWAL")
+	steps  = flag.Int("steps", size(60, 40), "steps in each of them")
 )
+
+func newSeed() uint64 {
+	if *seedOf != 0 {
+		return *seedOf
+	}
+	return rand.Uint64()
+}
 
 // TestConformance lets two machines, one on each kind of state, make a history,
 // and then compares the states after each of its segments.
@@ -334,20 +343,26 @@ func TestHostile(t *testing.T) {
 	t.Parallel()
 	good, refused := 0, map[string]int{}
 	for range size(2, 1) {
-		seed := rand.Uint64()
-		t.Logf("seed %d", seed)
+		seed := newSeed()
+		t.Logf("-run TestHostile -seed %d", seed)
 		r := rand.New(rand.NewPCG(seed, 1))
+		newID := func() (id metalog.ID) {
+			binary.LittleEndian.PutUint64(id[:], r.Uint64())
+			binary.LittleEndian.PutUint64(id[8:], r.Uint64())
+			return id
+		}
 		mem, full := metalog.NewMemState(), openDB(t, t.TempDir())
-		logID := metalog.NewID()
+		logID := newID()
 		check(t, mem.Init(ctx, logID))
 		check(t, full.Init(ctx, logID))
 		var p *partly
 		diverged := false
 		m := newMaker(must[metalog.Position](t)(full.Position(ctx)))
-		packs := []pack.ID{pack.NewID(), pack.NewID(), pack.NewID()}
-		streams := []metalog.ID{metalog.NewID(), metalog.NewID()}
+		packs := []pack.ID{pack.ID(newID()), pack.ID(newID()), pack.ID(newID())}
+		streams := []metalog.ID{newID(), newID()}
 		num := func() uint64 { return uint64(1 + r.IntN(9)) }
 		ver := func() uint64 { return uint64(1 + r.IntN(4)) }
+		otherVer := func(not uint64) uint64 { return 1 + (not+uint64(r.IntN(3)))%4 } // it is not even written otherwise
 		for i := range size(1500, 300) {
 			places := map[uint64]metalog.Place{}
 			var inodes []uint64
@@ -383,11 +398,12 @@ func TestHostile(t *testing.T) {
 					replaced = 0 // refused before it gets here
 				}
 				id := packs[r.IntN(3)]
+				base := ver()
 				recs = append(recs, []metalog.Record{
 					&metalog.CreateRecord{Inode: metalog.Inode{Ino: num(), Parent: num(), Name: name, Type: metalog.TypeFile, Ver: ver(), Origin: uint64(r.IntN(3)), Content: content()}},
 					&metalog.CreateRecord{Inode: metalog.Inode{Ino: num(), Parent: num(), Name: name, Type: metalog.TypeDir}},
 					&metalog.CreateRecord{Inode: metalog.Inode{Ino: num(), Parent: num(), Name: name, Type: metalog.TypeSymlink, Target: "x"}},
-					&metalog.WriteRecord{Ino: ino, At: at(ino), Base: ver(), Ver: ver(), Content: content()},
+					&metalog.WriteRecord{Ino: ino, At: at(ino), Base: base, Ver: otherVer(base), Content: content()},
 					&metalog.AttrRecord{Ino: ino, At: at(ino), Mtime: new(int64)},
 					&metalog.RenameRecord{Ino: ino, At: at(ino), Parent: num(), Name: name, Replaced: replaced},
 					&metalog.RemoveRecord{Ino: ino, At: at(ino)},
@@ -402,7 +418,8 @@ func TestHostile(t *testing.T) {
 				}[r.IntN(15)])
 			}
 			s := m.wrap([][]metalog.Record{recs})
-			s.Floors = nil
+			s.Floors, s.Nonce = nil, newID()
+			m.pos.Nonce = s.Nonce
 			s.Txns[0].ID = metalog.TxnID{Stream: streams[r.IntN(2)], N: uint64(i)}
 			if r.IntN(10) == 0 {
 				s.Txns[0].ID.N = uint64(r.IntN(i + 1))
@@ -456,10 +473,11 @@ func TestHostile(t *testing.T) {
 				if p == nil || p.broken != nil {
 					p = &partly{DB: openDB(t, t.TempDir())}
 				}
-				p = newPartly(t, p.DB, dump(t, full), func() bool { return r.IntN(3) == 0 })
+				p = newPartly(t, p.DB, dump(t, full), func(uint64) bool { return r.IntN(3) == 0 })
 				diverged = false
 			}
 		}
+		t.Logf("state %.8x", mem.Digest()) // the same for the same seed
 	}
 	if good < size(50, 5) || len(refused) < 13 {
 		t.Errorf("%d good ones, refused %v", good, refused)

@@ -2,6 +2,7 @@ package nsdb
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -44,6 +45,7 @@ const (
 	dbFile        = "ns.db"
 	condemnedFile = "CONDEMNED"
 	asidePrefix   = "aside-"
+	asideTime     = "20060102T150405"
 
 	// maxAside is how many databases that were given up are kept.
 	maxAside = 2
@@ -56,8 +58,11 @@ var (
 	readerPragmas = []string{"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "query_only = ON", "cache_size = -4096"}
 	// Checkpoints are up to DB.checkpoint. The WAL file shrinks again after a
 	// large segment.
+	// With cache_spill, a large transaction would write pages to the WAL before it
+	// ends, and could write one twice. SQLite then corrects the checksums of the
+	// frames at the end only, but reads such a page again before.
 	writerPragmas = []string{
-		"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "cache_size = -65536",
+		"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "cache_size = -65536", "cache_spill = OFF",
 		"synchronous = NORMAL", "checkpoint_fullfsync = ON", "wal_autocheckpoint = 0", "journal_size_limit = 67108864",
 	}
 )
@@ -71,6 +76,11 @@ type DB struct {
 	// suspect is the segment that a condemned database failed on, for the new one.
 	suspect metalog.Position
 
+	// anchor is a connection that is never used until Close. SQLite copies the WAL
+	// when the last connection closes, without a mark, and removes it. This one keeps
+	// any other from being the last, whatever fails.
+	anchor *conn
+
 	writer chan *conn    // holds the one writing connection; nil if it has to be reopened
 	points chan struct{} // slots for single reads
 
@@ -78,6 +88,16 @@ type DB struct {
 	every, maxFrames int64
 	tried            int64 // size of the WAL at the last try
 	walFrames        atomic.Int64
+
+	// For Check.
+	checking chan struct{} // full while one runs
+	checked  atomic.Int64  // how many found nothing wrong
+	awaited  atomic.Int32  // how many callers want one
+	// Open all the time, so that neither can fail for want of a file handle.
+	markFile, walFile *os.File
+	pages             *pageList
+
+	due atomic.Bool // a Check is, as the database was not closed; see closedMark
 
 	stop    context.CancelFunc // ends watch
 	watched chan struct{}      // watch has ended
@@ -117,26 +137,27 @@ func Open(dir string) (*DB, error) {
 	}
 	d := &DB{
 		dir: dir, writer: make(chan *conn, 1), points: make(chan struct{}, maxPoint), every: checkpointEvery, maxFrames: maxFrames,
-		watched: make(chan struct{}), reads: map[*conn]time.Time{},
+		watched: make(chan struct{}), checking: make(chan struct{}, 1), reads: map[*conn]time.Time{},
 	}
 	d.quiet.L = &d.mu
 	if d.lock, err = lockFile(filepath.Join(dir, "lock")); err != nil {
 		return nil, err
 	}
-	c, clean, err := d.openLive()
+	c, err := d.openLive()
 	if errors.Is(err, ErrDamaged) {
 		if err = d.moveAside(err); err == nil {
-			c, clean, err = d.openLive()
+			c, err = d.openLive()
 		}
 	}
 	if err != nil {
+		followPages(d.path(), nil)
 		d.lock.Close()
 		return nil, err
 	}
 	d.writer <- c
 	ctx, stop := context.WithCancel(context.Background())
 	d.stop = stop
-	go d.watch(ctx, clean, checkDelay, checkEvery, checkRetry)
+	go d.watch(ctx, checkDelay, checkEvery, checkRetry)
 	return d, nil
 }
 
@@ -145,38 +166,78 @@ func (d *DB) live() string { return filepath.Join(d.dir, "live") }
 func (d *DB) path() string { return filepath.Join(d.live(), dbFile) }
 
 // openLive opens the database for writing, after creating it if there is none.
-// clean is false if it was not closed.
-func (d *DB) openLive() (c *conn, clean bool, err error) {
+func (d *DB) openLive() (c *conn, err error) {
 	if _, err := os.Lstat(d.live()); errors.Is(err, fs.ErrNotExist) {
 		if err := d.create(); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	} else if err != nil {
-		return nil, false, fmt.Errorf("nsdb: %w", err)
+		return nil, fmt.Errorf("nsdb: %w", err)
 	}
 	reason, err := os.ReadFile(filepath.Join(d.live(), condemnedFile))
 	if err == nil {
 		d.suspect, reason = cutSuspect(reason)
-		return nil, false, damaged("%s", reason)
+		return nil, damaged("%s", reason)
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
-		return nil, false, fmt.Errorf("nsdb: %w", err)
+		return nil, fmt.Errorf("nsdb: %w", err)
 	}
 	// Look before SQLite does, as opening a foreign database can change it.
 	if err := checkHeader(d.path()); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	if clean, err = checkWAL(d.live()); err != nil {
-		return nil, false, err
+	m, closed, err := checkWAL(d.live())
+	if err != nil {
+		return nil, err
 	}
+	d.pages = &pageList{}
+	due, listed, list := m.closed()
+	if closed && listed {
+		if l, ok := loadPages(d.live(), list); ok {
+			d.pages = l
+		} else {
+			due = true
+		}
+	}
+	d.due.Store(due || !closed) // before anything can write another mark
+	followPages(d.path(), d.pages)
+	if d.markFile, err = os.OpenFile(filepath.Join(d.live(), markFile), os.O_WRONLY, 0); err != nil {
+		return nil, fmt.Errorf("nsdb: %w", err)
+	}
+	d.walFile = nil
 	if c, err = openConn(d.path(), writerPragmas...); err != nil {
-		return nil, false, err
+		d.markFile.Close()
+		return nil, err
 	}
-	if err := c.checkSchema(); err != nil {
+	err = c.checkSchema()
+	if errors.Is(err, ErrDamaged) {
 		c.close()
-		return nil, false, err
+		d.markFile.Close()
+		return nil, err
 	}
-	return c, clean, nil
+	if err == nil {
+		d.walFile, err = os.Open(d.path() + "-wal")
+	}
+	if err == nil {
+		d.anchor, err = d.openWriter()
+	}
+	if err != nil {
+		return nil, errors.Join(err, d.closeWriter(c))
+	}
+	return c, nil
+}
+
+// openWriter opens a connection for writing that takes part in the WAL from now on.
+func (d *DB) openWriter() (*conn, error) {
+	c, err := openConn(d.path(), writerPragmas...)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := (&view{conn: c}).Position(); err != nil {
+		c.close()
+		return nil, err
+	}
+	return c, nil
 }
 
 // create makes an empty database. It gets its place only once it is complete.
@@ -192,7 +253,10 @@ func (d *DB) create() error {
 	if err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
-	f.Close()
+	_, err = f.Write(firstPage())
+	if err := errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("nsdb: %w", err)
+	}
 	c, err := openConn(filepath.Join(tmp, dbFile), "synchronous = FULL", "fullfsync = ON")
 	if err != nil {
 		return err
@@ -204,7 +268,9 @@ func (d *DB) create() error {
 	}
 	if err == nil {
 		t := newTx(c)
-		if err = t.setNumber(metaChecked, uint64(time.Now().Unix())); err == nil && d.suspect != (metalog.Position{}) {
+		err = errors.Join(t.SetPosition(metalog.Position{}), t.setNumber(metaBase, 0), t.setNumber(metaPartial, 0),
+			t.setNumber(metaChecked, uint64(time.Now().Unix())))
+		if err == nil && d.suspect != (metalog.Position{}) {
 			err = t.setPosition(metaSuspect, d.suspect)
 		}
 	}
@@ -212,7 +278,7 @@ func (d *DB) create() error {
 		err = wrap(cerr)
 	}
 	if err == nil {
-		err = d.writeMark(tmp, walMark{})
+		err = createMark(tmp)
 	}
 	if err != nil {
 		return err
@@ -233,37 +299,61 @@ var syncDir = func(path string) error {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	defer f.Close()
-	if err := f.Sync(); err != nil {
+	if err := syncFile(f); err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	return nil
 }
 
+// syncFile is a variable for the same reason.
+var syncFile = (*os.File).Sync
+
+// asideName is aside-TIME-NUMBER. The number tells apart those of one second, or
+// of a time when the clock was wrong.
+type asideName struct {
+	name, time string
+	n          int
+}
+
+func parseAside(name string) asideName {
+	a := asideName{name: name}
+	at, n, _ := strings.Cut(strings.TrimPrefix(name, asidePrefix), "-")
+	if _, err := time.Parse(asideTime, at); err != nil {
+		return a // not one of ours, so it counts as the oldest
+	}
+	a.time = at
+	a.n, _ = strconv.Atoi(n)
+	return a
+}
+
 // moveAside gives the live database another name, and removes all but the newest of
 // those that were given up before. Or else a disk that goes bad would fill up with
-// them. The names sort by age, also if the clock went back.
+// them. The new name is above all others, also if the clock went back.
 func (d *DB) moveAside(reason error) error {
-	es, err := os.ReadDir(d.dir) // sorted
+	es, err := os.ReadDir(d.dir)
 	if err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
-	var old []string
+	var old []asideName
 	for _, e := range es {
 		if strings.HasPrefix(e.Name(), asidePrefix) {
-			old = append(old, e.Name())
+			old = append(old, parseAside(e.Name()))
 		}
 	}
-	name := asidePrefix + time.Now().UTC().Format("20060102T150405") + "-001"
-	if n := len(old); n > 0 && old[n-1] >= name {
-		last := old[n-1]
-		at := strings.LastIndexByte(last, '-')
-		if i, err := strconv.Atoi(last[at+1:]); err == nil {
-			name = fmt.Sprintf("%s-%03d", last[:at], i+1)
-		} else {
-			name = last + "-001"
+	slices.SortStableFunc(old, func(a, b asideName) int { return cmp.Or(cmp.Compare(a.time, b.time), cmp.Compare(a.n, b.n)) })
+	next := asideName{time: time.Now().UTC().Format(asideTime), n: 1}
+	if n := len(old); n > 0 && old[n-1].time >= next.time {
+		next.time, next.n = old[n-1].time, old[n-1].n+1
+	}
+	var to string
+	for ; ; next.n++ {
+		to = filepath.Join(d.dir, fmt.Sprintf("%s%s-%03d", asidePrefix, next.time, next.n))
+		if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+			break
+		} else if err != nil {
+			return fmt.Errorf("nsdb: %w", err)
 		}
 	}
-	to := filepath.Join(d.dir, name)
 	if err := os.Rename(d.live(), to); err != nil {
 		return fmt.Errorf("nsdb: move damaged database aside: %w", err)
 	}
@@ -272,7 +362,7 @@ func (d *DB) moveAside(reason error) error {
 		return err
 	}
 	for len(old) > maxAside-1 {
-		if err := os.RemoveAll(filepath.Join(d.dir, old[0])); err != nil {
+		if err := os.RemoveAll(filepath.Join(d.dir, old[0].name)); err != nil {
 			return fmt.Errorf("nsdb: %w", err)
 		}
 		old = old[1:]
@@ -291,7 +381,7 @@ func checkHeader(path string) error {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	defer f.Close()
-	b := make([]byte, 100)
+	b := make([]byte, headerSize)
 	if _, err := io.ReadFull(f, b); err == io.EOF || err == io.ErrUnexpectedEOF {
 		return damaged("%s is cut off", dbFile)
 	} else if err != nil {
@@ -350,8 +440,9 @@ func (d *DB) Close() error {
 	}
 	var err error
 	if c := <-d.writer; c != nil {
-		err = d.note(d.closeWriter(c))
+		_ = c.close()
 	}
+	err = d.note(d.closeWriter(d.anchor))
 	d.mu.Lock()
 	d.gone = true
 	d.mu.Unlock()
@@ -511,7 +602,7 @@ func (d *DB) read(ctx context.Context, fn func(*view) error) (err error) {
 		}
 		d.putReader(c)
 	}()
-	return fn(&view{conn: c, confirm: true})
+	return fn(&view{conn: c})
 }
 
 // point calls fn, which may run only one statement: there is no snapshot.
@@ -553,7 +644,8 @@ func (d *DB) update(ctx context.Context, fn func(*tx) error) (err error) {
 	defer func() {
 		// A connection whose transaction did not end cleanly is not used again.
 		if c != nil && !done && c.finish(sRollback) != nil {
-			c = d.renewWriter(c)
+			_ = c.close()
+			c = nil
 		}
 		if c != nil {
 			c.ctx = context.Background()
@@ -561,7 +653,7 @@ func (d *DB) update(ctx context.Context, fn func(*tx) error) (err error) {
 		d.writer <- c
 	}()
 	if c == nil {
-		if c, err = openConn(d.path(), writerPragmas...); err != nil {
+		if c, err = d.openWriter(); err != nil {
 			done = true
 			return err
 		}
@@ -581,20 +673,6 @@ func (d *DB) update(ctx context.Context, fn func(*tx) error) (err error) {
 	c.ctx = context.Background()
 	_ = d.note(d.checkpoint(c)) // the transaction is stored whatever happens here
 	return nil
-}
-
-// renewWriter closes c after it has opened another one. If c were the last
-// connection, SQLite would copy the WAL without a mark.
-func (d *DB) renewWriter(c *conn) *conn {
-	next, err := openConn(d.path(), writerPragmas...)
-	if err == nil {
-		if _, err = next.texts(context.Background(), "SELECT k FROM meta"); err != nil {
-			next.close()
-			next = nil
-		}
-	}
-	_ = c.close()
-	return next
 }
 
 // View implements metalog.State. A View that stays open for long keeps the WAL

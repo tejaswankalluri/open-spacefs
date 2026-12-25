@@ -53,7 +53,8 @@ type Tx interface {
 	// PutInode adds n or replaces the inode of the same number, and moves its
 	// directory entry if Parent or Name differ. The name is free. If the stored
 	// inode has the same Ver, n.Content is not set and the stored content stays.
-	// An inode that is not known is new, and a new directory is empty.
+	// An inode that is not known is new, and a new directory is empty. That holds
+	// too if the number was in use before, even in the same segment.
 	PutInode(n *Inode) error
 	DeleteInode(ino uint64) error
 	PutAlias(ino, to uint64) error
@@ -69,8 +70,8 @@ type Tx interface {
 	// DeletePack forgets a pack and all remaps from it.
 	DeletePack(id pack.ID) error
 	DeleteAlias(ino uint64) error
-	// DeleteStream forgets the floor of a stream, which is then 0 again. The
-	// stream has no transactions left.
+	// DeleteStream forgets the floor of a stream, which is then 0 again, and what
+	// there was below it. The stream has no other transactions left.
 	DeleteStream(stream ID) error
 
 	// Patch notes a change to an inode for which Inode answered ErrNotLoaded. See
