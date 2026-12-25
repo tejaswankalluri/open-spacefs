@@ -84,7 +84,10 @@
 //     others that the user made without it. So a late rename, removal or change of
 //     attributes of an inode in the log is not carried out, only reported
 //     (Refused), and a late rename does not replace a file that is in the log.
-//     Late content is sent. Thus nothing late can remove anything.
+//     Late content is sent. If the user has changed the file since and that is
+//     still pending too, they see the file without the late content, so that goes
+//     beside it, as a conflict copy. Thus nothing late can remove anything, or
+//     change a file while the user looks at it.
 //  3. If something is set aside, or a commit (type 9) cannot be used, no commit that
 //     is open is submitted again. All changes up to there are sent as new ones, new
 //     files with new inode numbers. What had landed is there twice.

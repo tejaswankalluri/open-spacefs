@@ -112,6 +112,9 @@ type node struct {
 	solo bool
 	// spent is set once base.logIno was used to create n, see createIno.
 	spent bool
+	// hidden is set if the user sees a newer node of the same file, without the
+	// content that is pending here. So it must go beside the file.
+	hidden bool
 }
 
 func (n *node) last() *step {

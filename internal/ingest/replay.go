@@ -538,6 +538,11 @@ func (r *replayer) open() {
 			g.nodes[s.node.base.logIno] = s.node
 		}
 	}
+	for _, s := range g.steps {
+		// If the older one is late, the user has gone on without its content.
+		n := s.node
+		n.hidden = n.hidden || s.kind == stepWrite && s.state == stepPending && !n.created() && g.nodes[n.base.logIno] != n
+	}
 }
 
 // report tells the user what was set aside, once for each inode.
@@ -549,6 +554,22 @@ func (r *replayer) report() {
 	}
 	for _, x := range r.refused {
 		g.notices = append(g.notices, notice{g.event(Refused, &step{kind: x.kind, node: x.node}, errLate), x.seqs})
+	}
+	names := map[uint64]any{}
+	for i := range r.recs {
+		e := &r.recs[i]
+		if e.id == 0 || r.aside[e.id] == nil || names[e.id] != nil {
+			continue
+		}
+		if e.Type != recBase && e.Type != recNext && e.Type != recCreate {
+			continue
+		}
+		if e.op == nil { // nothing before a barrier was read
+			if b, err := g.cfg.WAL.Read(e.Location); err != nil || r.decode(e, b) != nil {
+				continue
+			}
+		}
+		names[e.id] = e.op
 	}
 	told := map[uint64]bool{}
 	for _, e := range r.recs {
@@ -563,7 +584,7 @@ func (r *replayer) report() {
 		}
 		told[e.id] = true
 		ev := Event{Kind: Parked, Op: "unreadable", Ino: e.id, NewIno: e.id, Err: err}
-		switch op := e.op.(type) {
+		switch op := names[e.id].(type) {
 		case *info:
 			ev.Ino = g.callerIno(op.logIno)
 			ev.NewIno, ev.Parent, ev.Name = ev.Ino, g.callerIno(op.parent), op.name

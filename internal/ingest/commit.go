@@ -726,6 +726,9 @@ func (g *Ingest) formGroup() {
 				Ino: n.base.logIno, Base: v.ver, Ver: metalog.NewVersion(), Mtime: s.w.mtime, Content: p.content,
 				Parent: g.logIno(s.parent), Name: s.name, ParentName: s.parentName, Mode: n.base.mode,
 			}
+			if _, ok := vers[n]; n.hidden && !ok {
+				w.Base = metalog.NewVersion() // which no file has
+			}
 			t.certain = p.certain
 			vers[n] = seen{ver: w.Ver}
 			bytes += 110 * (len(p.content.Chunks) + len(p.content.Pages))

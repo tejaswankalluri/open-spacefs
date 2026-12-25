@@ -918,3 +918,80 @@ func TestChangedAfterLanding(t *testing.T) {
 		}
 	}
 }
+
+// TestLateBesideNewer: a text is set aside, and the user goes on with the file, which
+// does not show it. Later everything can be read. If the text landed in the file, it
+// could come between the moment an editor reads the file and the one when it
+// replaces it, and would be gone without a word.
+func TestLateBesideNewer(t *testing.T) {
+	for _, change := range []string{"write", "chmod"} {
+		for _, lands := range []string{"first", "before the rename", "after the rename", "before the rename, and is not stored"} {
+			t.Run(change+", lands "+lands, func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.save(root, "a", []byte("old "))
+					m.flush()
+					f := m.open(root, "a") // it is not sent as long as it is open
+					m.write(f, 4, []byte("late "))
+					m.save(root, "x", []byte("x"))
+					time.Sleep(2 * time.Second)
+					b.down.Store(true)
+					m.crash()
+					mend := spoil(t, m, ofType(recDone))
+					check(t, m.start(&gate{}))
+					synctest.Wait()
+					if e := m.takeEvents(); !slices.ContainsFunc(e, func(e Event) bool { return e.Kind == Parked && e.Parent == root && e.Name == "a" }) {
+						t.Errorf("nothing tells about a: %+v", e)
+					}
+					want := "old "
+					if change == "write" {
+						want = "old new "
+						f = m.open(root, "a")
+						m.write(f, 4, []byte("new "))
+						check(t, f.Close())
+					} else {
+						mode := uint32(0o600)
+						check(t, m.in.SetAttr(bg, m.lookup(root, "a").Ino, &mode, nil))
+					}
+					m.crash()
+					mend()
+					check(t, m.start(&gate{}))
+					look := func() {
+						t.Helper()
+						if have := string(m.readFile(m.open(root, "a"))); have != want {
+							t.Errorf("a is %q, want %q", have, want)
+						}
+					}
+					if lands != "first" {
+						look()
+					}
+					switch lands {
+					case "after the rename":
+					case "before the rename, and is not stored":
+						m.mem.noDone.Store(true)
+						b.down.Store(false)
+						time.Sleep(time.Minute)
+						look()
+						m.crash()
+						m.mem.noDone.Store(false)
+						check(t, m.start(&gate{}))
+						m.flush()
+					default:
+						b.down.Store(false)
+						m.flush()
+					}
+					look()
+					m.save(root, "tmp", []byte("saved"))
+					check(t, m.in.Rename(bg, root, "tmp", root, "a"))
+					b.down.Store(false)
+					m.flush()
+					if have := slices.Sorted(slices.Values(contents(t, b))); !slices.Equal(have, []string{"old late ", "saved", "x"}) {
+						t.Errorf("the log has %q", have)
+					}
+					if e := m.takeEvents(); !slices.ContainsFunc(e, func(e Event) bool { return e.Kind == Conflict && strings.HasPrefix(e.Name, "a (conflict") }) {
+						t.Errorf("nothing tells about the copy: %+v", e)
+					}
+				})
+			})
+		}
+	}
+}

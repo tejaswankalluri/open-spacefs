@@ -384,7 +384,7 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 	case *metalog.Write:
 		n.base.content, n.base.hasContent = o.Content, true
 		n.base.ver, n.base.inLog = o.Ver, e.Ino != 0
-		n.dead = false
+		n.dead, n.hidden = false, false
 		if !n.created() {
 			if e.Ino != 0 {
 				g.setIno(n, e.Ino, false)
