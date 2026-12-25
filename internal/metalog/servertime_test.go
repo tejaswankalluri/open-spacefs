@@ -295,7 +295,7 @@ func TestAbsurdDates(t *testing.T) {
 				m.sync()
 				f.gets.Store(0)
 				m.do(newFile(RootIno, fmt.Sprint("a", i), "x"))
-				if g := f.gets.Load(); g > 1 {
+				if g := f.gets.Load(); g > 2 { // one of them for ROOT
 					t.Errorf("a commit cost %d GETs", g)
 				}
 				want = append(want, fmt.Sprintf("a%d=x", i), fmt.Sprintf("b%d=x", i))

@@ -175,13 +175,41 @@
 // either one missing or wrong the result is ErrClock, and nothing is deleted. The
 // same goes for raising the floor, and should for ending a lease (T6-13).
 //
-// Two checks catch what is left. Each segment names the nonce of the one before
-// it, so a state never continues on another history (ErrForked). And a listing
-// that does not start with the next segment is an error (ErrNeedCheckpoint or
-// ErrGap), never an end of the log. Usually the Log does not list, and takes a
-// missing segment for the end. That is safe with a ROOT that is new enough, since
-// the floor rises long before a segment is deleted. A segment that was lost in
-// another way is noticed within the hour.
+// MayTruncate cannot protect against everything:
+//
+//   - The local clock and the server's time are wrong by the same amount, for
+//     example if a proxy on the machine answers.
+//   - The space is deleted and created again while old segments are being deleted.
+//     Then they are those of the new log. So read ROOT before each batch and stop
+//     if LogID is another one.
+//   - A proxy answers with an old copy of ROOT. A Log then trusts an old floor as
+//     if it had just read it. Nothing between a Log and the store may cache.
+//
+// # Lost segments
+//
+// The store may also lose a segment that nobody truncated. Its number is free then,
+// but whoever has read further never comes back to it, so nothing may be written
+// there. Each segment names the nonce of the one before it, which shows such a gap:
+//
+//   - While a commit stores segment n, the Log asks for n+1 at the same time. If
+//     that exists and does not continue our segment, there is a gap. It was there
+//     before the PUT, so the answer need not wait for the PUT.
+//   - Catching up applies a segment only when it knows that the next one continues
+//     it or does not exist. So it does not follow a segment written into a gap.
+//   - A segment that is missing before one that exists is looked into at once.
+//
+// The result is ErrGap, together with ErrOutcomeUnknown if a segment was sent. All
+// commits are refused from then on, see ErrGap.
+//
+// If k segments in a row were lost, a commit sees only the last of them, so up to
+// k-1 commits can be reported as done before it. A listing sees any gap. CatchUp
+// lists the first time, every RootMaxAge, and when more than a few segments are
+// new. So call it before the first commit and regularly after that. Then such
+// commits can only happen in the hour after the loss.
+//
+// Usually a missing segment is taken for the end of the log. That is safe against
+// truncation with a ROOT that is new enough, since the floor rises long before a
+// segment is deleted.
 //
 // # Packs that were never logged
 //
@@ -383,22 +411,29 @@
 //
 // # Costs
 //
-// A commit without competition is one PUT, however many transactions are in it.
-// A lost race adds one PUT and a few GETs. HasNew is one HEAD. All calls read ROOT
-// once an hour.
+// A commit without competition is one PUT and, at the same time, one GET, however
+// many transactions are in it. A lost race adds one of each and a few GETs. HasNew
+// is one HEAD. All calls read ROOT once an hour.
 //
 // CatchUp asks for the next segment, then for the next 2, then for the next 4, and
 // stops at the first that does not exist. Without news that is one GET, and one
 // new segment costs 3. Only after 7 is the rest listed, with one LIST per 1000
 // segments, and read with one GET for each. A GET is better than a HEAD here: it
 // costs the same, and brings the segment if there is one. The first CatchUp, and
-// then one each hour, starts with the LIST to notice a gap (ErrGap).
+// then one each hour, starts with the LIST to notice a gap. While a gap is known,
+// or a segment cannot be read, a CatchUp costs at most 3 GETs.
 //
 // On Cloudflare R2 a LIST or PUT is a class A request, of which 1 million a month
 // are free for all machines together, a GET or HEAD is class B with 10 million.
 // Polling with CatchUp every 2 seconds is 1.3 million class B and 720 class A
-// requests a month, every 30 seconds 86,400 and 720. After an error poll less
-// often: with a gap in the log, each CatchUp costs a LIST.
+// requests a month, every 5 seconds 520,000 and 720, every 30 seconds 87,000 and
+// 720. So whoever polls (T6-16) should do it
+//
+//   - every 2 seconds while files were used in the last 60 seconds,
+//   - every 5 seconds after a few hours of constant use,
+//   - every 30 seconds otherwise, and at once when the use begins again or the
+//     machine wakes up,
+//   - and after an error less and less often, down to once in a few minutes.
 //
 // Writers that compete leave each other gaps, see turns. These depend on how long
 // the last requests took, and none is longer than 10 seconds.

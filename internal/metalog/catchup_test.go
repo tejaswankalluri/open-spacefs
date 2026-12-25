@@ -49,8 +49,8 @@ func TestCatchUpCosts(t *testing.T) {
 		{"two", 2, 0, 3, 0},
 		{"three", 3, 0, 7, 0},
 		{"six", 6, 0, 7, 0},
-		{"seven", 7, 0, 7, 1},
-		{"many", 40, 0, 40, 1},
+		{"seven", 7, 0, 8, 1}, // the last one twice
+		{"many", 40, 0, 41, 1},
 		{"after 59 minutes", 0, 59 * time.Minute, 1, 0},
 		{"after an hour", 0, time.Minute, 1, 1}, // the GET is for ROOT
 		{"and again", 0, 0, 1, 0},
@@ -210,11 +210,7 @@ func TestCatchUpAndFloor(t *testing.T) {
 			x.w.do(newFile(RootIno, "h", "x"))
 			x.w.do(newFile(RootIno, "i", "x"))
 		})
-		x.m.sync()
-		if x.m.pos().Seq != 7 {
-			t.Errorf("at %d", x.m.pos().Seq)
-		}
-		x.m.sync()
+		x.m.sync() // looks again, as 8 could have been lost
 		if x.m.st.Digest() != x.w.st.Digest() {
 			t.Error("states differ")
 		}
