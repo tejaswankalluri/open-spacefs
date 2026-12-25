@@ -292,7 +292,7 @@ func (d *Drive) around(inos ...uint64) *changes {
 
 // keeper follows what became of changes.
 func (d *Drive) keeper() {
-	const least = 250 * time.Millisecond
+	const least, most = 250 * time.Millisecond, 5 * time.Second
 	for {
 		d.mu.Lock()
 		busy := len(d.dirty) > 0 || d.places.n > 0 || d.unsure || len(d.leftover) > 0
@@ -312,8 +312,11 @@ func (d *Drive) keeper() {
 			cancel()
 			d.release(e)
 		}
-		// So that looking through many changes takes little of the time.
-		t := time.NewTimer(max(least, 20*time.Since(start)))
+		// So that looking through many changes takes little of the time: 10,000 of them take
+		// about 0.1 s. But a look can also be slow because the computer is busy, or because it
+		// waits for the network. Meanwhile an open file that is uploaded does not show what
+		// others save, and a write to it would become a conflict copy.
+		t := time.NewTimer(min(max(least, 20*time.Since(start)), most))
 		select {
 		case <-t.C:
 		case <-d.ctx.Done():
