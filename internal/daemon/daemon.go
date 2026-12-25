@@ -21,6 +21,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -100,6 +101,8 @@ type daemon struct {
 	unsaved  notSaved
 	eventing chan struct{} // to write them
 
+	clean cleaner
+
 	naming sync.Mutex // so that they stay in order, see named
 }
 
@@ -118,6 +121,7 @@ func Run(o Options) error {
 		term: make(chan struct{}), now: make(chan struct{}), gone: make(chan struct{}),
 		stops: make(chan stopCall), ended: make(chan struct{}),
 		notices: map[string]messages.Message{}, eventing: make(chan struct{}, 1),
+		clean: cleaner{kick: make(chan struct{}, 1)},
 	}
 	used := localstate.Used(localstate.Dir(o.State, d.where))
 	d.about = messages.About{Drive: o.Space, NeverUsed: used == maybe.No}
@@ -164,6 +168,12 @@ func (d *daemon) run(ctx context.Context) (err error) {
 		return err
 	}
 	_ = localstate.Read(d.held.Dir, localstate.EventsFile, &d.events)
+	var clean localstate.Cleanup
+	if err := localstate.Read(d.held.Dir, localstate.CleanupFile, &clean); err != nil && !errors.Is(err, os.ErrNotExist) {
+		d.Log.Warn("whether to clean up the bucket cannot be read, so it is off", "err", err)
+	} else {
+		d.clean.on = clean.On
+	}
 
 	if err := d.open(ctx); err != nil {
 		// Nobody could save anything, so all is as it was before.
@@ -186,6 +196,7 @@ func (d *daemon) run(ctx context.Context) (err error) {
 		return err
 	}
 	defer served()
+	go d.cleanUp(ctx)
 	d.wait()
 	return nil
 }
@@ -415,6 +426,7 @@ func (d *daemon) finish(limit time.Duration) {
 		case <-ctx.Done():
 		}
 	}()
+	d.clean.halt(true) // it has another day
 	stop := d.watchUploads()
 	all := true // whether the drive has all changes
 	get := func(limit time.Duration) {

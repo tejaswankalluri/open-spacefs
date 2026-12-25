@@ -180,6 +180,8 @@ func (d *daemon) answer(c net.Conn) {
 		d.sync(ctx, r, req.Wait)
 	case control.CallCheckpoint:
 		d.checkpoint(ctx, r)
+	case control.CallCleanupOn, control.CallCleanupOff, control.CallCleanupTake, control.CallCleanupSeen, control.CallClearAlarm:
+		d.cleaning(ctx, r, req)
 	case control.CallStop:
 		d.stop(r, req.Wait)
 	default:

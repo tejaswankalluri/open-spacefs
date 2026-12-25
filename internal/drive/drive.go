@@ -15,6 +15,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
+	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
@@ -225,6 +226,7 @@ type engine struct {
 	bare error
 	own  *ownLog
 	ing  *ingest.Ingest
+	coll *collector.Collector // nil if there cannot be one
 
 	lock   chan struct{}              // held while connecting for the first time
 	log    *metalog.Log               // does not change once caught is set
@@ -451,6 +453,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 		e.ing = nil
 		return nil, err
 	}
+	d.openCollector(e)
 	return e, nil
 }
 

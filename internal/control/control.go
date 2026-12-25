@@ -83,6 +83,12 @@ const (
 	// Checkpoint.
 	CallCheckpoint = "checkpoint"
 
+	// These are about freeing space in the bucket. The Result is the Status after it.
+	CallCleanupOn   = "cleanup-on" // from now on, once a day; also after the next mount
+	CallCleanupOff  = "cleanup-off"
+	CallCleanupTake = "cleanup-take" // do it on this computer from now on, not on another one
+	CallCleanupSeen = "cleanup-seen" // the user has read what NeedsYou had about it
+
 	// These two take a Wait. The Result is the Status after it. All is uploaded only
 	// if its Pending is known to be 0.
 	CallSync = "sync" // upload what was changed so far
@@ -112,6 +118,7 @@ var ErrRequest = errors.New("control: unknown request")
 // calls says which fields each one takes.
 var calls = map[string]struct{ wait, id bool }{
 	CallStatus: {}, CallChanges: {}, CallCleanup: {}, CallCheckpoint: {},
+	CallCleanupOn: {}, CallCleanupOff: {}, CallCleanupTake: {}, CallCleanupSeen: {},
 	CallSync: {wait: true}, CallStop: {wait: true},
 	CallDiscard: {id: true}, CallClearAlarm: {id: true},
 }
@@ -168,9 +175,32 @@ type Status struct {
 	Looked   time.Time          `json:"looked,omitzero"`
 	Events   []Event            `json:"events,omitempty"`
 
-	Stored *Stored `json:"stored,omitempty"`
+	Stored  *Stored  `json:"stored,omitempty"`
+	Cleanup *Cleanup `json:"cleanup,omitempty"`
 	// Details has technical values for people who look for a fault.
 	Details map[string]any `json:"details,omitempty"`
+}
+
+// Cleanup is how it stands with freeing space in the bucket. All times are by the clock of
+// the storage service.
+type Cleanup struct {
+	On      bool `json:"on"`
+	Running bool `json:"running"`
+	// Known is false if nobody can say the rest right now.
+	Known bool      `json:"known"`
+	Last  time.Time `json:"last,omitzero"` // when it looked last, and to the end
+	// Waiting are the bytes that nobody needs and that are still in the bucket. From about
+	// Next on, NextBytes of them go. AtOnce would not have to wait if the user says so.
+	Waiting   int64     `json:"waiting_bytes"`
+	Next      time.Time `json:"next,omitzero"`
+	NextBytes int64     `json:"next_bytes,omitempty"`
+	AtOnce    int64     `json:"at_once_bytes"`
+	Freed     int64     `json:"freed_bytes"` // by this computer so far
+	// Elsewhere is set if another computer does it, at least until then.
+	Elsewhere time.Time `json:"elsewhere_until,omitzero"`
+	// Alarm is the ID of the alarm because of which nothing is deleted, for CallClearAlarm.
+	Alarm string `json:"alarm,omitempty"`
+	Error string `json:"error,omitempty"` // why it did not get to the end the last time
 }
 
 // Checkpoint is what came of CallCheckpoint.

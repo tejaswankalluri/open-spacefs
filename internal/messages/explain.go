@@ -137,6 +137,18 @@ var table = []entry{
 		text: `The history of "{drive}" in the bucket is not the one that this computer has read before. Its end may be lost.`, pending: true,
 		next: "Do not delete anything, and keep this computer as it is. Look for the details in: ospacefs logs {drive}",
 	}, {
+		code: "cleanup-stopped", is: func(err error) bool { return errors.As(err, new(*collector.AlarmError)) },
+		text: `Nothing is deleted from "{drive}" at the moment, because something was wrong. Nothing was deleted because of it.`,
+		next: "See what it was: ospacefs status {drive}",
+	}, {
+		code: "cleanup-elsewhere", is: func(err error) bool { return errors.As(err, new(*collector.LeaseError)) },
+		text: `Another computer cleans up "{drive}". Nothing was deleted here.`,
+		next: "To do it on this computer from now on: ospacefs cleanup {drive} --take",
+	}, {
+		code: "cleanup-not-now", errs: []error{drive.ErrNoCollector},
+		text: `"{drive}" is not ready for this yet. Nothing was deleted.`,
+		next: "Try again in a few minutes. If it stays like this, look at: ospacefs status {drive}",
+	}, {
 		code: "wrong-list", errs: []error{collector.ErrWrongList},
 		text: `The data of a long file of "{drive}" does not agree with its list, so nobody can tell what in the bucket is still needed.`,
 		next: "Do not delete anything. Look for the details in: ospacefs logs {drive}",
