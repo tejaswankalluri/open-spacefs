@@ -143,9 +143,13 @@ func serve(ctx context.Context, d *drive.Drive, m *fusefs.Mounted, gone <-chan e
 			return
 		case <-t.C:
 			s := d.Status(ctx)
-			now := fmt.Sprintf("%v %v %d %v", s.ReadOnly, s.Repairing, s.Upload.Pending, s.Upload.LastErr)
+			if s.Problem != "" {
+				l.Error(s.Problem)
+			}
+			now := fmt.Sprintf("%v %v %d %d %v %v %d", s.Problem, s.Repairing, s.Upload.Pending, s.Upload.Parked, s.Upload.LastErr, s.NoCheckpoints, s.Checkpoint.Checkpoint)
 			if now != last {
-				l.Info("status", "read only", s.ReadOnly, "repairing", s.Repairing, "pending", s.Upload.Pending, "last error", s.Upload.LastErr)
+				l.Info("status", "repairing", s.Repairing, "pending", s.Upload.Pending, "parked", s.Upload.Parked, "last error", s.Upload.LastErr,
+					"segment", s.Position.Seq, "checkpoint", s.Checkpoint.Checkpoint, "no checkpoints", s.NoCheckpoints)
 				last = now
 			}
 		}

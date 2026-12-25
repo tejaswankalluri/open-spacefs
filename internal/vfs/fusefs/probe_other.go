@@ -3,3 +3,5 @@
 package fusefs
 
 func refuseXattr(string) {}
+
+func refusePoll(string, string) error { return nil }

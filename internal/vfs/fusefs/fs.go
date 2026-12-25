@@ -3,12 +3,15 @@ package fusefs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,6 +51,7 @@ type FS struct {
 	uid, gid uint32
 	inval    *notifier
 	reqs     sync.WaitGroup
+	probe    atomic.Pointer[string] // name of a file in the top folder, for refusePoll
 
 	mu      sync.Mutex
 	next    fuseops.HandleID
@@ -99,11 +103,17 @@ func (fs *FS) Mount(dir string, d *drive.Drive) (*Mounted, error) {
 	if fs.o.Tune != nil {
 		fs.o.Tune(c)
 	}
+	probe := fmt.Sprintf(".ospacefs-probe-%016x", rand.Uint64())
+	fs.probe.Store(&probe)
 	m, err := fuse.Mount(dir, fuse.NewServerWithNotifier(fs.inval.kernel, fs), c)
 	if err != nil {
 		return nil, err
 	}
 	refuseXattr(dir)
+	if err := refusePoll(dir, probe); err != nil {
+		fs.o.Logger.Warn("fuse: this process must not open files of the mount itself", "err", err)
+	}
+	fs.probe.Store(nil)
 	return &Mounted{m}, nil
 }
 
@@ -179,7 +189,17 @@ func (fs *FS) reply(c *fuse.Connection, ctx context.Context, err error) {
 	}
 }
 
+// probeID is the ID of the file for refusePoll.
+const probeID = math.MaxUint64 - 1
+
+func (fs *FS) probeAttr() fuseops.InodeAttributes {
+	return fuseops.InodeAttributes{Nlink: 1, Mode: 0o400, Uid: fs.uid, Gid: fs.gid}
+}
+
 func (fs *FS) forget(id, n uint64) {
+	if id == probeID {
+		return
+	}
 	fs.mu.Lock()
 	delete(fs.cached, id) // the kernel has nothing any more; if not, it costs a read
 	fs.mu.Unlock()
@@ -234,6 +254,10 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		return nil
 
 	case *fuseops.LookUpInodeOp:
+		if p := fs.probe.Load(); p != nil && op.Name == *p && op.Parent == fuseops.RootInodeID {
+			op.Entry.Child, op.Entry.Attributes = probeID, fs.probeAttr()
+			return nil
+		}
 		v := d.Version()
 		a, err := d.Lookup(ctx, uint64(op.Parent), op.Name)
 		if err != nil && drive.Errno(err) == syscall.ENOENT {
@@ -249,6 +273,10 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		return err
 
 	case *fuseops.GetInodeAttributesOp:
+		if op.Inode == probeID {
+			op.Attributes = fs.probeAttr()
+			return nil
+		}
 		v := d.Version()
 		a, err := d.Stat(ctx, uint64(op.Inode))
 		if err == nil {
@@ -347,6 +375,9 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		return fs.release(op.Handle)
 
 	case *fuseops.OpenFileOp:
+		if op.Inode == probeID {
+			return nil
+		}
 		fl := uint32(op.OpenFlags)
 		op.KeepPageCache = fs.keep(uint64(op.Inode))
 		h, err := d.OpenFile(ctx, uint64(op.Inode), drive.Flags{
