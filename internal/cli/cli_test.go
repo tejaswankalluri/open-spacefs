@@ -113,3 +113,63 @@ func TestLogsOfDaemonThatHasEnded(t *testing.T) {
 		t.Errorf("code %d, %q", code, out.String())
 	}
 }
+
+// Nobody knows whether a drive with a damaged entry has a daemon, and with it files that
+// are not uploaded.
+func TestDamagedEntry(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	if _, err := daemonctl.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "open-spacefs", "mounts", "photos.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.Cache.Dir = filepath.Join(dir, "cache")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := config.Save(cfgPath, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	for _, at := range []string{"spaces/photos", "staging/spaces/photos"} {
+		file := filepath.Join(cfg.Cache.Dir, at, "file")
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("not uploaded"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+
+	for _, c := range []struct {
+		args string
+		code int
+	}{
+		{"cache clear --space photos", ExitRuntime},
+		{"--json cache clear --space photos", ExitRuntime},
+		{"unmount photos", ExitRuntime},
+		{"logs", ExitRuntime},
+		{"status photos", ExitRuntime},
+		{"cache stats --space photos", ExitRuntime},
+		{"status", ExitOK},
+		{"--json status", ExitOK},
+		{"cache stats", ExitOK},
+		{"--json cache stats", ExitOK},
+	} {
+		var out, errb bytes.Buffer
+		code := Run(append([]string{"--config", cfgPath}, strings.Fields(c.args)...), &out, &errb)
+		if all := out.String() + errb.String(); code != c.code || !strings.Contains(all, "cannot tell whether") {
+			t.Errorf("%s: code %d, %s", c.args, code, all)
+		}
+		if strings.Contains(out.String(), `"alive": false`) {
+			t.Errorf("%s: %s", c.args, out.String())
+		}
+	}
+	for _, file := range files {
+		if _, err := os.Stat(file); err != nil {
+			t.Error(err)
+		}
+	}
+}

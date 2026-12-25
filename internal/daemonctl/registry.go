@@ -171,14 +171,9 @@ func (e *Entry) remove(cleanUp func() error) error {
 	return deleteEntry(e.Space)
 }
 
-// ListEntries returns all registry entries (including stale) that can be read.
-func ListEntries() ([]Entry, error) {
-	entries, _, err := listEntries()
-	return entries, err
-}
-
-// listEntries also returns the errors of those that cannot be read, by space.
-func listEntries() (entries []Entry, damaged map[string]error, err error) {
+// ListEntries returns all registry entries (including stale), and by space the errors of
+// those that cannot be read: nobody knows whether these spaces are mounted.
+func ListEntries() (entries []Entry, damaged map[string]error, err error) {
 	state, err := StateDir()
 	if err != nil {
 		return nil, nil, err
@@ -209,7 +204,7 @@ func listEntries() (entries []Entry, damaged map[string]error, err error) {
 
 // ScrubStale deletes registry entries whose daemon is not running any more.
 func ScrubStale() error {
-	ents, err := ListEntries()
+	ents, _, err := ListEntries()
 	if err != nil {
 		return err
 	}
@@ -223,7 +218,7 @@ func ScrubStale() error {
 
 // FindByMountOrSpace resolves a registry entry by space name or mountpoint path.
 func FindByMountOrSpace(ref string) (*Entry, error) {
-	ents, damaged, err := listEntries()
+	ents, damaged, err := ListEntries()
 	if err != nil {
 		return nil, err
 	}

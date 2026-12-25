@@ -114,8 +114,11 @@ type LogsCmd struct {
 func (c *LogsCmd) Run(ctx *Context) error {
 	space := c.Space
 	if space == "" {
-		ents, err := daemonctl.ListEntries()
+		ents, damaged, err := daemonctl.ListEntries()
 		if err != nil {
+			return err
+		}
+		for _, err := range damaged { // it may be the one that is meant
 			return err
 		}
 		live := make([]daemonctl.Entry, 0)

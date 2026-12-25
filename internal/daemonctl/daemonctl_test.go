@@ -28,7 +28,7 @@ func TestRegistryRoundTrip(t *testing.T) {
 	if got.Space != e.Space || got.PID != e.PID || got.AdminAddr != e.AdminAddr {
 		t.Fatalf("got %+v", got)
 	}
-	ents, err := ListEntries()
+	ents, _, err := ListEntries()
 	if err != nil || len(ents) != 1 {
 		t.Fatalf("list: %v %v", ents, err)
 	}
