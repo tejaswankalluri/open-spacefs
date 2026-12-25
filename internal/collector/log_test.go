@@ -184,7 +184,7 @@ func TestSleepsWhileOthersWork(t *testing.T) {
 		}}}
 		o.Checkpoint = func(context.Context) error { return nil }
 		_, err := open(t, o).Run(ctx, Order{Act: true})
-		if err != nil && !isTurnedAway(err) && !errors.Is(err, metalog.ErrRootChanged) && !errors.Is(err, metalog.ErrNeedCheckpoint) {
+		if errors.Is(err, checkpoint.ErrGone) || err != nil && !isTurnedAway(err) && !errors.Is(err, metalog.ErrRootChanged) && !errors.Is(err, metalog.ErrNeedCheckpoint) {
 			t.Errorf("at %d: %v", at, err)
 		}
 		if !slept && w.state(lost) != metalog.PackBarred {
