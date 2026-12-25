@@ -43,11 +43,20 @@ import (
 //     later, a restart finds nothing that stands in the way, and drops the folder, while
 //     the running process creates and removes it in the log. What is there in the end is
 //     the same (brief).
+//   - A new file that could not be read for a while, and was renamed since, is created
+//     under its last name here. After a restart it can be created under the old one and
+//     renamed, if something else about that name is in order through it. There it gets a
+//     conflict name if the old one is in use, until the rename. In the end it is the
+//     same file under the same name (folded).
 //   - A change can wait for more here than after a restart: what was before something
 //     that has ended by now, or that was dropped. So a rename of a new file is a step of
 //     its own more often here than there, see renameUnsent, and a commit with a part of
-//     what would be one step is understood. The other way round it is not, so whatever
-//     is waited for after a restart has to be waited for here (after).
+//     what would be one step is understood. The other way round it is only in order if
+//     the two have nothing in common here, no file, name or folder, so that the log
+//     comes out the same in any order (apart). After a restart a rename can wait for
+//     what the file that it replaces waited for, though that is not sent any more, or
+//     for a name that the other has given up before it was sent. checkTouch makes sure
+//     that whatever has something in common is in order here.
 //   - The content of a base can have been looked up after its record was written. That
 //     has none then, see node.full (content).
 //   - The number of something unsent can be in the State already, as others have taken
@@ -72,6 +81,7 @@ import (
 //     the name in it, so nothing depends on this (beside).
 func checkReplay(g *Ingest) {
 	checkOrder(g)
+	checkTouch(g)
 	mem := memOf(g.cfg.WAL)
 	if mem == nil || !settled(g, mem) {
 		replaySkipped.Add(1)
@@ -147,7 +157,7 @@ func checkReplay(g *Ingest) {
 		if loose[id] || a == nil && b.brief {
 			continue
 		}
-		if a == nil || b == nil || a.text != b.text || a.hidden && !b.hidden || !a.waits(b) || a.content != b.content && a.content != "" && b.content != "" {
+		if a == nil || b == nil || !a.same(b) || a.hidden && !b.hidden || !a.waits(b, g) || a.content != b.content && a.content != "" && b.content != "" {
 			ties := ""
 			for _, p := range []*pendingState{want, have} {
 				for _, x := range []*pendingNode{a, b} {
@@ -173,7 +183,7 @@ func checkReplay(g *Ingest) {
 	}
 }
 
-var replayChecked, replaySkipped, replayNodes, replayLoose atomic.Int64
+var replayChecked, replaySkipped, replayNodes, replayLoose, replayApart atomic.Int64
 
 // numbersOnly is a Log for a replay that sends nothing.
 type numbersOnly struct{ Log }
@@ -212,18 +222,142 @@ type pendingNode struct {
 	text    string
 	content string // of the base, if it is known
 	loose   bool
+	folded  string // text, as if the renames of a new file were a part of its creation
 	hidden  bool
 	brief   bool // created and removed again, and nothing of it was sent
 	tied    []uint64
 	after   [][]uint64 // for each step
+	steps   []*step    // the same ones
 	ino     uint64
 }
 
-// waits reports whether all that n waits for after a restart holds up m as well.
-func (n *pendingNode) waits(m *pendingNode) bool {
-	return slices.EqualFunc(n.after, m.after, func(a, b []uint64) bool {
-		return !slices.ContainsFunc(a, func(seq uint64) bool { return !slices.Contains(b, seq) })
-	})
+// same reports whether n, which is m after a restart, has the same changes.
+func (n *pendingNode) same(m *pendingNode) bool {
+	return n.text == m.text || n.folded != "" && n.folded == m.folded && len(m.steps) < len(n.steps)
+}
+
+// waits reports whether all that n waits for after a restart holds up m, which is n in
+// the running process g, or has nothing to do with it. What is on its way does not wait.
+func (n *pendingNode) waits(m *pendingNode, g *Ingest) bool {
+	ok := func(after, have []uint64, steps []*step) bool {
+		for _, seq := range after {
+			if slices.Contains(have, seq) {
+				continue
+			}
+			j := slices.IndexFunc(g.steps, func(s *step) bool { return s.state != stepSettled && slices.Contains(s.seqs, seq) })
+			if j < 0 || slices.ContainsFunc(steps, func(s *step) bool { return s.state != stepGrouped && touch(g, s, g.steps[j]) != "" }) {
+				return false
+			}
+			replayApart.Add(1)
+		}
+		return true
+	}
+	if n.text != m.text {
+		return ok(slices.Concat(n.after...), slices.Concat(m.after...), m.steps)
+	}
+	for i := range n.after {
+		if !ok(n.after[i], m.after[i], m.steps[i:i+1]) {
+			return false
+		}
+	}
+	return true
+}
+
+// touch says what two changes have in common, so that their order matters.
+func touch(g *Ingest, a, b *step) string {
+	for _, n := range []*node{a.node, a.other} {
+		if n != nil && (n == b.node || n == b.other) {
+			return "a file"
+		}
+	}
+	for _, p := range a.places() {
+		for _, q := range b.places() {
+			if p.Name == q.Name && g.logIno(p.Parent) == g.logIno(q.Parent) {
+				return "a name"
+			}
+		}
+	}
+	// makes also when it ends a folder.
+	makes := func(a, b *step) bool {
+		for _, n := range []*node{a.node, a.other} {
+			if n == nil || n.base.typ != metalog.TypeDir || n == a.node && a.kind != stepCreate && a.kind != stepRemove {
+				continue
+			}
+			if slices.ContainsFunc(b.places(), func(p metalog.Place) bool { return g.logIno(p.Parent) == n.base.logIno }) {
+				return true
+			}
+		}
+		return false
+	}
+	if makes(a, b) || makes(b, a) {
+		return "a folder"
+	}
+	if x, y := a.kind == stepRename, b.kind == stepRename; x && y && a.node.base.typ == metalog.TypeDir && b.node.base.typ == metalog.TypeDir {
+		return "the tree of folders"
+	}
+	return ""
+}
+
+// checkTouch panics if two changes that have something in common can go in any order.
+// What is in a commit on its way goes before all that is not: nothing else is sent until
+// that has its outcome. A folder of which a record was set aside is left out: while it
+// was, the user could go on in a folder that a late rename wants to replace. The log
+// refuses that if something is in there, or makes the folder again for what comes later.
+func checkTouch(g *Ingest) {
+	late := map[uint64]bool{}
+	if mem := memOf(g.cfg.WAL); mem != nil {
+		mem.mu.Lock()
+		for seq := range g.late {
+			if r := mem.recs[seq]; r != nil {
+				id, _ := parseIDs(r.Header)
+				late[id] = true
+			}
+		}
+		mem.mu.Unlock()
+	}
+	wasAside := func(s *step) bool { return late[s.node.base.id] || s.other != nil && late[s.other.base.id] }
+	var steps []*step
+	for _, s := range g.steps {
+		if s.state != stepSettled && s.held == nil {
+			steps = append(steps, s)
+		}
+	}
+	if len(steps) > 100 {
+		return
+	}
+	sent := map[*step]int{}
+	for _, t := range g.open {
+		for _, s := range t.steps {
+			sent[s] = len(sent) + 1
+		}
+	}
+	after := map[*step]map[*step]bool{}
+	for _, s := range steps {
+		after[s] = allDeps(s)
+	}
+	for i, b := range steps {
+		for _, a := range steps[:i] {
+			if after[b][a] || after[a][b] || sent[a] > 0 && (sent[b] == 0 || sent[b] > sent[a]) {
+				continue
+			}
+			if what := touch(g, a, b); what != "" && !(what == "a folder" && (wasAside(a) || wasAside(b))) {
+				text := fmt.Sprintf("checkTouch: %v %v of %d, state %v, and %v %v of %d, state %v, have %s in common and no order", a.kind, a.seqs, a.node.base.id, a.state, b.kind, b.seqs, b.node.base.id, b.state, what)
+				for _, s := range g.steps {
+					if s.state != stepSettled {
+						text += fmt.Sprintf("\n%v %v of %d, number %d, places %v", s.kind, s.seqs, s.node.base.id, s.node.base.logIno, s.places())
+						if s.other != nil {
+							text += fmt.Sprintf(", instead of %d, number %d", s.other.base.id, s.other.base.logIno)
+						}
+						for _, d := range s.deps {
+							text += fmt.Sprintf(", after %v", d.seqs)
+						}
+					}
+				}
+				fmt.Fprintln(os.Stderr, text) // see checkBases
+				panic(text)
+			}
+		}
+	}
 }
 
 func (n *pendingNode) String() string {
@@ -364,11 +498,27 @@ func pendingOf(g *Ingest) *pendingState {
 			slices.Sort(after)
 			b.WriteByte('\n')
 			out.after = append(out.after, slices.Compact(after))
+			out.steps = append(out.steps, s)
 		}
 		out.text = b.String()
+		if n.created() && n.base.typ != metalog.TypeDir && !slices.ContainsFunc(n.steps, func(s *step) bool {
+			return in[s] != 0 || s.held != nil || s.other != nil || s.node != n
+		}) {
+			var made []uint64
+			for _, s := range n.steps {
+				switch s.kind {
+				case stepCreate, stepRename:
+					made = append(made, s.seqs...)
+				default:
+					out.folded += fmt.Sprintf("; %v %v", s.kind, s.seqs)
+				}
+			}
+			slices.Sort(made)
+			out.folded = fmt.Sprintf("%s, made by %v%s", at(&view), made, out.folded)
+		}
 		if old := p.nodes[n.base.id]; old != nil { // a late one and the newer
 			old.text, old.content, old.loose, old.tied = old.text+out.text, old.content+out.content, old.loose || out.loose, append(old.tied, out.tied...)
-			old.after = append(old.after, out.after...)
+			old.after, old.steps = append(old.after, out.after...), append(old.steps, out.steps...)
 			continue
 		}
 		p.nodes[n.base.id] = out
