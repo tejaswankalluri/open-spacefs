@@ -56,6 +56,9 @@ func TestImport(t *testing.T) {
 		"v2":    func() bool { return true },
 		"mixed": func() bool { alternate++; return alternate%2 == 0 },
 	} {
+		if raceEnabled && name != "mixed" { // it has both kinds
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
 			mem := store.NewMemory()
 			fill(newOldClient(t, mem), 1, cdc)

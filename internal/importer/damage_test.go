@@ -321,7 +321,7 @@ func TestFailedReads(t *testing.T) {
 // Random drives with random damage: every file is right or named in the report.
 func TestRandomDamage(t *testing.T) {
 	t.Parallel()
-	rounds := some(100, 4)
+	rounds := some(100, 8)
 	names := []string{"a", "b", "A", "c.txt", "\u00e9", "e\u0301", " ", "..x", "...", "-", "\\", "\xf0\x9f\x98\x80"}
 	for seed := range uint64(rounds) {
 		rng := newRand(seed)

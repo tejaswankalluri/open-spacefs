@@ -16,7 +16,7 @@ import (
 // is left alone. The new drive is then what the old client shows.
 func TestRandomHistories(t *testing.T) {
 	t.Parallel()
-	rounds := some(150, 4)
+	rounds := some(150, 8)
 	names := []string{"a", "b", "c", "A"}
 	for seed := range uint64(rounds) {
 		rng := newRand(1000 + seed)

@@ -182,7 +182,7 @@ func ready(t testing.TB, b store.Backend) error {
 
 func TestCrashAtEveryWrite(t *testing.T) {
 	t.Parallel()
-	stride := 4 / some(4, 2)
+	stride := 4 / some(4, 4)
 	for _, fate := range []fate{lost, stored, delayed} {
 		for nth := 1; ; nth++ {
 			mem := store.NewMemory()
@@ -355,7 +355,7 @@ func TestTakeover(t *testing.T) {
 
 func TestImportsAtOnce(t *testing.T) {
 	t.Parallel()
-	rounds := some(40, 4)
+	rounds := some(40, 8)
 	for round := range rounds {
 		mem := store.NewMemory()
 		smallDrive(t, mem)
