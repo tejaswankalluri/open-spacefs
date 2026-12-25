@@ -1,14 +1,18 @@
 package drive
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 )
 
 // copied has program A with x open, which becomes a conflict copy. down keeps this machine
@@ -445,5 +449,95 @@ func TestCopyRemovedUnseen(t *testing.T) {
 	m.settled()
 	if d := diffTrees(m.tree(), map[string]string{"x": "644 THEIRS"}); d != "" {
 		t.Error(d)
+	}
+}
+
+type gapNS struct {
+	Namespace
+	hook *atomic.Pointer[func()] // once
+}
+
+func (g gapNS) Inode(ctx context.Context, ino uint64) (*metalog.Inode, error) {
+	if fn := g.hook.Swap(nil); fn != nil {
+		(*fn)()
+	}
+	return g.Namespace.Inode(ctx, ino)
+}
+
+// TestOneIDOpening has one program write, or read what another machine has written, while
+// a write of the other program finds out what it is based on.
+func TestOneIDOpening(t *testing.T) {
+	t.Parallel()
+	for _, theirs := range []bool{false, true} {
+		t.Run(fmt.Sprint("theirs=", theirs), func(t *testing.T) {
+			b := newStore()
+			c := testConfig(b, t.TempDir())
+			var hook atomic.Pointer[func()]
+			c.Namespace = func(_ context.Context, dir string) (Namespace, error) {
+				ns, err := nsdb.Open(dir)
+				return gapNS{ns, &hook}, err
+			}
+			m := boot(t, c)
+			ok(t, m.put("x", "................"))
+			m.flush()
+			m.settled()
+			var hs [2]*Handle
+			for i := range hs {
+				h, err := m.open("x", Flags{Write: true})
+				ok(t, err)
+				defer h.Close()
+				_, err = readAll(h)
+				ok(t, err)
+				hs[i] = h
+			}
+			if theirs {
+				o := boot(t, testConfig(b, t.TempDir()))
+				ok(t, o.put("x", "....they........"))
+				o.flush()
+				ok(t, m.ask())
+			}
+			var wg sync.WaitGroup
+			met := make(chan bool, 1)
+			fn := func() {
+				met <- true
+				wg.Go(func() {
+					if theirs {
+						_, err := readAll(hs[0])
+						ok(t, err)
+						return
+					}
+					_, err := hs[0].WriteAt(bg, []byte("mine"), 0)
+					ok(t, err)
+					m.flush()
+				})
+				time.Sleep(50 * time.Millisecond)
+			}
+			hook.Store(&fn)
+			_, werr := hs[1].WriteAt(bg, []byte("last"), 12)
+			wg.Wait()
+			eq(t, "met", len(met), 1)
+			m.flush()
+			m.settled()
+			tree := m.tree()
+			if !theirs {
+				ok(t, werr)
+				if d := diffTrees(tree, map[string]string{"x": "644 mine........last"}); d != "" {
+					t.Error(d)
+				}
+				return
+			}
+			// The write is refused, or it is in a copy with what the program had read.
+			eq(t, "x", tree["x"], "644 ....they........")
+			if delete(tree, "x"); errors.Is(werr, ErrStale) {
+				eq(t, "copies", len(tree), 0)
+				return
+			}
+			ok(t, werr)
+			eq(t, "copies", len(tree), 1)
+			eq(t, "events", m.conflicts(), 1)
+			for p, s := range tree {
+				eq(t, p, s, "644 ............last")
+			}
+		})
 	}
 }
