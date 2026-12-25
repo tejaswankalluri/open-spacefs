@@ -254,9 +254,12 @@ func (p *packer) upload(o *outPack, body []byte) {
 	o.b = nil
 	close(o.stored)
 	p.mu.Unlock()
+	p.g.kick()
+	if p.g.cfg.OnStored != nil {
+		p.g.cfg.OnStored(o.id, body)
+	}
 	b.Reset()
 	p.free <- b
-	p.g.kick()
 }
 
 // bodyReader is the body of an upload. An HTTP client may go on reading after a

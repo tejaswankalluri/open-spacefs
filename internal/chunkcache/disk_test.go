@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -628,5 +631,95 @@ func TestRequeue(t *testing.T) {
 		if err := readAll(c, ch); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestUnread fills the cache and checks what unread chunks may push out, and that
+// those that were read stay.
+func TestUnread(t *testing.T) {
+	const size, budget = 100 << 10, 128 << 20
+	for _, disk := range []bool{true, false} {
+		for name, put := range map[string]func(*Cache, []Chunk) error{"ahead": (*Cache).PutAhead, "saved": (*Cache).PutSaved} {
+			t.Run(fmt.Sprintf("disk=%v %s", disk, name), func(t *testing.T) {
+				o := Options{RAMBytes: budget}
+				if disk {
+					o = Options{Dir: t.TempDir(), DiskBytes: budget, RAMBytes: -1}
+				}
+				c, err := Open(o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { c.Close() }()
+				n := uint64(0)
+				add := func(put func(*Cache, []Chunk) error, count int) []Hash {
+					var hashes []Hash
+					for range count {
+						b := make([]byte, size)
+						binary.LittleEndian.PutUint64(b, n)
+						n++
+						h := Hash(sha256.Sum256(b))
+						if err := put(c, []Chunk{{h, b}}); err != nil {
+							t.Fatal(err)
+						}
+						hashes = append(hashes, h)
+					}
+					return hashes
+				}
+				kept := func(hashes []Hash) (n int) {
+					for _, h := range hashes {
+						if c.Contains(h) {
+							n++
+						}
+					}
+					return n
+				}
+				p := make([]byte, size)
+				normal := add((*Cache).PutBatch, 2000)
+				full := kept(normal)
+				unread := add(put, 2000)
+				if got := kept(normal); got < full*3/5 {
+					t.Errorf("unread chunks have left %d of %d", got, full)
+				}
+				some := kept(unread)
+				if some < 100 || some > 400 {
+					t.Errorf("%d unread chunks are cached", some)
+				}
+				read := unread[len(unread)-20:]
+				for _, h := range read {
+					if _, err := c.ReadAt(h, p, 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				add(put, 1000)
+				if got := kept(read); got != len(read) {
+					t.Errorf("%d of %d chunks that were read are left", got, len(read))
+				}
+				if s := c.Stats(); s.DiskBytes > budget || s.RAMBytes > budget {
+					t.Errorf("over the budget: %+v", s)
+				}
+				if !disk {
+					return
+				}
+				// A restart knows them as normal ones, and goes on.
+				c.Close()
+				if c, err = Open(o); err != nil {
+					t.Fatal(err)
+				}
+				if got := kept(read); got != len(read) {
+					t.Errorf("%d of %d after a restart", got, len(read))
+				}
+				add(put, 100)
+				add((*Cache).PutBatch, 100)
+			})
+		}
+	}
+	c, err := Open(Options{RAMBytes: minUnread - 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	h := Hash(sha256.Sum256([]byte("x")))
+	if err := c.PutAhead([]Chunk{{h, []byte("x")}}); err != nil || c.Contains(h) || c.TakesUnread() {
+		t.Error("a small cache took an unread chunk")
 	}
 }

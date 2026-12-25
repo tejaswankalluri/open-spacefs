@@ -48,6 +48,10 @@ type segKind uint32
 const (
 	kindProbation segKind = iota
 	kindMain
+	// Chunks that nobody has read, see PutAhead and PutSaved. On disk these are
+	// probation segments, so after a restart they are treated as such.
+	kindAhead
+	kindSaved
 	numKinds
 )
 
@@ -241,6 +245,17 @@ func (s *segment) fits(n int, limit int64) bool {
 	return s.end+int64(len(s.buf))+recHeaderSize+int64(n)+count*footEntrySize+footTailSize <= limit
 }
 
+// unread reports whether the kind is for chunks that nobody has read.
+func (k segKind) unread() bool { return k == kindAhead || k == kindSaved }
+
+// stored is the kind in a segment's header.
+func (k segKind) stored() segKind {
+	if k.unread() {
+		return kindProbation
+	}
+	return k
+}
+
 func appendSegHeader(b []byte, id uint32, kind segKind) []byte {
 	start := len(b)
 	b = append(b, segMagic...)
@@ -252,7 +267,7 @@ func appendSegHeader(b []byte, id uint32, kind segKind) []byte {
 
 func parseSegHeader(b []byte, id uint32) (segKind, error) {
 	kind := segKind(binary.LittleEndian.Uint32(b[12:]))
-	if string(b[:8]) != segMagic || binary.LittleEndian.Uint32(b[8:]) != id || kind >= numKinds ||
+	if string(b[:8]) != segMagic || binary.LittleEndian.Uint32(b[8:]) != id || kind > kindMain ||
 		binary.LittleEndian.Uint32(b[16:]) != crc32.Checksum(b[:16], crcTable) {
 		return 0, errBadFormat
 	}

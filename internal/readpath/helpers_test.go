@@ -226,7 +226,7 @@ func (s *setup) settle() {
 				return false
 			}
 		}
-		return s.running == 0 && s.urgent.Len()+s.background.Len() == 0 && s.insertBytes == 0
+		return s.running == 0 && s.urgent.Len()+s.background.Len() == 0 && s.insertBytes == 0 && len(s.sweeps.running) == 0
 	})
 }
 
