@@ -17,7 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jacobsa/fuse"
+	"github.com/jacobsa/fuse/fuseutil"
+
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/store/s3test"
@@ -408,6 +412,61 @@ func TestV3Finishing(t *testing.T) {
 	b.SetDown(false)
 	c.run(0, []string{"unmount", testSpace}, "Everything is uploaded.")
 	c.run(0, []string{"forget", testSpace}, "still in the bucket")
+}
+
+// A command for one drive never takes away the mount of another one, also not of a drive of
+// the old format or one that does not exist.
+func TestV3OthersMountStays(t *testing.T) {
+	_, c := newMounted(t)
+	must(t, write(c.path("a"), []byte("first"), false))
+	f := open(t, c.path("a"), os.O_RDWR)
+	defer f.Close()
+	id, err := daemonctl.MountID(c.mnt)
+	must(t, err)
+	c.run(6, []string{"mount", "photo", "--at", c.mnt}, "Something else is mounted at "+c.mnt)
+	// An old drive that was mounted here before a crash.
+	mounts := filepath.Join(c.dir, "state", "open-spacefs", "mounts")
+	must(t, os.WriteFile(filepath.Join(mounts, "older.json"), fmt.Appendf(nil, `{"space":"older","pid":4194304,"proc_start":"x","mountpoint":%q,"admin_addr":""}`, c.mnt), 0o600))
+	_ = c.cmd("unmount", "older").Run()
+	if now, err := daemonctl.MountID(c.mnt); err != nil || now != id {
+		t.Fatalf("%q is mounted there now, not %q; %v", now, id, err)
+	}
+	_, err = f.WriteString("second")
+	must(t, err)
+	f.Close()
+	c.want("a", []byte("second"))
+	c.unmount()
+}
+
+// The same for a mount that is not from ospacefs, and for files in the folder.
+func TestV3FolderInUse(t *testing.T) {
+	b := s3test.New(t, "")
+	c := newComputer(t, b)
+	c.run(0, []string{"create", testSpace})
+	refused := func(why string) {
+		t.Helper()
+		for _, name := range []string{testSpace, "photo"} { // a new drive, and one that does not exist
+			c.run(6, []string{"mount", name, "--at", c.mnt}, why)
+		}
+	}
+	must(t, os.Mkdir(c.mnt, 0o755))
+	must(t, os.WriteFile(c.path("mine"), []byte("x"), 0o600))
+	refused("There are files in the folder " + c.mnt)
+	c.want("mine", []byte("x"))
+	must(t, os.Remove(c.path("mine")))
+
+	m, err := fuse.Mount(c.mnt, fuseutil.NewFileSystemServer(&fuseutil.NotImplementedFileSystem{}), &fuse.MountConfig{FSName: "other", Subtype: "other"})
+	must(t, err)
+	id, err := daemonctl.MountID(c.mnt)
+	must(t, err)
+	refused("Something else is mounted at " + c.mnt)
+	if now, err := daemonctl.MountID(c.mnt); err != nil || now != id || id == "" {
+		t.Errorf("%q is mounted there now, not %q; %v", now, id, err)
+	}
+	must(t, fuse.Unmount(c.mnt))
+	must(t, m.Join(t.Context()))
+	c.mount()
+	c.unmount()
 }
 
 // status names a file that two computers have changed with its whole path, also after the

@@ -7,34 +7,12 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
-	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
-	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
-
-// careful reports whether what is at the mount point must not simply be unmounted, as is
-// done for drives of the old format. It looks there only if that matters, and asks the
-// bucket only if there is something.
-func (c *MountCmd) careful(ctx context.Context, cfg *config.Config, state, at string, used maybe.Bool) bool {
-	if used != maybe.No {
-		return true
-	}
-	if !daemonctl.Occupied(at) {
-		return false
-	}
-	b, err := store.OpenS3(cfg.Storage)
-	if err != nil {
-		return true
-	}
-	defer b.Close()
-	info, err := parts.detect(ctx, b, state, address(cfg, c.Space))
-	return err != nil || info.Kind != spaces.Old && info.Kind != spaces.None
-}
 
 // endWait is how long a daemon may take to end after it has answered.
 var endWait = control.Silence

@@ -57,7 +57,6 @@ func (c *MountCmd) Run(ctx *Context) error {
 		MountPoint: mp,
 		ConfigPath: cfgPath,
 		Folder:     address(cfg, c.Space).ID(),
-		Careful:    func() bool { return c.careful(runCtx, cfg, state, mp, used) },
 		OnEvent: func(ev control.StartEvent) {
 			if ev.Progress != nil {
 				progress(*ev.Progress)

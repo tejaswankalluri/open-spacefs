@@ -3,7 +3,6 @@ package daemonctl
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,15 +18,6 @@ var (
 	mountInfo = "/proc/self/mountinfo"
 	statMount = lookAt
 )
-
-// Occupied reports whether something is mounted at dir, or in it, or may be.
-func Occupied(dir string) bool {
-	if IsMountPoint(dir) { // first, as a mount can hang
-		return true
-	}
-	entries, err := os.ReadDir(dir)
-	return len(entries) > 0 || err != nil && !errors.Is(err, fs.ErrNotExist)
-}
 
 // UnmountUnknown is for a daemon that has not said how to reach it, for example because
 // ospacefs was killed while it started. Its drive may be new, and in use. So the daemon is
@@ -63,16 +53,19 @@ func (e *Entry) CleanUp() error {
 		}
 		return messages.StillRunning(e.Space, e.PID, e.wasReady())
 	}
-	return e.remove(func() error {
-		err := clearDead(e.MountPoint)
-		if errors.As(err, new(*messages.Error)) && !errors.Is(err, errSilent) {
-			return nil // a mount of somebody else is no reason to keep the entry
-		}
-		return err
-	})
+	return e.remove(func() error { return clearOwn(e.MountPoint) })
 }
 
-// prepareCarefully is PrepareMountPoint for drives of the new format.
+// clearOwn is clearDead after the daemon of an entry has ended.
+func clearOwn(dir string) error {
+	err := clearDead(dir)
+	if errors.As(err, new(*messages.Error)) && !errors.Is(err, errSilent) {
+		return nil // a mount of somebody else is no reason to keep the entry
+	}
+	return err
+}
+
+// prepareCarefully is PrepareMountPoint for Linux.
 func prepareCarefully(dir string) error {
 	if err := clearDead(dir); err != nil {
 		return err

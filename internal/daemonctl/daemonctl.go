@@ -169,6 +169,9 @@ func (e *Entry) unmount(first ...syscall.Signal) error {
 	}
 	// Somebody may have mounted the drive again since the daemon has ended.
 	return e.remove(func() error {
+		if runtime.GOOS == "linux" {
+			return clearOwn(e.MountPoint)
+		}
 		if IsMountPoint(e.MountPoint) {
 			_ = ForceUnmount(e.MountPoint)
 		}
@@ -176,8 +179,12 @@ func (e *Entry) unmount(first ...syscall.Signal) error {
 	})
 }
 
-// PrepareMountPoint creates the directory and recovers poisoned NFS mountpoints.
+// PrepareMountPoint creates the directory. On Linux it unmounts only what a dead ospacefsd
+// has left there, whatever is to be mounted. On a Mac it also recovers poisoned NFS mounts.
 func PrepareMountPoint(dir string) error {
+	if runtime.GOOS == "linux" {
+		return prepareCarefully(dir)
+	}
 	if IsMountPoint(dir) {
 		if err := ForceUnmount(dir); err != nil {
 			return fmt.Errorf("unmount existing %s: %w", dir, err)

@@ -191,7 +191,9 @@ func TestMountDoesNotLookAtMounted(t *testing.T) {
 	if saved, _ := LoadEntry("photos"); saved == nil || saved.Folder != "1a2b3c4d" {
 		t.Errorf("saved %+v", saved)
 	}
-	opts.Careful = func() bool { t.Error("asked"); return true }
+	old := statMount
+	statMount = func(string) error { t.Error("asked"); return nil }
+	defer func() { statMount = old }()
 	if _, err := SpawnAndWait(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "already mounted") {
 		t.Error(err)
 	}
