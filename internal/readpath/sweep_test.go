@@ -83,8 +83,8 @@ func TestFolderOfSmallFiles(t *testing.T) {
 	s.b.Reset()
 	s.read(fs, upTo(1000)...)
 	scaletest.AssertOps(t, "again", s.b.Snapshot(), nil)
-	if s.sweptUsed.Load() < 2*1000*4*kib*9/10 {
-		t.Errorf("%d bytes counted as used", s.sweptUsed.Load())
+	if n := s.sweptUsed.Load(); n < 1000*4*kib*9/10 || n > 1000*4*kib*11/10 {
+		t.Errorf("%d bytes counted as used, want each once", n)
 	}
 }
 
@@ -717,13 +717,41 @@ func TestKeepWithSlowCache(t *testing.T) {
 	}
 	fs := putFiles(t, s.mem, 1, 10, 1)
 	body := must[[]byte](t)(io.ReadAll(must[io.ReadCloser](t)(s.mem.Get(t.Context(), pack.Key(space, fs.refs[0].Pack), 0, 0))))
-	start := time.Now()
-	s.Keep(fs.refs[0].Pack, body)
-	if d := time.Since(start); d < keepWait || d > 2*keepWait {
+	keep := func() time.Duration {
+		start := time.Now()
+		s.Keep(fs.refs[0].Pack, body)
+		return time.Since(start)
+	}
+	if d := keep(); d < keepWait || d > 2*keepWait {
 		t.Errorf("Keep took %v", d)
+	}
+	for range 20 { // only the first one waits
+		if d := keep(); d > keepWait/2 {
+			t.Fatalf("Keep took %v again", d)
+		}
+	}
+	if s.o.Cache.Contains(fs.refs[0].Hash) {
+		t.Error("a pack that was left out is cached")
 	}
 	for range maxKeeps {
 		<-s.keeps
+	}
+	keep()
+	eventually(t, "the cache", func() bool { return s.o.Cache.Contains(fs.refs[0].Hash) && len(s.keeps) == 0 })
+	if s.keepStuck.Load() {
+		t.Error("the cache works again, and Keep does not know")
+	}
+}
+
+// TestKeepAfterClose offers a pack to a closed Fetcher.
+func TestKeepAfterClose(t *testing.T) {
+	s := newSetup(t)
+	fs := putFiles(t, s.mem, 1, 10, 1)
+	body := must[[]byte](t)(io.ReadAll(must[io.ReadCloser](t)(s.mem.Get(t.Context(), pack.Key(space, fs.refs[0].Pack), 0, 0))))
+	check(t, s.Close())
+	s.Keep(fs.refs[0].Pack, body)
+	if len(s.keeps) != 0 || s.o.Cache.Contains(fs.refs[0].Hash) {
+		t.Error("a closed Fetcher took a pack")
 	}
 }
 
@@ -742,6 +770,15 @@ func TestOutage(t *testing.T) {
 	eventually(t, "a second attempt", func() bool { return f.Fired() > 1 })
 	s.b.ClearFaults()
 	<-done
+
+	// Readahead is not repeated.
+	f = down(s)
+	cs := must[[]*chunk](t)(s.acquire(fs.refs[5:6], false, false, nil, nil))
+	if _, err := s.wait(t.Context(), cs[0]); !errors.Is(err, scaletest.ErrInjected) || f.Fired() != 1 {
+		t.Errorf("%d attempts in the background: %v", f.Fired(), err)
+	}
+	s.releaseAll(cs)
+	s.b.ClearFaults()
 
 	down(s)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)

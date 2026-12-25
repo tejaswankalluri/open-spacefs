@@ -31,6 +31,7 @@ type chunk struct {
 	f        *fetch // that will bring it; meaningless once finished
 	finished bool
 	urgent   bool // a reader waited for it or used it
+	small    bool // that reader reads a small file, see sweep.go
 	inserted bool // offered to the cache
 	marked   bool // the cache was told that the chunk was read
 	cached   bool // the data is from the cache
@@ -57,6 +58,11 @@ type fetch struct {
 // with force it is fetched anyway. ahead is extra work for the window rn, see
 // extend.
 func (r *Fetcher) acquire(refs []pack.Ref, urgent, force bool, rn *run, ahead []aheadChunk) ([]*chunk, error) {
+	return r.acquireOf(refs, nil, urgent, force, rn, ahead)
+}
+
+// acquireOf is acquire for refs of which those with part set belong to a large file.
+func (r *Fetcher) acquireOf(refs []pack.Ref, part []bool, urgent, force bool, rn *run, ahead []aheadChunk) ([]*chunk, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -80,6 +86,7 @@ func (r *Fetcher) acquire(refs []pack.Ref, urgent, force bool, rn *run, ahead []
 	for i, ref := range refs {
 		c := get(ref, force)
 		if c != nil && urgent {
+			c.small = c.small || part == nil || !part[i]
 			r.hurry(c)
 		}
 		cs[i] = c
