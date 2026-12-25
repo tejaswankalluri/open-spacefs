@@ -35,11 +35,50 @@ type Stat struct {
 	LogIno uint64
 }
 
-// view runs fn with the committed state while the pending state stands still.
+// Numbers changes each time that a number stops leading to the inode it led to before:
+// after OnNumber has returned, and after OnLanded was told that a content became a
+// conflict copy. It takes no lock. The values of two Ingests have nothing to do with
+// each other.
+func (g *Ingest) Numbers() uint64 { return g.numbers.Load() }
+
+type numbersKey struct{}
+
+// WithNumbers returns a context for a call that passes inode numbers. n is what
+// Numbers returned before these were looked up. If it is another one by the time the
+// call takes effect, which can be after waiting for room, the call does nothing and
+// returns ErrNumbers.
+//
+// All methods of Ingest with a context and a number need it, or they return
+// ErrNoNumbers. Overlay has no context: compare Numbers after it.
+//
+// The numbers in a result can change too before the caller has stored them, those that
+// Create, Mkdir and Symlink return as well. So compare Numbers once more, with the lock
+// held that OnNumber waits for in the caller.
+func WithNumbers(ctx context.Context, n uint64) context.Context {
+	return context.WithValue(ctx, numbersKey{}, n)
+}
+
+// sameNumbers has to be called in the same section of g.mu in which the numbers that
+// came with ctx are used.
+func (g *Ingest) sameNumbers(ctx context.Context) error {
+	switch n, ok := ctx.Value(numbersKey{}).(uint64); {
+	case ok && n != g.numbers.Load():
+		return ErrNumbers
+	case !ok && !g.cfg.AnyNumbers:
+		return ErrNoNumbers
+	}
+	return nil
+}
+
+// view runs fn with the committed state while the pending state stands still. ctx is
+// that of a call with inode numbers.
 func (g *Ingest) view(ctx context.Context, fn func(metalog.View) error) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	defer g.stepped()
+	if err := g.sameNumbers(ctx); err != nil {
+		return err
+	}
 	return g.cfg.State.View(ctx, fn)
 }
 
@@ -169,6 +208,9 @@ func (g *Ingest) create(ctx context.Context, r createRec, made func(*node)) (uin
 	}
 	r.id = g.cfg.Log.NewIno()
 	err := g.change(ctx, int64(len(r.target)), func() error {
+		if err := g.sameNumbers(ctx); err != nil {
+			return err
+		}
 		return g.cfg.State.View(ctx, func(v metalog.View) error {
 			d, err := g.find(v, r.parent, metalog.TypeDir)
 			if err != nil {
@@ -243,8 +285,14 @@ func (g *Ingest) SetAttr(ctx context.Context, ino uint64, mode *uint32, mtime *i
 	})
 }
 
+// op runs fn, which makes a change to something that has a number.
 func (g *Ingest) op(ctx context.Context, fn func(metalog.View) error) error {
-	err := g.change(ctx, 0, func() error { return g.cfg.State.View(ctx, fn) })
+	err := g.change(ctx, 0, func() error {
+		if err := g.sameNumbers(ctx); err != nil {
+			return err
+		}
+		return g.cfg.State.View(ctx, fn)
+	})
 	if err == nil {
 		g.kick()
 	}

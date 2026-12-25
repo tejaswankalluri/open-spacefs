@@ -1040,6 +1040,7 @@ func (g *Ingest) tellNumbers() {
 			delete(g.taken, old)
 		}
 	}
+	g.numbers.Add(1)
 }
 
 // fixParents gives all steps the numbers in the log for their parents, so that they do

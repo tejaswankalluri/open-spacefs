@@ -48,6 +48,13 @@ var (
 	ErrIsDir    = errors.New("ingest: is a directory")
 	ErrNotEmpty = errors.New("ingest: directory not empty")
 	ErrInvalid  = fmt.Errorf("ingest: %w", fs.ErrInvalid)
+
+	// ErrNumbers means that a number has got another meaning since the caller looked
+	// it up, so the call did nothing. Look it up again and repeat. See WithNumbers.
+	ErrNumbers = errors.New("ingest: inode numbers have changed")
+	// ErrNoNumbers means that the caller passes a number, but no WithNumbers. That is
+	// a mistake in the program. The call did nothing.
+	ErrNoNumbers = errors.New("ingest: call with an inode number and without WithNumbers")
 )
 
 // WAL is the local write log, a *wal.Log.
@@ -114,12 +121,9 @@ type Config struct {
 	// without locks, from the upload or from Open, and must not wait for either, nor
 	// for Close. Conflict copies of a content are not told here, see Event.
 	//
-	// Whoever keeps numbers has to exclude this for the whole of each call that takes
-	// one: from reading its own table until the Ingest has returned. If OnNumber comes in
-	// between, the call can meet the file of somebody else. A File needs none of that, as
-	// it stays with its inode. The lock for it must not be one that OnLanded takes, and
-	// must not be held during Flush, which waits for the upload, and so for OnNumber. A
-	// change waits for the upload only if the WAL is full, and then for FullWait at most.
+	// A caller that keeps numbers reads its own table first and calls the Ingest then.
+	// Another file can get the number in between, so each such call needs WithNumbers.
+	// A File needs none of that, as it stays with its inode.
 	//
 	// Open may tell something again, as it does not know whether an Ingest before it
 	// got to that. By then the old number may lead to another file. So ignore what
@@ -155,6 +159,8 @@ type Config struct {
 	// another one, and a file that was deleted by others and came back with what was
 	// written here. A conflict copy of a content is told only here (and in OnEvent).
 	OnLanded func(Landing)
+	// AnyNumbers is for tests: calls without WithNumbers are not refused.
+	AnyNumbers bool
 	// Damaged reports whether an error of State.Load means that what it had to read is
 	// damaged for certain, such as checkpoint.ErrCorrupt. Then what should be created
 	// under a number that cannot be looked up gets another one. Without it the upload

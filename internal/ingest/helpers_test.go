@@ -872,7 +872,7 @@ func (m *machine) start(g *gate) error {
 	}
 	cfg := Config{
 		WAL: gatedWAL{m.wal, g, m}, Log: checked, State: m.st, Index: m.st, Reader: m.reader, Backend: b, Space: space,
-		Logger: quiet(), smallWAL: true,
+		Logger: quiet(), smallWAL: true, AnyNumbers: true,
 		OnEvent: func(e Event) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -896,7 +896,7 @@ func (m *machine) start(g *gate) error {
 		}
 		if m.running.Load() {
 			for _, ino := range []uint64{old, now} {
-				if s, err := m.in.Stat(bg, ino); errors.Is(err, ErrNotExist) {
+				if s, err := m.in.Stat(WithNumbers(bg, m.in.Numbers()), ino); errors.Is(err, ErrNotExist) {
 					// It was removed since.
 				} else if err != nil || s.LogIno != now && s.Type != metalog.TypeDir { // that can have been merged once more
 					m.t.Errorf("%d leads to %+v while the caller is told of %d: %v", ino, s, now, err)
@@ -1071,6 +1071,15 @@ func (m *machine) now(ino uint64) uint64 {
 		}
 	}
 	return ino
+}
+
+// call repeats fn, which looks up numbers and uses them, until none changes on the way.
+func (m *machine) call(fn func(ctx context.Context) error) error {
+	for {
+		if err := fn(WithNumbers(bg, m.in.Numbers())); !errors.Is(err, ErrNumbers) {
+			return err
+		}
+	}
 }
 
 func (m *machine) takeEvents() []Event {

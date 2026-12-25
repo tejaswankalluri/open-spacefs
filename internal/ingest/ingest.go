@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
@@ -108,6 +110,8 @@ type Ingest struct {
 	replayFold fold
 
 	doneMu sync.Mutex // one done record at a time; taken before mu
+
+	numbers atomic.Uint64 // see Numbers; changed with mu held
 }
 
 type createTxn struct {
@@ -169,6 +173,7 @@ func newIngest(cfg Config) *Ingest {
 		inside: map[uint64]movedIno{}, late: map[uint64]struct{}{}, nextN: 1,
 	}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
+	g.numbers.Store(rand.Uint64())
 	g.data = newPacker(g, pack.KindData, cfg.Uploads+1)
 	g.meta = newPacker(g, pack.KindMeta, 2)
 	return g

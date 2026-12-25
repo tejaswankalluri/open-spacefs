@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -538,6 +539,180 @@ func TestRepeated(t *testing.T) {
 		m.flush()
 		if err := m.in.Stats().LastErr; err != nil {
 			t.Error(err)
+		}
+	})
+}
+
+func (m *machine) lastSeq() uint64 {
+	m.mem.mu.Lock()
+	defer m.mem.mu.Unlock()
+	return m.mem.last
+}
+
+// numberCalls are all calls with a number: that of the folder d, in which there are the
+// file "f" with the number f, and "g".
+func numberCalls(in *Ingest, d, f uint64) map[string]func(ctx context.Context) error {
+	mode := uint32(0o600)
+	return map[string]func(ctx context.Context) error{
+		"stat":   func(ctx context.Context) error { _, err := in.Stat(ctx, f); return err },
+		"lookup": func(ctx context.Context) error { _, err := in.Lookup(ctx, d, "f"); return err },
+		"open": func(ctx context.Context) error {
+			f, err := in.Open(ctx, f)
+			if err == nil {
+				err = f.Close()
+			}
+			return err
+		},
+		"open base": func(ctx context.Context) error {
+			f, err := in.OpenBase(ctx, f, 0, metalog.Content{})
+			if err == nil {
+				err = f.Close()
+			}
+			return err
+		},
+		"create": func(ctx context.Context) error {
+			f, err := in.Create(ctx, d, "new", 0o644, 1)
+			if err == nil {
+				err = f.Close()
+			}
+			return err
+		},
+		"mkdir":     func(ctx context.Context) error { _, err := in.Mkdir(ctx, d, "new", 0o755, 1); return err },
+		"symlink":   func(ctx context.Context) error { _, err := in.Symlink(ctx, d, "new", "to", 1); return err },
+		"remove":    func(ctx context.Context) error { return in.Remove(ctx, d, "f", false) },
+		"rename":    func(ctx context.Context) error { return in.Rename(ctx, d, "f", root, "moved") },
+		"rename to": func(ctx context.Context) error { return in.Rename(ctx, root, "x", d, "moved") },
+		"setattr":   func(ctx context.Context) error { return in.SetAttr(ctx, f, &mode, nil) },
+	}
+}
+
+// TestNumbers: the caller looks up a number, then the number becomes that of somebody
+// else's folder, and then the call comes. It must do nothing at all.
+func TestNumbers(t *testing.T) {
+	for what := range numberCalls(nil, 0, 0) {
+		t.Run(what, func(t *testing.T) {
+			var in atomic.Pointer[Ingest]
+			var within []uint64 // the counter while the caller is told
+			tune := func(c *Config) {
+				c.AnyNumbers = false
+				tell := c.OnNumber
+				c.OnNumber = func(old, now uint64) {
+					tell(old, now)
+					if in := in.Load(); in != nil {
+						within = append(within, in.Numbers())
+					}
+				}
+			}
+			bubble(t, tune, func(t *testing.T, b *netStore, m *machine) {
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				b.latency = time.Second
+				in.Store(m.in)
+				before := m.in.Numbers()
+				ctx := WithNumbers(bg, before)
+				d, err := m.in.Mkdir(ctx, root, "d", 0o755, 1)
+				check(t, err)
+				put := func(dir uint64, name string) uint64 {
+					f, err := m.in.Create(ctx, dir, name, 0o644, 1)
+					check(t, err)
+					check(t, f.Close())
+					return f.Ino()
+				}
+				f := put(d, "f")
+				put(root, "x")
+				call := func(ctx context.Context, d, f uint64) error { return numberCalls(m.in, d, f)[what](ctx) }
+				same := func(ctx context.Context, want error) {
+					t.Helper()
+					synctest.Wait()
+					last := m.lastSeq()
+					wantErr(t, call(ctx, d, f), want)
+					if n := m.lastSeq(); n != last {
+						t.Errorf("the refused call has written record %d", n)
+					}
+				}
+				same(bg, ErrNoNumbers)
+				same(WithNumbers(bg, before+1), ErrNumbers)
+
+				o.take(d)
+				check(t, m.in.Flush(bg))
+				if now := m.now(d); now == d || m.in.Numbers() == before {
+					t.Fatalf("d is %d, was %d; the counter is %d, was %d", now, d, m.in.Numbers(), before)
+				}
+				if len(within) == 0 || slices.Contains(within, m.in.Numbers()) {
+					t.Errorf("the counter was %d while the caller was told, and is %d", within, m.in.Numbers())
+				}
+				time.Sleep(time.Minute)
+				same(ctx, ErrNumbers)
+				ctx = WithNumbers(bg, m.in.Numbers())
+				if _, err := m.in.Lookup(ctx, m.now(d), "f"); err != nil {
+					put(m.now(d), "f")
+				}
+				check(t, call(ctx, m.now(d), m.now(f)))
+			})
+		})
+	}
+}
+
+// TestNumbersWait: a call waits for room, and meanwhile the number it has goes to
+// somebody else.
+func TestNumbersWait(t *testing.T) {
+	bubble(t, func(c *Config) { c.MaxPending = 20 }, func(t *testing.T, b *netStore, m *machine) {
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		b.latency = time.Second
+		d := m.mkdir(root, "d")
+		o.take(d) // m does not know it yet
+		b.down.Store(true)
+		for i := range 19 {
+			m.mkdir(root, fmt.Sprint(i))
+		}
+		if st := m.in.Stats(); st.Pending != 20 {
+			t.Fatalf("%+v", st)
+		}
+		n := m.in.Numbers()
+		done := make(chan error)
+		go func() { done <- m.in.Rename(WithNumbers(bg, n), root, "d", root, "e") }()
+		go func() {
+			_, err := m.in.Mkdir(WithNumbers(bg, n), d, "in d", 0o755, 1)
+			done <- err
+		}()
+		synctest.Wait()
+		b.down.Store(false)
+		wantErr(t, <-done, ErrNumbers)
+		wantErr(t, <-done, ErrNumbers)
+		m.flush()
+		if have := logTree(t, b); have["d"] == "" || have["e"] != "" || len(have) != 21 {
+			t.Errorf("%v", have)
+		}
+	})
+}
+
+// TestNumbersCopy: a content becomes a conflict copy, so its number leads to the file
+// of the other again.
+func TestNumbersCopy(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		f := m.save(root, "f", []byte("old"))
+		m.flush()
+		n := m.in.Numbers()
+		m.save(root, "g", nil)
+		m.flush()
+		if m.in.Numbers() != n {
+			t.Error("the counter goes up for nothing")
+		}
+		b.down.Store(true)
+		file := m.open(root, "f")
+		m.write(file, 0, []byte("mine"))
+		check(t, file.Close())
+		b.down.Store(false)
+		o.edit(o.at("f"), "theirs")
+		m.flush()
+		if e := m.takeEvents(); len(e) != 1 || e[0].Ino != f || e[0].NewIno == f {
+			t.Errorf("%+v", e)
+		}
+		if m.in.Numbers() == n {
+			t.Error("the counter does not say that the number leads to another content")
 		}
 	})
 }

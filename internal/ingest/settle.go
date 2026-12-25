@@ -493,6 +493,9 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		l.Ver, l.Content = o.Ver, o.Content
 	}
 	g.cfg.OnLanded(l)
+	if now := g.callerIno(n.base.logIno); now != known {
+		g.numbers.Add(1) // after the caller knows it
+	}
 	return ev
 }
 
