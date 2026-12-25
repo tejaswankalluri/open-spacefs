@@ -106,8 +106,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	ctx := &Context{Globals: &root.Globals, Stdin: os.Stdin, Stdout: stdout, Stderr: stderr}
 	if err := kctx.Run(ctx); err != nil {
 		var said *messages.Error
-		if errors.As(err, &said) && ctx.JSON {
-			_ = ctx.printJSON(map[string]any{"error": said.Message})
+		if ctx.JSON {
+			m := messages.Message{Code: "failed", Text: err.Error()}
+			if errors.As(err, &said) {
+				m = said.Message
+			}
+			_ = ctx.printJSON(map[string]any{"error": m})
 		}
 		var ee *ExitError
 		if errors.As(err, &ee) { // kong wraps what a command returns

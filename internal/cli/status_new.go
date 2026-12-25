@@ -26,6 +26,7 @@ type waitingRow struct {
 	Folder  string    `json:"folder"`
 	Bucket  string    `json:"bucket,omitempty"`
 	Pending maybe.Int `json:"pending"`
+	Text    string    `json:"text"` // the same in words
 
 	other bool // another drive of the same name is mounted
 }
@@ -70,7 +71,8 @@ func (c *StatusCmd) waiting(ents []daemonctl.Entry, damaged map[string]error) (o
 		}
 		mounted, other := inUse(ents, f)
 		if !mounted {
-			out = append(out, waitingRow{f.Space, f.ID(), f.Bucket, lastStatus(f).Pending, other})
+			left := lastStatus(f).Pending
+			out = append(out, waitingRow{f.Space, f.ID(), f.Bucket, left, messages.Waiting(left), other})
 		}
 	}
 	return out, nil

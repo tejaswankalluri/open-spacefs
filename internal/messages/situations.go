@@ -3,6 +3,7 @@ package messages
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
@@ -315,6 +316,12 @@ func ExistsEmpty(drive string) string {
 It uses the new storage format.
 
 `+limits, drive)
+}
+
+// Limits is what everybody has to know who uses the new format. It is a part of Created.
+func Limits(drive string) string {
+	text, _, _ := strings.Cut(limits, "\n\nMount it with")
+	return fill(text, drive)
 }
 
 const limits = `This format is new. Keep a copy of your files elsewhere. What does not work yet:

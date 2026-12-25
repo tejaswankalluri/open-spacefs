@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,12 +20,17 @@ import (
 )
 
 // SetupCmd asks for what ospacefs needs to know of the bucket.
-type SetupCmd struct{}
+type SetupCmd struct {
+	Stdin bool `name:"stdin" help:"Ask nothing, and read the values as JSON from the standard input: endpoint, region, bucket, access_key_id, secret_access_key. What is left out stays as it is"`
+}
 
 // exitInterrupted is what shells use for Ctrl-C.
 const exitInterrupted = 130
 
 func (c *SetupCmd) Run(ctx *Context) error {
+	if c.Stdin {
+		return c.fromStdin(ctx)
+	}
 	if !isTerminal(ctx.Stdin) {
 		return &ExitError{ExitUsage, &messages.Error{Message: messages.Message{
 			Code: "no-terminal",
@@ -62,7 +68,8 @@ func (c *SetupCmd) Run(ctx *Context) error {
 		if run.Err() != nil {
 			return exitf(exitInterrupted, "stopped before the end of the check. The values are saved. To check them: ospacefs config verify")
 		}
-		return fmt.Errorf("the values are saved, but the check has failed. %s\nTo correct them, run ospacefs setup again. Enter keeps a value.\nThe error: %w", whatIsWrong(err), err)
+		_, text := whatIsWrong(err)
+		return fmt.Errorf("the values are saved, but the check has failed. %s\nTo correct them, run ospacefs setup again. Enter keeps a value.\nThe error: %w", text, err)
 	}
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{"status": "ok", "path": path, "bucket": cfg.Storage.Bucket, "endpoint": cfg.Storage.Endpoint})
@@ -76,17 +83,91 @@ func (c *SetupCmd) Run(ctx *Context) error {
 	return nil
 }
 
-func whatIsWrong(err error) string {
+// fromStdin is for programs. The secret must not be an argument, which everybody on the
+// computer can read.
+func (c *SetupCmd) fromStdin(ctx *Context) error {
+	refuse := func(code, text string) error {
+		return &ExitError{ExitUsage, &messages.Error{Message: messages.Message{Code: code, Text: text, Next: "Nothing was saved."}}}
+	}
+	var in struct {
+		Endpoint        string  `json:"endpoint"`
+		Region          *string `json:"region"` // "" removes it
+		Bucket          string  `json:"bucket"`
+		AccessKeyID     string  `json:"access_key_id"`
+		SecretAccessKey string  `json:"secret_access_key"`
+	}
+	dec := json.NewDecoder(io.LimitReader(ctx.Stdin, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil { // the error could have a part of the secret
+		return refuse("bad-input", "The values are not the JSON that ospacefs setup --stdin reads.")
+	}
+	cfg, path, err := loadConfigForEdit(ctx)
+	if err != nil {
+		return err
+	}
+	s := &cfg.Storage
+	var bucket string // from the address
+	if in.Endpoint = strings.TrimSpace(in.Endpoint); in.Endpoint != "" {
+		if s.Endpoint, bucket, err = endpoint(in.Endpoint); err != nil {
+			return refuse("bad-endpoint", err.Error())
+		}
+	}
+	for _, v := range []struct {
+		to               *string
+		value, code, ask string
+	}{
+		{&s.Bucket, cmp.Or(strings.TrimSpace(in.Bucket), bucket), "bad-bucket", "The name of the bucket is missing."},
+		{&s.AccessKeyID, strings.TrimSpace(in.AccessKeyID), "bad-access-key", "The access key ID is missing."},
+		{&s.SecretAccessKey, strings.TrimSpace(in.SecretAccessKey), "bad-secret", "The secret access key is missing."},
+	} {
+		if v.value != "" {
+			if *v.to, err = oneWord(v.value); err != nil {
+				return refuse(v.code, err.Error())
+			}
+		}
+		if *v.to == "" {
+			return refuse(v.code, v.ask)
+		}
+	}
+	if in.Region != nil {
+		if s.Region, err = oneWord(strings.TrimSpace(*in.Region)); err != nil {
+			return refuse("bad-region", err.Error())
+		}
+	}
+	if s.Endpoint == "" {
+		return refuse("bad-endpoint", "The endpoint is missing.")
+	}
+	if err := config.Save(path, cfg); err != nil {
+		return err
+	}
+	run, stop := interruptible()
+	defer stop()
+	if err := verify(run, *s); err != nil {
+		code, text := whatIsWrong(err)
+		return &messages.Error{Message: messages.Message{
+			Code: code, Text: "The values are saved, but the check has failed. " + text,
+			Next: "Correct the values, or check the internet connection.", Detail: err.Error(),
+		}}
+	}
+	if ctx.JSON {
+		return ctx.printJSON(map[string]string{"status": "ok", "path": path, "bucket": s.Bucket, "endpoint": s.Endpoint})
+	}
+	ctx.println("The bucket %q can be used.", s.Bucket)
+	return nil
+}
+
+// whatIsWrong also returns a code for programs. With each of them the values are saved.
+func whatIsWrong(err error) (code, text string) {
 	var refused minio.ErrorResponse
 	if errors.As(err, &refused) {
 		switch refused.Code {
 		case "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "Unauthorized":
-			return "The access key is refused: it or the secret is wrong, or it is not allowed to use this bucket."
+			return "check-key", "The access key is refused: it or the secret is wrong, or it is not allowed to use this bucket."
 		}
 	} else if strings.HasSuffix(err.Error(), "does not exist") { // see store.S3.Probe
-		return "There is no such bucket."
+		return "check-bucket", "There is no such bucket."
 	}
-	return "The bucket cannot be reached."
+	return "check-connection", "The bucket cannot be reached."
 }
 
 // asker asks on a terminal.

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -320,6 +321,58 @@ func TestForeignEnvFile(t *testing.T) {
 	must(t, os.Mkdir(file, 0o700))
 	c.run(0, []string{"mount", "photos", "--at", c.mnt})
 	c.run(0, []string{"unmount", "photos"}, "Everything is uploaded.")
+}
+
+// Programs give the values on the standard input. The secret is in no answer.
+func TestSetupStdin(t *testing.T) {
+	c := newComputer(t)
+	setup := func(code int, in string, wants ...string) {
+		t.Helper()
+		cmd := c.cmd("--json", "setup", "--stdin")
+		cmd.Stdin = strings.NewReader(in)
+		if out := c.check(cmd, code, wants...); strings.Contains(out, secret) {
+			t.Errorf("it says the secret: %s", out)
+		}
+	}
+	values := func(endpoint, bucket, key, secret string) string {
+		data, err := json.Marshal(map[string]string{"endpoint": endpoint, "bucket": bucket, "access_key_id": key, "secret_access_key": secret})
+		must(t, err)
+		return string(data)
+	}
+	url := c.b.HTTP.URL
+	for in, code := range map[string]string{
+		"": "bad-input", `{"secret":"` + secret + `"}`: "bad-input", `{"secret_access_key":` + secret: "bad-input",
+		values("", "", "", ""):                   "bad-bucket",
+		values("", "b", "k", secret):             "bad-endpoint",
+		values("ftp://x", "b", "k", secret):      "bad-endpoint",
+		values(url, "", "k", secret):             "bad-bucket",
+		values(url, "b", "", secret):             "bad-access-key",
+		values(url, "b", "k", ""):                "bad-secret",
+		values(url, "b", "k", secret+" "+secret): "bad-secret",
+	} {
+		setup(2, in, `"code": "`+code+`"`, "Nothing was saved")
+		if _, err := os.Stat(c.config()); err == nil {
+			t.Fatalf("%q was saved", in)
+		}
+	}
+	setup(1, values(url, s3test.Bucket, "wrong", secret), `"code": "check-key"`, "The values are saved", "The access key is refused")
+	setup(1, values(url, "nope", s3test.AccessKey, secret), `"code": "check-bucket"`, "The values are saved")
+	setup(1, values("http://127.0.0.1:1", s3test.Bucket, s3test.AccessKey, secret), `"code": "check-connection"`, "The values are saved")
+	setup(0, values(url+"/"+s3test.Bucket, "", s3test.AccessKey, ""), `"status": "ok"`) // the saved secret
+	want := config.Storage{Endpoint: url, Bucket: s3test.Bucket, AccessKeyID: s3test.AccessKey, SecretAccessKey: secret}
+	if c.saved() != want {
+		t.Errorf("saved %+v", c.saved())
+	}
+	setup(2, `{"region": "a b"}`, `"code": "bad-region"`)
+	setup(0, `{"region": "eu-west-1"}`, `"status": "ok"`)
+	setup(0, "{}", `"status": "ok"`)
+	if want.Region = "eu-west-1"; c.saved() != want {
+		t.Errorf("saved %+v", c.saved())
+	}
+	setup(0, `{"region": ""}`, `"status": "ok"`)
+	if want.Region = ""; c.saved() != want {
+		t.Errorf("saved %+v", c.saved())
+	}
 }
 
 func TestSetupNeedsTerminal(t *testing.T) {

@@ -80,9 +80,9 @@ func (c *CreateCmd) Run(ctx *Context) error {
 	}
 	switch {
 	case ctx.JSON && there:
-		return ctx.printJSON(map[string]string{"exists": c.Drive})
+		return ctx.printJSON(map[string]string{"exists": c.Drive, "about": messages.Limits(c.Drive)})
 	case ctx.JSON:
-		return ctx.printJSON(map[string]string{"created": c.Drive})
+		return ctx.printJSON(map[string]string{"created": c.Drive, "about": messages.Limits(c.Drive)})
 	case there: // perhaps from a create whose answer was lost, so this is no failure
 		ctx.println("%s", messages.ExistsEmpty(c.Drive))
 	default:

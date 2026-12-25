@@ -24,6 +24,13 @@ type MountCmd struct {
 	At    string `name:"at" help:"Mountpoint directory (default: ~/OpenSpaceFS/<space>)" type:"path"`
 }
 
+// mounted is what mount says with --json.
+type mounted struct {
+	*daemonctl.Entry
+	Warnings []messages.Message `json:"warnings,omitempty"`
+	About    string             `json:"about,omitempty"` // when this computer uses the drive for the first time
+}
+
 func (c *MountCmd) Run(ctx *Context) error {
 	if err := checkFUSE(); err != nil {
 		return err
@@ -59,6 +66,7 @@ func (c *MountCmd) Run(ctx *Context) error {
 	defer stop()
 	used := localstate.Used(localstate.Dir(state, address(cfg, c.Space)))
 	progress := ctx.progress(c.Space)
+	out := mounted{}
 	e, err := daemonctl.SpawnAndWait(runCtx, daemonctl.MountOpts{
 		Space:      c.Space,
 		MountPoint: mp,
@@ -70,6 +78,7 @@ func (c *MountCmd) Run(ctx *Context) error {
 			}
 			if ev.Warning != nil {
 				fmt.Fprintf(ctx.Stderr, "%s\n", ev.Warning)
+				out.Warnings = append(out.Warnings, *ev.Warning)
 			}
 		},
 	})
@@ -84,12 +93,16 @@ func (c *MountCmd) Run(ctx *Context) error {
 		return &ExitError{ExitDaemonFailed, err}
 	}
 	sayUnsaved(ctx, e.Space)
+	if e.Format == daemonctl.FormatNew && used == maybe.No {
+		out.About = messages.Databases(e.Space)
+	}
 	if ctx.JSON {
-		return ctx.printJSON(e)
+		out.Entry = e
+		return ctx.printJSON(out)
 	}
 	ctx.println("mounted %s at %s (pid %d)", e.Space, e.MountPoint, e.PID)
-	if e.Format == daemonctl.FormatNew && used == maybe.No {
-		ctx.println("\n%s", messages.Databases(e.Space))
+	if out.About != "" {
+		ctx.println("\n%s", out.About)
 	}
 	return nil
 }
