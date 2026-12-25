@@ -21,7 +21,7 @@ func TestPageList(t *testing.T) {
 	f.says("status", manySpaces)
 	f.says("spaces list", manySizes)
 	f.put("mount -- music", reply{Out: []byte(`{"about":"What does not work: <b>nothing</b>"}`), Wait: 4 * time.Second})
-	_, url := serve(t, f)
+	a, url := serve(t, f)
 	p := newBrowser(t).tab(url, 1000, 700)
 	p.has("6 spaces take 74 GB in the bucket")
 	p.click("#hint-read")
@@ -46,6 +46,15 @@ func TestPageList(t *testing.T) {
 	if got := p.js(`document.getElementById("said").textContent`); got != "music: Not mounted" { // the status is still the old one
 		t.Errorf("said: %q", got)
 	}
+	f.fails("mount -- music", "offline", "No connection.", "")
+	p.key("Enter", 13)
+	p.has("No connection.")
+	p.click(".space .wrong button") // Got it
+	p.until(`!document.querySelector(".space .wrong, .space .about")`)
+	if s := a.State().space("music"); s.Error != nil {
+		t.Errorf("%+v", s.Error)
+	}
+	p.until(`document.activeElement.textContent === "Mount music"`)
 	if p.js(`document.querySelectorAll("button:not([hidden])").length`) == "0" || p.js(`[...document.querySelectorAll("button")].every((b) => b.textContent.trim())`) != "true" {
 		t.Error("a button has no name")
 	}
@@ -168,7 +177,7 @@ func TestPageSetup(t *testing.T) {
 	f.says("config get", `{"storage.endpoint":"","storage.secret_access_key":""}`)
 	f.fails("spaces list", "not-configured", "ospacefs does not know your bucket and its access key yet.", "Enter them with: ospacefs setup")
 	f.fails("setup --stdin", "check-key", "The access key is refused: it or the secret is wrong, or it is not allowed to use this bucket.", "Nothing was saved.")
-	_, url := serve(t, f)
+	a, url := serve(t, f)
 	p := newBrowser(t).tab(url, 1000, 700)
 	p.has("Connect your bucket")
 	p.until(`document.activeElement.id === "account"`)
@@ -204,6 +213,29 @@ func TestPageSetup(t *testing.T) {
 	if got := p.js(`[...document.querySelectorAll("input")].some((i) => i.value.includes("hush")) + " " + (localStorage.length + sessionStorage.length) + location.search`); got != "false 0" {
 		t.Errorf("the secret is still in the page: %s", got)
 	}
+	// The answer comes after the form was left.
+	f.put("setup --stdin", reply{Out: []byte(`{"error":{"code":"check-bucket","text":"There is no such bucket.","next":"Nothing was saved."}}`), Code: 1, Wait: time.Second})
+	p.click("#open-settings")
+	p.until(`document.activeElement.name === "service"`)
+	p.click("#secret")
+	p.write("hush-again")
+	p.click("#save")
+	p.key("Escape", 27)
+	p.until(`!document.getElementById("home").hidden && document.getElementById("secret").value === ""`)
+	p.until(`!document.getElementById("list-error").hidden && document.getElementById("list-error").innerText.includes("There is no such bucket. Nothing was saved.")`)
+	p.picture("setup-left")
+	p.click("#refresh")
+	p.until(`document.getElementById("list-error").hidden`)
+
+	// The menu of the icon takes the form away, and the secret with it.
+	p.click("#open-settings")
+	p.until(`document.activeElement.name === "service"`)
+	p.click("#secret")
+	p.write("hush-again")
+	a.askNew()
+	p.until(`document.getElementById("create").open && document.getElementById("secret").value === ""`)
+	p.key("Escape", 27)
+	p.until(`!document.getElementById("create").open`)
 	p.click("#open-settings")
 	p.has("One is saved. Leave this empty to keep it.")
 	if got := p.js(`["endpoint", "region", "bucket-name", "key", "secret"].map((id) => document.getElementById(id).value).join()`); got != "https://s3.example.com,x,my-files,," {

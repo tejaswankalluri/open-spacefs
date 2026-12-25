@@ -50,7 +50,7 @@ function bytes(n) {
 let state = null;
 let inSettings = false;
 let asked = null; // how often the menu wanted a new space
-let createWrong = null; // of a space whose dialog is closed
+let leftWrong = null; // of a form that was closed before the answer came
 
 function show(view) {
   for (const id of ["start", "problem", "home", "settings"]) $(id).hidden = id !== view;
@@ -67,7 +67,7 @@ function render() {
   }
   if (s.setup && !inSettings) openSettings();
   if (asked !== null && s.newAsked > asked && !s.setup) { // from the menu of the icon
-    inSettings = false;
+    leaveSettings();
     if (!dialog.open) openCreate();
   }
   asked = Math.max(asked ?? 0, s.newAsked); // an older answer can come later
@@ -78,7 +78,7 @@ function render() {
   show("home");
   setText($("bucket"), s.bucket ? "In the bucket " + s.bucket : "");
   $("hint").hidden = !s.hint;
-  const wrong = createWrong || s.listError || s.problem || s.warning;
+  const wrong = leftWrong || s.listError || s.problem || s.warning;
   $("list-error").hidden = !wrong;
   if (!wrong) setText($("list-error-text"), "");
   if (wrong) {
@@ -122,9 +122,9 @@ function renderSpaces(spaces) {
 
 function newRow(name) {
   const row = { name, state: make("span", "state"), text: make("p", "quiet"), size: make("span", "size"), does: make("div", "does"), more: make("div", "more"), buttons: {}, was: null, shown: "" };
-  row.name = make("h2", "", name);
-  row.name.tabIndex = -1; // for the focus while there is no button
-  row.li = make("li", "space", row.state, make("div", "", row.name, row.text), row.size, row.does, row.more);
+  row.title = make("h2", "", name);
+  row.title.tabIndex = -1; // for the focus while there is no button
+  row.li = make("li", "space", row.state, make("div", "", row.title, row.text), row.size, row.does, row.more);
   for (const [what, label] of [["open", "Open folder"], ["sync", "Sync now"], ["unmount", "Unmount"], ["mount", "Mount"]]) {
     const b = make("button", "", label, make("span", "unseen", " " + name));
     b.type = "button";
@@ -151,9 +151,9 @@ function fillRow(row, s) {
   const can = { open: s.canOpen, sync: s.canSync && s.state !== "uploaded", unmount: s.canUnmount, mount: s.canMount };
   // The focus stays in the row when its button goes: first on the name, then on a new button.
   const all = Object.values(row.buttons);
-  const focused = document.activeElement === row.name || all.includes(document.activeElement) && !can[document.activeElement.dataset.what];
+  const focused = document.activeElement === row.title || all.includes(document.activeElement) && !can[document.activeElement.dataset.what];
   for (const b of all) b.hidden = !can[b.dataset.what];
-  if (focused) (!s.busy && all.find((b) => !b.hidden) || row.name).focus();
+  if (focused) (!s.busy && all.find((b) => !b.hidden) || row.title).focus();
 
   const wrong = s.error || row.wrong;
   const key = JSON.stringify([s.notes, wrong, s.about]);
@@ -163,7 +163,7 @@ function fillRow(row, s) {
     const read = () => {
       const b = make("button", "", "Got it");
       b.type = "button";
-      b.addEventListener("click", async () => { row.wrong = null; await call("dismiss", { name: row.name }); look(); });
+      b.addEventListener("click", async () => { row.wrong = null; await call("dismiss", { name: row.name }); await look(); (all.find((b) => !b.hidden) || row.title).focus(); });
       return b;
     };
     if (wrong) row.more.append(make("div", "wrong", make("p", "", wrong.text, make("span", "quiet", wrong.next || "")), read()));
@@ -204,6 +204,7 @@ function mark(input, wrong) {
 
 async function openSettings() {
   inSettings = true;
+  leftWrong = null;
   setText($("settings-title"), state.setup ? "Connect your bucket" : "Settings");
   $("setup-title").classList.toggle("unseen", state.setup);
   clearErrors(form);
@@ -221,13 +222,17 @@ async function openSettings() {
   }
   hideSecret();
   chooseService();
-  form.elements[state.setup ? "account" : "service"].focus?.();
+  (state.setup ? $("account") : form.querySelector('[name="service"]:checked')).focus();
+}
+
+function leaveSettings() {
+  inSettings = false;
+  $("secret").value = ""; // it stays nowhere, saved or not
+  hideSecret();
 }
 
 function closeSettings() {
-  inSettings = false;
-  $("secret").value = "";
-  hideSecret();
+  leaveSettings();
   render();
   $("open-settings").focus();
 }
@@ -261,10 +266,11 @@ async function save(anyway) {
   if (!wrong) {
     const first = state.setup;
     await look(); // before the form closes, or it would open again
-    closeSettings();
+    if (inSettings) closeSettings();
     if (first) ($("new").hidden ? $("new-first") : $("new")).focus();
     return say(anyway ? "The settings are saved." : "The bucket can be used.");
   }
+  if (!inSettings) { leftWrong = wrong; say(wrong.text); return render(); } // the list says it
   $("save-anyway").hidden = !wrong.code.startsWith("check-");
   let id = fieldOf[wrong.code];
   if (id === "endpoint" && values.service === "r2") id = "account";
@@ -285,7 +291,7 @@ $("theme").addEventListener("change", async (e) => {
 const dialog = $("create");
 
 function openCreate() {
-  createWrong = null;
+  leftWrong = null;
   clearErrors(dialog);
   $("name").value = "";
   dialog.showModal();
@@ -306,7 +312,7 @@ $("create-form").addEventListener("submit", async (e) => {
   $("create-go").disabled = false;
   setText($("create-go"), "Create");
   if (wrong && dialog.open) return mark($("name"), wrong);
-  if (wrong) { createWrong = wrong; say(wrong.text); return render(); } // it was closed meanwhile
+  if (wrong) { leftWrong = wrong; say(wrong.text); return render(); } // it was closed meanwhile
   dialog.close();
   await look();
   say(name + " is ready.");
@@ -315,7 +321,7 @@ $("create-form").addEventListener("submit", async (e) => {
 
 $("open-settings").addEventListener("click", openSettings);
 $("back").addEventListener("click", closeSettings);
-$("refresh").addEventListener("click", async () => { await call("refresh"); look(); });
+$("refresh").addEventListener("click", async () => { leftWrong = null; await call("refresh"); look(); });
 $("hint-read").addEventListener("click", async () => { await call("hint"); look(); });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && inSettings && !state.setup && !dialog.open) closeSettings();

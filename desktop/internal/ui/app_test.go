@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -78,6 +80,70 @@ func TestNothingWaitsForASpace(t *testing.T) {
 	a.Dismiss("b")
 	if a.State().space("b").Error != nil {
 		t.Error("the error is still there")
+	}
+}
+
+// A look that began before an action does not hide what the action did.
+func TestOldLook(t *testing.T) {
+	f := newFake(t)
+	f.says("spaces list", `{"spaces":["a"],"sizes":{}}`)
+	f.says("mount -- a", `{}`)
+	a, _ := serve(t, f)
+	until(t, a, "listed", listed)
+	f.put("status", reply{Out: []byte(`{"mounts":null}`), Wait: time.Second})
+	before := len(f.calls("status"))
+	poke(a.wake)
+	for len(f.calls("status")) == before {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // it has read its answer by now
+	f.says("status", `{"mounts":[{"space":"a","alive":true,"mountpoint":"/m","status":{"online":true,"pending":0}}]}`)
+	if err := a.Mount("a"); err != nil {
+		t.Fatal(err)
+	}
+	until(t, a, "mounted", func(s State) bool { return s.space("a").CanUnmount })
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if s := a.State().space("a"); !s.CanUnmount {
+			t.Fatalf("%+v", s)
+		}
+	}
+}
+
+// An action can end when its space is not the same any more: with another bucket.
+func TestActionOfAnotherBucket(t *testing.T) {
+	f := newFake(t)
+	f.says("spaces list", `{"spaces":["a","b"],"sizes":{}}`)
+	f.says("setup --stdin", `{}`)
+	f.says("create -- a", `{}`)
+	f.says("create -- b", `{"about":"new"}`)
+	a, _ := serve(t, f)
+	until(t, a, "listed", listed)
+	ended := make(chan struct{})
+	for _, name := range []string{"a", "b"} {
+		if err := a.start(name, "Mounting", func(context.Context, *program.Program) (string, error) { <-ended; return "", errors.New("x") }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.says("spaces list", `{"spaces":[],"sizes":{}}`)
+	if err := a.Save(Input{Service: "r2", Account: strings.Repeat("ab", 16), Bucket: "other", AccessKey: "k", Secret: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	until(t, a, "empty", func(s State) bool { return listed(s) && len(s.Spaces) == 0 })
+	f.says("spaces list", `{"spaces":["a","b"],"sizes":{}}`)
+	for _, name := range []string{"a", "b"} {
+		if err := a.Create(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Dismiss("a")
+	before := len(f.calls("status"))
+	close(ended)
+	for len(f.calls("status")) < before+2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if s := a.State(); s.space("a").Error != nil || s.space("b").Error != nil || s.space("b").About != "new" {
+		t.Errorf("%+v", s.Spaces)
 	}
 }
 

@@ -9,7 +9,7 @@ ENV_FILE := $(or $(SPACEFS_ENV_FILE),$(if $(wildcard .env),$(CURDIR)/.env))
 # The app is a module of its own.
 DESKTOP := cd desktop && CGO_ENABLED=0 GOWORK=off
 
-.PHONY: help build release desktop desktop-deb desktop-test testtest-integration lint check-storage clean tidy
+.PHONY: help build release desktop desktop-deb desktop-test test test-integration lint check-storage clean tidy
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \

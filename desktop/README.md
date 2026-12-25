@@ -12,7 +12,7 @@ On Ubuntu 24.04 and later:
 sudo apt install ./open-spacefs-desktop_VERSION_amd64.deb
 ```
 
-The package has the app and `ospacefs`, both in `/usr/bin`. The app always uses the `ospacefs` beside it. If you have another one in `~/.local/bin` or `~/go/bin`, your terminal goes on using that, with the same settings and spaces. Keep both up to date, or remove the other one.
+The package has the app and `ospacefs`, both in `/usr/bin`. The app uses the `ospacefs` beside it, and another one only if that does not work. If you have another one in `~/.local/bin` or `~/go/bin`, your terminal goes on using that, with the same settings and spaces. Keep both up to date, or remove the other one.
 
 To remove the app, unmount your spaces first:
 

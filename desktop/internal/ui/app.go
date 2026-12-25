@@ -70,6 +70,8 @@ type App struct {
 	setup    bool
 	settings Settings
 	status   statusAnswer
+	looks    int // how many have begun
+	looked   int // the number of the one that status is from
 	names    []string
 	sizes    map[string]int64
 	listed   time.Time
@@ -207,6 +209,7 @@ func (a *App) look(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, statusWait)
 	defer cancel()
 	var st statusAnswer
+	n := a.beginLook()
 	err := p.Run(ctx, nil, &st, "status")
 	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
 		return
@@ -220,14 +223,25 @@ func (a *App) look(ctx context.Context) {
 			}
 			return // what was known is still there
 		}
+		if n < a.looked {
+			return // an action has ended since then, and has looked after that
+		}
 		if a.uploaded(st) {
 			a.stale = true
 		}
-		a.status = st
+		a.status, a.looked = st, n
 		if a.stale && time.Since(a.seen) < 2*seenEvery && time.Since(a.listed) > listEvery && !a.listing {
 			poke(a.relist)
 		}
 	})
+}
+
+// beginLook numbers the looks, so that an older one does not replace a newer one.
+func (a *App) beginLook() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.looks++
+	return a.looks
 }
 
 // uploaded reports whether a space has less to upload than before.
@@ -351,7 +365,8 @@ func (a *App) start(name, busy string, do func(context.Context, *program.Program
 		a.mu.Unlock()
 		return &program.Message{Code: "busy", Text: "Something is being done with this space already.", Next: "Wait until that has ended."}
 	}
-	a.acts[name] = &action{busy: busy}
+	act := &action{busy: busy}
+	a.acts[name] = act
 	a.mu.Unlock()
 	a.changed()
 	go func() {
@@ -362,8 +377,10 @@ func (a *App) start(name, busy string, do func(context.Context, *program.Program
 		m := message(err)
 		var failed func()
 		a.update(func() {
-			failed = a.acts[name].failed
-			a.acts[name] = &action{err: m, about: about}
+			failed = act.failed
+			if a.acts[name] == act { // not one with the same name in another bucket
+				a.acts[name] = &action{err: m, about: about}
+			}
 		})
 		if m != nil && failed != nil {
 			failed()
@@ -377,10 +394,14 @@ func (a *App) lookNow(p *program.Program) {
 	ctx, cancel := context.WithTimeout(context.Background(), statusWait)
 	defer cancel()
 	var st statusAnswer
-	if p.Run(ctx, nil, &st, "status") == nil {
-		a.mu.Lock()
-		a.status = st
-		a.mu.Unlock()
+	n := a.beginLook()
+	if p.Run(ctx, nil, &st, "status") != nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if n > a.looked {
+		a.status, a.looked = st, n
 	}
 }
 
