@@ -14,7 +14,8 @@ import (
 // speed. It holds matching requests until Want of them are waiting at once,
 // keeps them until none has arrived for Linger, so that surplus ones have time
 // to show up, and then lets everything through. If Want is not reached within Timeout of the first
-// arrival it gives up and opens. Peak covers the whole run, not only the hold.
+// arrival it gives up and opens. Surplus requests that keep arriving hold it for
+// at most maxLingers times Linger. Peak covers the whole run, not only the hold.
 type Gate struct {
 	Op Op
 	// Match selects requests by key and, for PUTs, by the first bytes of the
@@ -30,8 +31,12 @@ type Gate struct {
 	started   bool
 	linger    *time.Timer // set once Want is reached
 	lingerEnd time.Time
+	lingerCap time.Time // that lingerEnd never gets past
 	cur, peak int
 }
+
+// maxLingers bounds how long a Gate stays closed after Want was reached.
+const maxLingers = 10
 
 // SetGate installs g for requests that begin from now on; nil removes it. Use
 // a Gate once.
@@ -77,11 +82,17 @@ func (g *Gate) enter(ctx context.Context) {
 		time.AfterFunc(g.Timeout, g.giveUp)
 	}
 	if g.linger != nil || g.cur >= g.Want {
-		g.lingerEnd = time.Now().Add(g.Linger)
+		now := time.Now()
+		if g.linger == nil {
+			g.lingerCap = now.Add(maxLingers * g.Linger)
+		}
+		if g.lingerEnd = now.Add(g.Linger); g.lingerEnd.After(g.lingerCap) {
+			g.lingerEnd = g.lingerCap
+		}
 		if g.linger == nil {
 			g.linger = time.AfterFunc(g.Linger, g.endLinger)
 		} else if !g.isOpen {
-			g.linger.Reset(g.Linger)
+			g.linger.Reset(g.lingerEnd.Sub(now))
 		}
 	}
 	g.mu.Unlock()
@@ -125,6 +136,9 @@ func (g *Gate) leave() {
 // IsDataPack is a Gate.Match for uploads of v3 data packs. Metadata packs share
 // their key prefix and differ only in the pack header (see package pack).
 func IsDataPack(key string, head []byte) bool {
-	return strings.Contains(key, "/packs/") && len(head) > 10 &&
-		string(head[:8]) == "OSFSPACK" && pack.Kind(head[10]) == pack.KindData
+	return strings.Contains(key, "/packs/") && isPack(head, pack.KindData)
+}
+
+func isPack(head []byte, kind pack.Kind) bool {
+	return len(head) > 10 && string(head[:8]) == "OSFSPACK" && pack.Kind(head[10]) == kind
 }

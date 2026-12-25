@@ -1,7 +1,6 @@
 package scaletest
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -47,8 +46,9 @@ const (
 //
 // On a conditional PUT the error is classified as the S3 adapter would. An
 // After fault is store.ErrAmbiguousWrite, wrapping Err. So is a Before fault
-// whose Err proves nothing to the caller: a timeout, a cancellation, a 5xx. A
-// Before fault with a 4xx answer such as 429 stays a plain rejection. An After
+// whose Err proves nothing to the caller: a 5xx, and everything that is not an
+// answer of the server, such as a timeout, a cancellation or a reset. A Before
+// fault with a 4xx answer such as 429, or without an Err, is a plain rejection. An After
 // fault does not strike a conditional PUT that the adapter refused to send, for
 // example for an invalid ETag, but that call does use up a turn of Nth.
 type Fault struct {
@@ -98,17 +98,18 @@ func isRefusal(err error) bool {
 }
 
 // provesRejection mirrors how store.S3 classifies a failed conditional PUT:
-// whether err tells the caller that nothing was stored.
+// whether err tells the caller that nothing was stored. Only an answer of the
+// server does. ErrInjected itself stands for one.
 func provesRejection(err error) bool {
 	var resp minio.ErrorResponse
 	switch {
 	case isRefusal(err):
 		return true
-	case errors.As(err, &resp) && resp.StatusCode != 0:
+	case errors.As(err, &resp):
 		c := resp.StatusCode
 		return c >= 300 && c < 500 && c != http.StatusRequestTimeout && c != 499
 	}
-	return !store.IsTransient(err) && !errors.Is(err, context.Canceled)
+	return err == ErrInjected
 }
 
 // wasSent reports whether a conditional PUT that ended with err left the
