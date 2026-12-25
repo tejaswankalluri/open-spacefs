@@ -292,7 +292,8 @@ func TestReplacedWhileRunning(t *testing.T) {
 }
 
 // An update while a drive is mounted, and the way back. It needs the two programs of a
-// version from before they became one, in the folder OLD_PROGRAMS:
+// version from before they became one, in the folder OLD_PROGRAMS. Versions before
+// ospacefs create know only old drives: -run TestUpdate/old for them.
 //
 //	git archive c0c2a44 | tar x -C DIR && cd DIR && go build -buildvcs=false -o bin/ ./cmd/...
 func TestUpdate(t *testing.T) {
@@ -330,7 +331,9 @@ func TestUpdate(t *testing.T) {
 			name := fmt.Sprint("file", i)
 			files[name] = strings.Repeat(name, 1000)
 			c.write(name, files[name])
-			c.run(5, mount, "already mounted")
+			if out, err := c.cmd(mount...).CombinedOutput(); err == nil || !strings.Contains(string(out), "already mounted") {
+				t.Errorf("a second mount: %v, %s", err, out) // the exit code was 1 in early versions
+			}
 			if text := c.run(0, []string{"status"}, "photos", c.mnt); strings.Contains(text, "dead") || strings.Contains(text, "has ended") {
 				t.Errorf("status: %s", text)
 			}
