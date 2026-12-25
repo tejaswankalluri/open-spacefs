@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +40,8 @@ const (
 // newer build.
 const Format = 1
 
-// Address says where a drive is.
+// Address says where a drive is. The Prefix is that of the settings, as it is: the store
+// does not clean it, so "home" and "home/" are two places.
 type Address struct {
 	Endpoint string `json:"endpoint"`
 	Bucket   string `json:"bucket"`
@@ -50,7 +53,7 @@ type Address struct {
 // must never change: it is in the names of folders with changes.
 func (a Address) ID() string {
 	sum := sha256.Sum256([]byte(strings.Join([]string{
-		strings.ToLower(strings.TrimRight(a.Endpoint, "/")), a.Bucket, strings.Trim(a.Prefix, "/"), a.Space,
+		strings.ToLower(strings.TrimRight(a.Endpoint, "/")), a.Bucket, a.Prefix, a.Space,
 	}, "\n")))
 	return hex.EncodeToString(sum[:4])
 }
@@ -87,10 +90,16 @@ type Drive struct {
 }
 
 // Admitted is the content of AdmittedFile: the drive was checked and may be used, also
-// without a network. It counts only for the drive with this log.
+// without a network. It counts only for one drive, see For.
 type Admitted struct {
 	LogID LogID     `json:"log_id"`
 	At    time.Time `json:"at"`
+}
+
+// For reports whether it is about the drive with this log. A zero ID is none: that of a
+// drive that was never read, or of a damaged file.
+func (a Admitted) For(log metalog.ID) bool {
+	return !log.IsZero() && metalog.ID(a.LogID) == log
 }
 
 // LogID is a metalog.ID that is readable in a file.
@@ -108,11 +117,47 @@ func (id *LogID) UnmarshalText(text []byte) error {
 	return err
 }
 
-// Read reads one of the small files in the folder dir.
-func Read(dir, name string, into any) error {
+// ErrNewer means that the folder was written by a newer build. Leave it alone.
+var ErrNewer = errors.New("localstate: the folder of the drive is from a newer version")
+
+// errContent is for files that are JSON but not what they should be.
+var errContent = errors.New("localstate: damaged file")
+
+// ReadDrive reads DriveFile.
+func ReadDrive(dir string) (Drive, error) {
+	var d Drive
+	if err := read(dir, DriveFile, &d); err != nil {
+		return Drive{}, err
+	}
+	if d.Format > Format {
+		return Drive{}, fmt.Errorf("%w: format %d", ErrNewer, d.Format)
+	}
+	if d.Format < 1 || d.Space == "" || d.Bucket == "" {
+		return Drive{}, fmt.Errorf("%w: %s", errContent, filepath.Join(dir, DriveFile))
+	}
+	return d, nil
+}
+
+// ReadAdmitted reads AdmittedFile. The error is fs.ErrNotExist if the drive was never
+// admitted.
+func ReadAdmitted(dir string) (Admitted, error) {
+	var a Admitted
+	if err := read(dir, AdmittedFile, &a); err != nil {
+		return Admitted{}, err
+	}
+	if metalog.ID(a.LogID).IsZero() {
+		return Admitted{}, fmt.Errorf("%w: %s", errContent, filepath.Join(dir, AdmittedFile))
+	}
+	return a, nil
+}
+
+func read(dir, name string, into any) error {
 	data, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(data, into)
+	if err := json.Unmarshal(data, into); err != nil {
+		return fmt.Errorf("%w: %s: %w", errContent, filepath.Join(dir, name), err)
+	}
+	return nil
 }

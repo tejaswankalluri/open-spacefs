@@ -3,8 +3,13 @@
 //
 // When a daemon starts, it writes StartEvents into the pipe that StartFD names, until
 // one of them has Ready or Error. Later it answers on a socket: a Request, then
-// Replies until one has End. The two programs may be of different builds, so fields
-// are only ever added, and unknown ones are ignored.
+// Replies until one has End. A pipe or a connection that ends earlier has failed, and
+// nobody knows then what the daemon has done.
+//
+// The two programs may be of different builds. Fields are only ever added. Whoever
+// reads events and replies ignores what it does not know. A Request is different: a
+// daemon that ignored a field would do more than it was asked for. See ReadRequest.
+// The zero value of a field never says that all is well.
 //
 // The daemon of an old drive writes nothing into the pipe, and ospacefs asks its
 // address for /readyz instead. So a daemon that does write must send its first event
@@ -17,8 +22,12 @@ package control
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
@@ -47,7 +56,7 @@ type Progress struct {
 	Total int64  `json:"total,omitempty"`
 }
 
-// Ready says that the drive is mounted.
+// Ready says that the drive is mounted. Without a socket it counts as a failure.
 type Ready struct {
 	MountPoint string `json:"mountpoint"`
 	Socket     string `json:"socket"`
@@ -57,20 +66,68 @@ type Ready struct {
 // Calls on the socket.
 const (
 	CallStatus  = "status"  // the Result is a Status
-	CallSync    = "sync"    // wait until all changes so far are uploaded
-	CallStop    = "stop"    // unmount, upload, end
 	CallChanges = "changes" // the Result is a []Change
-	CallCleanup = "cleanup" // look for data that nobody needs
+	CallCleanup = "cleanup" // look for data that nobody needs; deletes nothing
+
+	// These two take a Wait. The Result is the Status after it. All is uploaded only
+	// if its Pending is known to be 0.
+	CallSync = "sync" // upload what was changed so far
+	CallStop = "stop" // unmount, upload, end
+
+	// These two need an ID, which says what the user has seen and agreed to.
+	CallDiscard    = "discard"     // give up one Change
+	CallClearAlarm = "clear-alarm" // let the collector go on after an alarm
 )
 
-// Request begins a connection.
+// DefaultWait is what a Request without Wait means.
+const DefaultWait = 5 * time.Minute
+
+// Request begins a connection. The daemon reads it with ReadRequest.
 type Request struct {
 	Call string `json:"call"`
-	// Wait is the longest time that sync and stop may take to upload.
+	// Wait is the longest time that the upload may take. Whatever is left then stays
+	// on this computer.
 	Wait time.Duration `json:"wait,omitempty"`
+	ID   string        `json:"id,omitempty"`
 }
 
-// Reply is an answer to a Request.
+// ErrRequest means that this build does not understand a Request, or that it is not
+// complete. Nothing may be done for it. Answer with messages.OtherVersion.
+var ErrRequest = errors.New("control: unknown request")
+
+// calls says which fields each one takes.
+var calls = map[string]struct{ wait, id bool }{
+	CallStatus: {}, CallChanges: {}, CallCleanup: {},
+	CallSync: {wait: true}, CallStop: {wait: true},
+	CallDiscard: {id: true}, CallClearAlarm: {id: true},
+}
+
+// ReadRequest reads a Request and refuses all that this build does not know. A newer
+// command may have said something in a new field that limits what is to be done.
+func ReadRequest(r io.Reader) (Request, error) {
+	var req Request
+	in := json.NewDecoder(io.LimitReader(r, 64<<10))
+	in.DisallowUnknownFields()
+	if err := in.Decode(&req); err != nil {
+		return Request{}, fmt.Errorf("%w: %w", ErrRequest, err)
+	}
+	takes, ok := calls[req.Call]
+	switch {
+	case !ok:
+		return Request{}, fmt.Errorf("%w: %q", ErrRequest, req.Call)
+	case req.Wait < 0 || req.Wait != 0 && !takes.wait:
+		return Request{}, fmt.Errorf("%w: %s with wait %v", ErrRequest, req.Call, req.Wait)
+	case (req.ID != "") != takes.id:
+		return Request{}, fmt.Errorf("%w: %s with ID %q", ErrRequest, req.Call, req.ID)
+	}
+	if takes.wait && req.Wait == 0 {
+		req.Wait = DefaultWait
+	}
+	return req, nil
+}
+
+// Reply is an answer to a Request. End without Error says only that the call has
+// ended. What came of it is in the Result, which each call has.
 type Reply struct {
 	Progress *Progress         `json:"progress,omitempty"`
 	Error    *messages.Message `json:"error,omitempty"`
@@ -85,13 +142,16 @@ type Status struct {
 	MountPoint string    `json:"mountpoint"`
 	At         time.Time `json:"at"`
 
-	Offline bool `json:"offline,omitempty"`
-	// Pending is the number of changes that are not uploaded, or -1 if nobody can
-	// tell. Oldest is when the first of them was made.
-	Pending int       `json:"pending"`
+	Online bool `json:"online"` // the bucket has answered lately
+	// Pending is the number of changes that are not uploaded. Oldest is when the first
+	// of them was made.
+	Pending maybe.Int `json:"pending"`
 	Oldest  time.Time `json:"oldest,omitzero"`
-	// NeedsYou is what will not get better without the user.
+	// NeedsYou is what will not get better without the user. That there is nothing in
+	// it means something only if the daemon has Looked: at the bucket, for all that
+	// can go wrong with the drive.
 	NeedsYou []messages.Message `json:"needs_you,omitempty"`
+	Looked   time.Time          `json:"looked,omitzero"`
 	Events   []Event            `json:"events,omitempty"`
 
 	Stored *Stored `json:"stored,omitempty"`
@@ -101,7 +161,7 @@ type Status struct {
 
 // Stored is how much is in the bucket, as of a sweep.
 type Stored struct {
-	Bytes int64     `json:"bytes"`
+	Bytes maybe.Int `json:"bytes"`
 	At    time.Time `json:"at"`
 }
 
@@ -117,6 +177,6 @@ type Change struct {
 	ID     string           `json:"id"`
 	Path   string           `json:"path"`
 	At     time.Time        `json:"at"`
-	Size   int64            `json:"size"`
+	Size   maybe.Int        `json:"size"`
 	Reason messages.Message `json:"reason"`
 }

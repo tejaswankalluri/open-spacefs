@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
+	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
@@ -55,7 +56,7 @@ func TestCall(t *testing.T) {
 		var st control.Status
 		n := 0
 		err := e.Call(t.Context(), control.Request{Call: control.CallStop, Wait: time.Minute}, func(p control.Progress) { n++ }, &st)
-		if err != nil || n != 4 || st.Pending != 3 {
+		if err != nil || n != 4 || st.Pending != maybe.Exactly(3) {
 			t.Errorf("%v, %d times progress, %+v", err, n, st)
 		}
 	})
