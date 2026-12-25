@@ -518,7 +518,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Later, all rare: a folder name that is not valid UTF-8 in an entry of an older build; a
   "cannot tell" that lasts because of another user's process; one state folder shared by a
   container and its host.
-- [ ] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
+- [x] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
   (`internal/vfs/mount.go`, `internal/vfs/writes`, `internal/daemonctl`): the daemon uploads
   for at most 15 s and is killed then, `unmount` reports success, and the next mount
   deletes the files that wait for upload. Show how much is left, wait for it, and say so
@@ -527,6 +527,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Also in this task, found 2026-12-25 while building it: a save during the background upload
   of the same file can be replaced by the older state; a change in the middle of a file whose
   stored version cannot be read right then stores zeros around it. Both without an error.
+  → **Done 2026-12-25**, after three reviews: `unmount` waits as long as uploads get on, keeps
+  what could not be uploaded in `unsaved/` and says so; the kernel's write-back cache is off;
+  `rm` and `mv` change the bucket first. Follow-ups: T6-D22, T6-D25, T6-D27. T6-D26 is older.
 - [x] T6-D20 A machine never publishes an inode number that it has not judged
   (`internal/metalog`). Today a number that the partly loaded state does not know counts as
   free, so a copied or restored state folder can create one that is taken, and then no
