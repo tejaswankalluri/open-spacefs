@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -177,6 +179,108 @@ func TestReadFails(t *testing.T) {
 				t.Errorf("%d, %v", n, err)
 			}
 		})
+	}
+}
+
+// TestCutOff ends the connection while files are open. The kernel does not release them
+// then, and what was written has to go up all the same.
+func TestCutOff(t *testing.T) {
+	b := newStore()
+	m := start(t, b, t.TempDir(), tune{})
+	f, err := os.Create(m.path("f"))
+	ok(t, err)
+	defer f.Close()
+	_, err = f.WriteString("content")
+	ok(t, err)
+	d, err := os.Open(m.dir)
+	ok(t, err)
+	defer d.Close()
+	var st unix.Stat_t
+	ok(t, unix.Fstat(int(d.Fd()), &st))
+	m.fs.mu.Lock()
+	open := slices.Collect(maps.Values(m.fs.handles))
+	m.fs.mu.Unlock()
+	want(t, "open", len(open), 2)
+	ok(t, os.WriteFile(fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", unix.Minor(uint64(st.Dev))), []byte("1"), 0))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ok(t, m.m.Wait(ctx))
+	for _, h := range open {
+		if h, _ := h.(*drive.Handle); h != nil {
+			want(t, "closed", errors.Is(h.Close(), drive.ErrClosed), true)
+		}
+	}
+	_, _ = f.Close(), d.Close()
+	m.stop()
+	o := start(t, b, t.TempDir(), tune{})
+	want(t, "elsewhere", o.read("f"), "content")
+}
+
+// setFlags is for a type that the library does not export.
+func setFlags[T ~uint32](to *T, v uint32) { *to = T(v) }
+
+// TestCreateRequests sends what the kernel sends for O_CREAT if it does not know that the
+// file is there, which is hard to bring about with calls.
+func TestCreateRequests(t *testing.T) {
+	b := newStore()
+	m, o := start(t, b, t.TempDir(), tune{}), start(t, b, t.TempDir(), tune{})
+	d, err := m.d.Mkdir(context.Background(), drive.RootID, "d", 0o755)
+	ok(t, err)
+	by := fuseops.OpContext{Pid: 1}
+	create := func(name string, flags uint32) (*fuseops.CreateFileOp, error) {
+		op := &fuseops.CreateFileOp{Parent: fuseops.InodeID(d.ID), Name: name, Mode: 0o644, OpContext: by}
+		setFlags(&op.OpenFlags, flags|syscall.O_CREAT)
+		return op, m.fs.serve(context.Background(), op)
+	}
+	write := func(h fuseops.HandleID, off int64, s string) {
+		t.Helper()
+		ok(t, m.fs.serve(context.Background(), &fuseops.WriteFileOp{Handle: h, Offset: off, Data: []byte(s), OpContext: by}))
+	}
+	content := func(name string) string {
+		b, err := os.ReadFile(m.path("d/" + name))
+		ok(t, err)
+		return string(b)
+	}
+	estale := error(syscall.ESTALE)
+
+	log, err := create("log", syscall.O_WRONLY|syscall.O_APPEND)
+	ok(t, err)
+	m.flush()
+	within(t, "to see it", func() error { _, err := os.Stat(o.path("d/log")); return err })
+	o.write("d/log", "first,")
+	o.flush()
+	within(t, "the change", func() error {
+		if a, err := m.d.Stat(context.Background(), uint64(log.Entry.Child)); err != nil || a.Size != 6 {
+			return fmt.Errorf("%d bytes, %v", a.Size, err)
+		}
+		return nil
+	})
+	write(log.Handle, 0, "second") // where the end was
+	want(t, "appended", content("log"), "first,second")
+
+	_, err = create("log", syscall.O_WRONLY|syscall.O_EXCL)
+	want(t, "O_EXCL", err, error(syscall.EEXIST))
+	_, err = create("log", syscall.O_WRONLY)
+	want(t, "it is there: look again", err, estale)
+	again, err := create("log", syscall.O_WRONLY)
+	ok(t, err)
+	want(t, "the attributes are not kept", again.Entry.AttributesExpiration.IsZero(), true)
+	want(t, "nothing is lost", content("log"), "first,second")
+
+	x, err := create("x", syscall.O_WRONLY)
+	ok(t, err)
+	write(x.Handle, 0, "content")
+	_, err = create("x", syscall.O_WRONLY|syscall.O_TRUNC)
+	want(t, "it is there: look again", err, estale)
+	x2, err := create("x", syscall.O_WRONLY|syscall.O_TRUNC)
+	ok(t, err)
+	want(t, "O_TRUNC", content("x"), "")
+
+	uid := m.fs.uid + 1
+	want(t, "chown", m.fs.serve(context.Background(), &fuseops.SetInodeAttributesOp{Inode: x.Entry.Child, Uid: &uid}), error(syscall.EPERM))
+	want(t, "chgrp", m.fs.serve(context.Background(), &fuseops.SetInodeAttributesOp{Inode: x.Entry.Child, Gid: &uid}), error(syscall.EPERM))
+	for _, h := range []fuseops.HandleID{log.Handle, again.Handle, x.Handle, x2.Handle} {
+		ok(t, m.fs.serve(context.Background(), &fuseops.ReleaseFileHandleOp{Handle: h}))
 	}
 }
 

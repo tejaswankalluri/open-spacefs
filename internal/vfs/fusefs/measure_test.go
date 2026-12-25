@@ -205,6 +205,57 @@ func TestMeasurePending(t *testing.T) {
 	}
 }
 
+// TestMeasureMany makes many files while they are uploaded, by one program through the
+// mount and by 16 at once past it, and says how long each part of them took.
+func TestMeasureMany(t *testing.T) {
+	measure(t)
+	const n, parts = 100_000, 5
+	for _, workers := range []int{1, 16} {
+		b := newStore()
+		b.SetAllLatency(rtt)
+		m := start(t, b, t.TempDir(), tune{drive: real})
+		ok(t, os.Mkdir(m.path("many"), 0o755))
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		dir, err := m.d.Resolve(ctx, "many")
+		ok(t, err)
+		put := func(i int) error {
+			name := fmt.Sprintf("a file with a name %06d", i)
+			if workers == 1 {
+				return os.WriteFile(m.path("many/"+name), nil, 0o644)
+			}
+			a, h, err := m.d.Create(ctx, dir.ID, name, 0o644, drive.Flags{Excl: true})
+			if err != nil {
+				return err
+			}
+			m.d.Forget(a.ID, 1)
+			return h.Close()
+		}
+		var took []time.Duration
+		for part := range parts {
+			began := time.Now()
+			var wg sync.WaitGroup
+			for w := range workers {
+				wg.Go(func() {
+					for i := part*n/parts + w; i < (part+1)*n/parts; i += workers {
+						if err := put(i); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
+			took = append(took, time.Since(began).Round(10*time.Millisecond))
+		}
+		began := time.Now()
+		pending := m.d.Status(ctx).Upload.Pending
+		ok(t, m.d.Flush(ctx))
+		t.Logf("%d at once: %d files in %d parts: %v; %d changes left then, uploaded %v later", workers, n, parts, took, pending, time.Since(began).Round(10*time.Millisecond))
+		cancel()
+		m.stop()
+	}
+}
+
 // noLog is a store that takes no segments while down is set.
 type noLog struct {
 	store.Backend

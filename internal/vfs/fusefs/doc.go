@@ -94,6 +94,17 @@
 // Locks (flock, fcntl) work between programs of this machine, not between machines.
 // The number of free bytes is made up.
 //
+// What a program has written is in the write log, but only after fsync, or some
+// megabytes more, is it sure to survive a power loss. sync does that as well, for the
+// disk that the log is on. syncfs on the mount does nothing: the kernel does not pass it
+// on, and reports no error.
+//
+// # Who else looks
+//
+// Programs of the desktop see a new mount and look into it. The trash service of GNOME
+// (gvfsd-trash) watches the top folder, and asks for each name that is made there, so
+// the kernel can know a file again that no program of the user has touched since.
+//
 // # Programs that use their own mount
 //
 // The process that serves a mount should not use files there. A garbage collection
