@@ -78,6 +78,9 @@ import (
 //     and nothing is lost by that (hidden).
 //   - A renamed new file keeps its old name free until it is sent, but only for the
 //     process in which that happened, see renameUnsent (left).
+//   - A write that was parked has the content of a later save, and so have those between
+//     them, see replaceWrites. After a restart each has what its records say, on top of
+//     what is in the log by then (replaced).
 //   - What an earlier process has given another name because of a newer file is looked
 //     at again, and by then the newer one can be gone. So can the State. A commit has
 //     the name in it, so nothing depends on this. The same goes if it was renamed since:
@@ -126,7 +129,13 @@ func checkReplay(g *Ingest) {
 		replaySkipped.Add(1)
 		return
 	}
-	have, want := pendingOf(x), pendingOf(g)
+	replaced := map[uint64]bool{}
+	for _, s := range g.steps {
+		if s.w != nil && s.w.rare().own != nil && s.state != stepSettled {
+			replaced[s.seqs[0]] = true
+		}
+	}
+	have, want := pendingOf(x, replaced), pendingOf(g, replaced)
 	loose := map[uint64]bool{}
 	_ = g.cfg.State.View(g.ctx, func(v metalog.View) error {
 		for _, s := range g.steps {
@@ -406,7 +415,7 @@ func checkOrder(g *Ingest) {
 	}
 }
 
-func pendingOf(g *Ingest) *pendingState {
+func pendingOf(g *Ingest, replaced map[uint64]bool) *pendingState {
 	p := &pendingState{nodes: map[uint64]*pendingNode{}, sent: g.sent}
 	in := map[*step]uint64{}
 	for _, t := range g.open {
@@ -489,6 +498,10 @@ func pendingOf(g *Ingest) *pendingState {
 			case stepRemove:
 				fmt.Fprintf(&b, " from %d/%q", g.logIno(s.from.Parent), s.from.Name)
 			case stepWrite:
+				if replaced[s.seqs[0]] {
+					fmt.Fprintf(&b, " replaced")
+					break
+				}
 				fmt.Fprintf(&b, " size %d time %d", s.w.size, s.w.mtime)
 			}
 			if s.held != nil {

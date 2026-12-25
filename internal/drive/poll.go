@@ -180,6 +180,15 @@ func (l locator) Resolve(ctx context.Context, refs []pack.Ref) error {
 	return readpath.LogLocator(e.ns, nil).Resolve(ctx, refs)
 }
 
+func (l locator) Deleted(ctx context.Context, id pack.ID) (bool, error) {
+	e, err := l.acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer l.d.release(e)
+	return readpath.LogLocator(e.ns, nil).Deleted(ctx, id)
+}
+
 func (l locator) CatchUp(ctx context.Context) error {
 	e, err := l.acquire(ctx)
 	if err != nil {
@@ -213,13 +222,6 @@ func (d *Drive) event(ev ingest.Event) {
 		d.touchIno(ev.Ino, ev.NewIno)
 		d.touchPlace(metalog.Place{Parent: ev.Parent, Name: ev.Name}, ev.NewIno)
 		d.changed(d.around(ev.Ino, ev.NewIno))
-	}
-	if ev.Kind == ingest.Parked {
-		d.mu.Lock()
-		if len(d.parked) < maxParked {
-			d.parked[parkedKey{ev.Ino, ev.Name, ev.Op}] = ev
-		}
-		d.mu.Unlock()
 	}
 	kick(d.keep)
 	if ev.Kind == ingest.Conflict && ev.Op == "create" && d.asked(ev) {

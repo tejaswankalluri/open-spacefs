@@ -263,8 +263,8 @@ func (r *Fetcher) plan(f *fetch, chunks []*chunk) [][]*chunk {
 		case c.loc.Hash != c.ref.Hash || c.loc.Len != c.ref.Len:
 			err = fmt.Errorf("%w: the log names chunk %s as its new place", ErrInvalid, c.loc.Hash)
 		case lost && c.loc == old:
-			err = fmt.Errorf("%w, and the log knows no other place", ErrMissing)
-			r.missing.Add(c.loc.Pack, time.Now())
+			err = r.whyLost(f.ctx, c.loc.Pack)
+			r.missing.Add(c.loc.Pack, lostPack{time.Now(), err})
 		}
 		if err != nil {
 			r.finish(c, nil, chunkError(c.loc, err))
@@ -468,12 +468,34 @@ func (r *Fetcher) runCatchUp(a *catchUp) {
 	close(a.done)
 }
 
-// notFound reports whether a pack was missing a moment ago, and the log knew no
+// lostPack is a pack that was not found, and the log knew no other place.
+type lostPack struct {
+	at  time.Time
+	err error // what the read failed with
+}
+
+// notFound returns an error if a pack was missing a moment ago, and the log knew no
 // other place. Then the log is not read again. The GET is, since it costs little
 // and may work.
-func (r *Fetcher) notFound(id pack.ID) bool {
-	at, ok := r.missing.Get(id)
-	return ok && time.Since(at) < r.o.missingFor
+func (r *Fetcher) notFound(id pack.ID) error {
+	if l, ok := r.missing.Get(id); ok && time.Since(l.at) < r.o.missingFor {
+		return l.err
+	}
+	return nil
+}
+
+// whyLost returns the error for a pack that is not in the store. The log was read since
+// that was found out, and knows no other place for what was in it.
+func (r *Fetcher) whyLost(ctx context.Context, id pack.ID) error {
+	deleted := false
+	err := guard("log state", func() (err error) { deleted, err = r.o.Locator.Deleted(ctx, id); return err })
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %w; and it is not known why: %w", ErrMissing, store.ErrNotFound, err)
+	case deleted:
+		return fmt.Errorf("%w: %w", ErrDeleted, store.ErrNotFound)
+	}
+	return fmt.Errorf("%w, and the log knows no other place: %w", ErrMissing, store.ErrNotFound)
 }
 
 // stream reads the range of a fetch and finishes its chunks as they arrive.
@@ -555,8 +577,12 @@ func (f *fetch) waitedFor(r *Fetcher) bool {
 func (s *stream) lost(rest []*chunk, err error) {
 	s.goneAt = time.Now()
 	for _, c := range rest {
-		if isLegacy(c.ref) || s.r.o.Locator == nil || c.moves >= maxMoves || s.r.notFound(c.loc.Pack) {
+		if isLegacy(c.ref) || s.r.o.Locator == nil || c.moves >= maxMoves {
 			s.r.finish(c, nil, chunkError(c.loc, fmt.Errorf("%w: %w", ErrMissing, err)))
+			continue
+		}
+		if err := s.r.notFound(c.loc.Pack); err != nil {
+			s.r.finish(c, nil, chunkError(c.loc, err))
 			continue
 		}
 		c.moves++

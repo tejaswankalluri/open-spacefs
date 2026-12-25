@@ -783,7 +783,7 @@ func TestOpenBase(t *testing.T) {
 
 // TestOldPackGone: the old content is in a pack that is deleted before it is needed.
 func TestOldPackGone(t *testing.T) {
-	for _, how := range []string{"deleted", "forgotten", "deleted, but not known", "forgotten, but not known"} {
+	for _, how := range []string{"deleted", "barred", "forgotten", "deleted, but not known", "forgotten, but not known"} {
 		t.Run(how, func(t *testing.T) {
 			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 				ino := m.save(root, "f", noise(1, 3<<20))
@@ -801,6 +801,9 @@ func TestOldPackGone(t *testing.T) {
 					o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
 					o.do(&metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
 					check(t, b.Backend.Delete(bg, pack.Key(space, id)))
+					if how == "barred" {
+						o.do(&metalog.SetPackState{Pack: id, State: metalog.PackBarred})
+					}
 					if strings.HasPrefix(how, "forgotten") {
 						o.do(&metalog.ForgetPack{Pack: id})
 					}
