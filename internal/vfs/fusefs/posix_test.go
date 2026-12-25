@@ -286,19 +286,24 @@ func TestFsx(t *testing.T) {
 			m := start(t, newStore(), t.TempDir(), tune{})
 			var model []byte
 			var f, a *os.File
+			for i := range 100 { // so that a listing takes many requests
+				m.write(fmt.Sprintf("another file %03d", i), "")
+			}
+			var quiet func()
 			open := func() {
 				var err error
 				f, err = os.OpenFile(m.path("f"), os.O_RDWR|os.O_CREATE, 0o644)
 				ok(t, err)
 				a, err = os.OpenFile(m.path("f"), os.O_WRONLY|os.O_APPEND, 0)
 				ok(t, err)
+				quiet = m.lister(".")
 			}
 			unmap := func() {
 				if mem.size > 0 {
 					mem.close()
 				}
 			}
-			shut := func() { unmap(); ok(t, errors.Join(f.Close(), a.Close())) }
+			shut := func() { quiet(); unmap(); ok(t, errors.Join(f.Close(), a.Close())) }
 			open()
 			var log []string
 			fail := func(format string, args ...any) {

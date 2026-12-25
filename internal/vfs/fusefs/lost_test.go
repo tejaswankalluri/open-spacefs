@@ -105,6 +105,10 @@ func TestNothingLost(t *testing.T) {
 		return nil
 	}
 	for round := range rounds {
+		var stop []func()
+		for _, m := range ms {
+			stop = append(stop, m.lister("."), m.lister("sub"))
+		}
 		var wg sync.WaitGroup
 		for i := range ms {
 			wg.Go(func() {
@@ -114,6 +118,9 @@ func TestNothingLost(t *testing.T) {
 			})
 		}
 		wg.Wait()
+		for _, s := range stop {
+			s()
+		}
 		if t.Failed() {
 			return
 		}

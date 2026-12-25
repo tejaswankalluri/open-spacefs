@@ -41,6 +41,9 @@ type Options struct {
 	Logger *slog.Logger
 	// Tune can change what is given to the kernel, for measurements.
 	Tune func(*fuse.MountConfig)
+
+	// late is called between an answer and sending it, for tests.
+	late func(op any)
 }
 
 // FS serves one Drive. Make it first, as the Drive needs FS.Changed for its
@@ -56,7 +59,9 @@ type FS struct {
 	mu      sync.Mutex
 	next    fuseops.HandleID
 	handles map[fuseops.HandleID]any // *drive.Handle or *dirHandle
-	// cached is the Drive.Seq that the kernel's copy of a file or listing has.
+	// sent has the names for which a CreateFileOp was sent back, and when.
+	sent map[sentName]time.Time
+	// cached is the Drive.Seq that the kernel's copy of the content of a file has.
 	cached map[uint64]uint64
 }
 
@@ -73,7 +78,7 @@ func New(o Options) *FS {
 	}
 	fs := &FS{
 		o: o, uid: uint32(os.Getuid()), gid: uint32(os.Getgid()),
-		handles: map[fuseops.HandleID]any{}, cached: map[uint64]uint64{},
+		handles: map[fuseops.HandleID]any{}, cached: map[uint64]uint64{}, sent: map[sentName]time.Time{},
 	}
 	fs.inval = newNotifier(fs)
 	return fs
@@ -99,6 +104,9 @@ func (fs *FS) Mount(dir string, d *drive.Drive) (*Mounted, error) {
 		EnableReaddirplus:       true,
 		EnableAutoReaddirplus:   true,
 		ErrorLogger:             log.New(logWriter{fs.o.Logger}, "", 0),
+	}
+	if !checksLateListings() {
+		c.EnableReaddirplus, c.EnableAutoReaddirplus = false, false
 	}
 	if fs.o.Tune != nil {
 		fs.o.Tune(c)
@@ -217,6 +225,9 @@ func (fs *FS) serve(octx context.Context, op any) (err error) {
 		}
 	}()
 	err = fs.handle(ctx, op)
+	if fs.o.late != nil {
+		fs.o.late(op)
+	}
 	if err == nil {
 		return nil
 	}
@@ -350,13 +361,28 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 	case *fuseops.CreateFileOp:
 		v := d.Version()
 		fl := uint32(op.OpenFlags)
-		a, h, err := d.Create(ctx, uint64(op.Parent), op.Name, fromMode(op.Mode), drive.Flags{
-			WriteOnly: fl&syscall.O_ACCMODE == syscall.O_WRONLY, Append: fl&syscall.O_APPEND != 0, Excl: fl&syscall.O_EXCL != 0, Trunc: fl&syscall.O_TRUNC != 0,
-		})
+		flags := drive.Flags{
+			WriteOnly: fl&syscall.O_ACCMODE == syscall.O_WRONLY, Append: fl&syscall.O_APPEND != 0, Excl: true, Trunc: fl&syscall.O_TRUNC != 0,
+		}
+		a, h, err := d.Create(ctx, uint64(op.Parent), op.Name, fromMode(op.Mode), flags)
+		isNew := err == nil
+		if drive.Errno(err) == syscall.EEXIST && fl&syscall.O_EXCL == 0 {
+			// The kernel did not know that it is there. It takes the attributes in this
+			// answer for new in any case, even if a program has written to the file since.
+			// After ESTALE it looks the name up and opens it, which is safe. It does so once.
+			if fs.sendBack(op) {
+				return syscall.ESTALE
+			}
+			flags.Excl = false
+			a, h, err = d.Create(ctx, uint64(op.Parent), op.Name, fromMode(op.Mode), flags)
+		}
 		if err != nil {
 			return err
 		}
 		fs.entry(&op.Entry, &a, v)
+		if !isNew {
+			op.Entry.AttributesExpiration = time.Time{}
+		}
 		fs.keep(a.ID) // the kernel begins anew here
 		op.Handle = fs.addHandle(h)
 		return nil
@@ -372,8 +398,10 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		return d.Remove(ctx, uint64(op.Parent), op.Name, false)
 
 	case *fuseops.OpenDirOp:
-		op.CacheDir, op.KeepCache = true, fs.keep(uint64(op.Inode))
-		op.Handle = fs.addHandle(&dirHandle{fs: fs, id: uint64(op.Inode)})
+		// The kernel must not keep the listing. It makes one copy out of what all who
+		// read the folder get, by position, and asks one handle for what comes after a
+		// position that another one was given.
+		op.Handle = fs.addHandle(&dirHandle{id: uint64(op.Inode)})
 		return nil
 	case *fuseops.ReadDirOp:
 		return fs.readDir(ctx, op, false)
@@ -434,6 +462,30 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 	return syscall.ENOSYS
 }
 
+type sentName struct {
+	parent fuseops.InodeID
+	name   string
+}
+
+// sendBack reports whether op may be answered with ESTALE, which is not so if that was
+// done a moment ago and has not helped.
+func (fs *FS) sendBack(op *fuseops.CreateFileOp) bool {
+	n, now := sentName{op.Parent, op.Name}, time.Now()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for k, t := range fs.sent {
+		if now.Sub(t) > time.Second {
+			delete(fs.sent, k)
+		}
+	}
+	if _, ok := fs.sent[n]; ok {
+		delete(fs.sent, n)
+		return false
+	}
+	fs.sent[n] = now
+	return true
+}
+
 // expires says until when the kernel may keep an answer that was asked for at
 // version v.
 func (fs *FS) expires(v uint64, ok bool) time.Time {
@@ -444,7 +496,7 @@ func (fs *FS) expires(v uint64, ok bool) time.Time {
 }
 
 // keep reports whether the kernel may keep what it has cached of the content of a
-// file or folder. It is called when that is opened: if not, the kernel drops it and
+// file. It is called when that is opened: if not, the kernel drops it and
 // begins anew.
 func (fs *FS) keep(id uint64) bool {
 	seq := fs.d.Seq(id) // before anything is read
@@ -530,7 +582,5 @@ func (fs *FS) closeHandle(h any) {
 	switch h := h.(type) {
 	case *drive.Handle:
 		_ = h.Close()
-	case *dirHandle:
-		h.close()
 	}
 }

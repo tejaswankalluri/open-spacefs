@@ -259,12 +259,16 @@ type Entry struct {
 	Ino uint64
 }
 
-// ReadDir returns up to limit entries of a folder whose names sort after the given
-// one, by their bytes. Start with "" and go on with the last name; an empty result
-// is the end. If give is set, each entry comes with a reference to its ID.
-func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int, give bool) (out []Entry, err error) {
+// ReadDir calls emit with the entries of a folder in the order of their names,
+// beginning after the given name, until it returns false. It asks for limit entries
+// and returns how many there were: only after 0 is the listing complete.
+//
+// If give is set, emit gets a reference to each ID and the attributes, unless it
+// returns false: then the caller has not taken the entry. They are right at that
+// moment, so they must not be kept for a later answer. emit must not call the Drive.
+func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int, give bool, emit func(*Entry) bool) (int, error) {
 	var is []info
-	err = d.do(ctx, func(ctx context.Context, e *engine) error {
+	err := d.do(ctx, func(ctx context.Context, e *engine) error {
 		ino, err := d.folder(dir)
 		if err != nil {
 			return err
@@ -273,29 +277,33 @@ func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for i := range is {
 		x := &is[i]
-		n := d.inos[x.ino]
-		if give {
-			n = d.know(x.ino, x.typ, x.place)
-			n.refs++
+		en := Entry{Name: x.place.Name, Ino: x.ino, Attr: Attr{Type: x.typ, Mode: x.mode, Mtime: x.mtime, Size: x.size}}
+		if !give {
+			if n := d.inos[x.ino]; n != nil {
+				en.Ino = n.id
+			}
+			if !emit(&en) {
+				break
+			}
+			continue
 		}
-		en := Entry{Name: x.place.Name, Ino: x.ino}
-		if n != nil {
-			en.Ino = n.id
+		n := d.know(x.ino, x.typ, x.place)
+		told := n.told
+		en.Ino, en.Attr = n.id, d.attr(n, x)
+		if !emit(&en) {
+			n.told = told
+			d.drop(n)
+			break
 		}
-		if give {
-			en.Attr = d.attr(n, x)
-		} else {
-			en.Attr = Attr{Type: x.typ, Mode: x.mode, Mtime: x.mtime, Size: x.size}
-		}
-		out = append(out, en)
+		n.refs++
 	}
-	return out, nil
+	return len(is), nil
 }
 
 func (d *Drive) list(ctx context.Context, e *engine, dir uint64, after string, limit int) ([]info, error) {

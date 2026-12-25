@@ -235,7 +235,8 @@ func (m *machine) walk() (map[string]string, error) {
 	walk = func(id uint64, path string) error {
 		after := ""
 		for {
-			es, err := m.ReadDir(bg, id, after, 7, true)
+			var es []Entry
+			_, err := m.ReadDir(bg, id, after, 7, true, func(e *Entry) bool { es = append(es, *e); return true })
 			if err != nil {
 				return fmt.Errorf("list %q: %w", path, err)
 			}

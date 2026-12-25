@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -118,6 +119,49 @@ func sh(t *testing.T, dir, name string, args ...string) (string, time.Duration) 
 		t.Fatalf("%s %v: %v\n%s", name, args, err, out)
 	}
 	return string(out), time.Since(began)
+}
+
+// TestMeasureList measures listings of large folders.
+func TestMeasureList(t *testing.T) {
+	measure(t)
+	for _, n := range []int{10_000, 100_000} {
+		state := t.TempDir()
+		m := start(t, newStore(), state, tune{drive: real})
+		ok(t, os.Mkdir(m.path("many"), 0o755))
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		dir, err := m.d.Resolve(ctx, "many")
+		ok(t, err)
+		var wg sync.WaitGroup
+		for w := range 16 { // not through the mount, which takes longer
+			wg.Go(func() {
+				for i := w; i < n; i += 16 {
+					a, h, err := m.d.Create(ctx, dir.ID, fmt.Sprintf("a file with a name %06d", i), 0o644, drive.Flags{Excl: true})
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_ = h.Close()
+					m.d.Forget(a.ID, 1)
+				}
+			})
+		}
+		wg.Wait()
+		ok(t, m.d.Flush(ctx))
+		cancel()
+		for range 2 {
+			for _, args := range [][]string{{"-l"}, {"-f"}} {
+				m = m.again()
+				time.Sleep(time.Second)
+				var ds []time.Duration
+				for range 4 {
+					_, d := sh(t, m.dir, "ls", append(args, "many")...)
+					ds = append(ds, d.Round(time.Millisecond))
+				}
+				t.Logf("ls %s of %d files: %v", args[0], n, ds)
+			}
+		}
+		m.stop()
+	}
 }
 
 func TestMeasureSmall(t *testing.T) {

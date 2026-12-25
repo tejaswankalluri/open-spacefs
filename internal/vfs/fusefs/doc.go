@@ -4,9 +4,35 @@
 //
 // # What the kernel caches
 //
-// Names, that a name does not exist, attributes, content, listings and the targets
-// of symlinks. All of it for as long as it is right: with a file system over a slow
+// Names, that a name does not exist, attributes, content and the targets of
+// symlinks. All of it for as long as it is right: with a file system over a slow
 // store that is the difference between a build that works and one that does not.
+//
+// Not listings. The kernel makes one copy out of what all who read a folder get,
+// matched by position, and asks one handle for what comes after a position that
+// another one got. Our positions belong to a handle.
+//
+// # Changes made through the kernel
+//
+// Nobody tells the kernel about those, as it made them. So an answer must not say
+// how things were before one that has already returned, or the kernel would believe
+// that for as long as the answer allows: an append goes to the old end, a name leads
+// to the file that was replaced. Two things make sure of it:
+//
+//   - Everything in an answer is read after its request came. A listing takes many
+//     requests, and nothing read for one is used for the next.
+//   - A change can still overtake an answer on its way. For attributes the kernel sees
+//     that by a counter that it notes before it asks, and ignores them. Names cannot
+//     change meanwhile: it holds the lock of the folder while it reads the folder or
+//     looks a name up for the first time.
+//
+// Two answers are not covered by the counter. The attributes in the one to a create
+// are always taken. That is right for a new file; for one that is there the answer is
+// ESTALE, after which the kernel looks the name up instead (FS.sendBack). And before
+// Linux 6.14, attributes in a listing are taken if the inode was dropped from memory
+// meanwhile, as the counter is gone with it. There listings come without
+// (checksLateListings). TestLateAnswer holds answers back to check all this with the
+// kernel it runs on.
 //
 // # How it is told about changes
 //
@@ -32,9 +58,8 @@
 //     for before an invalidation, and an invalidation waits for the pages that are
 //     being read. For names it does not. So the notifier sends everything a second
 //     time after resend, when such an answer has long arrived.
-//   - A listing is filled over several requests. So it is kept only if nobody has
-//     changed the folder since it was begun, which is checked each time it is opened
-//     (Drive.Seq). Content is checked in the same way when a file is opened.
+//   - Content is filled over several requests. So it is kept only if nobody else has
+//     changed the file since, which is checked each time it is opened (Drive.Seq).
 //
 // A notification that fails is sent again, unless the kernel does not know the thing.
 // Should all of this fail, names and attributes expire after TTL. That also makes

@@ -1,6 +1,7 @@
 package fusefs
 
 import (
+	"fmt"
 	"path/filepath"
 	"syscall"
 
@@ -31,4 +32,20 @@ func refusePoll(dir, name string) error {
 		err = cerr
 	}
 	return err
+}
+
+// checksLateListings reports whether this kernel ignores the attributes in a listing
+// if they are older than what it knows, also about an inode that it has dropped from
+// memory since it asked. Before 6.14 it does not see that, so that a file could get
+// back its old size. There listings come without attributes.
+func checksLateListings() bool {
+	var u unix.Utsname
+	if unix.Uname(&u) != nil {
+		return false
+	}
+	var major, minor int
+	if n, _ := fmt.Sscanf(unix.ByteSliceToString(u.Release[:]), "%d.%d", &major, &minor); n != 2 {
+		return false
+	}
+	return major > 6 || major == 6 && minor >= 14
 }

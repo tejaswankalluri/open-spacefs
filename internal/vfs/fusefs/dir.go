@@ -13,39 +13,19 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 )
 
-// dirPage is how many entries are asked for at once.
-const dirPage = 512
-
 // dirHandle is an open folder. The kernel reads from numbered positions, but a
 // listing goes on after a name. So it remembers which name came before each
-// position it gave out.
+// position it gave out. The numbers mean nothing for another handle.
+//
+// It keeps nothing else: what is read for one request must not be in the answer to a
+// later one. The kernel would take it for new, as it asked just now, although
+// programs may have changed the file since.
 type dirHandle struct {
-	fs *FS
 	id uint64
 
 	mu sync.Mutex
 	// names[i] is the name before position i+3; 1 and 2 are after "." and "..".
 	names []string
-	// buf has entries that follow after, asked for at version.
-	buf     []drive.Entry
-	after   string
-	version uint64
-	plus    bool // the entries in buf come with references
-}
-
-func (h *dirHandle) drop() {
-	if h.plus {
-		for i := range h.buf {
-			h.fs.d.Forget(h.buf[i].ID, 1)
-		}
-	}
-	h.buf = nil
-}
-
-func (h *dirHandle) close() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.drop()
 }
 
 // at returns the position after name, which follows the one at i.
@@ -100,36 +80,35 @@ func (fs *FS) readDir(ctx context.Context, op *fuseops.ReadDirOp, plus bool) err
 	if i > 0 {
 		after = h.names[i-1]
 	}
-	if h.after != after || h.plus != plus {
-		h.drop()
-	}
 	for {
-		if len(h.buf) == 0 {
-			v := fs.d.Version()
-			es, err := fs.d.ReadDir(ctx, h.id, after, dirPage, plus)
-			if err != nil {
-				if op.BytesRead > 0 {
-					return nil // the next request gets the error
-				}
-				return err
-			}
-			if len(es) == 0 {
-				return nil
-			}
-			h.buf, h.after, h.version, h.plus = es, after, v, plus
-		}
-		e := &h.buf[0]
-		next := h.at(i, e.Name)
-		var entry *fuseops.ChildInodeEntry
+		// About as many as fit, with short names. More would be read for nothing.
+		size := 24
 		if plus {
-			entry = &fuseops.ChildInodeEntry{}
-			fs.entry(entry, &e.Attr, h.version)
+			size = 152
 		}
-		if !put(fuseutil.Dirent{Offset: fuseops.DirOffset(next + 2), Inode: fuseops.InodeID(e.Ino), Name: e.Name, Type: direntType(e.Type)}, entry) {
+		limit := (len(op.Dst)-op.BytesRead)/(size+16) + 1
+		full := false
+		v := fs.d.Version()
+		n, err := fs.d.ReadDir(ctx, h.id, after, limit, plus, func(e *drive.Entry) bool {
+			var entry *fuseops.ChildInodeEntry
+			if plus {
+				entry = &fuseops.ChildInodeEntry{}
+				fs.entry(entry, &e.Attr, v)
+			}
+			next := h.at(i, e.Name)
+			if !put(fuseutil.Dirent{Offset: fuseops.DirOffset(next + 2), Inode: fuseops.InodeID(e.Ino), Name: e.Name, Type: direntType(e.Type)}, entry) {
+				full = true
+				return false
+			}
+			i, after = next, e.Name
+			return true
+		})
+		if err != nil && op.BytesRead == 0 {
+			return err
+		}
+		if err != nil || n == 0 || full { // the next request gets the error
 			return nil
 		}
-		i, after = next, e.Name
-		h.buf, h.after = h.buf[1:], after
 	}
 }
 
