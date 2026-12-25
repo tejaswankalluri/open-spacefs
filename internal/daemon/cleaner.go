@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
@@ -25,6 +26,10 @@ const (
 // it is off it does not even look. Its zero value is off.
 type cleaner struct {
 	switching sync.Mutex // held while on and the file for it change
+
+	// short: the last sweep was one with the short wait. When it expects something to go
+	// is not when the daily ones do it.
+	short atomic.Bool
 
 	mu    sync.Mutex
 	on    bool
@@ -141,6 +146,9 @@ func (d *daemon) collect(ctx context.Context, o collector.Order) (freed int64, e
 	err = d.clean.run(ctx, func(ctx context.Context) error {
 		rep, err := d.drive.Collect(ctx, o)
 		freed = rep.Freed
+		if rep.Plan != nil {
+			d.clean.short.Store(o.AtOnce)
+		}
 		return err
 	})
 	switch lease := (*collector.LeaseError)(nil); {
@@ -169,6 +177,9 @@ func (d *daemon) cleanup() (*control.Cleanup, []messages.Message) {
 	c := &control.Cleanup{
 		On: on, Running: running, Known: true, Last: s.Last.Time, Error: s.Err,
 		Waiting: s.Last.Waiting, AtOnce: s.Last.AtOnce, Next: s.Last.Next, NextBytes: s.Last.NextBytes, Freed: s.Freed,
+	}
+	if d.clean.short.Load() {
+		c.Next, c.NextBytes = time.Time{}, 0
 	}
 	if !s.Lease.Mine && s.Lease.Until.After(time.Now()) {
 		c.Elsewhere = s.Lease.Until
@@ -200,6 +211,11 @@ func (d *daemon) cleaning(ctx context.Context, r *replies, req control.Request) 
 		do = func() error { return d.switchCleanup(true) }
 	case control.CallCleanupOff:
 		do = func() error { return d.switchCleanup(false) }
+	case control.CallCleanupNow:
+		do = func() (err error) {
+			freed, err = d.collect(ctx, collector.Order{Act: true, AtOnce: true})
+			return err
+		}
 	case control.CallCleanupTake:
 		do = func() (err error) {
 			_, err = d.collect(ctx, collector.Order{Act: true, TakeLease: true})

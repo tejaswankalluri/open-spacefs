@@ -25,9 +25,9 @@ import (
 type CleanupCmd struct {
 	Drive string `arg:"" help:"Drive name"`
 
-	On         bool   `name:"on" xor:"do" help:"From now on, delete what is left over after about 16 days, while the drive is mounted here"`
+	On         bool   `name:"on" xor:"do" help:"From now on, delete what is left over after about 3 weeks, while the drive is mounted here"`
 	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each drive begins"`
-	Now        bool   `name:"now" xor:"do" help:"Once, delete all that is left over for more than 48 hours. The cleanup must be on"`
+	Now        bool   `name:"now" xor:"do" help:"Once, delete now what has been left over for about a week or longer. The cleanup must be on"`
 	Yes        bool   `name:"yes" short:"y" help:"With --now: do not ask"`
 	Take       bool   `name:"take" xor:"do" help:"Do it on this computer from now on, and not on another one"`
 	Seen       string `name:"seen" xor:"do" placeholder:"ID" help:"Do not show this message of the cleanup in status any more, and none before it"`

@@ -253,7 +253,7 @@ func TestCleanupSwitch(t *testing.T) {
 		data, _ := os.ReadFile(filepath.Join(dir, localstate.CleanupFile))
 		return string(data)
 	}
-	w.run(ExitOK, []string{"cleanup", "photos", "--on"}, "The cleanup of photos is on", "after about 16 days", "ospacefs cleanup photos --off")
+	w.run(ExitOK, []string{"cleanup", "photos", "--on"}, "The cleanup of photos is on", "after about 3 weeks", "ospacefs cleanup photos --off")
 	if !strings.Contains(saved(), "true") {
 		t.Errorf("saved: %s", saved())
 	}

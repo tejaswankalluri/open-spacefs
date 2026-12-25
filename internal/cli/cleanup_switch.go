@@ -19,8 +19,9 @@ import (
 
 const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the drive is mounted.
 
-What you delete, and earlier versions of what you change, now leaves the bucket after about 16 days.
-If the drive takes more than 8 GB, the oldest goes earlier, after 9 days at the least.
+What you delete, and earlier versions of what you change, now leaves the bucket after about 3 weeks,
+if the drive is mounted here on most days, and later otherwise. If the drive takes more than 8 GB, the
+oldest goes earlier, after about 12 days.
 There is no command to get such files back, also not before that.
 
 If a computer was offline for longer than that and has changed a part of a large file, and somebody
@@ -114,7 +115,7 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 	case c.Now && now.FreedNow > 0:
 		ctx.println("Freed: %s", bytesText(now.FreedNow))
 	case c.Now:
-		ctx.println("Nothing was freed yet. To see what is left over, and since when: ospacefs cleanup %s", c.Drive)
+		ctx.println("Nothing was freed. What was deleted in the last week may not be able to go yet.\nTo see what is left over: ospacefs cleanup %s", c.Drive)
 	case c.Take:
 		ctx.println("This computer cleans up %s from now on. What is left over may have to wait again.", c.Drive)
 	case c.Seen != "":
@@ -125,8 +126,9 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 	return nil
 }
 
-const cleanupNow = `This deletes what is left over in the bucket for more than 48 hours, and does not wait for the
-rest of the 14 days. It cannot be undone.
+const cleanupNow = `This deletes what has been left over in the bucket for some days, and does not wait for the rest of the
+3 weeks. It cannot be undone. What was deleted in the last week may not go yet: the drive has to be looked at
+on different days first, and then come another 48 hours.
 
 If a computer was offline for longer than 48 hours and has changed a part of a large file, and
 somebody has replaced this file meanwhile, it may not be able to upload this change.
