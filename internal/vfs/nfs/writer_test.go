@@ -790,7 +790,7 @@ func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 	}
 
 	// Deterministic mid-commit: hold the first block upload. If a commit runs
-	// then, Remove waits for it and deletes what it has published.
+	// then, Remove breaks it off.
 	name := "racegated.bin"
 	p := "/" + name
 	base := make([]byte, int(2*testBS)+7777)
@@ -835,10 +835,9 @@ func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 	removed := make(chan error, 1)
 	go func() { removed <- fx.b.Remove(p) }()
 	time.Sleep(100 * time.Millisecond)
-	first := len(removed) > 0 // the upload was that of the sweeper, before the commit
 	gs.releasePuts()
-	if err := <-syncDone; first && !errors.Is(err, writes.ErrRemoved) || !first && err != nil {
-		t.Fatalf("sync = %v, removed before the commit: %v", err, first)
+	if err := <-syncDone; !errors.Is(err, writes.ErrRemoved) {
+		t.Fatalf("sync = %v, want writes.ErrRemoved", err)
 	}
 	if err := <-removed; err != nil {
 		t.Fatalf("remove: %v", err)
