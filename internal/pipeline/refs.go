@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -76,6 +77,9 @@ func (r *SpaceRefs) read(ctx context.Context) {
 	defer r.mu.Unlock()
 	added := r.added
 	r.known, r.added, r.ended = nil, nil, time.Now()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return // the daemon ends, and reads it once more
+	}
 	if err != nil {
 		slog.Warn("pipeline: gc cannot read which blocks are in use, so it deletes none for now",
 			"space", r.space, "err", err)
