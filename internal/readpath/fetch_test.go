@@ -443,10 +443,92 @@ func TestMissingPack(t *testing.T) {
 	}
 }
 
+// TestDeletedPack: whether the log says that a missing pack was deleted. It is asked only
+// if the store does not have the pack.
+func TestDeletedPack(t *testing.T) {
+	log := newFakeLog()
+	s := newSetup(t, func(o *Options) { o.Locator = log; o.missingFor, o.catchUpPause = time.Hour, time.Nanosecond })
+	b := s.b
+	data, c := packedFile(t, b, 1, 1, 1000, 1)
+	id := c.Chunks[0].Pack
+	log.deleted = map[pack.ID]bool{id: true}
+	wantRead(t, s.open(c), data, 0, 1000) // it is still there
+
+	s = newSetup(t, func(o *Options) {
+		o.Backend, o.Locator = b, log
+		o.missingFor, o.catchUpPause = time.Hour, time.Nanosecond
+	})
+	check(t, b.Delete(t.Context(), pack.Key(space, id)))
+	log.catchUps = 0
+	p := make([]byte, 1000)
+	for range 3 { // later ones do not ask again
+		_, err := s.open(c).ReadAt(t.Context(), p, 0)
+		wantErr(t, err, ErrDeleted)
+		if errors.Is(err, ErrMissing) || !store.IsNotFound(err) || !strings.Contains(err.Error(), id.String()) {
+			t.Error(err)
+		}
+	}
+	if log.catchUps != 1 {
+		t.Errorf("%d catch-ups, want 1", log.catchUps)
+	}
+	for _, bad := range []error{nil, errors.New("cannot read the state")} {
+		log.deleted, log.badState = nil, bad
+		s = newSetup(t, func(o *Options) { o.Backend, o.Locator = b, log })
+		_, err := s.open(c).ReadAt(t.Context(), p, 0)
+		wantErr(t, err, ErrMissing)
+		if errors.Is(err, ErrDeleted) || !store.IsNotFound(err) || bad != nil && !errors.Is(err, bad) {
+			t.Error(err)
+		}
+	}
+	// If the log cannot be read, nobody knows.
+	log.deleted, log.badState, log.err = map[pack.ID]bool{id: true}, nil, errors.New("no network")
+	s = newSetup(t, func(o *Options) { o.Backend, o.Locator = b, log })
+	_, err := s.open(c).ReadAt(t.Context(), p, 0)
+	wantErr(t, err, ErrMissing)
+	if errors.Is(err, ErrDeleted) {
+		t.Error(err)
+	}
+}
+
+// TestLogSaysDeleted: what LogLocator makes of the states of a pack.
+func TestLogSaysDeleted(t *testing.T) {
+	ctx := t.Context()
+	b := store.NewMemory()
+	must[*metalog.StoredRoot](t)(metalog.CreateRoot(ctx, b, space))
+	state := metalog.NewMemState()
+	log := must[*metalog.Log](t)(metalog.Open(ctx, metalog.Config{Backend: b, Space: space, Host: "x", State: state}))
+	defer log.Close(ctx)
+	check(t, log.CatchUp(ctx))
+	stream, n := metalog.NewID(), uint64(0)
+	commit := func(ops ...metalog.Op) {
+		t.Helper()
+		n++
+		must[metalog.Result](t)(log.Commit(ctx, metalog.Request{ID: metalog.TxnID{Stream: stream, N: n}, Ops: ops}))
+	}
+	id := pack.NewID()
+	want := func(deleted bool) {
+		t.Helper()
+		if got := must[bool](t)(LogLocator(state, nil).Deleted(ctx, id)); got != deleted {
+			t.Errorf("deleted %v, want %v", got, deleted)
+		}
+	}
+	want(false) // the log does not know it, so this is damage
+	commit(&metalog.AddPack{Pack: id, Size: 100, Kind: pack.KindData})
+	want(false)
+	for _, x := range []struct {
+		state   metalog.PackState
+		deleted bool
+	}{{metalog.PackRetiring, false}, {metalog.PackDeleted, true}, {metalog.PackBarred, true}} {
+		commit(&metalog.SetPackState{Pack: id, State: x.state})
+		want(x.deleted)
+	}
+}
+
 // wrongLog sends the first two chunks to impossible places.
 type wrongLog struct{}
 
-func (wrongLog) CatchUp(context.Context) error { return nil }
+func (wrongLog) CatchUp(context.Context) error                  { return nil }
+func (wrongLog) Deleted(context.Context, pack.ID) (bool, error) { return false, nil }
 func (wrongLog) Resolve(_ context.Context, refs []pack.Ref) error {
 	refs[0].Codec = 9
 	refs[1].Hash = pack.Hash{1}
@@ -474,7 +556,8 @@ func TestWrongNewPlaceFailsAlone(t *testing.T) {
 // restless always knows a new place, and nothing is there.
 type restless struct{ pack.ID }
 
-func (l *restless) CatchUp(context.Context) error { l.ID = pack.NewID(); return nil }
+func (l *restless) CatchUp(context.Context) error                  { l.ID = pack.NewID(); return nil }
+func (l *restless) Deleted(context.Context, pack.ID) (bool, error) { return false, nil }
 func (l *restless) Resolve(_ context.Context, refs []pack.Ref) error {
 	if !l.IsZero() {
 		refs[0].Pack = l.ID

@@ -282,7 +282,8 @@
 //
 // A change that can never be uploaded is parked, or was set aside by ingest when it
 // opened the write log. Status.Parked names it, with its path. Flush and Close
-// return an error then.
+// return an error then. SaveParked writes what is there of the file to a local folder,
+// and DiscardParked gives it up.
 //
 // # Limits
 //

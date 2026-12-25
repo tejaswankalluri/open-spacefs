@@ -43,7 +43,7 @@ func (g *Ingest) settle() bool {
 	g.mu.Lock()
 	g.repeated = nil
 	for _, o := range dead {
-		g.data.kill(o)
+		o.from.kill(o)
 	}
 	touched := map[*node]bool{}
 	for _, t := range g.open {
@@ -71,6 +71,10 @@ func (g *Ingest) settle() bool {
 	g.open = nil
 	g.wakeLanding()
 	for n := range touched {
+		if n.resent {
+			n.resent = false
+			g.replaceWrites(n, 0, func(*step) bool { return true })
+		}
 		n.refresh()
 		if len(n.steps) > 0 {
 			g.changedBase(n)
@@ -502,7 +506,7 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 	case errors.Is(t.err, metalog.ErrPackNotLive) || errors.Is(t.err, metalog.ErrPackExists):
 		for _, s := range t.steps {
 			again(s)
-			g.rebuild(s)
+			g.packsRefused(s, t.err)
 		}
 	case errors.Is(t.err, metalog.ErrInodeExists):
 		for _, s := range t.steps {
@@ -582,7 +586,8 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 			g.setIno(n, e.Ino, n.base.typ == metalog.TypeDir)
 		}
 	case *metalog.Write:
-		n.base.content, n.base.hasContent = o.Content, true
+		// The size can be another one than that of the records, see replaceWrites.
+		n.base.content, n.base.hasContent, n.base.size = o.Content, true, o.Content.Size
 		n.base.ver, n.base.inLog = o.Ver, e.Ino != 0
 		n.dead, n.hidden = false, false
 		if !n.created() {

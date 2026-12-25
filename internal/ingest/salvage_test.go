@@ -53,7 +53,11 @@ func TestAdopt(t *testing.T) {
 			// Something is finished offline, so there is a done record after these.
 			m.save(root, "gone", []byte("x"))
 			check(t, m.in.Remove(bg, root, "gone", false))
-			time.Sleep(200 * time.Millisecond)
+			for stored := false; !stored; time.Sleep(time.Millisecond) {
+				m.in.mu.Lock()
+				stored = len(m.in.finished) == 0
+				m.in.mu.Unlock()
+			}
 			check(t, m.in.Rename(bg, root, "old1", root, "moved"))
 			f := m.open(root, "moved")
 			m.write(f, 1, []byte("y"))

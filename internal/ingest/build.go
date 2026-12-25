@@ -150,14 +150,16 @@ func (b *build) read(c metalog.Chunk) ([]byte, error) {
 
 // gone reports whether nobody can read c any more, now that reading it has failed
 // with err. That happens to a content that is not the last one, some time after it
-// was replaced. If there is any doubt, the answer is no: the build is tried again.
+// was replaced. If there is any doubt, the answer is no: the build is tried again. A
+// pack that the log has as deleted can still be there for days, so it counts only if the
+// store does not have it.
 func (b *build) gone(c metalog.Chunk, err error) bool {
 	ref, ok := c.Ref()
-	if !ok {
+	if !ok || !store.IsNotFound(err) {
 		return false
 	}
 	p, e := b.pack(ref)
-	if e == nil && p == nil && store.IsNotFound(err) {
+	if e == nil && p == nil {
 		// The log forgets a deleted pack after a while. But the State may also be
 		// behind, and not have heard of this one yet. After CatchUp it has heard of
 		// all that were there when the store gave its answer.
@@ -168,7 +170,7 @@ func (b *build) gone(c metalog.Chunk, err error) bool {
 			return true
 		}
 	}
-	return e == nil && p != nil && p.State == metalog.PackDeleted
+	return e == nil && p != nil && p.State >= metalog.PackDeleted
 }
 
 // pack returns what the State knows of the pack that has the chunk at ref now, nil
@@ -487,7 +489,7 @@ func (b *build) copyPiece(p []byte, c piece) error {
 		for off := c.off; len(p) > 0; {
 			i := sort.Search(len(b.old), func(i int) bool { return b.at[i+1] > off })
 			if i == len(b.old) {
-				return fmt.Errorf("%w: committed content is shorter than its size", errDamaged)
+				return errShort
 			}
 			if b.chunkI != i {
 				data, err := b.read(b.old[i])

@@ -40,6 +40,7 @@ type packed struct {
 // outPack is a pack of this process. packer.mu guards it.
 type outPack struct {
 	id     pack.ID
+	from   *packer
 	b      *pack.Builder
 	size   int64
 	hashes []pack.Hash
@@ -143,7 +144,7 @@ func (p *packer) add(ctx context.Context, h pack.Hash, data []byte, uses packSet
 		}
 		p.mu.Lock()
 		if p.cur == nil {
-			p.cur = &outPack{id: b.ID(), b: b, stored: make(chan struct{})}
+			p.cur = &outPack{id: b.ID(), from: p, b: b, stored: make(chan struct{})}
 			b = nil
 		}
 		p.mu.Unlock()
@@ -378,6 +379,27 @@ func (p *packer) share(from, to packSet) {
 	defer p.mu.Unlock()
 	for o := range from {
 		to.add(o)
+	}
+}
+
+// keep makes to a user of the packs in from that may still be used, and ends its use of
+// those that may not.
+func (p *packer) keep(from, to packSet) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for o := range from {
+		if !o.dead {
+			to.add(o)
+		}
+	}
+	for o := range to {
+		if !o.dead {
+			continue
+		}
+		delete(to, o)
+		if o.users--; o.users == 0 && o != p.cur {
+			p.drop(o)
+		}
 	}
 }
 

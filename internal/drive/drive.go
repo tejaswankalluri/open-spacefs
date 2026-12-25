@@ -1,14 +1,12 @@
 package drive
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -151,8 +149,8 @@ type Drive struct {
 	// noCheckpoints is why no more are made until the next Open.
 	noCheckpoints error
 	checked       Checked
-	// parked has what the present ingest has reported as parked, by inode and name.
-	parked map[parkedKey]ingest.Event
+	// parked is what Status has named last. It says so again while there is no engine.
+	parked []Parked
 	// attached counts attempts in a row to get from a start without network to a
 	// whole namespace, and attachAt is when the next one may begin.
 	attached int
@@ -201,12 +199,6 @@ type Drive struct {
 	// times has when the entries of a folder changed last, as the log has no such
 	// time.
 	times map[uint64]int64
-}
-
-type parkedKey struct {
-	ino  uint64
-	name string
-	op   string
 }
 
 // maxParked is how many parked changes Status names.
@@ -388,9 +380,6 @@ func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration
 // openEngine opens the four parts. It waits for the store only if it has to, and
 // then not longer than wait.
 func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, err error) {
-	d.mu.Lock()
-	d.parked = map[parkedKey]ingest.Event{} // they are tried again
-	d.mu.Unlock()
 	e := &engine{own: newOwnLog(d), lock: make(chan struct{}, 1), entry: make(chan struct{}, 1), open: make(chan struct{})}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	defer func() {
@@ -1048,12 +1037,13 @@ type Status struct {
 	Cache   chunkcache.Stats
 }
 
-// Parked is a change that cannot be uploaded.
+// Parked is what is kept of a file and cannot be uploaded. See Parked, SaveParked and
+// DiscardParked.
 type Parked struct {
-	ingest.Event
+	ingest.Kept
 	// Path is where the file is, from the top folder and without a slash at the
 	// start. It begins with ".../" if a folder above is not known here, and is empty
-	// if it is not about one file.
+	// if nothing is known about where it was.
 	Path string
 }
 
@@ -1067,13 +1057,6 @@ type Checked struct {
 func (d *Drive) Status(ctx context.Context) Status {
 	d.mu.Lock()
 	s := Status{Repairing: d.repairing, NoCheckpoints: d.noCheckpoints, Checked: d.checked}
-	for _, ev := range d.parked {
-		p := Parked{Event: ev}
-		if ev.Name != "" {
-			p.Path = ".../" + ev.Name
-		}
-		s.Parked = append(s.Parked, p)
-	}
 	why, broken := d.halt, d.broken
 	if isNewer(why) {
 		s.Newer = why
@@ -1084,21 +1067,19 @@ func (d *Drive) Status(ctx context.Context) Status {
 	if e != nil {
 		e.refs++
 	}
+	s.Parked = d.parked
 	d.mu.Unlock()
 	pending := -1
 	if e != nil {
+		s.Parked = d.parkedIn(ctx, e)
+		s.Parked = s.Parked[:min(len(s.Parked), maxParked)]
+		d.mu.Lock()
+		d.parked = s.Parked
+		d.mu.Unlock()
 		s.Connected = e.caught.Load()
 		s.Upload, s.Counted = e.ing.Stats(), true
 		pending = s.Upload.Pending
 		s.Position, _ = e.db.Position(ctx)
-		for i := range s.Parked {
-			p := &s.Parked[i]
-			if p.Name == "" {
-				continue
-			}
-			p.Path = e.path(d.numbered(ctx, e), metalog.Place{Parent: p.Parent, Name: p.Name})
-		}
-		slices.SortFunc(s.Parked, func(a, b Parked) int { return cmp.Compare(a.Path, b.Path) })
 		if c, ok := e.ns.(checkpointer); ok {
 			s.Checkpoint = c.Status()
 		}
