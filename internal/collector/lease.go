@@ -49,7 +49,7 @@ type AlarmError struct {
 }
 
 func (e *AlarmError) Error() string {
-	return fmt.Sprintf("collector: nothing is deleted on this space since %s, because a pack that was given up was in use (%d known here)",
+	return fmt.Sprintf("collector: nothing is deleted from this space since %s, because a pack that was given up was in use (%d known here)",
 		e.Since.UTC().Format(time.RFC3339), len(e.Packs))
 }
 
@@ -77,8 +77,8 @@ func epoch(l *metalog.Lease) uint64 {
 // root reads ROOT.
 func (c *Collector) root(ctx context.Context) (*metalog.StoredRoot, error) {
 	r, err := metalog.LoadRoot(ctx, c.o.Store.Backend, c.o.Store.Space)
-	if err == nil && c.o.Saw != nil {
-		c.o.Saw(r)
+	if err == nil {
+		c.trunc.Saw(r)
 	}
 	return r, err
 }
@@ -89,6 +89,14 @@ func (c *Collector) setLease(ctx context.Context, r *metalog.StoredRoot, l metal
 		r.GC = &l
 		return nil
 	})
+}
+
+// rootMoved reports whether a change of ROOT has to be decided again by a new ROOT. That
+// also goes for one of which nobody can say whether it has landed, as when the machine
+// slept meanwhile and there are many newer ones: the lease and the floor are in ROOT, so
+// it does no harm to ask for the same once more.
+func rootMoved(err error) bool {
+	return errors.Is(err, metalog.ErrRootChanged) || errors.Is(err, metalog.ErrOutcomeUnknown)
 }
 
 // checkAlarm compares what this machine knows about an alarm with ROOT, and returns an
@@ -106,8 +114,8 @@ func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error
 			if len(packs) > 0 { // that has been told
 				err = c.update(mark)
 			} else {
-				err = c.tell(AlarmRaised, "Another computer has stopped the deletion on this space for all computers. "+
-					"If you can still use that one, it says why. Nothing is freed until somebody allows it again, on any computer.", mark)
+				err = c.tell(AlarmRaised, "Another computer has stopped the deletion in this space for all computers. "+
+					"If you can still use that one, it says why. No storage is freed until somebody allows it again, on any computer.", mark)
 			}
 			if err != nil {
 				return err
@@ -134,7 +142,7 @@ func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error
 }
 
 func alarmText(packs int, files []string) string {
-	s := fmt.Sprintf("Nothing is freed on this space any more, on any computer. %d packs of data were given up for good, "+
+	s := fmt.Sprintf("Nothing is deleted from this space any more, by any computer, so no storage is freed. %d packs of data were given up for good, "+
 		"but then a file used them. That must not happen, and it is a fault in ospacefs or in the space. "+
 		"Please report it before you allow deletion again.", packs)
 	if len(files) > 0 {
@@ -164,7 +172,7 @@ func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, 
 			}
 			since = since.UTC().Truncate(time.Millisecond)
 			r, err = c.setLease(ctx, r, metalog.Lease{Owner: alarmOwner, Epoch: epoch(r.GC) + 1, Expires: since.UnixMilli() + alarmFor})
-			if errors.Is(err, metalog.ErrRootChanged) && n < 2*tries {
+			if rootMoved(err) && n < 2*tries {
 				continue
 			}
 			if err != nil {
@@ -193,14 +201,19 @@ func (c *Collector) ClearAlarm(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	seen := uint64(0) // the epoch of the alarm that the person has decided about
 	for n := 1; ; n++ {
 		r, err := c.root(ctx)
 		if err != nil {
 			return err
 		}
-		if _, ok := alarmIn(r.GC); ok {
+		if since, ok := alarmIn(r.GC); ok {
+			if seen > 0 && r.GC.Epoch != seen {
+				return &AlarmError{since, nil} // a new one, raised while this machine slept
+			}
+			seen = r.GC.Epoch
 			_, err = c.setLease(ctx, r, metalog.Lease{Owner: c.known().Owner, Epoch: r.GC.Epoch + 1, Expires: 1})
-			if errors.Is(err, metalog.ErrRootChanged) && n < 2*tries {
+			if rootMoved(err) && n < 2*tries {
 				continue
 			}
 			if err != nil {
@@ -289,7 +302,7 @@ func (c *Collector) hold(ctx context.Context, log metalog.ID, take, always bool)
 				l.Epoch++
 			}
 			r, err = c.setLease(ctx, r, l)
-			if errors.Is(err, metalog.ErrRootChanged) && n < 2*tries {
+			if rootMoved(err) && n < 2*tries {
 				continue
 			}
 			if err != nil {

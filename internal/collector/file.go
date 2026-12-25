@@ -47,8 +47,17 @@ type file struct {
 	// ROOT on another machine knows nothing of those that were found after it.
 	Marked []pack.ID `json:"marked,omitempty"`
 	News   []News    `json:"news,omitempty"`
-	Err    string    `json:"err,omitempty"`
-	Freed  int64     `json:"freed,omitempty"`
+	// Floor is the oldest ROOT with the present log floor that this machine has seen. Without
+	// it a drive on which ROOT changes all the time would keep its old segments.
+	Floor *floor `json:"floor,omitempty"`
+	Err   string `json:"err,omitempty"`
+	Freed int64  `json:"freed,omitempty"`
+}
+
+type floor struct {
+	LogID metalog.ID `json:"log_id"`
+	Seq   uint64     `json:"seq"`
+	Seen  int64      `json:"seen"` // when ROOT was written, by the server's clock
 }
 
 // errDamaged is for a file that will never be readable again.

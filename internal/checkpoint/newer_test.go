@@ -157,7 +157,7 @@ func TestNewerRootTruncate(t *testing.T) {
 					z := newFreeze(t, b)
 					f := &flaky{Backend: b}
 					still := time.Duration(0) // what the clock of the machine has missed
-					tr := &Truncator{Store: Store{f, testSpace}, Delete: true, clock: func() time.Time { return z.now().Add(-still) }}
+					tr := &Truncator{Store: Store{f, testSpace}, Delete: true, Clock: func() time.Time { return z.now().Add(-still) }}
 					if deletes {
 						if plan := must[TruncatePlan](t)(tr.Run(ctx)); plan.RaiseTo == 0 {
 							t.Fatalf("%+v", plan)

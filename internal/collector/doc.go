@@ -1,7 +1,22 @@
-// Package collector finds the packs of a drive that nobody needs any more (T6-13).
+// Package collector finds what nobody needs any more on a drive, and deletes it (T6-13).
 //
-// So far it only looks: Sweep reads the drive and says what it would do. It sends no
-// write of any kind, not even for a lease.
+// Sweep only looks: it reads the drive and says for each pack what could be done. A
+// Collector calls it once a day, keeps the waits in a file, and does what the plan says if
+// Order.Act is set. Without that it writes nothing to the bucket, but for an alarm.
+//
+// # The steps
+//
+//	unused    two sweeps, 20 hours apart, then retiring in the log
+//	dead      after the wait it is given up: deleted in the log
+//	unnamed   after 14 days it is entered in the log and given up there at once
+//	given up  the object is deleted when a checkpoint in ROOT has it as given up
+//	dropped   the object is deleted 48 hours after the checkpoint was replaced
+//	segments  below the checkpoint are deleted when they are as old as the wait
+//
+// The wait is 14 days, or 7 if the drive is too full, or 48 hours if a person says so.
+// Before each step ROOT is at most a minute old, the lease is that of this machine, and
+// there is no alarm. A pack that was given up and is in use again raises an alarm, which
+// stops all machines until a person clears it.
 //
 // # What is garbage
 //

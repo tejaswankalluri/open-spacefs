@@ -237,9 +237,10 @@ func TestLogIsBehind(t *testing.T) {
 // TestAtTheSameTime: only one Run at once, and everything else may be called meanwhile.
 func TestAtTheSameTime(t *testing.T) {
 	x := newLostEnd(t, 67)
-	inside, saw := 0, 0
+	inside := 0
 	var c *Collector
-	x.o.Saw = func(*metalog.StoredRoot) { saw++ }
+	b := &deletes{Backend: x.o.Store.Backend}
+	x.o.Store.Backend = b
 	x.o.planned = func(*Plan) {
 		if inside++; inside != 1 {
 			t.Error("two at once")
@@ -261,7 +262,7 @@ func TestAtTheSameTime(t *testing.T) {
 	for range 4 {
 		check(t, <-done)
 	}
-	if saw < 4 {
-		t.Errorf("saw ROOT %d times", saw)
+	if b.roots < 4 {
+		t.Errorf("b.roots ROOT %d times", b.roots)
 	}
 }
