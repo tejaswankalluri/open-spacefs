@@ -84,6 +84,11 @@ var (
 	ErrClosed = errors.New("metalog: log closed")
 	// ErrRootChanged means another writer updated ROOT first.
 	ErrRootChanged = errors.New("metalog: root changed")
+	// ErrClock means that nobody can say for sure what time it is: the server did
+	// not tell, or it and the local clock disagree. Nothing may be deleted then.
+	ErrClock = errors.New("metalog: the time is not certain")
+	// ErrTooEarly means that segments below the log floor must be kept for now.
+	ErrTooEarly = errors.New("metalog: too early to truncate the log")
 )
 
 // Reasons to reject one transaction. They arrive wrapped in a *RejectError.

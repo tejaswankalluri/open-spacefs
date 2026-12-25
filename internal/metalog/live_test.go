@@ -329,6 +329,14 @@ func liveRoot(ctx context.Context, t *testing.T, b store.Backend) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The log can only be truncated if the server tells its time in both.
+	for what, r := range map[string]*StoredRoot{"PUT": r2, "GET": now} {
+		at, err := r.ServerTime(time.Now())
+		if err != nil || r.Written.IsZero() {
+			t.Errorf("server time after a %s: %v, root written at %v", what, err, r.Written)
+		}
+		t.Logf("server time after a %s: %v, root written at %v", what, at, r.Written)
+	}
 	if now.ETag != r3.ETag || now.Rev != 3 || now.GC == nil || now.GC.Epoch != 2 {
 		t.Fatalf("root is %+v", now)
 	}
