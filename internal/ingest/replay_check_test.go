@@ -38,6 +38,11 @@ import (
 //   - What was done to a new file or folder is held back by its removal only if the
 //     creation is on its way already. After a restart that seems so for what was removed
 //     before, too. Then it is not sent, though it could be (held).
+//   - The removal of a new folder that was not sent drops it, unless something pending has
+//     to do with it, such as the move of another folder out of it. If that is dropped
+//     later, a restart finds nothing that stands in the way, and drops the folder, while
+//     the running process creates and removes it in the log. What is there in the end is
+//     the same (brief).
 //   - A change can wait for more here than after a restart: what was before something
 //     that has ended by now, or that was dropped. So a rename of a new file is a step of
 //     its own more often here than there, see renameUnsent, and a commit with a part of
@@ -139,7 +144,7 @@ func checkReplay(g *Ingest) {
 		}
 	}))) {
 		a, b := have.nodes[id], want.nodes[id]
-		if loose[id] {
+		if loose[id] || a == nil && b.brief {
 			continue
 		}
 		if a == nil || b == nil || a.text != b.text || a.hidden && !b.hidden || !a.waits(b) || a.content != b.content && a.content != "" && b.content != "" {
@@ -208,6 +213,7 @@ type pendingNode struct {
 	content string // of the base, if it is known
 	loose   bool
 	hidden  bool
+	brief   bool // created and removed again, and nothing of it was sent
 	tied    []uint64
 	after   [][]uint64 // for each step
 	ino     uint64
@@ -309,6 +315,8 @@ func pendingOf(g *Ingest) *pendingState {
 		}
 		fmt.Fprintf(&b, "%s, gone %v; shows %s\n", at(&base), n.gone && !(n.dead && n.firstWrite() != nil), at(&view))
 		out.hidden = n.hidden && files[n.base.logIno] > 1
+		out.brief = n.base.typ == metalog.TypeDir && n.created() && n.last().kind == stepRemove &&
+			!slices.ContainsFunc(n.steps, func(s *step) bool { return s.state != stepPending || s.tries > 0 || s.node != n || s.other != nil })
 		for i, s := range n.steps {
 			if s.tries > 0 || s.spares || s.state == stepParked || s.state == stepGrouped && in[s] == 0 {
 				out.loose = true
