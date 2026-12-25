@@ -176,8 +176,6 @@ type Drive struct {
 	// renamed has the numbers that onNumber was told of.
 	renamed map[uint64]uint64
 	moves   atomic.Uint64 // see numbers.go
-	// clock counts, so that it is known what was seen last, see file.known.
-	clock atomic.Uint64
 	// told are the versions that onLanded was told last, and before that.
 	told, toldBefore map[uint64]bool
 	// numberRead is for tests: called after the number of a node was looked up that is

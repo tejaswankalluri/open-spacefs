@@ -35,7 +35,6 @@ type file struct {
 	content metalog.Content
 	have    bool
 	ver     uint64 // that of content
-	at      uint64 // when that was looked up, by Drive.clock
 	last    info
 	// seen is what programs here have read last, or could have read from the cache of
 	// the kernel, see "Writing over what was not seen". It is nil if nobody has read
@@ -66,7 +65,6 @@ type seen struct {
 	// local: it is what is pending here, or was and has landed since. There is no
 	// version then; own is that if there is one.
 	local bool
-	at    uint64 // when it was seen, by Drive.clock
 }
 
 func (s *seen) is(ver uint64) bool { return s != nil && !s.local && s.ver == ver }
@@ -79,7 +77,7 @@ func (f *file) saw() {
 	s := f.seen.Load()
 	if f.ing == nil && f.have {
 		if !s.is(f.ver) {
-			f.seen.Store(&seen{version: version{f.ver, f.content}, at: f.at})
+			f.seen.Store(&seen{version: version{f.ver, f.content}})
 		}
 	} else if s == nil || !s.local {
 		f.local()
@@ -90,14 +88,13 @@ func (f *file) saw() {
 // the log since that was looked up counts for it. f.mu is held.
 func (f *file) local() {
 	f.own.CompareAndSwap(f.base, nil)
-	f.seen.Store(&seen{local: true, at: f.d.clock.Add(1)})
+	f.seen.Store(&seen{local: true})
 }
 
 // landed notes that the local content is in the log now, and what it is. f.mu is held
 // for writing. i is what the namespace has, or nil.
 func (f *file) landed(c metalog.Content, i *metalog.Inode) {
-	s := f.seen.Load()
-	if s == nil || !s.local {
+	if s := f.seen.Load(); s == nil || !s.local {
 		return
 	}
 	// If somebody else has saved the file since, the number of our version may not be
@@ -109,7 +106,7 @@ func (f *file) landed(c metalog.Content, i *metalog.Inode) {
 	if i != nil && sameContent(&i.Content, &c) {
 		v = version{i.Ver, i.Content}
 	}
-	f.seen.Store(&seen{version: v, at: s.at})
+	f.seen.Store(&seen{version: v})
 }
 
 // hold returns the file of n. writer says that it is going to be changed.
@@ -176,42 +173,19 @@ func (d *Drive) detach() {
 	for _, f := range fs {
 		f.mu.Lock()
 		if f.ing != nil {
-			f.letIng()
+			st := f.ing.Stat() // first, as it may land before the next line
+			d.sameNumber(f, &st)
+			if !unsent(&st) {
+				if _, below, _, err := f.ing.ReadAt(nil, 0); err == nil {
+					f.landed(below, nil)
+				}
+			}
+			_ = f.ing.Close()
+			f.ing, f.have = nil, false
 		}
 		f.stale.Store(true)
 		f.mu.Unlock()
 	}
-}
-
-// letIng closes the open ingest.File, whatever is pending. f.mu is held for writing.
-func (f *file) letIng() {
-	st := f.ing.Stat() // first, as it may land before the next line
-	f.d.sameNumber(f, &st)
-	if !unsent(&st) {
-		if _, below, _, err := f.ing.ReadAt(nil, 0); err == nil {
-			f.landed(below, nil)
-		}
-	}
-	_ = f.ing.Close()
-	f.ing, f.have = nil, false
-}
-
-// passed reports whether a program here has seen something newer through another ID than
-// what x, which is f.ing, goes on from. If x has something pending, that was so before,
-// and it is what all see. f.mu is held.
-func (f *file) passed(x *ingest.File) bool {
-	d := f.d
-	d.mu.Lock()
-	twin := f.n.twin
-	d.mu.Unlock()
-	if s := f.seen.Load(); !twin || s == nil || !s.local {
-		return false
-	}
-	if s, _ := f.known(d.ino(f.n), nil); s.local {
-		return false
-	}
-	st := x.Stat()
-	return !unsent(&st)
 }
 
 // load finds out where the content is. f.mu is held for writing, and neither ing
@@ -221,7 +195,6 @@ func (f *file) load(ctx context.Context, e *engine) error {
 		return ErrStale
 	}
 	f.stale.Store(false) // before reading, so that no change is missed
-	at := f.d.clock.Add(1)
 	v, err := f.look(ctx, e, nil)
 	if err != nil {
 		f.stale.Store(true)
@@ -232,7 +205,7 @@ func (f *file) load(ctx context.Context, e *engine) error {
 	case v.pending:
 		f.have = false
 	case i != nil:
-		f.content, f.ver, f.at, f.have = i.Content, i.Ver, at, true
+		f.content, f.ver, f.have = i.Content, i.Ver, true
 	case !f.have:
 		return ErrStale
 	}
@@ -381,7 +354,6 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) (bool, error) {
 	// While it was open, changes of others did not show. The caller was told, but may
 	// have asked again and got the old answer.
 	f.stale.Store(false)
-	at := d.clock.Add(1)
 	ino := d.ino(f.n)
 	if i, err := e.names().Inode(ctx, ino); err == nil {
 		same := sameContent(&i.Content, &below)
@@ -390,7 +362,7 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) (bool, error) {
 			c.inode(ino, !same)
 			defer d.changed(&c)
 		}
-		f.content, f.ver, f.at = i.Content, i.Ver, at
+		f.content, f.ver = i.Content, i.Ver
 		f.landed(below, i)
 	} else {
 		f.landed(below, nil)
@@ -439,15 +411,6 @@ func (f *file) modify(ctx context.Context, e *engine, alone, reader bool, fn fun
 			return errKept
 		}
 		if x := f.ing; x != nil {
-			if f.passed(x) {
-				unlock()
-				f.mu.Lock()
-				if f.ing == x && f.passed(x) {
-					f.letIng()
-				}
-				f.mu.Unlock()
-				continue
-			}
 			var err error
 			if s := f.seen.Load(); reader && s != nil && !s.local {
 				err = ErrStale
@@ -481,12 +444,17 @@ func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 	if f.lost {
 		return ErrStale
 	}
-	var was *seen
+	was := f.seen.Load()
 	// v is what programs here have seen, or nil if that is not known: it was ours, and is
 	// not pending, but ingest has not said where it is, as if the write log is damaged.
 	var v *version
 	l, err := f.look(ctx, e, func(l *view) (err error) {
-		was, v = f.known(l.ino, l.own)
+		v = nil
+		if was != nil && !was.local {
+			v = &was.version
+		} else if was != nil && l.own != nil {
+			v = &l.own.version
+		}
 		l.x, err = f.openBase(ctx, e, l.ino, v, reader && was != nil)
 		return err
 	})
@@ -506,9 +474,6 @@ func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 	switch {
 	case was.local && (same || reader || v == nil && l.pending):
 		f.take(&l)
-		if s := f.seen.Load(); s == nil || !s.local { // it was seen through another ID
-			f.local()
-		}
 	case same:
 		f.take(&l)
 		f.local()
@@ -517,10 +482,10 @@ func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 		return ErrStale
 	case v == nil:
 		f.take(&l)
-		f.seen.Store(&seen{version: version{metalog.NewVersion(), below}, at: f.d.clock.Add(1)})
+		f.seen.Store(&seen{version: version{metalog.NewVersion(), below}})
 	default:
 		f.take(&l)
-		f.seen.Store(&seen{version: *v, at: was.at})
+		f.seen.Store(&seen{version: *v})
 	}
 	return nil
 }
@@ -545,35 +510,6 @@ func (f *file) take(v *view) {
 	}
 	d.mu.Unlock()
 	kick(d.keep)
-}
-
-// known returns what programs here have seen of the file with this number. If it has more
-// IDs, what was seen last through any of them counts: they are for programs of one
-// computer, and ingest has only one content that is pending for all of them. For the
-// same reason it is nil only if nobody has read through f, whatever the others did.
-// f.mu is held.
-func (f *file) known(ino uint64, own *landing) (*seen, *version) {
-	s, d := f.seen.Load(), f.d
-	if s != nil {
-		d.mu.Lock()
-		d.each(ino, func(n *node) {
-			o := n.file
-			if o == nil || o == f || o.goes != 0 {
-				return
-			}
-			if x := o.seen.Load(); x != nil && x.at > s.at {
-				s, own = x, o.own.Load()
-			}
-		})
-		d.mu.Unlock()
-	}
-	switch {
-	case s != nil && !s.local:
-		return s, &s.version
-	case s != nil && own != nil:
-		return s, &own.version
-	}
-	return s, nil
 }
 
 // openBase opens a file for a change. If base is set, that is based on v, or if v is
