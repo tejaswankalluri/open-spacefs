@@ -302,6 +302,9 @@ func TestDiskFaultsPassThrough(t *testing.T) {
 				c.disk.retryAt.Store(0) // end the pause
 				mustServe(t, c, chunks)
 				checkInvariants(t, c)
+				// The inserts above may overtake each other, and those stored after the
+				// last chunk can push it out again. So ask for it once more, alone.
+				mustServe(t, c, chunks[len(chunks)-1:])
 				if err := readAll(c, chunks[len(chunks)-1]); err != nil {
 					t.Errorf("caching did not resume: %v", err)
 				}

@@ -149,6 +149,7 @@ type memWAL struct {
 	onAppend   func(wal.Header, uint64, []byte)
 	onRead     func()            // once
 	onLoss     func(keep uint64) // later records never existed
+	holed      bool              // a test has taken out a needed record, so checkReplay has nothing to compare
 }
 
 type savedDone struct {
