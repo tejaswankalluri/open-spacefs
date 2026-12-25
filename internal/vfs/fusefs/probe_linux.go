@@ -36,8 +36,9 @@ func refusePoll(dir, name string) error {
 
 // checksLateListings reports whether this kernel ignores the attributes in a listing
 // if they are older than what it knows, also about an inode that it has dropped from
-// memory since it asked. Before 6.14 it does not see that, so that a file could get
-// back its old size. There listings come without attributes.
+// memory since it asked. It learned that ("fuse: check attributes staleness on
+// fuse_iget()") in 6.14 at the earliest; before, a file could get back its old size.
+// There listings come without attributes.
 func checksLateListings() bool {
 	var u unix.Utsname
 	if unix.Uname(&u) != nil {
@@ -47,5 +48,5 @@ func checksLateListings() bool {
 	if n, _ := fmt.Sscanf(unix.ByteSliceToString(u.Release[:]), "%d.%d", &major, &minor); n != 2 {
 		return false
 	}
-	return major > 6 || major == 6 && minor >= 14
+	return major > 6 || major == 6 && minor >= 15
 }

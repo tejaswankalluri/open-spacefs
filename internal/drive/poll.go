@@ -210,6 +210,13 @@ func (r chunkReader) ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, er
 
 // event is ingest.Config.OnEvent. It runs in the upload and holds no locks there.
 func (d *Drive) event(ev ingest.Event) {
+	if ev.Kind == ingest.Conflict && ev.NewIno != 0 {
+		d.mu.Lock()
+		if f := d.fileOf(ev.Ino); f != nil {
+			f.copied.Store(ev.NewIno)
+		}
+		d.mu.Unlock()
+	}
 	if ev.Kind == ingest.Conflict || ev.Kind == ingest.Refused {
 		d.touchIno(ev.Ino, ev.NewIno)
 		d.touchPlace(metalog.Place{Parent: ev.Parent, Name: ev.Name}, ev.NewIno)

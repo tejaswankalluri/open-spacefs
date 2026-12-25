@@ -167,8 +167,28 @@
 // kernel may still have that. So if one program here has read the new version,
 // another one that has not writes into it, as between two programs on any computer.
 //
-// Not based on it are writes at the end by handles that append, those by handles that
-// cannot read, and a truncate by name. They mean the file as it is.
+// What was read can also be ours and not be in the log yet. Then the version it
+// becomes counts, whoever closes the ingest.File, and however long ago that is:
+//
+//   - The keeper closes it when all is in the log (letGo). Then its content is known,
+//     and is compared with what the namespace has. A handle that can read and write
+//     keeps an ingest.File open from the start if something is pending.
+//   - A repair closes it early (detach). From then on the drive looks for our versions
+//     in the segments that come in (versions), also for those of a conflict copy, with
+//     which the open file goes on (followCopy).
+//   - If the log was not followed segment by segment, but a checkpoint was loaded,
+//     neither may help. Then a write becomes a conflict copy in any case, made of the
+//     change and what is there now.
+//
+// Not based on what was read are writes at the end by handles that append, those by
+// handles that cannot read, and a truncate by name. They mean the file as it is. But
+// the kernel writes the pages of a mapped file back through any handle that can write.
+// So a write at the start of a page counts as one by a reader if there is a handle
+// that can read and write.
+//
+// If such a change went into a version that another program here has not seen, and that
+// one writes too, before it is in the log, it gets ErrStale: there is only one pending
+// content for each file.
 //
 // If another machine removes a file that is open here, reading goes on. A write
 // fails with ErrStale, because it would be lost without anybody noticing.
@@ -247,9 +267,9 @@
 //     again when more has been written. A slow copy so uploads up to 16 MiB a second
 //     more than the file has, seldom more than one or two. The chunks that remain do
 //     not depend on it.
-//   - If another machine saves a file just after a change of ours to it has landed,
-//     and it is written to here before the keeper has noticed, that write is based on
-//     the new version, though the program has not seen it.
+//   - After the local database was made anew from a checkpoint, the first write to a
+//     file that was open and had pending changes then can become a conflict copy,
+//     though nobody else has changed it.
 //   - Two machines that use one database file at the same time, as with SQLite, get
 //     conflict copies. There are no locks between machines.
 //   - A folder without a log-id, of a build before this one, whose database is lost

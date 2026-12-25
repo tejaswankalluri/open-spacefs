@@ -279,8 +279,26 @@ func TestWriteOverUnseen(t *testing.T) {
 			write(t, b, " more", 9)
 		}, theirs + " more", ""},
 		{"write only", Flags{Write: true, WriteOnly: true}, func(t *testing.T, m *machine, a, b *Handle) {
+			write(t, b, "X", 1)
+		}, "644 VXRSION 2", ""},
+		{"write only, or a page of the first", Flags{Write: true, WriteOnly: true}, func(t *testing.T, m *machine, a, b *Handle) {
 			write(t, b, "X", 0)
-		}, "644 XERSION 2", ""},
+			sees(t, a, "Xersion 1")
+		}, theirs, "644 Xersion 1"},
+		{"append, then write", app, func(t *testing.T, m *machine, a, b *Handle) {
+			write(t, b, " more", 9)
+			_, err := a.WriteAt(bg, []byte("X"), 0) // the file is based on theirs now
+			eq(t, "write", Errno(err), syscall.ESTALE)
+			m.flush()
+			m.settled()
+			write(t, a, "X", 0)
+		}, theirs + " more", "644 Xersion 1"},
+		{"truncate by name, then write", rw, func(t *testing.T, m *machine, a, b *Handle) {
+			n := int64(0)
+			_, err := m.SetAttr(bg, a.ID(), SetAttr{Size: &n})
+			ok(t, err)
+			write(t, a, "X", 0) // nothing is left that could be mixed
+		}, "644 X", ""},
 		{"truncate", rw, func(t *testing.T, m *machine, a, b *Handle) {
 			ok(t, a.Truncate(bg, 3))
 			sees(t, a, "ver")

@@ -164,7 +164,10 @@ type Drive struct {
 	places map[metalog.Place]*touch
 	unsure bool // everything
 	// streams are those of our own transactions.
-	streams map[metalog.ID]bool
+	streams  map[metalog.ID]bool
+	followed uint64 // the last segment that versions has seen
+	// copies are conflict copies of open files that go on with them, see fileOf.
+	copies map[uint64]*file
 	// times has when the entries of a folder changed last, as the log has no such
 	// time.
 	times map[uint64]int64
@@ -221,7 +224,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, places: map[metalog.Place]*touch{}, unsure: true,
-		streams: map[metalog.ID]bool{}, times: map[uint64]int64{}, flow: make(chan struct{}),
+		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
 	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -342,6 +345,10 @@ func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration
 	if p, ok := ns.(partial); ok {
 		e.db = p.Local()
 	}
+	if pos, err = e.db.Position(ctx); err != nil {
+		return isNew, err
+	}
+	d.skipped(pos.Seq)
 	return isNew, nil
 }
 
@@ -467,6 +474,11 @@ func (d *Drive) follow(ctx context.Context, e *engine) error {
 		if err := r.Reload(ctx); err != nil {
 			return fmt.Errorf("load checkpoint: %w", err)
 		}
+		pos, err := e.db.Position(ctx)
+		if err != nil {
+			return err
+		}
+		d.skipped(pos.Seq)
 		d.changedAll()
 	}
 }

@@ -29,7 +29,7 @@
 // Two answers are not covered by the counter. The attributes in the one to a create
 // are always taken. That is right for a new file; for one that is there the answer is
 // ESTALE, after which the kernel looks the name up instead (FS.sendBack). And before
-// Linux 6.14, attributes in a listing are taken if the inode was dropped from memory
+// Linux 6.15, attributes in a listing are taken if the inode was dropped from memory
 // meanwhile, as the counter is gone with it. There listings come without
 // (checksLateListings). TestLateAnswer holds answers back to check all this with the
 // kernel it runs on.

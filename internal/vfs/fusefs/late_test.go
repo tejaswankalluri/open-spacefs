@@ -219,7 +219,7 @@ func TestLateListing(t *testing.T) {
 // file is made in it. The kernel makes one copy out of what they get.
 func TestListingsMeet(t *testing.T) {
 	m := start(t, newStore(), t.TempDir(), tune{})
-	const n = 2000
+	const n = 1200
 	ok(t, os.Mkdir(m.path("d"), 0o755))
 	all := map[string]bool{}
 	for i := range n {

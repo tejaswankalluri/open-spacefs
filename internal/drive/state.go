@@ -40,6 +40,7 @@ type watched struct {
 }
 
 func (w *watched) Apply(ctx context.Context, s *metalog.Segment) error {
+	w.d.versions(s)
 	err := w.Namespace.Apply(ctx, s)
 	if err == nil {
 		if w.d.applied(s) {
@@ -102,6 +103,74 @@ func (d *Drive) applied(s *metalog.Segment) (mine bool) {
 	}
 	d.changed(&c)
 	return mine
+}
+
+// versions tells open files which versions of ours and of others are about to come into
+// the namespace. It must be known before anybody can read them.
+func (d *Drive) versions(s *metalog.Segment) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s.Seq <= d.followed {
+		return
+	}
+	d.skippedLocked(s.Seq - 1)
+	d.followed = s.Seq
+	for _, t := range s.Txns {
+		own := d.streams[t.ID.Stream]
+		for _, r := range t.Records {
+			var ino uint64
+			var v version
+			switch r := r.(type) {
+			case *metalog.CreateRecord:
+				ino, v = r.Inode.Ino, version{r.Inode.Ver, r.Inode.Content}
+			case *metalog.WriteRecord:
+				ino, v = r.Ino, version{r.Ver, r.Content}
+			default:
+				continue
+			}
+			f := d.fileOf(ino)
+			if c, ok := r.(*metalog.CreateRecord); ok && own && f == nil {
+				if f = d.fileOf(c.Inode.Origin); f != nil { // a conflict copy
+					d.copies[ino] = f
+				}
+			}
+			if f == nil {
+			} else if own {
+				f.own.Store(&v)
+			} else {
+				f.theirs.Add(1)
+			}
+		}
+	}
+}
+
+// fileOf returns the open file that has this number, or will have it once the
+// outcome of its last change is known. d.mu is held.
+func (d *Drive) fileOf(ino uint64) *file {
+	if n := d.inos[ino]; n != nil && n.file != nil {
+		return n.file
+	}
+	return d.copies[ino]
+}
+
+// skipped notes that the namespace is at segment seq, not by Apply but because of a
+// checkpoint. What was between is not known.
+func (d *Drive) skipped(seq uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.skippedLocked(seq)
+}
+
+func (d *Drive) skippedLocked(seq uint64) {
+	if seq <= d.followed {
+		return
+	}
+	d.followed = seq
+	for _, n := range d.ids {
+		if n.file != nil {
+			n.file.theirs.Add(1)
+		}
+	}
 }
 
 // changes are inodes and places by their numbers in the log.
