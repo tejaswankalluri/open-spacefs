@@ -414,6 +414,11 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 			return err
 		}
 		if !n.base.hasContent {
+			if n.firstWrite() != nil {
+				// This cannot be. What is written was meant for a content that is not
+				// known, and must not go over the one that the State has now.
+				return fmt.Errorf("%w: the content that inode %d had before is missing", errRecord, ino)
+			}
 			// Attributes may be pending, so n can be older than the State.
 			i, err := v.Inode(n.base.logIno)
 			if err != nil {
@@ -436,6 +441,7 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 		g.remember(n)
 		n.handles++
 		f = &File{g: g, n: n}
+		g.stepped()
 		return nil
 	})
 	return f, err
@@ -542,6 +548,7 @@ func (f *File) Close() error {
 	f.closed = true
 	f.n.handles--
 	g.forget(f.n)
+	g.stepped()
 	if len(f.n.steps) > 0 {
 		g.kick()
 	}

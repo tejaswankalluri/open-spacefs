@@ -68,6 +68,7 @@ func (g *Ingest) settle() bool {
 		g.forget(n)
 	}
 	stream, next := g.stream, g.nextN
+	g.stepped()
 	g.mu.Unlock()
 
 	for _, e := range events {
@@ -473,10 +474,11 @@ func (g *Ingest) saveDone() error {
 		if err == nil {
 			var loc wal.Location
 			if loc, err = g.append(recHeader(recNext, n.base.id, 0), b); err == nil {
-				n.staged = loc.Seq
+				n.staged, n.stagedFull = loc.Seq, n.base.hasContent
 			}
 		}
 		if err != nil {
+			g.stepped()
 			g.mu.Unlock()
 			return err
 		}
@@ -506,16 +508,18 @@ func (g *Ingest) saveDone() error {
 	}
 	loc, err := g.append(wal.Header{Type: recDone}, d.encode())
 	if err != nil {
+		g.stepped()
 		g.mu.Unlock()
 		return err
 	}
 	g.live = append(d.live, loc.Seq)
 	g.lastDone = loc.Seq
 	for n := range g.rebased {
-		n.intro, n.staged, n.full = n.staged, 0, n.base.hasContent
+		n.intro, n.staged, n.full = n.staged, 0, n.stagedFull
 	}
 	clear(g.rebased)
 	g.finished = finished
+	g.stepped()
 	g.mu.Unlock()
 
 	// The caller of a failed sync tries again with a new record, or never, if the

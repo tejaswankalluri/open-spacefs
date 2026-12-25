@@ -411,6 +411,7 @@ func (g *Ingest) report() {
 	notices := g.notices
 	g.notices = nil
 	g.mu.Unlock()
+	var told []uint64
 	for _, n := range notices {
 		e := n.Event
 		text := "ingest: a change cannot be uploaded and stays in the write log"
@@ -419,12 +420,13 @@ func (g *Ingest) report() {
 		}
 		g.cfg.Logger.Error(text, "ino", e.Ino, "name", e.Name, "op", e.Op, "err", e.Err)
 		g.cfg.OnEvent(e)
-		if len(n.seqs) > 0 {
-			g.mu.Lock()
-			g.finish(n.seqs...)
-			g.unsaved = true // so that it is not told again
-			g.mu.Unlock()
-		}
+		told = append(told, n.seqs...)
+	}
+	if len(told) > 0 { // only now, as changes wait until this is stored
+		g.mu.Lock()
+		g.finish(told...)
+		g.unsaved = true // so that it is not told again
+		g.mu.Unlock()
 	}
 }
 

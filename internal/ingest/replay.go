@@ -483,7 +483,11 @@ func (r *replayer) apply() {
 	}
 	for _, t := range r.txns {
 		if !t.fits() {
-			r.void = fmt.Errorf("%w: transaction that does not fit its changes", errRecord)
+			var kinds []string
+			for _, s := range t.steps {
+				kinds = append(kinds, s.kind.String())
+			}
+			r.void = fmt.Errorf("%w: transaction of record %d has %d operations and is for %v", errRecord, t.seq, len(t.ops), kinds)
 			return
 		}
 	}
@@ -669,7 +673,9 @@ func (r *replayer) op(e entry) error {
 		return fmt.Errorf("%w: change of inode %d, which is gone or not there yet", errRecord, e.id)
 	}
 	_, late := g.late[e.Seq]
-	if late && !n.created() {
+	// A process that found the inode new has carried it out, if a commit has it.
+	sent := g.replayIntent != 0 && g.replayIntent != voidIntent
+	if late && !n.created() && !sent {
 		kind := map[uint16]stepKind{recAttr: stepAttr, recRename: stepRename, recRemove: stepRemove}[e.Type]
 		r.refused = append(r.refused, refusal{[]uint64{e.Seq}, kind, n})
 		return nil

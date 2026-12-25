@@ -130,6 +130,7 @@ func Open(cfg Config) (*Ingest, error) {
 		g.cancel()
 		return nil, err
 	}
+	g.stepped()
 	if g.unsaved {
 		// If there is no room now, commitLoop goes on trying, and changes wait.
 		if err := g.saveDone(); err != nil {
@@ -340,6 +341,16 @@ func (g *Ingest) append(h wal.Header, payload ...[]byte) (wal.Location, error) {
 	return loc, err
 }
 
+// afterStep is called with g.mu held whenever something has changed the pending
+// state. It is nil but in tests, see checkBases.
+var afterStep func(*Ingest)
+
+func (g *Ingest) stepped() {
+	if afterStep != nil {
+		afterStep(g)
+	}
+}
+
 // change runs fn, which appends about n bytes, once the WAL has room for them.
 // fn is called with g.mu held and may be called again after errNoRoom.
 func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
@@ -357,6 +368,7 @@ func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
 			err = g.walErr
 		case !g.unsaved && g.hasRoom(n):
 			err = fn()
+			g.stepped()
 		}
 		if !errors.Is(err, errNoRoom) {
 			if err == nil {

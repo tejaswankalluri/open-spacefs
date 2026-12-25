@@ -92,6 +92,24 @@ type dirUse struct {
 }
 
 // node is an inode with pending changes or open files.
+//
+// The rule for the records of its base. A node that has pending changes and was not
+// created here has a record that says what they build on:
+//
+//   - intro is the newest record that counts, the one a restart now would find. full
+//     is set if that very record has the content. Nothing is derived from base for
+//     either, as the content can become known later (openFile).
+//   - With a pending write, intro has the content.
+//     A folder that is found in the log by replayer.op has its creation there.
+//   - If base is newer than intro, n is in g.rebased. The next done record then puts a
+//     new record of type 11 in the place of intro. That record is written before the
+//     done record, and is staged until the done record is there. If base changes
+//     meanwhile, or intro, the staged one is dropped, and a new one is written.
+//   - A record of type 2 says that all writes before it have landed and are in it. If
+//     there are older ones that are not, n is in g.rebased, or its creation has no
+//     done record.
+//
+// checkBases in the tests looks at all this after every step.
 type node struct {
 	base info // with all settled changes
 	view info // with the pending ones on top; no content
@@ -104,6 +122,8 @@ type node struct {
 	intro uint64
 	// full says that the record has the content too.
 	full bool
+	// stagedFull says so of staged.
+	stagedFull bool
 	// staged is the seq of a record with a newer base. It takes the place of intro
 	// with the next done record.
 	staged uint64
@@ -739,12 +759,17 @@ func (g *Ingest) callerIno(ino uint64) uint64 {
 	}
 }
 
-// setIntro notes that the record seq holds the base of n now.
+// setIntro notes that the record seq, of type 2, holds the base of n now. A staged
+// one is older, and may be without the content. n stays in g.rebased if it is there:
+// there can be changes from before seq that are not in this base, and only a record
+// of type 11 says so.
 func (g *Ingest) setIntro(n *node, seq uint64) {
-	if n.intro != 0 {
-		g.finish(n.intro)
+	for _, old := range []uint64{n.intro, n.staged} {
+		if old != 0 {
+			g.finish(old)
+		}
 	}
-	n.intro, n.full = seq, n.base.hasContent
+	n.intro, n.staged, n.full = seq, 0, n.base.hasContent
 }
 
 // changedBase notes that no record has the base of n as it is now.

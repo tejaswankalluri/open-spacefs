@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
@@ -994,4 +995,129 @@ func TestLateBesideNewer(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestStagedBase: a rename has landed while a change of the mode is pending. The new
+// base is written, without content, but the done record that puts it in its place is
+// not. Meanwhile the user appends to the file, which writes a base with the content.
+// It must be the one that counts, also after a restart.
+func TestStagedBase(t *testing.T) {
+	for _, when := range []string{"after the write", "after the open", "never"} {
+		for i := range 4 {
+			theirs, opened := i%2 == 1, i > 1
+			t.Run(fmt.Sprintf("done record %s, changed by another %v, opened again %v", when, theirs, opened), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.save(root, "f", []byte("old\n"))
+					m.flush()
+					m.restart() // so that no content is known here
+					b.latency = 2 * time.Second
+					check(t, m.in.Rename(bg, root, "f", root, "g"))
+					until := func(cond func() bool) {
+						for ok := false; !ok; time.Sleep(10 * time.Millisecond) {
+							m.in.mu.Lock()
+							ok = cond()
+							m.in.mu.Unlock()
+						}
+					}
+					until(func() bool { return len(m.in.open) > 0 })
+					m.mem.noDone.Store(true)
+					mode := uint32(0o600)
+					check(t, m.in.SetAttr(bg, m.lookup(root, "g").Ino, &mode, nil))
+					until(func() bool { return m.in.steps[len(m.in.steps)-1].node.staged != 0 })
+					b.down.Store(true)
+					f := m.open(root, "g")
+					if when == "after the open" {
+						m.mem.noDone.Store(false)
+						time.Sleep(5 * time.Second)
+					}
+					m.write(f, 4, []byte("new\n")) // it stays open, so the upload waits
+					if when == "after the write" {
+						m.mem.noDone.Store(false)
+						time.Sleep(5 * time.Second)
+					}
+					check(t, m.in.Sync(bg))
+					m.crash()
+					m.mem.noDone.Store(false)
+					want := []string{"old\nnew\n"}
+					if theirs {
+						b.down.Store(false)
+						o := newOther(t, b)
+						o.edit(o.at("g"), "theirs\n")
+						check(t, o.log.Close(bg))
+						want = append(want, "theirs\n")
+					}
+					check(t, m.start(&gate{}))
+					if opened {
+						f := m.open(root, "g")
+						if have := string(m.readFile(f)); have != "old\nnew\n" {
+							t.Errorf("the file has %q", have)
+						}
+						check(t, f.Close())
+					}
+					b.down.Store(false)
+					time.Sleep(time.Hour)
+					have := contents(t, b)
+					slices.Sort(have)
+					if st := m.in.Stats(); !slices.Equal(have, want) || st.Pending != 0 || st.Parked != 0 {
+						t.Errorf("the log has %q, want %q, %+v", have, want, st)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestLateThenSent: a new file with a change of the mode is set aside for a while,
+// then sent. It lands, but not its content, as a pack is not in use any more. The
+// next commit has the content and the mode, and the process dies. By now the inode is
+// in the log. The commit must be sent again as it is, although the mode is late.
+func TestLateThenSent(t *testing.T) {
+	bubble(t, func(c *Config) { c.InlineBytes = 1 }, func(t *testing.T, b *netStore, m *machine) {
+		data := noise(1, 100<<10)
+		m.save(root, "first", data)
+		m.flush()
+		b.down.Store(true)
+		ino := m.save(root, "f", data) // the chunks are there
+		mode := uint32(0o600)
+		check(t, m.in.SetAttr(bg, ino, &mode, nil))
+		m.crash()
+		undo := spoil(t, m, ofType(recCreate))
+		check(t, m.start(&gate{}))
+		m.crash()
+		undo()
+		m.takeEvents() // that it is set aside
+		b.down.Store(false)
+		o := newOther(t, b)
+		ids := map[pack.ID]bool{}
+		for _, refs := range m.st.chunks {
+			for _, ref := range refs {
+				ids[ref.Pack] = true
+			}
+		}
+		for id := range ids {
+			o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+		}
+		check(t, o.log.Close(bg))
+		m.behind = true
+		check(t, m.start(&gate{}))
+		b.latency = time.Second
+		for sent, start := false, time.Now(); !sent; time.Sleep(time.Millisecond) {
+			if time.Since(start) > time.Hour {
+				t.Fatal("no such commit")
+			}
+			m.in.mu.Lock()
+			for _, x := range m.in.open {
+				sent = sent || len(x.steps) == 2 && x.steps[0].kind == stepWrite && !x.steps[0].node.created()
+			}
+			m.in.mu.Unlock()
+		}
+		m.crash()
+		m.behind = false
+		check(t, m.start(&gate{}))
+		m.flush()
+		m.noEvents()
+		if have := logTree(t, b)["f"]; have != describe(metalog.TypeFile, mode, data, "") {
+			t.Errorf("the log has %s", have)
+		}
+	})
 }
