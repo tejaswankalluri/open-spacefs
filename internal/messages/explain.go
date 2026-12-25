@@ -13,6 +13,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
+	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -107,6 +108,10 @@ var table = []entry{
 		text: `"{drive}" is not in the bucket, but this computer has used it. The settings may name another bucket or folder.`, pending: true,
 		next: "Check the settings first: ospacefs config verify. Only if the drive was really deleted, put aside what this computer has of it: ospacefs forget {drive} --keep-copy",
 	}, {
+		code: "other-drive", errs: []error{drive.ErrOtherDrive},
+		text: `The bucket has another drive with the name "{drive}" now. The one that this computer has used was deleted and made again.`, pending: true,
+		next: "To use the new one, put aside what this computer has of the earlier one: ospacefs forget {drive} --keep-copy",
+	}, {
 		code: "no-drive", errs: []error{metalog.ErrNoLog},
 		text: `There is no drive of the new format with the name "{drive}".`,
 		next: "See which names there are: ospacefs spaces list",
@@ -156,7 +161,7 @@ var table = []entry{
 		text: `"{drive}" is in use by another ospacefs on this computer.`,
 		next: "If it is mounted, unmount it first: ospacefs unmount {drive}. If not, another command was only looking at it: try again in a moment.",
 	}, {
-		code: "local-newer", errs: []error{wal.ErrUnsupported, localstate.ErrNewer},
+		code: "local-newer", errs: []error{wal.ErrUnsupported, localstate.ErrNewer, drive.ErrOtherVersion},
 		text: `What this computer has saved of "{drive}" was written by a newer version of ospacefs.`, pending: true,
 		next: "Update ospacefs on this computer.",
 	}, {
