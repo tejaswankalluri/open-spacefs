@@ -237,10 +237,7 @@ var errNoCheckpointer = errors.New("drive: this namespace makes no checkpoints")
 
 // demanded is the part of maintain in checkpointNow.
 func (d *Drive) demanded(e *engine, u *upkeep) error {
-	if e.ctx.Err() != nil { // whoever holds it may have let go of it since
-		return e.ctx.Err()
-	}
-	cur := d.current()
+	cur := d.current() // who holds e may have let go of it since, so nothing of e before this
 	if cur != nil {
 		defer d.release(cur)
 	}

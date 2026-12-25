@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -346,6 +347,27 @@ func TestNewerPage(t *testing.T) {
 	m.flush()
 	eq(t, "far/1", m.mustGet("far/1"), "far1")
 	eq(t, "here", m.mustGet("here"), "here")
+}
+
+// Close while somebody who has asked for a checkpoint gives up. This is for -race.
+func TestCloseDuringDemand(t *testing.T) {
+	t.Parallel()
+	for i := range 40 {
+		m := boot(t, testConfig(newStore(), t.TempDir()))
+		ok(t, m.put("a", "x"))
+		m.flush()
+		var asked sync.WaitGroup
+		for j := range 3 {
+			asked.Go(func() {
+				ctx, cancel := context.WithTimeout(bg, time.Duration(i*j)*50*time.Microsecond)
+				defer cancel()
+				_, _ = m.Checkpoint(ctx, 0)
+			})
+		}
+		time.Sleep(time.Duration(i) * 20 * time.Microsecond)
+		ok(t, m.Drive.Close(bg))
+		asked.Wait()
+	}
 }
 
 // TestCheckpointNow asks for checkpoints that no policy wants.
