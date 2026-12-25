@@ -241,7 +241,7 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 	}
 
 	slices.SortFunc(p.Packs, func(a, b Pack) int { return comparePacks(a.ID, b.ID) })
-	p.sources = choose(p, f.uses, rules)
+	p.sources = choose(p, f.uses, f.remaps, rules)
 	slices.SortFunc(p.Alarm, comparePacks)
 	m.Alarm = p.Alarm
 	if len(p.Alarm) > 0 {

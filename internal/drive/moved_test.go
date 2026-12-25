@@ -12,7 +12,9 @@ import (
 )
 
 // These tests put a machine that knows nothing of compaction next to one that moves
-// chunks to other packs. Like those of deletion they were run against v0.1.0 (c55522e).
+// chunks to other packs. Like those of deletion they were run against v0.1.0 (c55522e):
+// unpack "git archive v0.1.0", copy this file and deleted_test.go into internal/drive
+// there, and run TestMoved and TestMovedOften.
 
 // files returns all files of the log.
 func (c *cleaner) files() (fs []metalog.Inode) {
@@ -191,6 +193,70 @@ func TestMoved(t *testing.T) {
 			for p, s := range want {
 				eq(t, p+" on a new machine", n.mustGet(p) == s, true)
 			}
+		})
+	}
+}
+
+// TestMovedOften: a chunk moves five times, and each time the pack it was in is deleted.
+// Files that are open since before the first time still find it, one that was read in
+// between and one that was not. One has a change that is not uploaded.
+func TestMovedOften(t *testing.T) {
+	t.Parallel()
+	for _, away := range []bool{false, true} {
+		t.Run(fmt.Sprint(away), func(t *testing.T) {
+			t.Parallel()
+			b := newStore()
+			f := &flaky{Backend: b}
+			o := boot(t, testConfig(b, t.TempDir()))
+			want := map[string]string{}
+			for i := range 3 {
+				p := fmt.Sprint("f", i)
+				want[p] = noise(700 << 10)
+				ok(t, o.put(p, want[p]))
+			}
+			o.flush()
+			c := newCleaner(t, b)
+			c.checkpoint()
+			m := boot(t, noCache(testConfig(f, t.TempDir())))
+			m.others = true
+			hs := map[string]*Handle{}
+			for p := range want {
+				h, err := m.open(p, Flags{Write: p == "f1"})
+				ok(t, err)
+				hs[p] = h
+				_, err = h.ReadAt(bg, make([]byte, 1000), 0)
+				ok(t, err)
+			}
+			f.down.Store(away)
+			_, err := hs["f1"].WriteAt(bg, []byte("changed"), 300<<10)
+			ok(t, err)
+			s := want["f1"]
+			want["f1"] = s[:300<<10] + "changed" + s[300<<10+7:]
+			for range 5 {
+				old := c.packs(metalog.PackLive)
+				_, relocate := c.move(old...)
+				relocate()
+				c.drop(old...)
+				if !away {
+					ok(t, m.ask())
+					_, err = hs["f0"].ReadAt(bg, make([]byte, 1000), 200<<10)
+					ok(t, err)
+				}
+			}
+			f.down.Store(false)
+			for p, h := range hs {
+				var s string
+				eventually(t, p, func() (err error) { s, err = readAll(h); return err })
+				eq(t, "open "+p, s == want[p], true)
+				ok(t, h.Close())
+			}
+			m.flush()
+			ok(t, o.ask())
+			for p, s := range want {
+				eq(t, p, m.mustGetSoon(p) == s, true)
+				eq(t, p+" over there", o.mustGetSoon(p) == s, true)
+			}
+			eq(t, "events", len(m.events), 0)
 		})
 	}
 }

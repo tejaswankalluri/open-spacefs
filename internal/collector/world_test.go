@@ -472,8 +472,8 @@ func (m *machine) edit() {
 	}
 }
 
-// compact moves the chunks that are in use out of a pack, but not in all files. The
-// collector does not do that yet, but has to understand it.
+// compact moves the chunks that are in use out of a pack, but not in all files, and in
+// another order than Collector.compact.
 func (w *world) compact(m *machine) {
 	m.catchUp()
 	used, _ := w.h.inUse(uint64(len(w.h.segs)), uint64(len(w.h.segs)))
@@ -1199,8 +1199,10 @@ func (w *world) settle() {
 	w.verify()
 	last, _, err := Sweep(ctx, w.config(), nil)
 	check(w.t, err)
-	if n := len(last.sources); n > 0 {
-		w.t.Errorf("%d packs could still be emptied, such as %+v", n, last.sources[0])
+	for _, s := range last.sources {
+		if !s.begun { // of these, more than half may be missing
+			w.t.Errorf("pack %s could still be emptied: %d of %d", s.id, s.need, s.size)
+		}
 	}
 	for _, x := range last.Packs {
 		if x.Reason != Used && x.Reason != Own && x.Reason != Stuck {

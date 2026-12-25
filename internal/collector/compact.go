@@ -28,14 +28,15 @@ import (
 //
 // Whatever ends it early, all files stay readable. Before step 2 the drive is as it was.
 // After it a pack is retiring and still in use, and the next sweep goes on with it first.
+// A file that somebody saves in the meantime with a chunk that was not copied, because
+// nothing used it, also has to wait for that.
 //
 // Files whose chunk list is in pages are left alone, and so is every pack that such a
 // list is in or refers to. The log can't compare these lists, so more has to be checked.
 //
-// A pack is emptied if at most half of it is in use. So for each byte that is copied at
-// least one gets free, however often a chunk moves: before it is copied again, as much
-// as it has must have become garbage beside it. Only stuck packs can cost more. They are
-// rare, and each is emptied once.
+// At most half of a pack is copied. So for each byte that is copied at least one gets
+// free, however often a chunk moves: before it is copied again, as much as it has must
+// have become garbage beside it. That is why a new pack needs no rest.
 
 const (
 	// maxCopy is how much one sweep copies. The copies take up space beside the old
@@ -61,15 +62,16 @@ const (
 // source is a pack to empty.
 type source struct {
 	id    pack.ID
-	stuck bool  // retiring already
-	need  int64 // size of a pack with only what is in use
-	gain  int64
+	size  int64
+	need  int64    // size of a pack with only what is in use
+	begun bool     // an earlier sweep has copied chunks
+	stuck bool     // retiring already
 	inos  []uint64 // files that may use it
 }
 
-// choose returns the packs to empty: first those that are stuck, then those of which at
+// choose returns the packs to empty: first those that were begun, then those of which at
 // most half is in use, the emptiest first.
-func choose(p *Plan, u *uses, rules Rules) []source {
+func choose(p *Plan, u *uses, remaps map[pack.ID][]pack.Ref, rules Rules) []source {
 	var out []source
 	for _, x := range p.Packs {
 		use := u.packs[x.ID]
@@ -77,30 +79,29 @@ func choose(p *Plan, u *uses, rules Rules) []source {
 			continue
 		}
 		live := use.live() // sorts the spans
-		s := source{id: x.ID, stuck: x.Reason == Stuck, need: pack.ObjectSize(len(use.spans), live), inos: use.inos}
-		s.gain = x.Size - s.need
-		if s.need > pack.TargetSize || !s.stuck && 2*s.need > x.Size {
+		s := source{
+			id: x.ID, size: x.Size, need: pack.ObjectSize(len(use.spans), live),
+			begun: len(remaps[x.ID]) > 0, stuck: x.Reason == Stuck, inos: use.inos,
+		}
+		if s.begun {
+			s.need = 0 // it is known later, and most likely not much
+		} else if !worth(s.need, s.size) {
 			continue
 		}
 		out = append(out, s)
 	}
 	slices.SortFunc(out, func(a, b source) int {
-		rank := func(s source) float64 {
-			if s.stuck {
-				return -1
-			}
-			return float64(s.need) / float64(s.need+s.gain)
-		}
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), comparePacks(a.id, b.id))
+		share := func(s source) float64 { return float64(s.need) / float64(s.size) }
+		return cmp.Or(cmp.Compare(share(a), share(b)), comparePacks(a.id, b.id))
 	})
 	left := min(rules.maxCopy, max(fullCopy, rules.Full-p.Total))
-	n, stuck, gain := 0, 0, int64(0)
+	n, begun, gain := 0, 0, int64(0)
 	for ; n < min(len(out), maxSources) && out[n].need <= left; n++ {
 		left -= out[n].need
-		if out[n].stuck {
-			stuck++
+		if out[n].begun {
+			begun++
 		} else {
-			gain += out[n].gain
+			gain += out[n].size - out[n].need
 		}
 	}
 	least := rules.minGain
@@ -108,10 +109,13 @@ func choose(p *Plan, u *uses, rules Rules) []source {
 		least = min(max(p.Total/20, leastGain), mostGain)
 	}
 	if gain < least {
-		n = stuck
+		n = begun
 	}
 	return out[:n]
 }
+
+// worth reports whether it pays to copy so much out of a pack.
+func worth(need, size int64) bool { return 2*need <= size && need <= pack.TargetSize }
 
 // moving is a source as the State has it now.
 type moving struct {
@@ -269,7 +273,7 @@ func (c *Collector) look(ctx context.Context, s source) (*moving, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if !ok || alone || len(m.files) == 0 || pack.ObjectSize(len(m.chunks), m.size) > pack.TargetSize || len(m.chunks) > pack.MaxChunks {
+	if !ok || alone || len(m.files) == 0 || len(m.chunks) > 0 && !worth(pack.ObjectSize(len(m.chunks), m.size), s.size) {
 		return nil, nil
 	}
 	slices.SortFunc(m.chunks, func(a, b pack.Ref) int { return cmp.Compare(a.Off, b.Off) })
