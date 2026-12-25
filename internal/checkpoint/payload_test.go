@@ -90,6 +90,36 @@ func TestPayloadStaysOut(t *testing.T) {
 	}
 }
 
+// TestHiddenPayload: the checkpoint has the content of small files, because it could not be
+// moved out at that time, or because v0.1.0 made it. The next one gets rid of it.
+func TestHiddenPayload(t *testing.T) {
+	w := newWorld(t, 43, metalog.NewMemState())
+	o := WriteOptions{Commit: wrapCommit(w.actors[0].relocateOps)}
+	_, data := w.actors[0].payloads(200, 20<<10)
+	first, _, err := Write(ctx, Store{w.b, testSpace}, WriteOptions{})
+	check(t, err)
+	if n := holding(t, w.b, pack.KindMeta, data); n != 200 {
+		t.Fatalf("%d contents in the checkpoint: this tests nothing", n)
+	}
+	w.actors[0].payloads(1, 100)
+	_, stats, err := Write(ctx, Store{w.b, testSpace}, o)
+	check(t, err)
+	r := checkCheckpoint(t, w)
+	if lists := must[*Lists](t)(r.Lists(ctx)); stats.Bytes > 200<<10 || len(lists.Dropped) != 1 || lists.Dropped[0].ID != first.Checkpoint.Root.Pack {
+		t.Errorf("%d bytes written, dropped %+v", stats.Bytes, lists.Dropped)
+	}
+
+	// It does not go on like that: from now on the pages are as small as they can be.
+	for range 5 {
+		w.actors[0].payloads(20, 20<<10)
+		_, stats, err := Write(ctx, Store{w.b, testSpace}, o)
+		check(t, err)
+		if checkCheckpoint(t, w); stats.Bytes > 200<<10 {
+			t.Errorf("%d bytes written", stats.Bytes)
+		}
+	}
+}
+
 // TestCrashWithPayload stops a writer before and after each request and each commit, also
 // between the moves and the pages. The next writer makes a checkpoint that is what the
 // log says, and has no content that was moved out.

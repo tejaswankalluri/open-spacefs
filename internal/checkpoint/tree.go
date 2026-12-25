@@ -319,11 +319,15 @@ func touched(run []*leaf, changes []row) []*leaf {
 // apply brings the changes, which are sorted, into the table. The caller has
 // brought rows and sum up to date.
 func (c *client) apply(ctx context.Context, t *table, changes []row) error {
-	if len(changes) == 0 {
-		return nil
+	if len(changes) > 0 {
+		if err := c.place(ctx, t, changes); err != nil {
+			return err
+		}
 	}
-	if err := c.place(ctx, t, changes); err != nil {
-		return err
+	if t.hides() {
+		if err := c.settle(ctx, t); err != nil {
+			return err
+		}
 	}
 	// While there is a second run nobody can tell.
 	if n := countRows(t.runs[runBase]); len(t.runs[runChanges]) == 0 && n != t.rows {
@@ -366,10 +370,27 @@ func (c *client) place(ctx context.Context, t *table, changes []row) error {
 	case second+size <= max(minChanges, base/changesPart):
 		return c.merge(ctx, t, runChanges, changes)
 	}
-	// Bring the second run into the base.
 	if err := c.merge(ctx, t, runChanges, changes); err != nil {
 		return err
 	}
+	return c.settle(ctx, t)
+}
+
+// hides reports whether the second run hides so much of the first that it pays to merge
+// them. In table 2 a marker of a few bytes may hide the content of a small file, so the
+// size of the second run says nothing there. All rows of the base that are too many are
+// hidden, and they are taken to be of average length.
+func (t *table) hides() bool {
+	n := countRows(t.runs[runBase])
+	if t.id != tContents || n <= t.rows {
+		return false
+	}
+	base := bytesOf(t.runs[runBase])
+	return float64(base)*float64(n-t.rows)/float64(n) > float64(max(minChanges, base/changesPart))
+}
+
+// settle merges the second run into the base.
+func (c *client) settle(ctx context.Context, t *table) error {
 	for run := t.runs[runChanges]; len(run) > 0; {
 		n := min(len(run), window)
 		pages, err := c.load(ctx, run[:n])

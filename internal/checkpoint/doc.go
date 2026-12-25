@@ -74,8 +74,10 @@
 // gone. Changes that are close together go into the first run, scattered ones into
 // the second, until that is larger than 1 MiB and a sixteenth of the first. Then it
 // is merged into the first. Pages that are not stored yet are changed in place, however
-// scattered the changes are. These numbers, and the leaf size of 32 KiB, are the
-// choice of a writer and not part of the format.
+// scattered the changes are. Table 2 is also merged once more than 1 MiB and a sixteenth
+// of its first run is hidden, by an estimate from the number of rows: a short marker
+// there may hide the content of a small file. These numbers, and the leaf size of
+// 32 KiB, are the choice of a writer and not part of the format.
 //
 // # Pages
 //
