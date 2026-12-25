@@ -253,3 +253,29 @@ func TestMergedHeld(t *testing.T) {
 		checkTexts(t, b, map[string]string{"dir/a": "text"})
 	})
 }
+
+// TestHeldInTheWay: what comes after a held step cannot be what the step waits for that
+// holds it. If two files have the same name for a while, as one of them could not be
+// read, the names can lead to that.
+func TestHeldInTheWay(t *testing.T) {
+	all := make([]*step, 6)
+	for i := range all {
+		all[i] = &step{seqs: []uint64{uint64(i)}}
+	}
+	first, held, b, c, removal, later := all[0], all[1], all[2], all[3], all[4], all[5]
+	held.after(first)
+	b.after(held)
+	c.after(b)
+	held.held, removal.holds = removal, []*step{held}
+	removal.after(c)
+	later.after(held) // can wait, as nothing waits for it
+	held.after(later) // and it stays the later one
+	for i, want := range [][]*step{nil, {first}, {first}, {b}, {c}, {held}} {
+		if !slices.Equal(all[i].deps, want) {
+			t.Errorf("step %d waits for %d others, not for %d", i, len(all[i].deps), len(want))
+			for _, d := range all[i].deps {
+				t.Log(d.seqs)
+			}
+		}
+	}
+}

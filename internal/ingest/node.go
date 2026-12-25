@@ -52,8 +52,9 @@ type step struct {
 	// creation. What came first under one of them stays in front of it.
 	was []oldName
 	// held is the removal or replacement of the file that makes this change
-	// pointless, see hold.
-	held *step
+	// pointless, see hold. holds is the opposite: steps that may have this one in held.
+	held  *step
+	holds []*step
 	// intent is the seq of the transaction that covered the step when the process
 	// ended, 0 if there was none.
 	intent uint64
@@ -254,18 +255,76 @@ func (s *step) before(ok func(*step) bool) bool {
 	return !slices.ContainsFunc(s.deps, func(d *step) bool { return d.state != stepSettled && !ok(d) })
 }
 
-// after makes s wait for d. If d itself waits for what becomes of s, as s holds it, it
-// may never be sent, and s takes what comes before that.
+// after makes s wait for d. A step that is held waits too, for what becomes of the one
+// that holds it, and may never be sent. So if d waits for s in such a way, what came
+// after the held step now comes after those before it instead.
 func (s *step) after(d *step) {
-	switch {
-	case d == nil || d == s || d.state == stepSettled || slices.Contains(s.deps, d):
-	case d.held == s:
-		for _, x := range d.deps {
-			s.after(x)
-		}
-	default:
-		s.need(d)
+	if d == nil || d == s || d.state == stepSettled || slices.Contains(s.deps, d) {
+		return
 	}
+	for {
+		way := s.wayTo(d)
+		if way == nil {
+			s.need(d)
+			return
+		}
+		at := 1
+		for at < len(way) && way[at].held != way[at-1] {
+			at++
+		}
+		if at == len(way) {
+			return // d comes after s without that
+		}
+		held, x := way[at], s
+		if at+1 < len(way) {
+			x = way[at+1]
+			x.deps = slices.DeleteFunc(x.deps, func(d *step) bool { return d == held })
+		}
+		for _, d := range slices.Clone(held.deps) {
+			x.after(d)
+		}
+		if x == s {
+			return
+		}
+	}
+}
+
+// wayTo returns steps from s to d, each of which waits for the one before it, or nil.
+func (s *step) wayTo(d *step) []*step {
+	if len(s.next) == 0 && len(s.holds) == 0 {
+		return nil // as usual: s is new
+	}
+	from := map[*step]*step{s: nil}
+	todo := []*step{s}
+	for len(todo) > 0 {
+		at := todo[0]
+		todo = todo[1:]
+		if at == d {
+			var way []*step
+			for ; at != nil; at = from[at] {
+				way = append(way, at)
+			}
+			slices.Reverse(way)
+			return way
+		}
+		see := func(x *step) {
+			if _, ok := from[x]; !ok && x.state != stepSettled {
+				from[x] = at
+				todo = append(todo, x)
+			}
+		}
+		for _, x := range at.holds {
+			if x.held == at {
+				see(x)
+			}
+		}
+		for _, x := range at.next {
+			if slices.Contains(x.deps, at) {
+				see(x)
+			}
+		}
+	}
+	return nil
 }
 
 // need is after for a d that is pending and not in deps.
@@ -581,6 +640,7 @@ func (g *Ingest) hold(n *node, s *step) {
 	}
 	for _, w := range n.steps[from:] {
 		w.held = s
+		s.holds = append(s.holds, w)
 		g.discard(w)
 	}
 }
@@ -653,7 +713,7 @@ func (g *Ingest) settled(s *step) {
 		g.parked--
 	}
 	s.state = stepSettled
-	s.deps, s.next = nil, nil
+	s.deps, s.next, s.holds = nil, nil, nil
 	g.pending--
 	g.discard(s)
 	for _, n := range []*node{s.node, s.other} {

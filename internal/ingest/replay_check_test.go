@@ -229,10 +229,13 @@ func (n *pendingNode) String() string {
 func checkOrder(g *Ingest) {
 	const open, done = 1, 2
 	at := map[*step]int{}
+	way := ""
 	var walk func(*step)
 	walk = func(s *step) {
+		defer func(old string) { way = old }(way)
+		way += fmt.Sprintf("; %v %v of %q in %d, state %v", s.kind, s.seqs, s.node.view.name, s.node.view.parent, s.state)
 		if at[s] == open {
-			panic(fmt.Sprintf("%v %v of %q waits for itself", s.kind, s.seqs, s.node.view.name))
+			panic("a change waits for itself" + way)
 		}
 		if at[s] == done || s.state == stepSettled {
 			return
@@ -242,6 +245,7 @@ func checkOrder(g *Ingest) {
 			walk(d)
 		}
 		if s.held != nil {
+			way += " (held)"
 			walk(s.held)
 		}
 		at[s] = done
