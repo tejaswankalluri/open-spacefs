@@ -10,7 +10,7 @@ package writes
 // the end of the daemon at any point loses nothing:
 //
 //  1. Take Entry.committing, see hold. Then no upload of the file runs, and none can
-//     bring back later what is removed now.
+//     bring back later what is removed now. Who removes the file breaks an upload off.
 //  2. Change the bucket: upload the new first, then delete the old.
 //  3. Only if that has worked, change what the drive shows: tree, rows and sessions. A
 //     file whose removal has failed is still there, with the changes that wait for upload.
@@ -153,6 +153,11 @@ type Entry struct {
 
 	failures int       // of the sweeper with this file, one after the other
 	retryAt  time.Time // when it tries again. Only the sweeper uses these two
+
+	// removals counts who waits to remove the file, and breakOff ends the upload of its
+	// blocks that runs. Both are guarded by subMu.
+	removals int
+	breakOff context.CancelFunc
 
 	// removed is set when the file is gone from the bucket, by who holds committing. No
 	// commit may begin after that, or it would bring the file back.
@@ -613,20 +618,41 @@ func (w *Registry) OpenNode(n *fscore.Node) (*Entry, error) {
 // --- rename / remove / mkdir ---
 
 // hold returns the entry and the node of the file at a path, and keeps commits of it away
-// until release is called.
-func (w *Registry) hold(clean string) (ent *Entry, node *fscore.Node, release func(), err error) {
+// until release is called. With remove, an upload that runs is broken off. Who has begun it
+// does so again if the file is not removed after all.
+func (w *Registry) hold(clean string, remove bool) (ent *Entry, node *fscore.Node, release func(), err error) {
 	for {
 		if ent, err = w.open(clean); err != nil {
 			return nil, nil, nil, err
 		}
+		if remove {
+			ent.wantRemoval(1)
+		}
 		ent.committing <- struct{}{}
-		release = func() { <-ent.committing }
+		release = func() {
+			if remove {
+				ent.wantRemoval(-1)
+			}
+			<-ent.committing
+		}
 		if node, err = w.host.Tree().Resolve(clean); err == nil && !node.IsDir && node.File.UUID == ent.sess.UUID() {
 			return ent, node, release, nil
 		}
 		release() // removed or renamed meanwhile
 	}
 }
+
+func (e *Entry) wantRemoval(n int) {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	e.removals += n
+	if n > 0 && e.breakOff != nil {
+		e.breakOff()
+	}
+}
+
+// errBrokenOff means that an upload has made way for the removal of the file.
+var errBrokenOff = errors.New("ospacefs-writes: the file is being removed")
 
 // Rename gives a file another name, and replaces a file that has it already. If the
 // bucket has one of the two files, this is done there first, together with the changes
@@ -660,12 +686,21 @@ func (w *Registry) Rename(oldPath, newPath string) error {
 	if err := w.deleteReplaced(oldClean); err != nil {
 		return fmt.Errorf("rename %s: %w", oldClean, err)
 	}
-	ent, node, release, err := w.hold(oldClean)
+	for {
+		if err := w.rename(oldClean, newClean); !errors.Is(err, errBrokenOff) {
+			return err
+		}
+	}
+}
+
+func (w *Registry) rename(oldClean, newClean string) error {
+	ent, node, release, err := w.hold(oldClean, false)
 	if err != nil {
 		return err
 	}
 	defer release()
 
+	_, terr := w.host.Tree().Resolve(newClean)
 	move := func(version int64) error { return w.renamed(ent, node, newClean, version) }
 	switch dirty := ent.dirtySince.Load() != 0; {
 	case !dirty:
@@ -689,7 +724,9 @@ func (w *Registry) Rename(oldPath, newPath string) error {
 	default:
 		ent.sess.SetPath(RelPath(newClean))
 		_, err := w.commitHeld(context.Background(), ent, func() error { return move(node.File.Version) })
-		w.d.Flusher.Report(err)
+		if !errors.Is(err, errBrokenOff) {
+			w.d.Flusher.Report(err)
+		}
 		if err != nil {
 			ent.sess.SetPath(RelPath(oldClean))
 			return fmt.Errorf("rename %s: %w", oldClean, err)
@@ -786,7 +823,7 @@ func (w *Registry) RemoveFile(clean string) error {
 // removeFile removes it here even if the bucket fails when another file has replaced it
 // there: of two with one name the newer counts.
 func (w *Registry) removeFile(clean string, replaced bool) error {
-	ent, node, release, err := w.hold(clean)
+	ent, node, release, err := w.hold(clean, true)
 	if err != nil {
 		return err
 	}
@@ -992,20 +1029,32 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 }
 
 func (w *Registry) commit(ctx context.Context, ent *Entry) (*pipeline.CommitResult, error) {
-	select {
-	case ent.committing <- struct{}{}:
-		defer func() { <-ent.committing }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for {
+		select {
+		case ent.committing <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		res, err := w.commitHeld(ctx, ent, nil)
+		<-ent.committing
+		if !errors.Is(err, errBrokenOff) {
+			return res, err
+		}
 	}
-	return w.commitHeld(ctx, ent, nil)
 }
 
 // commitHeld is commit for who holds committing. stored is called when the bucket has the
 // new version, before anything here is changed. If it fails, this fails.
 func (w *Registry) commitHeld(ctx context.Context, ent *Entry, stored func() error) (*pipeline.CommitResult, error) {
 	started := time.Now().UnixNano()
+	blocks, cancel := context.WithCancel(ctx)
+	defer cancel()
 	ent.subMu.Lock()
+	if ent.removals > 0 && !ent.removed.Load() {
+		ent.subMu.Unlock()
+		return nil, errBrokenOff
+	}
+	ent.breakOff = cancel
 	appended := ent.appended
 	ent.appended = true // until a write that comes from now on says otherwise
 	ent.subMu.Unlock()
@@ -1025,9 +1074,12 @@ func (w *Registry) commitHeld(ctx context.Context, ent *Entry, stored func() err
 	var res *pipeline.CommitResult
 	var err error
 	if ent.sess.IsCDC() {
-		res, err = w.d.Committer.CommitCDC(ctx, ent.sess)
+		res, err = w.d.Committer.CommitCDCWhile(ctx, blocks, ent.sess)
 	} else {
-		res, err = w.d.Committer.Commit(ctx, ent.sess)
+		res, err = w.d.Committer.CommitWhile(ctx, blocks, ent.sess)
+	}
+	if err != nil && blocks.Err() != nil && ctx.Err() == nil {
+		return nil, errBrokenOff
 	}
 	if err != nil {
 		return nil, err

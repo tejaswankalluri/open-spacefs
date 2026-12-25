@@ -57,6 +57,13 @@ type CommitResult struct {
 // gives no close signal, so the application may keep writing; blocks included
 // here are marked uploaded so the next commit skips them unless rewritten.
 func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, error) {
+	return c.CommitWhile(ctx, ctx, s)
+}
+
+// CommitWhile is Commit that uploads blocks only while blocks lasts, which must end with
+// ctx. The manifest is not cut off by that: it could still arrive later, after what the
+// caller does next.
+func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*CommitResult, error) {
 	var fv *FrozenView
 	for attempt := 0; attempt < maxCommitAttempts; attempt++ {
 		if fv == nil {
@@ -73,7 +80,7 @@ func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, erro
 			baseVersion = remote.Version
 		}
 
-		keys, err := c.compose(ctx, s, fv, remote)
+		keys, err := c.compose(blocks, s, fv, remote)
 		if errors.Is(err, errStaleFreeze) {
 			fv = nil
 			continue
@@ -88,6 +95,9 @@ func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, erro
 		// No-op commit: nothing dirty and composition matches what is stored.
 		if remote != nil && sameContent(man, remote) {
 			return &CommitResult{Manifest: remote}, nil
+		}
+		if err := blocks.Err(); err != nil {
+			return nil, err
 		}
 
 		if err := c.putManifest(ctx, man); err != nil {

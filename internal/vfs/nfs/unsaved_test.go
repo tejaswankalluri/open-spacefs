@@ -402,6 +402,57 @@ func TestFailedRemoveDuringUpload(t *testing.T) {
 	wantStored(t, st, "a", "NEWER!")
 }
 
+// rm does not wait for an upload, and ls waits for neither. If the bucket refuses the
+// removal, the changes go up after all.
+func TestRemoveDuringLongUpload(t *testing.T) {
+	const blocks, each = 10, 300 * time.Millisecond
+	for _, fail := range []bool{false, true} {
+		fx, st := seedFaulty(t, map[string][]byte{"a": []byte("former")})
+		var data []byte
+		for i := range blocks { // no two are the same
+			data = append(data, bytes.Repeat([]byte{byte('0' + i)}, int(testBS))...)
+		}
+		if fail {
+			st.Inject(&scaletest.Fault{Op: scaletest.OpDelete, Match: isManifest})
+		}
+		st.SetLatency(scaletest.OpPut, each)
+		ent := write(t, fx, "/a", string(data))
+		time.Sleep(200 * time.Millisecond) // the sweeper has begun
+		closed := make(chan error, 1)
+		go func() { closed <- fx.b.w.Flush(context.Background(), ent) }()
+		removed := make(chan error, 1)
+		start := time.Now()
+		go func() { removed <- fx.b.Remove("/a") }()
+		if _, err := fx.b.ReadDir("/"); err != nil {
+			t.Error(err)
+		}
+		if took := time.Since(start); took > each {
+			t.Errorf("ls took %v", took)
+		}
+		if err := <-removed; (err != nil) != fail {
+			t.Errorf("rm: %v", err)
+		}
+		if took := time.Since(start); took > 4*each {
+			t.Errorf("rm took %v", took)
+		}
+		st.SetLatency(scaletest.OpPut, 0)
+		err := <-closed
+		if !fail {
+			if !errors.Is(err, writes.ErrRemoved) {
+				t.Errorf("close after rm: %v", err)
+			}
+			if _, ok := stored(t, st, "a"); ok {
+				t.Error("the file is still in the bucket")
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("close after a failed rm: %v", err)
+		}
+		wantStored(t, st, "a", string(data))
+	}
+}
+
 // The new file has changes that are not uploaded, and so has the one it replaces.
 func TestRenameWithChanges(t *testing.T) {
 	fx, st := seedFaulty(t, map[string][]byte{"doc": []byte("former")})

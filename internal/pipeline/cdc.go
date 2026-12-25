@@ -67,6 +67,11 @@ func (c *Committer) EnableCDC(opts chunker.Options) error {
 // mirrors v1 (stage_block per PUT chunk; manifest_commit stays the registry's
 // job), and superseded keys flow to the same grace-window GC.
 func (c *Committer) CommitCDC(ctx context.Context, s *Session) (*CommitResult, error) {
+	return c.CommitCDCWhile(ctx, ctx, s)
+}
+
+// CommitCDCWhile is to CommitCDC what CommitWhile is to Commit.
+func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*CommitResult, error) {
 	if c.cdc == nil {
 		return nil, fmt.Errorf("pipeline: CDC commit without EnableCDC")
 	}
@@ -83,7 +88,7 @@ func (c *Committer) CommitCDC(ctx context.Context, s *Session) (*CommitResult, e
 		if remote != nil {
 			baseVersion = remote.Version
 		}
-		chunks, err := c.composeCDC(ctx, s, fv, remote)
+		chunks, err := c.composeCDC(blocks, s, fv, remote)
 		if err != nil {
 			if errors.Is(err, errStaleFreeze) {
 				continue
@@ -98,6 +103,9 @@ func (c *Committer) CommitCDC(ctx context.Context, s *Session) (*CommitResult, e
 		if remote != nil && sameContent(man, remote) {
 			c.markCommittedSpans(s, fv)
 			return &CommitResult{Manifest: remote}, nil
+		}
+		if err := blocks.Err(); err != nil {
+			return nil, err
 		}
 		if err := c.putManifest(ctx, man); err != nil {
 			return nil, err
