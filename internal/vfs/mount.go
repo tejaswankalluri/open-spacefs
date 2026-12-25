@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jacobsa/fuse"
@@ -176,6 +177,7 @@ func (h *fuseHost) CommittedReader(p string) *cache.CachedReader {
 
 // Minimal reader cache (mirrors nfs/rofile.go) so FUSE commits invalidate cleanly.
 type readerCache struct {
+	mu     sync.Mutex // not held while a reader is opened
 	byPath map[string]*cache.CachedReader
 }
 
@@ -184,18 +186,25 @@ func newReaderCache(_ int) *readerCache {
 }
 
 func (rc *readerCache) getOrAdd(p string, add func() (*cache.CachedReader, error)) (*cache.CachedReader, error) {
-	if r, ok := rc.byPath[p]; ok && r != nil {
+	rc.mu.Lock()
+	r := rc.byPath[p]
+	rc.mu.Unlock()
+	if r != nil {
 		return r, nil
 	}
 	r, err := add()
 	if err != nil {
 		return nil, err
 	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	rc.byPath[p] = r
 	return r, nil
 }
 
 func (rc *readerCache) Remove(p string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	if r, ok := rc.byPath[p]; ok {
 		_ = r.Release()
 		delete(rc.byPath, p)
