@@ -795,7 +795,7 @@ func TestDamagedPartial(t *testing.T) {
 		bit := byte(1) << rand.IntN(8)
 		what := "cell"
 		switch cell := at + head + 2*rand.IntN(max(cells, 1)); {
-		case i/len(trees)%3 == 0: // hide the last cells
+		case i%3 == 0: // hide the last cells
 			for what = "count"; b[at+4]&bit == 0; {
 				bit = 1 << rand.IntN(8)
 			}
