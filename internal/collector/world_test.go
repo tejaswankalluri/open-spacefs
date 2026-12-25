@@ -972,11 +972,6 @@ func (m *machine) carryOut(p *Plan) {
 			w.n.givenUp++
 		case Bar:
 			m.bar(x)
-		case Delete:
-			if x.Reason == Dropped {
-				w.delete(x.ID)
-				w.n.droppedDeleted++
-			}
 		}
 	}
 	if p.WantCheckpoint {
@@ -1032,8 +1027,11 @@ func (w *world) delete(id pack.ID) {
 	}
 	existed := w.exists(id)
 	check(w.t, w.b.Delete(ctx, pack.Key(testSpace, id)))
-	if existed && w.h.states[id] >= metalog.PackDeleted {
+	switch st, logged := w.h.states[id]; {
+	case existed && logged && st >= metalog.PackDeleted:
 		w.n.gone++
+	case existed && !logged:
+		w.n.droppedDeleted++
 	}
 	// Who is no further behind than the least wait can still read all it knows.
 	least := must[Rules](w.t)(w.rules.withDefaults()).FullWait - time.Minute

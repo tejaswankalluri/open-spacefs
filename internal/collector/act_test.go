@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -230,5 +231,46 @@ func TestOver(t *testing.T) {
 		if got := over(x.start, x.now, time.Minute); got != x.want {
 			t.Errorf("from %v to %v: %v", x.start, x.now, got)
 		}
+	}
+}
+
+// TestDeleteDropped: the packs of a replaced checkpoint go 48 hours later, and a reader
+// that began before that gets to its end.
+func TestDeleteDropped(t *testing.T) {
+	w := newWorld(t, 53, 2)
+	m := w.machines[0]
+	m.file("a", 1)
+	w.write()
+	b := &deletes{Backend: w.b}
+	o := m.options(b)
+	c := open(t, o)
+	old := run(t, c, Order{Act: true}).Plan.ids(Own)
+	reader := must[*checkpoint.Reader](t)(checkpoint.OpenReader(ctx, w.store(), w.storedRoot(), 0))
+	m.file("b", 1)
+	w.write()
+	run(t, c, Order{Act: true})
+	w.ahead += droppedWait - time.Minute
+	rep := run(t, c, Order{Act: true})
+	if b.n != 0 || w.left(old) != len(old) {
+		t.Fatalf("%d deletions before the wait is over", b.n)
+	}
+	check(t, reader.Verify(ctx))
+	dropped := rep.Plan.ids(Dropped)
+	w.ahead += time.Minute + time.Second
+	rep = run(t, c, Order{Act: true})
+	if len(dropped) == 0 || rep.Deleted != len(dropped) || w.left(dropped) != 0 || rep.Freed == 0 {
+		t.Errorf("%d dropped, %+v", len(dropped), rep)
+	}
+	if own := rep.Plan.ids(Own); len(own) == 0 || w.left(own) != len(own) {
+		t.Error("the checkpoint has lost packs")
+	}
+	check(t, must[*checkpoint.Reader](t)(checkpoint.OpenReader(ctx, w.store(), w.storedRoot(), 0)).Verify(ctx))
+
+	// The next checkpoint can be made, and is whole.
+	m.file("c", 1)
+	w.write()
+	check(t, must[*checkpoint.Reader](t)(checkpoint.OpenReader(ctx, w.store(), w.storedRoot(), 0)).Verify(ctx))
+	if rep = run(t, open(t, o), Order{Act: true}); rep.Deleted != 0 {
+		t.Errorf("deleted at once: %+v", rep)
 	}
 }
