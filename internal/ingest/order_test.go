@@ -67,7 +67,7 @@ func TestHeldFolder(t *testing.T) {
 					defer o.log.Close(bg)
 					m.mkdir(root, "other")
 					m.flush()
-					b.latency = 30 * time.Millisecond
+					b.setLatency(30 * time.Millisecond)
 					b.down.Store(true)
 					x := m.mkdir(root, "x")
 					mode := uint32(0o700)
@@ -221,7 +221,7 @@ func TestFolderMoves(t *testing.T) {
 					did.add("down %v", b.down.Load())
 				}
 			}
-			b.latency = time.Duration(r.IntN(500)) * time.Millisecond
+			b.setLatency(time.Duration(r.IntN(500)) * time.Millisecond)
 			b.down.Store(false)
 			want := m.seen()
 			m.flush()

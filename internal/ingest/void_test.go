@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -308,8 +309,8 @@ func TestTwoModes(t *testing.T) {
 				name, mode := "f", uint32(0o600)
 				chmod := func() {
 					now := mode
+					mode++ // the committer goes on from here after SetAttr
 					check(t, m.in.SetAttr(bg, m.lookup(root, name).Ino, &now, nil))
-					mode++
 				}
 				acted, modes := false, 0
 				m.onSubmit = func(r *metalog.Request) {
@@ -341,6 +342,7 @@ func TestTwoModes(t *testing.T) {
 				check(t, f.Close())
 				chmod()
 				time.Sleep(time.Minute)
+				synctest.Wait()
 				if !retired || modes < 3 {
 					t.Fatalf("retired %v, %d changes of mode were sent", retired, modes)
 				}
