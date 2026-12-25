@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,15 +270,14 @@ func TestFrozenClock(t *testing.T) {
 // TestAbsurdDates: a server whose time makes no sense costs a few requests, but
 // commits and reads go on.
 func TestAbsurdDates(t *testing.T) {
-	n := 0
+	var n atomic.Int64
 	for name, change := range map[string]func(string, time.Time) time.Time{
 		"PUT in the future":  func(what string, at time.Time) time.Time { return shift(at, what == "put", 1e5*time.Hour) },
 		"ROOT in the future": func(what string, at time.Time) time.Time { return shift(at, what == "root", 1e5*time.Hour) },
 		"ROOT in the past":   func(what string, at time.Time) time.Time { return shift(at, what == "root", -1e5*time.Hour) },
 		"reads in the past":  func(what string, at time.Time) time.Time { return shift(at, what != "root", -1e5*time.Hour) },
 		"jumping": func(_ string, at time.Time) time.Time {
-			n++
-			return at.Add(time.Duration(n%7-3) * 2 * time.Hour)
+			return at.Add(time.Duration(n.Add(1)%7-3) * 2 * time.Hour)
 		},
 		"none": func(string, time.Time) time.Time { return time.Time{} },
 	} {

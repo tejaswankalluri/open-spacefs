@@ -178,7 +178,10 @@
 // Two checks catch what is left. Each segment names the nonce of the one before
 // it, so a state never continues on another history (ErrForked). And a listing
 // that does not start with the next segment is an error (ErrNeedCheckpoint or
-// ErrGap), never an end of the log.
+// ErrGap), never an end of the log. Usually the Log does not list, and takes a
+// missing segment for the end. That is safe with a ROOT that is new enough, since
+// the floor rises long before a segment is deleted. A segment that was lost in
+// another way is noticed within the hour.
 //
 // # Packs that were never logged
 //
@@ -381,8 +384,21 @@
 // # Costs
 //
 // A commit without competition is one PUT, however many transactions are in it.
-// A lost race adds one PUT and a few GETs. HasNew is one HEAD, CatchUp one LIST
-// per 1000 segments and one GET for each. All of them read ROOT once an hour.
+// A lost race adds one PUT and a few GETs. HasNew is one HEAD. All calls read ROOT
+// once an hour.
+//
+// CatchUp asks for the next segment, then for the next 2, then for the next 4, and
+// stops at the first that does not exist. Without news that is one GET, and one
+// new segment costs 3. Only after 7 is the rest listed, with one LIST per 1000
+// segments, and read with one GET for each. A GET is better than a HEAD here: it
+// costs the same, and brings the segment if there is one. The first CatchUp, and
+// then one each hour, starts with the LIST to notice a gap (ErrGap).
+//
+// On Cloudflare R2 a LIST or PUT is a class A request, of which 1 million a month
+// are free for all machines together, a GET or HEAD is class B with 10 million.
+// Polling with CatchUp every 2 seconds is 1.3 million class B and 720 class A
+// requests a month, every 30 seconds 86,400 and 720. After an error poll less
+// often: with a gap in the log, each CatchUp costs a LIST.
 //
 // Writers that compete leave each other gaps, see turns. These depend on how long
 // the last requests took, and none is longer than 10 seconds.

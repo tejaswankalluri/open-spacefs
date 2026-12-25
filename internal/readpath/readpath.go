@@ -39,8 +39,8 @@
 //     one the read fails with ErrMissing.
 //   - The backend or the Locator panics: the reads that need it fail.
 //
-// The next read tries again. Only looking for a missing pack costs a LIST each
-// time, so that is not repeated for a few seconds.
+// The next read tries again. Only looking for a missing pack costs a request to
+// the log each time, so that is not repeated for a second.
 //
 // # Limits
 //
@@ -226,7 +226,7 @@ func New(o Options) (*Fetcher, error) {
 	setDefault(&o.idleAfter, time.Second)
 	setDefault(&o.catchUpLimit, 15*time.Second)
 	setDefault(&o.catchUpPause, 5*time.Second)
-	setDefault(&o.missingFor, 10*time.Second)
+	setDefault(&o.missingFor, time.Second)
 	setDefault(&o.warmWait, 2*time.Second)
 
 	r := &Fetcher{

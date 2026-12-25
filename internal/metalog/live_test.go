@@ -244,6 +244,16 @@ func liveLog(t *testing.T, b store.Backend) {
 		}
 	}
 
+	// Looking for news costs one GET.
+	gets, lists, start := counts[0].gets.Load(), counts[0].lists.Load(), time.Now()
+	if err := m.l.CatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("CatchUp without news took %dms", time.Since(start).Milliseconds())
+	if g, l := counts[0].gets.Load()-gets, counts[0].lists.Load()-lists; g != 1 || l != 0 {
+		t.Errorf("CatchUp without news cost %d GET and %d LIST", g, l)
+	}
+
 	liveRace(ctx, t, machines, counts, shared, note)
 
 	// All machines, and one that starts from nothing, end in the same state.

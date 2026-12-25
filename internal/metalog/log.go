@@ -68,6 +68,7 @@ type Log struct {
 	lane    chan struct{}
 	root    *StoredRoot
 	rootAt  stamp // when the request for root was sent
+	listed  stamp // when the log was last listed to its end
 	pos     Position
 	pending *pending
 	turns   turns
@@ -427,10 +428,11 @@ func (l *Log) HasNew(ctx context.Context) (bool, error) {
 	return l.hasNew(ctx)
 }
 
-// CatchUp applies all segments the state lacks. It costs one LIST per 1000
-// segments and one GET per segment, and waits for a running commit, which takes
-// minutes while the network is down. After an error the state holds a prefix of
-// the log, and calling CatchUp again continues from there.
+// CatchUp applies all segments the state lacks. It costs one GET if there are
+// none, and up to four more than there are segments if a few are new; see "Costs"
+// in the package doc for the rest. It waits for a running commit, which
+// takes minutes while the network is down. After an error the state holds a prefix
+// of the log, and calling CatchUp again continues from there.
 func (l *Log) CatchUp(ctx context.Context) error {
 	if err := l.enter(ctx); err != nil {
 		return err
@@ -615,20 +617,28 @@ func (l *Log) commit(ctx context.Context, paused bool) (b *batch, done bool, err
 		return b, true, nil
 	}
 	// Do not refuse anything because of an old state.
-	newer, err := l.hasNew(ctx)
-	if newer {
-		err = l.catchUp(ctx)
-	}
-	return b, !newer, err
+	judged := l.pos
+	err = l.catchUp(ctx)
+	return b, l.pos == judged, err
 }
 
-// chase catches up when at most a few segments can be missing. It reads the
-// next ones at once, which takes half the time of listing first.
+// chase catches up when a few segments are probably missing. It asks for the next
+// ones at once, which takes half the time of looking first.
 func (l *Log) chase(ctx context.Context) error {
-	if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
+	if end, err := l.next(ctx, chaseAhead); end || err != nil {
 		return err
 	}
-	var got [chaseAhead]fetched
+	return l.readRest(ctx)
+}
+
+// next reads up to n segments at once, those after the position, and applies them.
+// end says that the log has no more: it has no gaps, so the first one missing is
+// not there yet.
+func (l *Log) next(ctx context.Context, n int) (end bool, err error) {
+	if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
+		return false, err
+	}
+	got := make([]fetched, n)
 	var wg sync.WaitGroup
 	for i := range got {
 		seq := l.pos.Seq + 1 + uint64(i)
@@ -637,17 +647,18 @@ func (l *Log) chase(ctx context.Context) error {
 	wg.Wait()
 	for _, f := range got {
 		if store.IsNotFound(f.err) {
-			return l.checkRoot(ctx, l.pos.Seq+1, f.at)
+			// Or it was deleted. ROOT says so long before that happens.
+			return true, l.checkRoot(ctx, l.pos.Seq+1, f.at)
 		}
 		if f.err != nil {
-			return f.err
+			return false, f.err
 		}
 		if err := l.advance(ctx, f); err != nil {
-			return err
+			return false, err
 		}
 		l.turns.landed(f.seg.Seq, f.seg.Writer, f.seg.Writer == l.writer, time.Now())
 	}
-	return l.catchUp(ctx)
+	return false, nil
 }
 
 // buildLoaded is build for a state that may lack parts. Nothing is judged
@@ -1077,17 +1088,35 @@ func (l *Log) fetch(ctx context.Context, seq uint64) (f fetched) {
 	return f
 }
 
+// catchUp applies what is new. LIST is far scarcer than GET where requests are
+// limited, and only worth it if there is a lot to read. But a GET that finds
+// nothing cannot tell the end of the log from a segment that was lost. So the log
+// is also listed the first time and then every RootMaxAge.
 func (l *Log) catchUp(ctx context.Context) error {
+	if age, ok := l.clock().since(l.listed); ok && age < RootMaxAge {
+		for n := 1; n <= chaseAhead; n *= 2 {
+			if end, err := l.next(ctx, n); end || err != nil {
+				return err
+			}
+		}
+	}
+	return l.readRest(ctx)
+}
+
+// readRest lists the segments after the position and applies them.
+func (l *Log) readRest(ctx context.Context) error {
 	prefix := LogPrefix(l.space)
 	for {
 		if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
 			return err
 		}
+		start := l.clock()
 		objs, err := l.b.ListAfter(ctx, prefix, SegmentKey(l.space, l.pos.Seq), listPage)
 		if err != nil {
 			return fmt.Errorf("metalog: list segments: %w", err)
 		}
 		if len(objs) == 0 {
+			l.listed = start
 			return nil // and not truncated, or there would be later ones
 		}
 		n := 0
@@ -1105,6 +1134,7 @@ func (l *Log) catchUp(ctx context.Context) error {
 			// next if both appear while it runs. Ask for the segment itself.
 			f := l.fetch(ctx, l.pos.Seq+1)
 			if store.IsNotFound(f.err) {
+				l.listed = stamp{} // the next catch-up must not take this for the end
 				if err := l.reloadRoot(ctx, l.pos.Seq+1); err != nil {
 					return err
 				}
@@ -1122,6 +1152,7 @@ func (l *Log) catchUp(ctx context.Context) error {
 			return err
 		}
 		if n == len(objs) && len(objs) < listPage {
+			l.listed = start
 			return nil
 		}
 	}
