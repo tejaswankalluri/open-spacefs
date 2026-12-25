@@ -155,7 +155,11 @@ func (d *Drive) tend(e *engine, u *upkeep) {
 	}
 	if db, ok := e.db.(*nsdb.DB); ok && over(u.checked, checkEvery) {
 		u.checked = time.Now()
-		if err := db.Check(e.ctx); Classify(err) == Rebuild {
+		err := db.Check(e.ctx)
+		if e.ctx.Err() == nil {
+			d.noteCheck(err)
+		}
+		if Classify(err) == Rebuild {
 			d.repair(e, err)
 			return
 		}
@@ -239,11 +243,18 @@ func (d *Drive) checkpoint(e *engine, st checkpointer, u *upkeep) (bool, error) 
 	}
 	start := time.Now()
 	stats, err := st.Checkpoint(ctx, e.commit)
+	if errors.Is(err, nsdb.ErrDamaged) {
+		d.noteCheck(err)
+	}
 	if errors.Is(err, checkpoint.ErrSuperseded) || errors.Is(err, checkpoint.ErrNothingNew) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if !e.checked { // the first one of a State begins with a full check
+		e.checked = true
+		d.noteCheck(nil)
 	}
 	d.cfg.Logger.Info("drive: checkpoint", "segment", stats.Position.Seq, "bytes", stats.Bytes, "took", time.Since(start).Round(time.Millisecond))
 	if _, plan, err := u.trunc.Plan(ctx); err != nil {
@@ -252,6 +263,12 @@ func (d *Drive) checkpoint(e *engine, st checkpointer, u *upkeep) (bool, error) 
 		d.cfg.Logger.Debug("drive: could be deleted from the log", "below", plan.DeleteBelow, "floor", plan.RaiseTo)
 	}
 	return true, nil
+}
+
+func (d *Drive) noteCheck(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.checked = Checked{time.Now(), err}
 }
 
 // commit commits for a checkpoint. Each engine has a stream of its own for that: if

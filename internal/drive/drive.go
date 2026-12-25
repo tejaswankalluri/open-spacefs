@@ -143,6 +143,7 @@ type Drive struct {
 	repairing error         // why there is no engine
 	// noCheckpoints is why no more are made until the next Open.
 	noCheckpoints error
+	checked       Checked
 	// parked has what the present ingest has reported as parked, by inode and name.
 	parked map[parkedKey]ingest.Event
 	// attached counts attempts in a row to get from a start without network to a
@@ -199,6 +200,8 @@ type engine struct {
 	open   chan struct{}              // closed then
 	entry  chan struct{}              // held while that is decided, as this can take long
 	writer atomic.Pointer[metalog.ID] // who we are in the log, once that is known
+
+	checked bool // for maintain
 
 	// For commit.
 	stream metalog.ID
@@ -936,16 +939,24 @@ type Status struct {
 	// Open, or nil. Files are not in danger, but mounting gets slower and slower.
 	NoCheckpoints error
 	Checkpoint    checkpoint.Status
-	Position      metalog.Position
-	Upload        ingest.Stats
-	Read          readpath.Stats
-	Cache         chunkcache.Stats
+	// Checked is the last full check of the local database since the start.
+	Checked  Checked
+	Position metalog.Position
+	Upload   ingest.Stats
+	Read     readpath.Stats
+	Cache    chunkcache.Stats
+}
+
+// Checked is the outcome of a check. At is zero if there was none yet.
+type Checked struct {
+	At  time.Time
+	Err error // the database was built again because of it
 }
 
 // Status returns a snapshot. It does not wait for anything but the local disk.
 func (d *Drive) Status(ctx context.Context) Status {
 	d.mu.Lock()
-	s := Status{Repairing: d.repairing, NoCheckpoints: d.noCheckpoints}
+	s := Status{Repairing: d.repairing, NoCheckpoints: d.noCheckpoints, Checked: d.checked}
 	for _, ev := range d.parked {
 		s.Parked = append(s.Parked, ev)
 	}
