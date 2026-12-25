@@ -269,7 +269,7 @@ func TestV3MappedUntilTheEnd(t *testing.T) {
 		}
 		if unsent {
 			lost++
-			c.run(0, []string{"status"}, "a: A program was still changing it when the drive was unmounted.")
+			c.run(0, []string{"status"}, "a: A program was still changing it when the space was unmounted.")
 		} else {
 			want, err := os.ReadFile(noted)
 			must(t, err)

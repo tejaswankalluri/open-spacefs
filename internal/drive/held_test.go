@@ -69,12 +69,12 @@ func TestSpaceGone(t *testing.T) {
 				ok(t, b.Delete(bg, key))
 				_, err := b.PutIfAbsent(bg, key, raised)
 				ok(t, err)
-				reason("This drive was changed by a newer version")
+				reason("This space was changed by a newer version")
 				ok(t, m.put("new", large))
 				restore(t, b, nil)
 			} else {
 				restore(t, b, nil)
-				reason("This drive is not in the storage any more.")
+				reason("This space is not in the storage any more.")
 				if err := m.put("new", "new"); !errors.Is(err, ErrHalted) {
 					t.Fatalf("a change is taken: %v", err)
 				}

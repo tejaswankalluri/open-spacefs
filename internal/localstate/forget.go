@@ -24,7 +24,7 @@ const deleting = ".deleting-"
 // after it has failed. The caller holds the lock of the folder.
 func Forget(state, dir string, keep bool) (moved string, err error) {
 	if filepath.Dir(dir) != Drives(state) {
-		return "", fmt.Errorf("localstate: %s is not the folder of a drive", dir)
+		return "", fmt.Errorf("localstate: %s is not the folder of a space", dir)
 	}
 	trash := Forgotten(state)
 	if err := os.MkdirAll(trash, 0o700); err != nil {

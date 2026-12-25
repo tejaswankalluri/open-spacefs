@@ -165,7 +165,7 @@ func Sweep(ctx context.Context, cfg Config, old *Memory) (*Plan, *Memory, error)
 		return nil, nil, err
 	}
 	if now.LogID != root.LogID {
-		return nil, nil, fmt.Errorf("%w: the drive was made again during the sweep", metalog.ErrRootChanged)
+		return nil, nil, fmt.Errorf("%w: the space was made again during the sweep", metalog.ErrRootChanged)
 	}
 	if a, b := root.Checkpoint, now.Checkpoint; (a == nil) != (b == nil) || a != nil && *a != *b {
 		return nil, nil, fmt.Errorf("%w: there is a new checkpoint since the sweep began", metalog.ErrRootChanged)

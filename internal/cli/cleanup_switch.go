@@ -22,12 +22,12 @@ const notFreed = `Small files, and files that were uploaded together with others
 for now: this version cannot free their space yet.
 `
 
-const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the drive is mounted.
+const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the space is mounted.
 
 Large files that you delete, and earlier versions of large files that you change, now leave the bucket
 after about 16 days. ` + notFreed + `
-If the drive takes more than 8 GB, the oldest goes earlier, after about 9 days.
-It takes longer if the drive is not mounted here every day: about 19 days with every other day, and
+If the space takes more than 8 GB, the oldest goes earlier, after about 9 days.
+It takes longer if the space is not mounted here every day: about 19 days with every other day, and
 about 5 weeks with one day a week.
 There is no command to get such files back, also not before that.
 
@@ -69,7 +69,7 @@ func (c *CleanupCmd) change(ctx *Context) error {
 	case c.Take:
 		req.Call = control.CallCleanupTake
 		if !ctx.JSON {
-			fmt.Fprintf(ctx.Stderr, "%s: looking at all of the drive in the bucket. This can take some minutes\n", c.Drive)
+			fmt.Fprintf(ctx.Stderr, "%s: looking at all that the space has in the bucket. This can take some minutes\n", c.Drive)
 		}
 	case c.Seen != "":
 		req.Call, req.ID = control.CallCleanupSeen, c.Seen
@@ -130,7 +130,7 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 	case c.Now && now.FreedNow > 0:
 		ctx.println("Freed: %s", bytesText(now.FreedNow))
 	case c.Now:
-		ctx.println("Nothing was freed. What was deleted in the last 4 days may not be able to go yet,\nand it takes longer if the drive is not mounted every day.\nTo see what is left over: ospacefs cleanup %s", c.Drive)
+		ctx.println("Nothing was freed. What was deleted less than about 4 days ago stays for now,\nand for longer if the space is not mounted every day.\nTo see what is left over: ospacefs cleanup %s", c.Drive)
 	case c.Take:
 		ctx.println("This computer cleans up %s from now on. What is left over may have to wait again.", c.Drive)
 	case c.Seen != "":
@@ -142,8 +142,8 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 }
 
 const cleanupNow = `This deletes what has been left over in the bucket for some days, and does not wait for the rest of the
-16 days. It cannot be undone. What was deleted in the last 4 days may not go yet: two looks at the drive
-come first, on different days, and then 48 hours. It takes longer if the drive is not mounted every day.
+16 days. It cannot be undone. What was deleted less than about 4 days ago stays for now, and for longer if
+the space is not mounted every day.
 ` + notFreed + `
 If a computer was offline for longer than 48 hours and has changed a part of a large file, and
 somebody has replaced this file meanwhile, it may not be able to upload this change.
@@ -209,7 +209,8 @@ func (c *CleanupCmd) state(ctx context.Context, where localstate.Address) *contr
 }
 
 // cleanupText says it in one line.
-func cleanupText(c *control.Cleanup) string {
+// With sums, the sums of right now stand above it, so it has none of the last look.
+func cleanupText(c *control.Cleanup, sums bool) string {
 	const day = "2 Jan"
 	switch {
 	case !c.On:
@@ -221,7 +222,7 @@ func cleanupText(c *control.Cleanup) string {
 	case !c.Known && c.Error != "":
 		return "does not work until the next mount: " + c.Error
 	case !c.Known:
-		return "on, while the drive is mounted"
+		return "on, while the space is mounted"
 	}
 	text := "on"
 	switch {
@@ -231,9 +232,17 @@ func cleanupText(c *control.Cleanup) string {
 		text += ", has not looked yet"
 	}
 	if !c.Last.IsZero() {
-		text += fmt.Sprintf(". On %s, %s could be deleted later", c.Last.Local().Format("2 Jan 15:04"), bytesText(c.Waiting))
+		last := c.Last.Local().Format("2 Jan 15:04")
+		switch {
+		case sums:
+			text += fmt.Sprintf(". It looks about once a day, the last time on %s. What you have deleted since then counts from the next look on", last)
+		case c.Waiting == 0:
+			text += fmt.Sprintf(". At the last look, on %s, nothing was waiting to be deleted", last)
+		default:
+			text += fmt.Sprintf(". At the last look, on %s, %s were waiting to be deleted", last, bytesText(c.Waiting))
+		}
 		if c.NextBytes > 0 {
-			text += fmt.Sprintf("; %s of it go from about %s on", bytesText(c.NextBytes), c.Next.Local().Format(day))
+			text += fmt.Sprintf(". From about %s on, %s go", c.Next.Local().Format(day), bytesText(c.NextBytes))
 		}
 	}
 	if c.Freed > 0 {

@@ -34,7 +34,7 @@ func NeedsNetwork(drive string) *Error {
 func UsedElsewhere(drive, bucket, folder string) *Error {
 	return &Error{Message{
 		Code: "used-elsewhere",
-		Text: fmt.Sprintf("This computer has used %q before, but in the bucket %q. This is the same drive or a copy of it, so it was not mounted.", drive, bucket),
+		Text: fmt.Sprintf("This computer has used %q before, but in the bucket %q. This is the same space or a copy of it, so it was not mounted.", drive, bucket),
 		Next: fmt.Sprintf("Check the settings: ospacefs config verify. If the bucket was renamed or copied and everything was uploaded before, forget the earlier one: ospacefs forget %s --folder %s", drive, folder),
 	}}
 }
@@ -52,7 +52,7 @@ func FenceMissing(drive string) Message {
 func OldFilesBeside(drive string) Message {
 	return Message{
 		Code: "old-files-beside",
-		Text: fmt.Sprintf("An old version of ospacefs has saved files under the name %q. This drive does not show them.", drive),
+		Text: fmt.Sprintf("An old version of ospacefs has saved files under the name %q. This space does not show them.", drive),
 		Next: "Quit the old version on all computers. The files are still in the bucket. Do not delete them there before you have a copy.",
 	}
 }
@@ -62,7 +62,7 @@ func LittleSpace(free int64) Message {
 	return Message{
 		Code: "little-space",
 		Text: fmt.Sprintf("Only %.1f GB are free on the disk of this computer. Files that you save are kept there until they are uploaded.", float64(free)/1e9),
-		Next: "Free some space before you copy large files into the drive.",
+		Next: "Make some room on it before you copy large files into the space.",
 	}
 }
 
@@ -70,7 +70,7 @@ func LittleSpace(free int64) Message {
 func CannotUpload(path string, reason error) Message {
 	m := Message{
 		Code: "cannot-upload", Text: "A change cannot be uploaded. It is kept on this computer.",
-		Next: "Keep a copy of the file somewhere else. Mounting the drive again tries it once more.",
+		Next: "Keep a copy of the file somewhere else. Mounting the space again tries it once more.",
 	}
 	if path != "" {
 		m.Text = fmt.Sprintf("A change of %q cannot be uploaded. It is kept on this computer.", path)
@@ -99,7 +99,7 @@ func Unusable(drive string, reason error) Message {
 	return Message{
 		Code:   "unusable",
 		Text:   fmt.Sprintf("%q cannot be used at the moment: ospacefs cannot open its files on this computer.", drive),
-		Next:   "Check the disk and its free space, then look at: ospacefs logs " + drive,
+		Next:   "Check the disk and how much is free on it, then look at: ospacefs logs " + drive,
 		Detail: reason.Error(),
 	}
 }
@@ -114,7 +114,7 @@ func NotSaved(unmounted bool, reason error) Message {
 		Detail: reason.Error(),
 	}
 	if unmounted {
-		m.Text = "A program was still changing it when the drive was unmounted. The last changes were not saved."
+		m.Text = "A program was still changing it when the space was unmounted. The last changes were not saved."
 	}
 	return m
 }

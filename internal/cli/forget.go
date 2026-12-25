@@ -16,9 +16,9 @@ import (
 // ForgetCmd removes what this computer knows about a drive. The drive itself stays. It
 // deletes nothing that may be only here.
 type ForgetCmd struct {
-	Drive    string `arg:"" help:"Drive name"`
+	Drive    string `arg:"" help:"Space name"`
 	KeepCopy bool   `name:"keep-copy" help:"Delete nothing, but put it aside. Also with changes that are not uploaded"`
-	Folder   string `name:"folder" help:"Which one, if there are drives of this name in several buckets"`
+	Folder   string `name:"folder" help:"Which one, if there are spaces of this name in several buckets"`
 }
 
 func (c *ForgetCmd) Run(ctx *Context) error {
@@ -68,7 +68,7 @@ func (c *ForgetCmd) Run(ctx *Context) error {
 	case moved != "":
 		ctx.println("This computer has forgotten %s. What it had of it is in %s", c.Drive, moved)
 	default:
-		ctx.println("This computer has forgotten %s. The drive itself is still in the bucket.", c.Drive)
+		ctx.println("This computer has forgotten %s. The space itself is still in the bucket.", c.Drive)
 	}
 	return nil
 }
@@ -88,11 +88,11 @@ func (c *ForgetCmd) find(state string) (localstate.Folder, error) {
 	}
 	switch len(found) {
 	case 0:
-		return localstate.Folder{}, fmt.Errorf("this computer knows nothing about a drive %q of the new format", c.Drive)
+		return localstate.Folder{}, fmt.Errorf("this computer knows nothing about a space %q of the new format", c.Drive)
 	case 1:
 		return found[0], nil
 	}
-	return localstate.Folder{}, exitf(ExitUsage, "there are several drives with the name %q. Say which one:%s", c.Drive, names.String())
+	return localstate.Folder{}, exitf(ExitUsage, "there are several spaces with the name %q. Say which one:%s", c.Drive, names.String())
 }
 
 // lastStatus is what the last daemon has said when it ended. It may know nothing.

@@ -1107,7 +1107,7 @@ func (d *Drive) Status(ctx context.Context) Status {
 	s.Problem = d.problem(why, pending)
 	if s.Problem == "" && e == nil && s.Repairing != nil && time.Since(broken) > d.cfg.RepairWait {
 		// Whoever has waited got an error by now.
-		s.Problem = "What this computer has stored about the drive cannot be opened, so its files cannot be used. ospacefs keeps trying. The reason: " + s.Repairing.Error()
+		s.Problem = "What this computer has stored about the space cannot be opened, so its files cannot be used. ospacefs keeps trying. The reason: " + s.Repairing.Error()
 	}
 	s.Read, s.Cache = d.fetch.Stats(), d.cache.Stats()
 	return s

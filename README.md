@@ -1,6 +1,6 @@
 # Open-SpaceFS
 
-Open-SpaceFS shows a bucket of Cloudflare R2, AWS S3 or a similar service as a folder on your computer. Files are there at once, and only what a program reads is downloaded. What you save is uploaded in the background.
+Open-SpaceFS shows a bucket of Cloudflare R2, AWS S3 or a similar service as a folder on your computer. Files are there at once, and only what a program reads is downloaded. What you save is uploaded in the background. A bucket can have several such folders, each with a name of its own. They are called spaces.
 
 **This is an early version, for Linux. Use it only for files that you also have somewhere else.** What does not work yet is listed [below](#what-does-not-work-yet).
 
@@ -40,7 +40,7 @@ make build        # makes bin/ospacefs
 
 ```bash
 ospacefs setup            # asks for the endpoint, the bucket and the access key, and checks them
-ospacefs create photos    # makes a drive with the name photos in the bucket
+ospacefs create photos    # makes a space with the name photos in the bucket
 ospacefs mount photos     # it is at ~/OpenSpaceFS/photos now
 ```
 
@@ -52,22 +52,22 @@ ospacefs sync photos      # waits until everything is uploaded
 ospacefs unmount photos   # what is not uploaded yet stays on this computer until the next mount
 ```
 
-After a restart of the computer nothing mounts a drive by itself. `ospacefs status` says if changes still wait to be uploaded.
+After a restart of the computer nothing mounts a space by itself. `ospacefs status` says if changes still wait to be uploaded.
 
-To use the drive on a second computer, install ospacefs there, run `ospacefs setup` with the same bucket, and mount it. Do not create it again.
+To use the space on a second computer, install ospacefs there, run `ospacefs setup` with the same bucket, and mount it. Do not create it again.
 
 ## Update
 
-Unmount your drives first: `ospacefs unmount NAME`. Then install again in the same way as before, and mount them. `ospacefs version` says which version you have.
+Unmount your spaces first: `ospacefs unmount NAME`. Then install again in the same way as before, and mount them. `ospacefs version` says which version you have.
 
-If you forget to unmount, nothing breaks: a mounted drive goes on with the old version until you unmount it.
+If you forget to unmount, nothing breaks: a mounted space goes on with the old version until you unmount it.
 
-Before version 0.1.0 there was a second program, `ospacefsd`. It is not needed any more. You can delete it when all drives are unmounted.
+Before version 0.1.0 there was a second program, `ospacefsd`. It is not needed any more. You can delete it when all spaces are unmounted.
 
 ## Remove everything
 
-1. Run `ospacefs status`. If changes wait to be uploaded, mount that drive and run `ospacefs sync NAME`. If it names a folder with files that did not get into the bucket, copy them first.
-2. Unmount all drives: `ospacefs unmount NAME`.
+1. Run `ospacefs status`. If changes wait to be uploaded, mount that space and run `ospacefs sync NAME`. If it names a folder with files that did not get into the bucket, copy them first.
+2. Unmount all spaces: `ospacefs unmount NAME`.
 3. Delete the program: `~/.local/bin/ospacefs` or `~/go/bin/ospacefs`.
 4. Delete what it has kept on this computer: `~/.config/open-spacefs` (the settings, with the access key), `~/.local/state/open-spacefs`, `~/.cache/open-spacefs`, and the empty folder `~/OpenSpaceFS`.
 
@@ -77,31 +77,31 @@ Your files stay in the bucket. To delete them too, delete the folder `spaces/NAM
 
 This storage format is new. **Keep a copy of your files elsewhere.**
 
-- It needs Linux. Macs cannot open such a drive.
-- Files that you delete still take up space in the bucket, and so do the earlier versions of files that you change, also in the log of changes. `ospacefs cleanup NAME` shows how much that is. With `ospacefs cleanup NAME --on`, large files leave the bucket about 16 days after you have deleted them, if the drive is mounted every day, and later otherwise. It is off until you say so. Small files, and files that were uploaded together with others that you keep, stay for now: this version cannot free their space yet. Files in the trash of your file manager are still in the drive.
-- Files of old drives cannot be moved automatically. Mount both drives and copy them.
+- It needs Linux. Macs cannot open such a space.
+- Files that you delete still take up room in the bucket, and so do the earlier versions of files that you change, also in the log of changes. `ospacefs cleanup NAME` shows how much that is. With `ospacefs cleanup NAME --on`, large files leave the bucket about 16 days after you have deleted them, if the space is mounted every day, and later otherwise. It is off until you say so. Small files, and files that were uploaded together with others that you keep, stay for now: this version cannot free their space yet. Files in the trash of your file manager are still in the space.
+- Files of spaces in the old format cannot be moved automatically. Mount both spaces and copy them.
 - Hard links do not work: programs that make one get "Operation not permitted". `npm install` works all the same.
 - It is tested on Linux with kernel 7.0. On older ones, `sync` may miss what a program has just written through a memory map.
-- If a program still changes a file through a memory map while the drive is taken away, for example because the computer is switched off, what it writes at the very end is lost.
-- Without a network you can save files, and open what is in the cache of this computer: what it has read, and what was saved on it, as long as there is room. Anything else cannot be opened until the network is back; a program that tries waits for up to a minute, then it gets an error.
+- If a program still changes a file through a memory map while the space is taken away, for example because the computer is switched off, what it writes at the very end is lost.
+- Without a network you can save files, and open what is in the cache of this computer: what it has read, and what was saved on it, as long as there is room for it. Anything else cannot be opened until the network is back; a program that tries waits for up to a minute, then it gets an error.
 - Programs that watch files, such as Vite or an editor, do not notice when another computer has changed one. The file itself is right.
-- Never copy the folder `~/.local/state/open-spacefs` to another computer. Each computer makes its own when it mounts the drive.
+- Never copy the folder `~/.local/state/open-spacefs` to another computer. Each computer makes its own when it mounts the space.
 - Never open programs with a database (mail programs, photo catalogues, accounting, password files, browser profiles, virtual machines) on two computers at once. Close the program, run `ospacefs sync NAME`, wait for "Everything is uploaded", and only then open it on the other computer.
 
 If two computers change a file at the same time, both versions stay: one of them gets a name with "conflict" in it. `ospacefs status NAME` shows that, and everything else that needs you. With `--details` it also shows how many requests were sent since the mount, in the two groups that Cloudflare R2 has free limits for.
 
-## Drives of the old format, and Macs
+## Spaces of the old format, and Macs
 
-Versions before 0.1.0 had another storage format. Such drives still work: mount them as before. On Linux no new ones are made; `mount` of a name that is not in the bucket says so. On a Mac there is only the old format, which has to be built from source and is not tested at the moment: there `ospacefs mount NAME` makes a drive if there is none.
+Versions before 0.1.0 had another storage format. Such spaces still work: mount them as before. On Linux no new ones are made; `mount` of a name that is not in the bucket says so. On a Mac there is only the old format, which has to be built from source and is not tested at the moment: there `ospacefs mount NAME` makes a space if there is none.
 
 ## CLI Usage
 
-The `ospacefs` CLI manages storage configuration, spaces discovery, and drive mounting.
+The `ospacefs` CLI sets up the storage, lists the spaces and mounts them.
 
 ```text
 Usage: ospacefs <command> [flags]
 
-Open-SpaceFS control CLI — configure storage, discover spaces, mount drives.
+Open-SpaceFS control CLI — configure the storage, list spaces and mount them.
 
 Flags:
   -h, --help             Show context-sensitive help.
@@ -120,21 +120,21 @@ Commands:
   unmount          Unmount and stop the daemon
   logs             Tail daemon logs
   status           Mounted spaces and cache stats
-  create           Make a drive of the new format
+  create           Make a space of the new format
   sync             Wait until everything is uploaded
-  cleanup          Show what a drive takes in the bucket, and delete what is left over if you want
-  forget           Remove what this computer knows about a drive
+  cleanup          Show what a space takes in the bucket, and delete what is left over if you want
+  forget           Remove what this computer knows about a space
   cache stats      Show cache stats for mounted spaces
   cache clear      Clear on-disk cache (space must be unmounted)
   version          Print version
 ```
 
-## When is a file of an old drive in the bucket?
+## When is a file of an old space in the bucket?
 
-This is about the old format. A drive of the new one keeps what you save on this computer first, and uploads it in the background.
+This is about the old format. A space of the new one keeps what you save on this computer first, and uploads it in the background.
 
 - **Linux**: when a program closes or syncs a file, it is uploaded, and the program gets an error if that fails. The same goes for renaming, and for truncating a file by its path.
-- **macOS**: the drive reports data as saved while it is only in the memory of `ospacefsd`. It is uploaded when nothing was written to the file for 3 seconds.
+- **macOS**: the space reports data as saved while it is only in the memory of `ospacefsd`. It is uploaded when nothing was written to the file for 3 seconds.
 - A program that changes a file through a memory map must call `msync`, or its changes may stay in the memory of the system for half a minute or more, where `ospacefs` cannot see them. They get out when it unmaps the file, too, and at `unmount`.
 - On both, a file that a program has open is also uploaded when nothing was written to it for 3 seconds. So if a program pauses for longer in the middle of a copy, the half file is uploaded, and replaced when the copy goes on.
 - A file that is written without a pause, and neither closed nor synced, is not uploaded until that ends, since it could be half. Only a file that is in the bucket already and is just appended to, like a log, is uploaded once a minute.
@@ -147,7 +147,7 @@ On Linux, each write goes to `ospacefsd` at once, so that it knows of all change
 
 ## How it works
 
-Open-SpaceFS is one program, `ospacefs`. For each mounted drive it starts itself once more in the background, under the name `ospacefsd`. That process handles the FUSE (Linux) or loopback NFS (macOS) filesystem logic, caching, and object-storage interactions.
+Open-SpaceFS is one program, `ospacefs`. For each mounted space it starts itself once more in the background, under the name `ospacefsd`. That process handles the FUSE (Linux) or loopback NFS (macOS) filesystem logic, caching, and object-storage interactions.
 
 ## Configuration
 

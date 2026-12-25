@@ -52,7 +52,7 @@ func wayOut(drive string, pid int) string {
 func NotReady(drive string, pid int) *Error {
 	return &Error{Message{
 		Code: "not-ready",
-		Text: fmt.Sprintf("An ospacefsd is already running for %q (process %d), but it has not mounted the drive yet.", drive, pid),
+		Text: fmt.Sprintf("An ospacefsd is already running for %q (process %d), but it has not mounted the space yet.", drive, pid),
 		Next: fmt.Sprintf("If it has just been started, wait. Otherwise stop it: ospacefs unmount %s", drive),
 	}}
 }
@@ -90,7 +90,7 @@ func OtherVersion(drive string) *Error {
 func NoDrive(drive, bucket string) *Error {
 	return &Error{Message{
 		Code: "no-drive",
-		Text: fmt.Sprintf("There is no drive with the name %q in the bucket %q.", drive, bucket),
+		Text: fmt.Sprintf("There is no space with the name %q in the bucket %q.", drive, bucket),
 		Next: fmt.Sprintf("To make it, run: ospacefs create %s. To see which names there are: ospacefs spaces list", drive),
 	}}
 }
@@ -99,7 +99,7 @@ func NoDrive(drive, bucket string) *Error {
 func CleanupStopped(drive string, since time.Time, id string) Message {
 	return Message{
 		Code: "cleanup-stopped",
-		Text: fmt.Sprintf("Since %s nothing is deleted from the bucket any more, on any computer. Data that nobody needed was suddenly in use again. That is a mistake in ospacefs or in the drive. Nothing was deleted because of it.", since.Local().Format("2 Jan 15:04")),
+		Text: fmt.Sprintf("Since %s nothing is deleted from the bucket any more, on any computer. Data that nobody needed was suddenly in use again. That is a mistake in ospacefs or in the space. Nothing was deleted because of it.", since.Local().Format("2 Jan 15:04")),
 		Next: fmt.Sprintf("Please report it, with the log: ospacefs logs %s. Only when it is clear what has happened, allow it again: ospacefs cleanup %s --clear-alarm %s", drive, drive, id),
 	}
 }
@@ -205,7 +205,7 @@ func NoFUSE(missing string) *Error {
 	}
 	return &Error{Message{
 		Code: "no-fuse",
-		Text: fmt.Sprintf("This computer cannot mount drives: %s is missing. It is a part of FUSE.", missing),
+		Text: fmt.Sprintf("This computer cannot mount spaces: %s is missing. It is a part of FUSE.", missing),
 		Next: next,
 	}}
 }
@@ -230,17 +230,17 @@ func ForKind(info spaces.Info, create bool) *Error {
 		if !create {
 			return nil
 		}
-		m = Message{Code: "exists-old", Text: `There is a drive of the old format with the name "{drive}" already.`, Next: "Choose another name for the new drive. To bring files over, mount both drives and copy them."}
+		m = Message{Code: "exists-old", Text: `There is a space of the old format with the name "{drive}" already.`, Next: "Choose another name for the new space. To bring files over, mount both spaces and copy them."}
 	case spaces.OldLocked:
 		// While a drive was made here, an old version saved files under the same name.
-		m = Message{Code: "locked", Text: `"{drive}" has files of the old format, but old versions are locked out, because a new drive with this name was begun. The new one cannot be made beside these files. Beginning it has deleted nothing.`,
+		m = Message{Code: "locked", Text: `"{drive}" has files of the old format, but old versions are locked out, because a new space with this name was begun. The new one cannot be made beside these files. Beginning it has deleted nothing.`,
 			// The settings can put a prefix before the key.
-			Next: "Choose another name for the new drive. To use the old files again: only if no drive of the new format with this name exists, and nobody is making one, remove one object from the bucket by hand, and nothing else. Its name ends with: " + fence.Key(info.Name)}
+			Next: "Choose another name for the new space. To use the old files again: only if no space of the new format with this name exists, and nobody is making one, remove one object from the bucket by hand, and nothing else. Its name ends with: " + fence.Key(info.Name)}
 	case spaces.V3:
 		if !create || info.Untouched == maybe.Yes && info.HasOldFiles == maybe.No {
 			return nil
 		}
-		m = Message{Code: "exists", Text: `There is a drive with the name "{drive}" already.`, Next: "Use it with: ospacefs mount {drive}"}
+		m = Message{Code: "exists", Text: `There is a space with the name "{drive}" already.`, Next: "Use it with: ospacefs mount {drive}"}
 	case spaces.Newer:
 		return &Error{Explain(errors.Join(metalog.ErrUnsupported, info.Why), about)}
 	case spaces.Gone:
@@ -291,7 +291,7 @@ func NoLocks(path string, reason error) *Error {
 // FolderInUse is for a folder at which a drive cannot be mounted, because something else
 // is mounted there or because it has files.
 func FolderInUse(dir string, mounted bool) *Error {
-	m := Message{Code: "folder-in-use", Text: "There are files in the folder " + dir + ".", Next: "Mount the drive at another folder, with --at FOLDER."}
+	m := Message{Code: "folder-in-use", Text: "There are files in the folder " + dir + ".", Next: "Mount the space at another folder, with --at FOLDER."}
 	if mounted {
 		m.Text = "Something else is mounted at " + dir + "."
 	}
@@ -302,7 +302,7 @@ func FolderInUse(dir string, mounted bool) *Error {
 func NoMac(drive string) *Error {
 	return &Error{Message{
 		Code: "no-mac",
-		Text: "ospacefs cannot use drives of the new storage format on a Mac yet.",
+		Text: "ospacefs cannot use spaces of the new storage format on a Mac yet.",
 		Next: fmt.Sprintf("Use %q on a computer with Linux.", drive),
 	}}
 }
@@ -311,7 +311,7 @@ func NoMac(drive string) *Error {
 func BadName(name string) *Error {
 	return &Error{Message{
 		Code: "bad-name",
-		Text: fmt.Sprintf("%q cannot be the name of a drive.", name),
+		Text: fmt.Sprintf("%q cannot be the name of a space.", name),
 		Next: "Use up to 63 characters: a to z, 0 to 9, and - between them.",
 	}}
 }
@@ -325,7 +325,7 @@ func NotYet(command string) *Error {
 func OnlyNew(command, drive string) *Error {
 	return &Error{Message{
 		Code: "old-format",
-		Text: fmt.Sprintf("%q is a drive of the old format, and %s works only with the new one.", drive, command),
+		Text: fmt.Sprintf("%q is a space of the old format, and %s works only with the new one.", drive, command),
 	}}
 }
 
@@ -373,7 +373,7 @@ func Waiting(pending maybe.Int) string {
 
 // NotUploaded is for a sync that did not end in time.
 func NotUploaded(drive string, pending maybe.Int, online bool) *Error {
-	m := Message{Code: "not-uploaded", Text: Waiting(pending), Next: "Leave the drive mounted, and run the same command again: ospacefs sync " + drive}
+	m := Message{Code: "not-uploaded", Text: Waiting(pending), Next: "Leave the space mounted, and run the same command again: ospacefs sync " + drive}
 	if !online {
 		m.Text = "The bucket cannot be reached. " + m.Text
 	}
@@ -388,7 +388,7 @@ func Unsent(drive string, pending maybe.Int) *Error {
 	return &Error{Message{
 		Code: "unsent",
 		Text: Waiting(pending) + " So nothing was removed.",
-		Next: fmt.Sprintf("To upload them, mount the drive: ospacefs mount %s. Then run: ospacefs sync %s. If they can never be uploaded, put them aside: ospacefs forget %s --keep-copy", drive, drive, drive),
+		Next: fmt.Sprintf("To upload them, mount the space: ospacefs mount %s. Then run: ospacefs sync %s. If they can never be uploaded, put them aside: ospacefs forget %s --keep-copy", drive, drive, drive),
 	}}
 }
 
@@ -401,7 +401,7 @@ func Created(drive string) string {
 
 // ExistsEmpty is for a drive that somebody has made before, and that was never used.
 func ExistsEmpty(drive string) string {
-	return fill(`There is a drive with the name "{drive}" already, so none was made. Nothing was saved in it yet.
+	return fill(`There is a space with the name "{drive}" already, so none was made. Nothing was saved in it yet.
 It uses the new storage format.
 
 `+limits, drive)
@@ -414,10 +414,10 @@ func Limits(drive string) string {
 }
 
 const limits = `This format is new. Keep a copy of your files elsewhere. What does not work yet:
-- Macs cannot open the drive. It needs Linux.
-- Files that you delete still take up space in the bucket.
+- Macs cannot open the space. It needs Linux.
+- Files that you delete still take up room in the bucket.
 - Never copy the folder ~/.local/state/open-spacefs to another computer. Each computer
-  makes its own when it mounts the drive.
+  makes its own when it mounts the space.
 
 ` + databases + `
 
@@ -439,7 +439,7 @@ func Stuck(drive string, pid int, abort string) *Error {
 	}
 	return &Error{Message{
 		Code: "stuck",
-		Text: fmt.Sprintf("The ospacefsd of %q was killed, but it cannot end (process %d): the system waits for an answer from it. Programs that use the drive may hang too.", drive, pid),
+		Text: fmt.Sprintf("The ospacefsd of %q was killed, but it cannot end (process %d): the system waits for an answer from it. Programs that use the space may hang too.", drive, pid),
 		Next: next,
 	}}
 }

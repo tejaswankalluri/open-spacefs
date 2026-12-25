@@ -184,7 +184,7 @@ func TestUnmountNew(t *testing.T) {
 	}{
 		{"some left", scenario{
 			Replies: map[string][]control.Reply{control.CallStop: result(control.Status{Pending: maybe.Exactly(12)})}, Dies: control.CallStop,
-		}, ExitOK, "12 changes are saved on this computer and not uploaded yet. Mount the drive again", false},
+		}, ExitOK, "12 changes are saved on this computer and not uploaded yet. Mount the space again", false},
 		{"nobody knows", scenario{
 			Replies: map[string][]control.Reply{control.CallStop: {{Result: json.RawMessage(`{}`), End: true}}}, Dies: control.CallStop,
 		}, ExitOK, "There may be changes on this computer", false},
@@ -289,7 +289,7 @@ func TestStatusOfNamesakes(t *testing.T) {
 		w.mount()
 		w.put(localstate.DriveFile, `{"format":1,"bucket":"attic","space":"photos"}`, "photos-0ther")
 		w.put(localstate.UnsentFile, "", "photos-0ther")
-		text := w.run(ExitOK, []string{"status"}, "photos  not mounted. There may be changes", "is another drive", "folder 0ther, for the bucket attic")
+		text := w.run(ExitOK, []string{"status"}, "photos  not mounted. There may be changes", "is another space", "folder 0ther, for the bucket attic")
 		if strings.Contains(text, "ospacefs mount photos") {
 			t.Error(text)
 		}
@@ -310,7 +310,7 @@ func TestOldDrive(t *testing.T) {
 		t.Error(text)
 	}
 	w.run(ExitOK, []string{"status"}, "alive", "cache hits")
-	w.run(ExitRuntime, []string{"sync", "photos"}, "drive of the old format")
+	w.run(ExitRuntime, []string{"sync", "photos"}, "space of the old format")
 	fakeDetect(spaces.Info{Kind: spaces.None}, nil)
 	parts.create = func(context.Context, store.Backend, string) (spaces.Info, error) {
 		t.Error("made a drive over a mounted one")

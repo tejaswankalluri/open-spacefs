@@ -14,7 +14,7 @@ import (
 
 // CreateCmd makes a drive of the new format. It can be repeated after an interruption.
 type CreateCmd struct {
-	Drive string `arg:"" help:"Name of the new drive: a-z, 0-9 and -"`
+	Drive string `arg:"" help:"Name of the new space: a-z, 0-9 and -"`
 }
 
 var driveName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
