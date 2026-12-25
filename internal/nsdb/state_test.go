@@ -17,9 +17,16 @@ import (
 
 var (
 	rounds = flag.Int("rounds", size(2, 1), "random histories for TestConformance")
-	seedOf = flag.Uint64("seed", 0, "for TestHostile, to repeat a run")
+	seedOf = flag.Uint64("seed", 0, "to repeat a run of TestHostile, or the choices of TestPartialWriter")
 	steps  = flag.Int("steps", size(60, 40), "steps in each of them")
 )
+
+func newSeed() uint64 {
+	if *seedOf != 0 {
+		return *seedOf
+	}
+	return rand.Uint64()
+}
 
 // TestConformance lets two machines, one on each kind of state, make a history,
 // and then compares the states after each of its segments.
@@ -336,10 +343,7 @@ func TestHostile(t *testing.T) {
 	t.Parallel()
 	good, refused := 0, map[string]int{}
 	for range size(2, 1) {
-		seed := *seedOf
-		if seed == 0 {
-			seed = rand.Uint64()
-		}
+		seed := newSeed()
 		t.Logf("-run TestHostile -seed %d", seed)
 		r := rand.New(rand.NewPCG(seed, 1))
 		newID := func() (id metalog.ID) {

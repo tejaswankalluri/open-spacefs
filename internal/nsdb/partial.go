@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -330,7 +331,9 @@ type Missing struct {
 // again with them, in Inodes or Absent, and with the same Folders. Fill does the
 // same for a folder that is loaded, but got an inode that is not.
 //
-// It returns metalog.ErrDiverged if the part contradicts what is known.
+// It returns metalog.ErrDiverged if the part contradicts what is known. As that could
+// also come from a damaged row, it runs Check first, and returns ErrDamaged if that
+// finds something.
 func (d *DB) Fill(ctx context.Context, seq uint64, part Part) ([]Missing, error) {
 	var missing []Missing
 	err := d.update(ctx, func(t *tx) error {
@@ -364,12 +367,41 @@ func (d *DB) Fill(ctx context.Context, seq uint64, part Part) ([]Missing, error)
 			}
 			missing = append(missing, more...)
 		}
+		if err := stillMissing(missing, part); err != nil {
+			return err
+		}
 		return t.flush()
 	})
+	if errors.Is(err, metalog.ErrDiverged) && !errors.Is(err, ErrDamaged) {
+		if cerr := d.Check(ctx); cerr != nil {
+			err = cerr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	return missing, nil
+}
+
+// stillMissing returns ErrDamaged if something is missing that part had. Or else the
+// caller would load it again and again.
+func stillMissing(missing []Missing, part Part) error {
+	if len(missing) == 0 {
+		return nil
+	}
+	had := map[uint64]bool{}
+	for _, n := range part.Inodes {
+		had[n.Ino] = true
+	}
+	for _, ino := range part.Absent {
+		had[ino] = true
+	}
+	for _, m := range missing {
+		if had[m.Ino] {
+			return damaged("inode %d was loaded and is still not known", m.Ino)
+		}
+	}
+	return nil
 }
 
 // isOpen reports whether ino may exist without being loaded. r is its row, and state

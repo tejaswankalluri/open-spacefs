@@ -206,8 +206,19 @@ func (t *tx) put(n *metalog.Inode, old *row, what touch) error {
 }
 
 // putRow stores r in place of old and moves the entry if needed.
+//
+// A new row can come between a damaged one and the place where that is looked for, and
+// then nothing tells any more that it is there. While something is not loaded, that
+// would make a known inode look unknown, and Fill would add it a second time. So the
+// neighbours are checked first, which Fill does by itself.
 func (t *tx) putRow(r, old *row, what touch) error {
-	var err error
+	partial, err := t.isPartial()
+	if err == nil && partial && old == nil && what != loading {
+		err = t.sure(func() error { return t.noRow(r.Ino) })
+	}
+	if err != nil {
+		return err
+	}
 	if old != nil && old.place() == r.place() {
 		err = t.exec(sEntrySet, r.encode(), int64(r.Parent), []byte(r.Name))
 	} else {

@@ -244,7 +244,7 @@ func TestPartial(t *testing.T) {
 func TestPartialWriter(t *testing.T) {
 	t.Parallel()
 	for range *rounds {
-		seed := rand.Uint64()
+		seed := newSeed()
 		t.Logf("seed %d", seed)
 		mem, full := metalog.NewMemState(), openDB(t, t.TempDir())
 		w := newWorld(t, seed, mem, full)
@@ -885,4 +885,30 @@ func TestHiddenPartial(t *testing.T) {
 			check(t, q.Close())
 		}
 	}
+}
+
+// TestFillBlames: if a part does not fit, it must be clear whether the part or the
+// database is wrong, and nothing may be asked for twice.
+func TestFillBlames(t *testing.T) {
+	full, m := newMadeDB(t, t.TempDir())
+	check(t, full.Apply(ctx, m.segment([][]metalog.Record{{mkdir(10, 1, "cold"), mkfile(20, 10, "a"), mkfile(21, 10, "b")}})))
+	base := dump(t, full)
+	open := func() *partly {
+		p := newPartly(t, openDB(t, t.TempDir()), base, noFolder)
+		check(t, p.loadDir(ctx, 1))
+		return p
+	}
+	wrong := Part{Inodes: []*metalog.Inode{{Ino: 30, Parent: 1, Name: "not in the folder", Type: metalog.TypeFile, Ver: 1}}}
+	p := open()
+	if err := second(p.Fill(ctx, base.pos.Seq, wrong)); !errors.Is(err, metalog.ErrDiverged) || errors.Is(err, ErrDamaged) {
+		t.Error(err)
+	}
+	check(t, p.Check(ctx))
+	raw(t, p.DB, `INSERT INTO aliases VALUES (9, 2, 5)`)
+	wantErr(t, second(p.Fill(ctx, base.pos.Seq, wrong)), ErrDamaged)
+
+	part := Part{Inodes: wrong.Inodes, Absent: []uint64{31}}
+	check(t, stillMissing([]Missing{{Ino: 32}}, part))
+	wantErr(t, stillMissing([]Missing{{Ino: 32}, {Ino: 30}}, part), ErrDamaged)
+	wantErr(t, stillMissing([]Missing{{Ino: 31}}, part), ErrDamaged)
 }
