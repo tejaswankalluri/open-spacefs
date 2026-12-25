@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -26,12 +28,14 @@ func (c *SpacesListCmd) Run(ctx *Context) error {
 		return err
 	}
 	defer b.Close()
-	names, err := store.ListSpaceNames(context.Background(), b)
+	sizes, err := store.ListSpaces(context.Background(), b)
 	if err != nil {
 		return err
 	}
+	names := slices.AppendSeq(make([]string, 0, len(sizes)), maps.Keys(sizes)) // not null
+	slices.Sort(names)
 	if ctx.JSON {
-		return ctx.printJSON(map[string]any{"spaces": names})
+		return ctx.printJSON(map[string]any{"spaces": names, "sizes": sizes})
 	}
 	if len(names) == 0 {
 		ctx.println("(no spaces)")
