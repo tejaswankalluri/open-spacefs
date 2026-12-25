@@ -63,13 +63,13 @@ func each(t *testing.T, all bool, do func(t *testing.T, kill func(pid func() int
 					err := errors.New("the process is not known")
 					for end := time.Now().Add(10 * time.Second); err != nil && time.Now().Before(end); time.Sleep(time.Millisecond) {
 						if p := pid(); p > 1 { // 0 would be this test and all around it
+							dead.Store(1) // before it, as mount can end at once
 							err = syscall.Kill(p, syscall.SIGKILL)
 						}
 					}
 					if err != nil {
 						t.Errorf("nobody was killed at request %d: %v", k, err)
 					}
-					dead.Store(1)
 					s3test.Drop(w)
 					return true
 				}
