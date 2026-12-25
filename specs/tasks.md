@@ -561,6 +561,16 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   .git/review-artifacts/t6-d19). Fix within one daemon: a commit takes the key off the GC's list
   before it skips or uploads a block, and waits if it is just being deleted, in `ensureChunk`
   and `Flusher.PutBlock`; also for the forced clean-up at the end. Two machines: see T6-D11.
+- [ ] T6-D27 Follow-ups of T6-D19 (tests in .git/review-artifacts/t6-d19):
+  1. Soon: a program that reads a file while it is deleted or replaced can get an I/O error
+     (`TestRV8ReaderSlowManifest`); for `rm` this is new since T6-D19.
+  2. `unmount --force` can report success if the daemon is killed while it stores the last files
+     (`TestRV7KilledDuringForce`). The daemon should write down at its end which files are
+     neither uploaded nor kept; without that note `unmount` reports an error.
+  3. A failed truncate stays pending if the time of the file is set just then (from reading).
+  4. A waiting `mv` holds up all others, and `ls` of the same folder; two files of one name
+     after a kill between the steps of `mv`; a manifest upload that was given up can arrive
+     after `rm` and bring the file back.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
