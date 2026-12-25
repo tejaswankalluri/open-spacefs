@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
 // spoil makes live records unreadable, as if a newer build had written them, and
@@ -695,6 +696,33 @@ func TestWrittenBeforeDone(t *testing.T) {
 		m.flush() // for ever, if the base is released and still needed
 		if have := contents(t, b); !slices.Contains(have, string(want)) {
 			t.Errorf("the log has %.60q", have)
+		}
+	})
+}
+
+// TestReadReleased: a record that is needed is not there any more, which can only
+// be a mistake here. To read the file fails, and the upload is parked. Neither
+// tries for ever.
+func TestReadReleased(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		b.down.Store(true)
+		m.save(root, "f", []byte("text"))
+		f := m.open(root, "f")
+		seq := lastOf(t, m, recData).Seq
+		m.mem.set(func() { delete(m.mem.recs, seq) })
+		n, _, _, err := f.ReadAt(make([]byte, 4), 0)
+		wantErr(t, err, wal.ErrReleased)
+		if n != 0 || !strings.Contains(err.Error(), `"f"`) {
+			t.Errorf("%d bytes, %v", n, err)
+		}
+		check(t, f.Close())
+		b.down.Store(false)
+		time.Sleep(time.Hour)
+		if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Parked || e[0].Name != "f" {
+			t.Errorf("%+v", e)
+		}
+		if err := m.in.Flush(bg); err == nil {
+			t.Error("Flush says that all is uploaded")
 		}
 	})
 }

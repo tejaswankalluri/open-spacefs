@@ -562,6 +562,7 @@ func (f *File) ReadAt(p []byte, off int64) (n int, below metalog.Content, gaps [
 		return 0, below, nil, fmt.Errorf("%w: offset %d", ErrInvalid, off)
 	}
 	g := f.g
+	released := uint64(0) // the last record that was not there any more
 	for {
 		g.mu.Lock()
 		if f.closed {
@@ -573,6 +574,7 @@ func (f *File) ReadAt(p []byte, off int64) (n int, below metalog.Content, gaps [
 			return 0, below, nil, ErrRemoved
 		}
 		n = int(max(0, min(int64(len(p)), f.n.view.size-off)))
+		ino, name := g.callerIno(f.n.base.logIno), f.n.view.name
 		var writes []*write
 		for _, s := range f.n.steps {
 			if s.kind == stepWrite {
@@ -594,6 +596,7 @@ func (f *File) ReadAt(p []byte, off int64) (n int, below metalog.Content, gaps [
 		g.mu.Unlock()
 
 		err = nil
+		again := false
 		for _, c := range local {
 			dst := p[c.off-off:][:c.n]
 			if c.kind == pieceZero {
@@ -601,20 +604,24 @@ func (f *File) ReadAt(p []byte, off int64) (n int, below metalog.Content, gaps [
 				continue
 			}
 			var got int
-			if err = g.checkVersion(c.ext.loc); err != nil {
-				break
-			}
-			if got, err = g.cfg.WAL.ReadAt(c.ext.loc, dst, c.ext.skip); got == len(dst) {
-				err = nil // io.EOF, if this is the end of the record
+			if err = g.checkVersion(c.ext.loc); err == nil {
+				if got, err = g.cfg.WAL.ReadAt(c.ext.loc, dst, c.ext.skip); got == len(dst) {
+					err = nil // io.EOF, if this is the end of the record
+				}
 			}
 			if err != nil {
+				again = errors.Is(err, wal.ErrReleased) && released != c.ext.loc.Seq
+				released = c.ext.loc.Seq
 				break
 			}
 		}
-		if errors.Is(err, wal.ErrReleased) {
-			continue // it was uploaded just now
+		if again {
+			continue // it was uploaded just now, so it is not looked for again
 		}
-		if err == nil && n < len(p) {
+		if err != nil {
+			return 0, below, nil, fmt.Errorf("ingest: read inode %d, %q: %w", ino, name, err)
+		}
+		if n < len(p) {
 			err = io.EOF
 		}
 		return n, below, gaps, err

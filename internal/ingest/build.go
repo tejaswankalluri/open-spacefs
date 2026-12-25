@@ -462,7 +462,9 @@ func (b *build) copyPiece(p []byte, c piece) error {
 		if b.recB == nil || b.rec.Seq != c.ext.loc.Seq {
 			// All of the record, so that its checksum is verified.
 			data, err := b.g.cfg.WAL.Read(c.ext.loc)
-			if errors.Is(err, wal.ErrCorrupt) {
+			if errors.Is(err, wal.ErrCorrupt) || errors.Is(err, wal.ErrReleased) {
+				// If it was released because the file was deleted meanwhile, nobody looks
+				// at this error. Otherwise it is a mistake here, and trying again is no use.
 				return fmt.Errorf("%w: %w", errDamaged, err)
 			}
 			if err != nil {

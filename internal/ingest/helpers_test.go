@@ -317,6 +317,7 @@ func (w *memWAL) losePower(r *rand.Rand) {
 type gatedWAL struct {
 	WAL
 	g *gate
+	m *machine
 }
 
 func (w gatedWAL) Append(ctx context.Context, h wal.Header, p ...[]byte) (loc wal.Location, err error) {
@@ -329,6 +330,9 @@ func (w gatedWAL) Sync(ctx context.Context) error {
 }
 
 func (w gatedWAL) Release(seqs ...uint64) error {
+	if w.m.running.Load() {
+		w.m.checkNeeded(seqs)
+	}
 	return w.g.run("release", func() error { return w.WAL.Release(seqs...) })
 }
 
@@ -809,7 +813,7 @@ func (m *machine) start(g *gate) error {
 		}
 	}
 	cfg := Config{
-		WAL: gatedWAL{m.wal, g}, Log: checked, State: m.st, Index: m.st, Reader: m.reader, Backend: b, Space: space,
+		WAL: gatedWAL{m.wal, g, m}, Log: checked, State: m.st, Index: m.st, Reader: m.reader, Backend: b, Space: space,
 		Logger: quiet(), smallWAL: true,
 		OnEvent: func(e Event) {
 			m.mu.Lock()
@@ -822,7 +826,51 @@ func (m *machine) start(g *gate) error {
 	}
 	m.in, err = Open(cfg)
 	m.running.Store(err == nil)
+	if err == nil {
+		m.checkNeeded(nil)
+	}
 	return err
+}
+
+// checkNeeded makes sure that the pending changes still have all their records if
+// some are released now, and that what they take for data is data of their file.
+func (m *machine) checkNeeded(released []uint64) {
+	m.in.mu.Lock()
+	defer m.in.mu.Unlock()
+	if m.mem == nil {
+		return
+	}
+	m.mem.mu.Lock()
+	defer m.mem.mu.Unlock()
+	need := func(what string, n *node, seq uint64) *memRec {
+		r := m.mem.recs[seq]
+		if r == nil || slices.Contains(released, seq) {
+			m.t.Errorf("%s of %q needs record %d, which is released", what, n.view.name, seq)
+			return nil
+		}
+		return r
+	}
+	for _, s := range m.in.steps {
+		if s.state == stepSettled {
+			continue
+		}
+		for _, seq := range s.seqs {
+			need(s.kind.String(), s.node, seq)
+		}
+		if s.node.intro != 0 {
+			need("the base", s.node, s.node.intro)
+		}
+		if s.w == nil {
+			continue
+		}
+		for _, x := range s.w.ext {
+			if r := need("the content", s.node, x.loc.Seq); r != nil {
+				if id, _ := parseIDs(r.Header); r.Type != recData || id != s.node.base.id || r.Length != x.loc.Length {
+					m.t.Errorf("%q takes record %d of type %d for its content", s.node.view.name, r.Seq, r.Type)
+				}
+			}
+		}
+	}
 }
 
 // stop ends the process, in whatever state it is.
