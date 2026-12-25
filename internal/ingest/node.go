@@ -154,6 +154,9 @@ type node struct {
 	// hidden is set if the user sees a newer node of the same file, without the
 	// content that is pending here. So it must go beside the file.
 	hidden bool
+	// landing is set, only until load returns to its caller, if n is a copy that a
+	// change from here has just become, see Ingest.copyLanding.
+	landing *LandingError
 }
 
 func (n *node) last() *step {
@@ -1298,7 +1301,38 @@ func (g *Ingest) load(v metalog.View, ino uint64) (*node, error) {
 		n.base.parentName = p
 	}
 	n.refresh()
+	n.landing = g.copyLanding(i)
 	return n, nil
+}
+
+// copyLanding returns an error for who wants to change i, if that is the conflict copy
+// that a change from here has become, and the outcome is not taken over yet. The file
+// that was changed is known under its old number until then, and gets that of i. If i was
+// changed meanwhile, there would be two for one number, and a program that has the file
+// open could go on in the wrong one.
+//
+// In a commit of an earlier process that only matters if the file is open again. Without
+// that, nobody has to wait for the network after a restart.
+func (g *Ingest) copyLanding(i *metalog.Inode) *LandingError {
+	if i.Origin == 0 {
+		return nil
+	}
+	for _, t := range g.open {
+		for _, op := range t.ops {
+			w, ok := op.(*metalog.Write)
+			if !ok || w.Ino != i.Origin || w.Ver != i.Ver || w.Ino == i.Ino {
+				continue
+			}
+			if n := g.nodes[w.Ino]; t.id.Stream != g.stream && (n == nil || n.handles == 0) {
+				return nil
+			}
+			if g.landing == nil {
+				g.landing = make(chan struct{})
+			}
+			return &LandingError{g, g.landing}
+		}
+	}
+	return nil
 }
 
 func infoOf(i *metalog.Inode) info {

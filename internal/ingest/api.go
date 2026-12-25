@@ -74,6 +74,41 @@ func (g *Ingest) sameNumbers(ctx context.Context) error {
 	return nil
 }
 
+// LandingError means that a file cannot be changed yet, and the call did nothing. The
+// file is the conflict copy that a change from here has just become, and that is not taken
+// over yet (OnLanded). Wait, and repeat the call with numbers that were looked up again.
+//
+// It is the answer of Open, OpenBase, SetAttr, Rename and Remove, and only if another
+// machine has changed the same file. Lookup and Stat show the copy at once.
+type LandingError struct {
+	g    *Ingest
+	done <-chan struct{}
+}
+
+func (e *LandingError) Error() string {
+	return "ingest: file has just become a conflict copy, and cannot be changed yet"
+}
+
+// Wait returns once the outcome is taken over. That mostly takes milliseconds, but if the
+// network fails half way through a commit it takes until that is back, so ctx should have
+// a limit. The caller must not hold a lock that OnLanded, OnNumber or OnEvent take, nor
+// one that others need who do something else. It returns ErrClosed after Close.
+func (e *LandingError) Wait(ctx context.Context) error {
+	select {
+	case <-e.done:
+		return nil
+	default:
+	}
+	select {
+	case <-e.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-e.g.ctx.Done():
+		return ErrClosed
+	}
+}
+
 // view runs fn with the committed state while the pending state stands still. ctx is
 // that of a call with inode numbers.
 func (g *Ingest) view(ctx context.Context, fn func(metalog.View) error) error {
@@ -250,6 +285,9 @@ func (g *Ingest) create(ctx context.Context, r createRec, made func(*node)) (uin
 // change of the content, that is all of the old content: the State may have moved
 // on when it is needed.
 func (g *Ingest) introduce(n *node, content bool) error {
+	if n.landing != nil {
+		return n.landing
+	}
 	if n.created() || n.intro != 0 && (!content || n.full) {
 		return nil
 	}
@@ -484,6 +522,9 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 		n, err := g.find(v, ino, metalog.TypeFile)
 		if err != nil {
 			return err
+		}
+		if n.landing != nil {
+			return n.landing
 		}
 		if !n.base.hasContent {
 			if n.firstWrite() != nil {

@@ -399,6 +399,7 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 		if in := l.m.in; in.mu.TryLock() {
 			if len(in.open) > 0 && in.open[0].id == r.ID {
 				checkReplay(in)
+				l.m.checkWaited()
 			}
 			in.mu.Unlock()
 		}
@@ -704,6 +705,8 @@ type testState struct {
 	fail   error      // of View
 	refuse error      // of Apply
 	freeze sync.Mutex // held while nothing may arrive from others
+	// applied runs after Apply, before the metadata log tells anybody.
+	applied func()
 }
 
 func newState() *testState {
@@ -735,6 +738,17 @@ func (s *testState) View(ctx context.Context, fn func(metalog.View) error) error
 }
 
 func (s *testState) Apply(ctx context.Context, seg *metalog.Segment) error {
+	err := s.apply(ctx, seg)
+	s.mu.Lock()
+	fn := s.applied
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return err
+}
+
+func (s *testState) apply(ctx context.Context, seg *metalog.Segment) error {
 	s.freeze.Lock()
 	defer s.freeze.Unlock()
 	s.mu.Lock()
@@ -870,6 +884,20 @@ type machine struct {
 	numbers [][2]uint64            // what OnNumber was told
 	landed  map[[2]uint64]bool     // numbers and versions that OnLanded was told
 	txns    map[metalog.TxnID]bool // sent by all processes of this machine
+	// During the last commit there was a LandingError, or one of its changes became a
+	// conflict copy.
+	waited, copied bool
+}
+
+// checkWaited makes sure that nobody has to wait if there was no conflict, see
+// LandingError.
+func (m *machine) checkWaited() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.waited && !m.copied {
+		m.t.Error("somebody had to wait for a conflict copy, and there is none")
+	}
+	m.waited, m.copied = false, false
 }
 
 // set changes a field that the machine reads at the same time.
@@ -967,6 +995,10 @@ func (m *machine) start(g *gate) error {
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.running.Load() {
+			m.waited = m.waited || m.in.landing != nil
+			m.copied = m.copied || l.Now != l.Ino
+		}
 		if m.landed == nil {
 			m.landed = map[[2]uint64]bool{}
 		}
@@ -1029,6 +1061,7 @@ func (m *machine) checkNeeded(released []uint64) {
 
 // stop ends the process, in whatever state it is.
 func (m *machine) stop() {
+	m.checkWaited()
 	if m.in != nil {
 		m.running.Store(false)
 		_ = m.in.Close()
