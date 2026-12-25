@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -378,7 +380,11 @@ func TestModel(t *testing.T) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			b := newStore()
-			ms := []*machine{boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(b, t.TempDir()))}
+			c1, c2 := testConfig(b, t.TempDir()), testConfig(b, t.TempDir())
+			if seed%2 == 1 {
+				c1, c2 = often(c1), often(c2)
+			}
+			ms := []*machine{boot(t, c1), boot(t, c2)}
 			w := newModel(t, seed)
 			m := ms[0]
 			for i := range steps {
@@ -406,7 +412,12 @@ func TestModel(t *testing.T) {
 					w.closeAll()
 					for j := range ms {
 						if ms[j] == m {
-							ms[j] = m.again()
+							m.halt(50 * time.Millisecond)
+							if w.r.IntN(2) == 0 { // so that it starts from the checkpoint, with nothing loaded
+								w.trace = append(w.trace, "without namespace")
+								ok(t, os.RemoveAll(filepath.Join(m.cfg.Dir, "ns")))
+							}
+							ms[j] = boot(t, m.cfg)
 							m = ms[j]
 							break
 						}
@@ -456,6 +467,9 @@ func TestConverge(t *testing.T) {
 			for i := range 3 {
 				c := testConfig(b, t.TempDir())
 				c.Host = fmt.Sprint("host", i)
+				if seed%2 == 1 {
+					c = often(c)
+				}
 				ms = append(ms, boot(t, c))
 			}
 			for round := range rounds {
@@ -476,6 +490,11 @@ func TestConverge(t *testing.T) {
 					for _, m := range ms {
 						m.flush()
 					}
+				}
+				if i := round % (2 * len(ms)); seed%2 == 1 && i < len(ms) {
+					ms[i].halt(time.Second)
+					ok(t, os.RemoveAll(filepath.Join(ms[i].cfg.Dir, "ns")))
+					ms[i] = boot(t, ms[i].cfg)
 				}
 				var trees []map[string]string
 				for _, m := range ms {

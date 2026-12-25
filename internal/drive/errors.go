@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"syscall"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
@@ -31,6 +32,9 @@ var (
 	// ErrNotWritable means that the Handle was opened for reading.
 	ErrNotWritable = errors.New("drive: handle is not open for writing")
 )
+
+// errAttach means that the store answers after a start without it.
+var errAttach = errors.New("drive: the store answers again")
 
 // Action is what has to be done about an error.
 type Action uint8
@@ -69,7 +73,9 @@ var actions = []struct {
 	{ErrRepairing, Retry, syscall.EIO},
 
 	{nsdb.ErrBadSegment, Stop, syscall.EIO}, // before ErrDiverged, which it wraps
+	{errAttach, Reopen, syscall.EIO},
 	{nsdb.ErrDamaged, Rebuild, syscall.EIO},
+	{checkpoint.ErrMismatch, Rebuild, syscall.EIO},
 	{metalog.ErrForked, Rebuild, syscall.EIO},
 	{metalog.ErrDiverged, Rebuild, syscall.EIO},
 	{metalog.ErrNeedCheckpoint, Reload, syscall.EIO},
@@ -77,6 +83,9 @@ var actions = []struct {
 	{metalog.ErrCorrupt, Stop, syscall.EIO},
 	{metalog.ErrUnsupported, Stop, syscall.EIO},
 	{metalog.ErrNoLog, Stop, syscall.EIO},
+	{checkpoint.ErrCorrupt, Stop, syscall.EIO},
+	{checkpoint.ErrUnsupported, Stop, syscall.EIO},
+	{checkpoint.ErrGone, Stop, syscall.EIO},
 	{metalog.ErrWriterReused, Reopen, syscall.EIO},
 	{wal.ErrSyncFailed, Reopen, syscall.EIO},
 	{wal.ErrClosed, Reopen, syscall.EIO},

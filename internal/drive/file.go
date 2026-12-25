@@ -118,7 +118,11 @@ func (f *file) load(ctx context.Context, e *engine) error {
 	if d.isDirty(ino) {
 		s, err := e.ing.Stat(ctx, ino)
 		if err == nil {
-			i := d.ofStat(ctx, e, &s)
+			i, err := d.ofStat(ctx, e, &s)
+			if err != nil {
+				f.stale.Store(true)
+				return err
+			}
 			if f.last = i; i.pending {
 				f.have = false
 				return nil
@@ -145,17 +149,21 @@ func (f *file) load(ctx context.Context, e *engine) error {
 
 // letGo closes the ingest.File once all of it is in the log. It reports whether
 // none is open.
-func (d *Drive) letGo(ctx context.Context, e *engine, f *file) bool {
+func (d *Drive) letGo(ctx context.Context, e *engine, f *file) (bool, error) {
 	if !f.mu.TryLock() {
-		return false
+		return false, nil
 	}
 	defer f.mu.Unlock()
 	if f.kept != nil {
-		return true
+		return true, nil
 	}
 	if f.ing == nil {
 		// So that a handle still has the content if somebody removes the file.
-		return f.have || f.load(ctx, e) == nil && f.have || f.lost
+		var err error
+		if !f.have {
+			err = f.load(ctx, e)
+		}
+		return err == nil && f.have || f.lost, err
 	}
 	st := f.ing.Stat()
 	ino := d.ino(f.n)
@@ -163,17 +171,20 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) bool {
 		// The open file went on as a conflict copy, or was made again.
 		to := st.Ino
 		if !st.Pending {
-			to = d.canon(ctx, e, &st)
+			var err error
+			if to, err = d.canon(ctx, e, &st); err != nil {
+				return false, err
+			}
 		}
 		d.touchIno(to)
 		d.renumber(f.n, to)
 	}
 	if st.Pending {
-		return false
+		return false, nil
 	}
 	_, below, _, err := f.ing.ReadAt(nil, 0)
 	if err != nil {
-		return false
+		return false, err
 	}
 	_ = f.ing.Close()
 	f.ing, f.content, f.have = nil, below, true
@@ -191,8 +202,10 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) bool {
 			defer d.changed(&c)
 		}
 		f.content = i.Content
+	} else if !isGone(err) {
+		f.stale.Store(true)
 	}
-	return true
+	return true, nil
 }
 
 func sameContent(a, b *metalog.Content) bool {

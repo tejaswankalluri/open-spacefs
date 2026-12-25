@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -47,8 +48,13 @@ type Config struct {
 	Read  readpath.Options // only the limits
 	// Ingest can change the settings of ingest.
 	Ingest func(*ingest.Config)
-	// Namespace opens the local copy of the namespace in a directory. nsdb.Open.
+	// Namespace opens the local copy of the namespace in a directory. If it is not
+	// set that is a checkpoint.State.
 	Namespace func(ctx context.Context, dir string) (Namespace, error)
+	// Policy says when to make a checkpoint. checkpoint.DefaultPolicy.
+	Policy checkpoint.Policy
+	// Upkeep is how often to look whether one is due. 15 s.
+	Upkeep time.Duration
 
 	// Poll is how often to ask for changes of others while the drive is used, and
 	// PollIdle while it is not. 2 s and 30 s.
@@ -72,14 +78,15 @@ func (c *Config) defaults() {
 	set(&c.ReadTimeout, time.Minute)
 	set(&c.RepairWait, 30*time.Second)
 	set(&c.StartWait, 10*time.Second)
+	set(&c.Upkeep, 15*time.Second)
+	if c.Policy == (checkpoint.Policy{}) {
+		c.Policy = checkpoint.DefaultPolicy
+	}
 	if c.CacheDir == "" {
 		c.CacheDir = filepath.Join(c.Dir, "cache")
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
-	}
-	if c.Namespace == nil {
-		c.Namespace = func(_ context.Context, dir string) (Namespace, error) { return nsdb.Open(dir) }
 	}
 }
 
@@ -106,6 +113,12 @@ type Drive struct {
 	closed    bool
 	halt      error // why nothing can be changed
 	repairing error // why there is no engine
+	// noCheckpoints is why no more are made until the next Open.
+	noCheckpoints error
+	// attached counts attempts in a row to get from a start without network to a
+	// whole namespace, and attachAt is when the next one may begin.
+	attached int
+	attachAt time.Time
 	// rebuilt counts rebuilds that follow each other closely.
 	rebuilt   int
 	rebuiltAt time.Time
@@ -132,14 +145,23 @@ type engine struct {
 	cancel context.CancelFunc
 
 	wal *wal.Log
-	ns  Namespace
+	ns  Namespace     // loads what it lacks
+	db  Namespace     // the same, but never asks the store
 	st  metalog.State // ns, watched
-	own *ownLog
-	ing *ingest.Ingest
+	// bare is why the namespace was opened without its checkpoint. It then shows
+	// what it has, and is opened again once the store answers.
+	bare error
+	own  *ownLog
+	ing  *ingest.Ingest
 
-	lock   chan struct{} // held while connecting for the first time
-	log    *metalog.Log  // does not change once caught is set
-	caught atomic.Bool   // the log has caught up at least once
+	lock   chan struct{}              // held while connecting for the first time
+	log    *metalog.Log               // does not change once caught is set
+	caught atomic.Bool                // the log has caught up at least once
+	writer atomic.Pointer[metalog.ID] // who we are in the log, once that is known
+
+	// For commit.
+	stream metalog.ID
+	next   uint64
 
 	// Guarded by Drive.mu.
 	refs int
@@ -192,12 +214,13 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 			}
 		}
 	}
-	if d.eng, err = d.openEngine(ctx); err != nil {
+	if d.eng, err = d.openEngine(ctx, cfg.StartWait); err != nil {
 		return nil, err
 	}
 	d.lastUse.Store(time.Now().UnixNano())
 	d.wg.Go(d.poll)
 	d.wg.Go(d.keeper)
+	d.wg.Go(d.maintain)
 	return d, nil
 }
 
@@ -205,8 +228,57 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 // first time. Without it, a start without network could show half of the drive.
 const newMark = "namespace-incomplete"
 
-// openEngine opens the four parts. It waits for the store only if it has to.
-func (d *Drive) openEngine(ctx context.Context) (_ *engine, err error) {
+// openNamespace opens ns, db and st of e. It reports whether nothing may be shown
+// before the log has caught up. If the store does not answer within wait, a
+// namespace that has caught up once is opened without its checkpoint.
+func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration) (isNew bool, err error) {
+	dir, mark := filepath.Join(d.cfg.Dir, "ns"), filepath.Join(d.cfg.Dir, newMark)
+	// Look first whether there is one, or if it was given up. Later it is not to be
+	// seen that it began from a checkpoint.
+	db, err := nsdb.Open(dir)
+	if err != nil {
+		return false, err
+	}
+	pos, err := db.Position(ctx)
+	if err == nil && pos == (metalog.Position{}) {
+		err = os.WriteFile(mark, nil, 0o600)
+	}
+	if err = errors.Join(err, db.Close()); err != nil {
+		return false, err
+	}
+	_, err = os.Stat(mark)
+	isNew = err == nil
+
+	open := d.cfg.Namespace
+	if open == nil {
+		open = d.openState
+	}
+	cctx, cancel := ctx, context.CancelFunc(func() {})
+	if !isNew {
+		cctx, cancel = context.WithTimeout(ctx, wait)
+	}
+	defer cancel()
+	ns, err := open(cctx, dir)
+	if err != nil {
+		if isNew || ctx.Err() != nil || Classify(err) == Rebuild {
+			return isNew, err
+		}
+		if db, derr := nsdb.Open(dir); derr != nil {
+			return isNew, errors.Join(err, derr)
+		} else {
+			ns, e.bare = db, err
+		}
+	}
+	e.ns, e.db, e.st = ns, ns, d.watch(ns, e)
+	if p, ok := ns.(partial); ok {
+		e.db = p.Local()
+	}
+	return isNew, nil
+}
+
+// openEngine opens the four parts. It waits for the store only if it has to, and
+// then not longer than wait.
+func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, err error) {
 	e := &engine{own: newOwnLog(d), lock: make(chan struct{}, 1)}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	defer func() {
@@ -217,33 +289,27 @@ func (d *Drive) openEngine(ctx context.Context) (_ *engine, err error) {
 	if e.wal, err = wal.Open(filepath.Join(d.cfg.Dir, "wal"), d.cfg.WAL); err != nil {
 		return nil, fmt.Errorf("open write log: %w", err)
 	}
-	mark := filepath.Join(d.cfg.Dir, newMark)
 	for rebuilds := 0; ; rebuilds++ {
-		if e.ns, err = d.cfg.Namespace(ctx, filepath.Join(d.cfg.Dir, "ns")); err != nil {
+		isNew, err := d.openNamespace(ctx, e, wait)
+		if err == nil && e.bare != nil {
+			err = e.bare
+		} else if err == nil {
+			cctx, cancel := ctx, context.CancelFunc(func() {})
+			if !isNew {
+				cctx, cancel = context.WithTimeout(ctx, wait)
+			}
+			err = d.connect(cctx, e)
+			cancel()
+		} else if e.ns == nil && Classify(err) != Rebuild {
 			return nil, fmt.Errorf("open namespace: %w", err)
 		}
-		pos, err := e.ns.Position(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if pos == (metalog.Position{}) {
-			if err := os.WriteFile(mark, nil, 0o600); err != nil {
-				return nil, err
-			}
-		}
-		_, err = os.Stat(mark)
-		isNew := err == nil
-		e.st = d.watch(e.ns)
-		cctx, cancel := ctx, context.CancelFunc(func() {})
-		if !isNew {
-			cctx, cancel = context.WithTimeout(ctx, d.cfg.StartWait)
-		}
-		err = d.connect(cctx, e)
-		cancel()
 		if err == nil {
 			break
 		}
 		act := Classify(err)
+		if act == Rebuild && e.ns != nil {
+			act, err = d.examine(ctx, e, err)
+		}
 		d.cfg.Logger.Warn("drive: the log cannot be read at the start", "err", err, "action", act.String())
 		if act == Rebuild && rebuilds < 2 {
 			if err := d.condemn(ctx, e, err); err != nil {
@@ -251,7 +317,7 @@ func (d *Drive) openEngine(ctx context.Context) (_ *engine, err error) {
 			}
 			continue
 		}
-		if isNew || ctx.Err() != nil {
+		if isNew || ctx.Err() != nil || e.ns == nil {
 			return nil, err
 		}
 		if act != Retry {
@@ -267,7 +333,11 @@ func (d *Drive) openEngine(ctx context.Context) (_ *engine, err error) {
 	if d.cfg.Ingest != nil {
 		d.cfg.Ingest(&c)
 	}
-	if e.ing, err = ingest.Open(c); err != nil {
+	// What is pending may be about folders that are not loaded, if the namespace has
+	// just been made from a checkpoint.
+	err = e.load(ctx, func() error { e.ing, err = ingest.Open(c); return err })
+	if err != nil {
+		e.ing = nil
 		return nil, err
 	}
 	return e, nil
@@ -279,8 +349,15 @@ func (d *Drive) condemn(ctx context.Context, e *engine, why error) error {
 		e.log = nil
 	}
 	d.cfg.Logger.Error("drive: the local namespace is built again", "err", why)
+	if e.ns == nil { // it could not be opened with the checkpoint
+		db, err := nsdb.Open(filepath.Join(d.cfg.Dir, "ns"))
+		if err != nil {
+			return err
+		}
+		e.ns = db
+	}
 	err := errors.Join(e.ns.Condemn(why), e.ns.Close())
-	e.ns = nil
+	e.ns, e.db, e.st, e.bare = nil, nil, nil, nil
 	return err
 }
 
@@ -289,6 +366,9 @@ func (d *Drive) condemn(ctx context.Context, e *engine, why error) error {
 func (d *Drive) connect(ctx context.Context, e *engine) error {
 	if e.caught.Load() {
 		return e.log.CatchUp(ctx)
+	}
+	if e.bare != nil { // a log could not load what it needs to know
+		return e.bare
 	}
 	select {
 	case e.lock <- struct{}{}:
@@ -350,7 +430,11 @@ func (d *Drive) shut(e *engine, why error) {
 	if e.ing != nil {
 		report("ingest", e.ing.Close())
 		if why == nil {
-			d.settle(e) // it still knows about numbers that have changed
+			// It still knows about numbers that have changed. Do not ask the store now.
+			ns := e.ns
+			e.ns = e.db
+			d.settle(context.Background(), e)
+			e.ns = ns
 		}
 	}
 	if e.log != nil {
@@ -438,17 +522,7 @@ func (d *Drive) do(ctx context.Context, fn func(context.Context, *engine) error)
 			return err
 		}
 		ectx, done := e.within(ctx)
-		for loads := 0; ; loads++ {
-			err = fn(ectx, e)
-			var need *metalog.NotLoadedError
-			l, ok := e.ns.(metalog.Loader)
-			if !ok || loads >= 100 || !errors.As(err, &need) {
-				break
-			}
-			if err = l.Load(ectx, []*metalog.NotLoadedError{need}); err != nil {
-				break
-			}
-		}
+		err = e.load(ectx, func() error { return fn(ectx, e) })
 		done()
 		act := Classify(err)
 		if act == Reopen || act == Rebuild {
@@ -459,6 +533,21 @@ func (d *Drive) do(ctx context.Context, fn func(context.Context, *engine) error)
 		}
 		d.release(e)
 		if act != Reopen && act != Rebuild || repairs > 2 {
+			return err
+		}
+	}
+}
+
+// load calls fn until the namespace lacks nothing that it needs.
+func (e *engine) load(ctx context.Context, fn func() error) error {
+	for loads := 0; ; loads++ {
+		err := fn()
+		var need *metalog.NotLoadedError
+		l, ok := e.ns.(metalog.Loader)
+		if !ok || loads >= 100 || !errors.As(err, &need) {
+			return err
+		}
+		if err := l.Load(ctx, []*metalog.NotLoadedError{need}); err != nil {
 			return err
 		}
 	}
@@ -513,7 +602,8 @@ func (d *Drive) repair(e *engine, why error) {
 
 func (d *Drive) replace(e *engine, why error) {
 	d.drain(e)
-	rebuild := Classify(why) == Rebuild
+	act, why := d.examine(d.ctx, e, why)
+	rebuild := act == Rebuild
 	if rebuild {
 		d.mu.Lock()
 		if time.Since(d.rebuiltAt) > time.Hour {
@@ -534,13 +624,20 @@ func (d *Drive) replace(e *engine, why error) {
 	} else {
 		d.shut(e, nil)
 	}
+	patience := d.cfg.StartWait
+	if e.bare != nil { // the store has just answered
+		patience = max(patience, attachWait)
+	}
 	for wait := time.Second / 4; ; wait = min(2*wait, time.Minute) {
-		n, err := d.openEngine(d.ctx)
+		n, err := d.openEngine(d.ctx, patience)
 		if err == nil {
 			d.mu.Lock()
 			closed := d.closed
 			if !closed {
 				d.eng, d.repairing, d.unsure = n, nil, true
+				if n.bare == nil {
+					d.attached, d.attachAt = 0, time.Time{}
+				}
 			}
 			close(d.ready)
 			d.mu.Unlock()
@@ -633,16 +730,20 @@ type Status struct {
 	Repairing error
 	// Connected is false until the log was read once since the start.
 	Connected bool
-	Position  metalog.Position
-	Upload    ingest.Stats
-	Read      readpath.Stats
-	Cache     chunkcache.Stats
+	// NoCheckpoints is why this machine makes no more checkpoints until the next
+	// Open, or nil. Files are not in danger, but mounting gets slower and slower.
+	NoCheckpoints error
+	Checkpoint    checkpoint.Status
+	Position      metalog.Position
+	Upload        ingest.Stats
+	Read          readpath.Stats
+	Cache         chunkcache.Stats
 }
 
 // Status returns a snapshot. It does not wait for anything but the local disk.
 func (d *Drive) Status(ctx context.Context) Status {
 	d.mu.Lock()
-	s := Status{ReadOnly: d.halt, Repairing: d.repairing}
+	s := Status{ReadOnly: d.halt, Repairing: d.repairing, NoCheckpoints: d.noCheckpoints}
 	e := d.eng
 	if e != nil {
 		e.refs++
@@ -651,7 +752,10 @@ func (d *Drive) Status(ctx context.Context) Status {
 	if e != nil {
 		s.Connected = e.caught.Load()
 		s.Upload = e.ing.Stats()
-		s.Position, _ = e.ns.Position(ctx)
+		s.Position, _ = e.db.Position(ctx)
+		if c, ok := e.ns.(checkpointer); ok {
+			s.Checkpoint = c.Status()
+		}
 		d.release(e)
 	}
 	s.Read, s.Cache = d.fetch.Stats(), d.cache.Stats()

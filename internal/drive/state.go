@@ -36,12 +36,15 @@ type Reloader interface {
 type watched struct {
 	Namespace
 	d *Drive
+	e *engine
 }
 
 func (w *watched) Apply(ctx context.Context, s *metalog.Segment) error {
 	err := w.Namespace.Apply(ctx, s)
 	if err == nil {
-		w.d.applied(s)
+		if w.d.applied(s) {
+			w.e.writer.Store(&s.Writer)
+		}
 	}
 	return err
 }
@@ -51,8 +54,8 @@ type watchedLoader struct {
 	metalog.Loader
 }
 
-func (d *Drive) watch(ns Namespace) metalog.State {
-	w := &watched{Namespace: ns, d: d}
+func (d *Drive) watch(ns Namespace, e *engine) metalog.State {
+	w := &watched{Namespace: ns, d: d, e: e}
 	if l, ok := ns.(metalog.Loader); ok {
 		return &watchedLoader{w, l}
 	}
@@ -60,14 +63,16 @@ func (d *Drive) watch(ns Namespace) metalog.State {
 }
 
 // applied notes what a segment changed that did not come from here. The outcome of
-// our own changes is what we show already; if not, there is an event.
-func (d *Drive) applied(s *metalog.Segment) {
+// our own changes is what we show already; if not, there is an event. It reports
+// whether the segment is ours.
+func (d *Drive) applied(s *metalog.Segment) (mine bool) {
 	var c changes
 	for _, t := range s.Txns {
 		d.mu.Lock()
 		own := d.streams[t.ID.Stream]
 		d.mu.Unlock()
 		if own {
+			mine = true
 			continue
 		}
 		for _, r := range t.Records {
@@ -96,6 +101,7 @@ func (d *Drive) applied(s *metalog.Segment) {
 		}
 	}
 	d.changed(&c)
+	return mine
 }
 
 // changes are inodes and places by their numbers in the log.

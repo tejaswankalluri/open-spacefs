@@ -2,10 +2,12 @@ package drive
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/readpath"
 )
@@ -17,6 +19,10 @@ const (
 	longUse   = 3 * time.Hour
 	// maxPollWait is the longest pause after errors.
 	maxPollWait = 3 * time.Minute
+	// attachWait is how long the namespace may take to get its checkpoint once the
+	// store answers again, and maxAttach the longest pause between attempts.
+	attachWait = 2 * time.Minute
+	maxAttach  = 10 * time.Minute
 )
 
 // poll follows the rule in the package doc of metalog.
@@ -68,18 +74,17 @@ func (d *Drive) poll() {
 
 // ask looks for new segments and whether the engine is all right.
 func (d *Drive) ask() error {
-	d.mu.Lock()
-	e := d.eng
+	e := d.current()
 	if e == nil {
-		d.mu.Unlock()
 		return nil
 	}
-	e.refs++
-	d.mu.Unlock()
 	defer d.release(e)
 
 	ctx, cancel := context.WithTimeout(e.ctx, 90*time.Second)
 	defer cancel()
+	if e.bare != nil {
+		return d.attach(ctx, e)
+	}
 	err := d.connect(ctx, e)
 	if err == nil {
 		if err = e.ing.Stats().Stopped; err != nil && Classify(err) != Reopen && Classify(err) != Rebuild {
@@ -103,6 +108,28 @@ func (d *Drive) ask() error {
 		d.cfg.Logger.Debug("drive: ask for changes", "err", err)
 	}
 	return err
+}
+
+// attach has the engine opened again with a whole namespace if the store answers.
+func (d *Drive) attach(ctx context.Context, e *engine) error {
+	d.mu.Lock()
+	early := time.Now().Before(d.attachAt)
+	d.mu.Unlock()
+	if early {
+		return e.bare
+	}
+	if _, err := metalog.LoadRoot(ctx, d.cfg.Backend, d.cfg.Space); err != nil {
+		if Classify(err) == Stop {
+			d.setHalt(err)
+		}
+		return err
+	}
+	d.mu.Lock()
+	d.attached++
+	d.attachAt = time.Now().Add(min(d.cfg.Poll<<min(d.attached, 20), maxAttach))
+	d.mu.Unlock()
+	d.repair(e, errAttach)
+	return errAttach
 }
 
 // locator lets the read path find chunks that were moved.
@@ -195,14 +222,10 @@ func (d *Drive) keeper() {
 			}
 		}
 		start := time.Now()
-		d.mu.Lock()
-		e := d.eng
-		if e != nil {
-			e.refs++
-		}
-		d.mu.Unlock()
-		if e != nil {
-			d.settle(e)
+		if e := d.current(); e != nil {
+			ctx, cancel := context.WithTimeout(e.ctx, 30*time.Second)
+			d.settle(ctx, e)
+			cancel()
 			d.release(e)
 		}
 		// So that looking through many changes takes little of the time.
@@ -216,9 +239,9 @@ func (d *Drive) keeper() {
 	}
 }
 
-// settle looks which touched inodes and places are in the log now.
-func (d *Drive) settle(e *engine) {
-	ctx := context.Background()
+// settle looks which touched inodes and places are in the log now. It may ask the
+// store for what the namespace lacks.
+func (d *Drive) settle(ctx context.Context, e *engine) {
 	if e.ing.Stats().Pending == 0 {
 		d.mu.Lock()
 		d.unsure = false
@@ -232,7 +255,12 @@ func (d *Drive) settle(e *engine) {
 	}
 	d.mu.Unlock()
 	for _, i := range inos {
-		if !d.settled(ctx, e, i.ino) {
+		done := false
+		_ = e.load(ctx, func() (err error) { done, err = d.settled(ctx, e, i.ino); return err })
+		if ctx.Err() != nil {
+			return
+		}
+		if !done {
 			continue
 		}
 		d.mu.Lock()
@@ -273,7 +301,7 @@ next:
 
 // settled reports whether the namespace says the same about ino as ingest does. It
 // takes over a new number.
-func (d *Drive) settled(ctx context.Context, e *engine, ino uint64) bool {
+func (d *Drive) settled(ctx context.Context, e *engine, ino uint64) (bool, error) {
 	d.mu.Lock()
 	n := d.inos[ino]
 	var f *file
@@ -281,48 +309,65 @@ func (d *Drive) settled(ctx context.Context, e *engine, ino uint64) bool {
 		f = n.file
 	}
 	d.mu.Unlock()
-	if f != nil && !d.letGo(ctx, e, f) {
-		return false
+	if f != nil {
+		if ok, err := d.letGo(ctx, e, f); !ok {
+			return false, err
+		}
 	}
 	s, err := e.ing.Stat(ctx, ino)
 	switch {
 	case isGone(err):
-		_, err := e.ns.Stat(ctx, ino)
-		return isGone(err) // else the removal is pending
+		_, err := e.db.Stat(ctx, ino)
+		return isGone(err), err // else the removal is pending
 	case err != nil || s.Pending:
-		return false
+		return false, err
 	}
-	if to := d.canon(ctx, e, &s); n != nil && to != ino {
+	to, err := d.canon(ctx, e, &s)
+	if err != nil {
+		return false, err
+	}
+	if n != nil && to != ino {
 		d.renumber(n, to)
 	}
-	return true
+	return true, nil
 }
 
 // canon returns the number in the log of something that ingest has nothing pending
-// for. Ingest goes on using the number it gave out first.
-func (d *Drive) canon(ctx context.Context, e *engine, s *ingest.Stat) uint64 {
+// for. Ingest goes on using the number it gave out first. The error is that the
+// namespace cannot tell, as it is not loaded.
+func (d *Drive) canon(ctx context.Context, e *engine, s *ingest.Stat) (uint64, error) {
 	for depth := 0; depth < 100; depth++ {
-		if _, err := e.ns.Stat(ctx, s.Ino); !isGone(err) {
-			return s.Ino
+		if _, err := e.db.Stat(ctx, s.Ino); !isGone(err) {
+			return s.Ino, err
 		}
-		if x, err := e.ns.Lookup(ctx, s.Parent, s.Name); err == nil {
-			if o, err := e.ing.Stat(ctx, x.Ino); err == nil && o.Ino == s.Ino {
-				return x.Ino
+		x, err := e.db.Lookup(ctx, s.Parent, s.Name)
+		if err == nil {
+			o, err := e.ing.Stat(ctx, x.Ino)
+			if err == nil && o.Ino == s.Ino {
+				return x.Ino, nil
 			}
-			return s.Ino
+			if isGone(err) {
+				err = nil
+			}
+			return s.Ino, err
+		}
+		if !isGone(err) && !errors.Is(err, nsdb.ErrNotDir) {
+			return s.Ino, err
 		}
 		// Is it the folder that has another number?
 		p, err := e.ing.Stat(ctx, s.Parent)
-		if err != nil {
-			return s.Ino
+		if isGone(err) {
+			return s.Ino, nil
+		} else if err != nil {
+			return s.Ino, err
 		}
-		to := d.canon(ctx, e, &p)
-		if to == s.Parent {
-			return s.Ino
+		to, err := d.canon(ctx, e, &p)
+		if err != nil || to == s.Parent {
+			return s.Ino, err
 		}
 		s = &ingest.Stat{Ino: s.Ino, Parent: to, Name: s.Name}
 	}
-	return s.Ino
+	return s.Ino, nil
 }
 
 // renumber moves n to another number in the log, and tells the caller.

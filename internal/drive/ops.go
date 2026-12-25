@@ -42,7 +42,7 @@ func ofEntry(e *nsdb.Entry) info {
 
 // ofStat takes over an answer of ingest. If the inode is in the log, that is where
 // its number comes from.
-func (d *Drive) ofStat(ctx context.Context, e *engine, s *ingest.Stat) info {
+func (d *Drive) ofStat(ctx context.Context, e *engine, s *ingest.Stat) (info, error) {
 	i := info{
 		ino: s.Ino, typ: s.Type, place: metalog.Place{Parent: s.Parent, Name: s.Name}, mode: s.Mode, mtime: s.Mtime, size: s.Size,
 		target: s.Target, pending: s.Pending,
@@ -59,9 +59,13 @@ func (d *Drive) ofStat(ctx context.Context, e *engine, s *ingest.Stat) info {
 		}
 		d.mu.Unlock()
 	} else {
-		i.ino = d.canon(ctx, e, s)
+		to, err := d.canon(ctx, e, s)
+		if err != nil {
+			return i, err
+		}
+		i.ino = to
 	}
-	return i
+	return i, nil
 }
 
 // find looks up a name.
@@ -80,9 +84,9 @@ func (d *Drive) find(ctx context.Context, e *engine, dir uint64, name string) (i
 	if err != nil {
 		return info{}, err
 	}
-	i := d.ofStat(ctx, e, &s)
+	i, err := d.ofStat(ctx, e, &s)
 	i.place = at
-	return i, nil
+	return i, err
 }
 
 // stat describes an inode.
@@ -98,7 +102,7 @@ func (d *Drive) stat(ctx context.Context, e *engine, ino uint64) (info, error) {
 	if err != nil {
 		return info{}, err
 	}
-	return d.ofStat(ctx, e, &s), nil
+	return d.ofStat(ctx, e, &s)
 }
 
 // attr is what the caller gets of i. d.mu is held.
@@ -274,7 +278,10 @@ func (d *Drive) list(ctx context.Context, e *engine, dir uint64, after string, l
 			if s.Type != metalog.TypeDir {
 				return nil, ingest.ErrNotDir
 			}
-			i := d.ofStat(ctx, e, &s)
+			i, err := d.ofStat(ctx, e, &s)
+			if err != nil {
+				return nil, err
+			}
 			dir, isNew = i.ino, i.pending
 		}
 		over := e.ing.Overlay(dir) // before the namespace, see "What is touched"
