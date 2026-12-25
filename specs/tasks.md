@@ -439,6 +439,12 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   2. Only when v3 has replaced it in daily use: the v1/v2 write paths and the old cache
      (`pipeline`, `vfs/writes`, `vfs/nfs`, `fscore`, `cache`, `meta`). Until then it is the
      version that the owner uses, and macOS has no other.
+- [ ] T6-18 One program and one command to install it. **Wanted by the owner 2026-12-25.** `ospacefs`
+  has the daemon in it, so `go install .../cmd/ospacefs@latest` is enough; version numbers;
+  `ospacefs setup` for the keys; `mount` of an unknown name makes no old drive on Linux; release
+  files for linux amd64 and arm64 with checksums and licences, a workflow for tags, install.sh,
+  README. First release v0.1.0, published only with the owner's OK. Before it: T6-D11.
+  Tried 2026-12-25: `go install .../cmd/...@m6-scale` works in an empty folder, 78 s, two programs.
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
 macOS code must keep compiling. v3 stays off by default there until tested on a real Mac.
