@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -902,4 +903,195 @@ func TestFillBlames(t *testing.T) {
 	check(t, stillMissing([]Missing{{Ino: 32}}, part))
 	wantErr(t, stillMissing([]Missing{{Ino: 32}, {Ino: 30}}, part), ErrDamaged)
 	wantErr(t, stillMissing([]Missing{{Ino: 31}}, part), ErrDamaged)
+}
+
+// TestFillMany: files that are added together end in the same rows as those added one
+// by one, whatever has happened to them since the checkpoint.
+func TestFillMany(t *testing.T) {
+	t.Parallel()
+	const files = 300
+	full, m := newMadeDB(t, t.TempDir())
+	packs := []pack.ID{pack.NewID(), pack.NewID(), pack.NewID()}
+	recs := []metalog.Record{addPack(packs[0], pack.KindData), addPack(packs[1], pack.KindData), addPack(packs[2], pack.KindData),
+		mkdir(2, 1, "big"), mkdir(3, 1, "loaded"), mkdir(4, 1, "cold")}
+	var made []*metalog.CreateRecord
+	content := func(i int) metalog.Content {
+		// Many have the same chunk, often in another pack, and some a long content.
+		var chunks []metalog.Chunk
+		for j := range []int{0, 1, 1, 2, 20}[i%5] {
+			chunks = append(chunks, metalog.PackedChunk(testRef(packs[m.r.IntN(3)], fmt.Sprint(m.r.IntN(files)), int64(10*j))))
+		}
+		return metalog.NewContent(chunks...)
+	}
+	for i := range files {
+		n := metalog.Inode{Ino: m.r.Uint64()>>1 | 1<<40, Parent: 2, Name: fmt.Sprintf("f%04d", i), Type: metalog.TypeFile, Ver: uint64(i + 1)}
+		switch i % 40 {
+		case 0:
+			n.Type, n.Ver = metalog.TypeDir, 0
+		case 1:
+			n.Type, n.Ver, n.Target = metalog.TypeSymlink, 0, strings.Repeat("x", i)
+		case 2:
+			n.Origin = 5
+			fallthrough
+		default:
+			n.Content = content(i)
+		}
+		made = append(made, &metalog.CreateRecord{Inode: n})
+		recs = append(recs, made[i])
+	}
+	check(t, full.Apply(ctx, m.segment([][]metalog.Record{recs})))
+	base := dump(t, full)
+	open := func() *partly {
+		p := newPartly(t, openDB(t, t.TempDir()), base, noFolder)
+		check(t, p.loadDir(ctx, 1))
+		check(t, p.loadDir(ctx, 3))
+		return p
+	}
+	together, single := open(), open()
+
+	tables := []string{"meta", "entries", "contents", "copies", "aliases", "dirs", "patches", "packs", "remaps", "streams", "txns", "chunks"}
+	same := func(when string) {
+		t.Helper()
+		var rows [2]map[string][]string
+		for i, d := range []*DB{together.DB, single.DB} {
+			rows[i] = map[string][]string{}
+			check(t, d.read(ctx, func(v *view) error {
+				for _, table := range tables {
+					for _, r := range query(t, v.conn, "SELECT * FROM "+table+" ORDER BY 1, 2") {
+						if table != "meta" || r[0] != int64(metaChecked) { // a time
+							rows[i][table] = append(rows[i][table], fmt.Sprint(r))
+						}
+					}
+				}
+				return nil
+			}))
+		}
+		for _, table := range tables {
+			if !slices.Equal(rows[0][table], rows[1][table]) {
+				t.Fatalf("%s: %s has other rows (%d and %d)", when, table, len(rows[0][table]), len(rows[1][table]))
+			}
+		}
+	}
+	// change does something to every second file, before or after it is loaded.
+	fresh := uint64(1000)
+	change := func() {
+		var recs []metalog.Record
+		for i, c := range made {
+			ino, at := c.Inode.Ino, m.places[c.Inode.Ino]
+			if at == (metalog.Place{}) || c.Inode.Type == metalog.TypeDir || i%40 == 2 {
+				continue
+			}
+			fresh++
+			switch m.r.IntN(12) {
+			case 0:
+				recs = append(recs, &metalog.RemoveRecord{Ino: ino})
+				made[i] = &metalog.CreateRecord{}
+			case 1: // the name goes to a new file
+				recs = append(recs, &metalog.RemoveRecord{Ino: ino}, mkfile(fresh, at.Parent, at.Name))
+				made[i] = &metalog.CreateRecord{}
+			case 2:
+				recs = append(recs, &metalog.RenameRecord{Ino: ino, Parent: 2, Name: fmt.Sprintf("%s-%d", at.Name, fresh)})
+			case 3, 4:
+				recs = append(recs, &metalog.RenameRecord{Ino: ino, Parent: 3 + uint64(i%2), Name: fmt.Sprint("moved-", fresh)})
+			case 5:
+				mode := uint32(0o600)
+				recs = append(recs, &metalog.AttrRecord{Ino: ino, Mode: &mode})
+			case 6:
+				if c.Inode.Type == metalog.TypeFile {
+					recs = append(recs, &metalog.WriteRecord{Ino: ino, Base: c.Inode.Ver, Ver: fresh, Content: content(m.r.IntN(5))})
+					c.Inode.Ver = fresh
+				}
+			}
+		}
+		recs = append(recs, mkfile(fresh+1, 2, fmt.Sprint("f0150-new-", fresh)))
+		fresh++
+		s := m.segment([][]metalog.Record{recs})
+		for _, d := range []*DB{full, together.DB, single.DB} {
+			check(t, d.Apply(ctx, s))
+		}
+	}
+	change()
+	same("changed")
+
+	asked := together.entries(2)
+	slices.SortFunc(asked, func(a, b *metalog.Inode) int { return cmp.Compare(a.Name, b.Name) })
+	// All kinds have to occur, or nothing is tested.
+	var free, byName, gone, elsewhere int
+	for some := range slices.Chunk(asked, files/3) {
+		undo := errors.New("undo")
+		err := together.update(ctx, func(x *tx) error {
+			k, err := x.knownAmong(some)
+			if err != nil {
+				return err
+			}
+			if k == nil {
+				t.Error("files are looked at one by one")
+				return undo
+			}
+			for _, n := range some {
+				r := must[*row](t)(x.entry(n.Ino))
+				switch {
+				case k.names[n.Name]:
+					byName++
+				case k.inos[n.Ino]:
+					gone++
+				case r != nil:
+					elsewhere++
+				default:
+					free++
+				}
+			}
+			return undo
+		})
+		if err != undo {
+			t.Fatal(err)
+		}
+		must[[]Missing](t)(together.Fill(ctx, base.pos.Seq, Part{Inodes: some}))
+		for _, n := range some {
+			must[[]Missing](t)(single.Fill(ctx, base.pos.Seq, Part{Inodes: []*metalog.Inode{n}}))
+		}
+		same("filled")
+		change()
+		same("changed after that")
+		// What is known already is not added again.
+		for _, p := range []*partly{together, single} {
+			must[[]Missing](t)(p.Fill(ctx, base.pos.Seq, Part{Inodes: some}))
+		}
+		same("filled again")
+	}
+	if min(free, byName, gone, elsewhere) == 0 {
+		t.Errorf("%d not known, %d names known, %d removed, %d elsewhere", free, byName, gone, elsewhere)
+	}
+	for _, p := range []*partly{together, single} {
+		p.loadAll()
+		check(t, p.Check(ctx))
+		if digest(t, p.DB) != digest(t, full) {
+			t.Error("fully loaded, the state is another one")
+		}
+	}
+	same("fully loaded")
+
+	// A part that contradicts the state is refused as a whole.
+	p := open()
+	var stray []*metalog.Inode
+	for i := range 100 {
+		stray = append(stray, &metalog.Inode{Ino: uint64(i + 100), Parent: 3, Name: fmt.Sprint(i), Type: metalog.TypeFile, Ver: 1})
+	}
+	twin, copied := *asked[50], *asked[50]
+	twin.Ino++
+	copied.Ino, copied.Name, copied.Origin = 99, "copy", 9
+	before := rowsIn(t, p.DB, "entries")
+	for name, part := range map[string][]*metalog.Inode{
+		"two inodes with one name": append(slices.Clone(asked[:100]), &twin),
+		"not a known copy":         append(slices.Clone(asked[:100]), &copied),
+		"new in a loaded folder":   stray,
+		"after another folder":     append(slices.Clone(asked[:100]), stray...),
+	} {
+		if err := second(p.Fill(ctx, base.pos.Seq, Part{Inodes: part})); !errors.Is(err, metalog.ErrDiverged) || errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if n := rowsIn(t, p.DB, "entries"); n != before {
+			t.Errorf("%s: %d entries, not %d", name, n, before)
+		}
+	}
 }
