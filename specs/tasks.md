@@ -415,10 +415,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
-- [ ] T6-D7 Repair of a poisoned log. **Before v3 holds real data (T6-16).** Record type 14
-  voids a transaction that healthy machines refuse, and judges its operations again so the
-  save survives as a conflict copy. Only a freshly rebuilt, complete replica may write it.
-  Prototype: `TestR07VoidRecord` in the T6-07 review tests.
+- [ ] T6-D7 Repair of a poisoned log, in two parts. Design reviewed 2026-12-25; it replaces
+  the void record (type 14) of ADR-023 by a healed checkpoint.
+  **Part A, before T6-16:** tests that today's build stops cleanly at a ROOT of a newer
+  format, keeps its write log and reports nothing as saved that isn't; ROOT is read every
+  10 minutes; in `internal/drive` no rebuild and a clear message then. No new format.
+  **Part B, after T6-16:** `ospacefs repair`: a dry run that names every affected file, then
+  freeze by raising ROOT's format, wait, write the healed checkpoint, one swap of ROOT.
+  Needs all machines updated. Covers a reused inode number and lost segments too.
 - [x] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
   → **Done 2026-12-25**: `store.WithServerTime`, `StoredRoot.ServerTime` and `MayTruncate`.
