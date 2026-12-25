@@ -627,10 +627,10 @@ func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(ctx c
 // Remove deletes an entry: an empty folder if rmdir is set, anything else if not.
 // Open files can still be used.
 func (d *Drive) Remove(ctx context.Context, dir uint64, name string, rmdir bool) error {
-	d.names.Lock()
-	defer d.names.Unlock()
 	defer kick(d.keep)
 	return d.change(ctx, func(ctx context.Context, e *engine) error {
+		d.names.Lock() // here, so that it is not held while change waits for something
+		defer d.names.Unlock()
 		parent, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
@@ -694,10 +694,10 @@ func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint
 	if err := tooLong(newName); err != nil {
 		return err
 	}
-	d.names.Lock()
-	defer d.names.Unlock()
 	defer kick(d.keep)
 	return d.change(ctx, func(ctx context.Context, e *engine) error {
+		d.names.Lock() // here, so that it is not held while change waits for something
+		defer d.names.Unlock()
 		from, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
