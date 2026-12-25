@@ -1,7 +1,9 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -76,3 +78,21 @@ func (s claimSet) stale(base *proto.Manifest) bool {
 	}
 	return false
 }
+
+var errStale = errors.New("pipeline: blocks were uploaded too long ago for a manifest")
+
+// freshBody is the body of a manifest. The store reads it anew each time it tries the
+// request, and between two tries the machine can sleep.
+type freshBody struct {
+	r     *bytes.Reader // not embedded: a store must not find another way to read it
+	stale func() bool
+}
+
+func (b *freshBody) Read(p []byte) (int, error) {
+	if b.stale() {
+		return 0, errStale
+	}
+	return b.r.Read(p)
+}
+
+func (b *freshBody) Seek(offset int64, whence int) (int64, error) { return b.r.Seek(offset, whence) }

@@ -3,10 +3,20 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/minio/minio-go/v7"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
@@ -234,7 +244,7 @@ func TestLateManifest(t *testing.T) {
 				Version: 2, FileUUID: "f", Space: "sp", Path: "f", Size: cbs, BlockSize: cbs, MtimeUnix: 1,
 				Blocks: []proto.Block{{Key: key, Len: cbs}},
 			}
-			if err := m.c.putManifest(t.Context(), man); err != nil {
+			if err := m.c.putManifest(t.Context(), man, nil); err != nil {
 				t.Error(err)
 			}
 		}))
@@ -296,6 +306,183 @@ func TestSleepDuringCommit(t *testing.T) {
 		}
 		m.want("new", append(bytes.Clone(data[:2*cbs]), "END"...))
 	})
+}
+
+// The machine sleeps between two tries of the request for the manifest.
+func TestSleepDuringManifestPut(t *testing.T) {
+	data := bytes.Join([][]byte{blockPayload(t, 1, int(cbs)), []byte("end")}, nil)
+	bothForms(t, func(t *testing.T, m *twoMachines) {
+		m.b.set(once("put", "/files/", func() {
+			m.pass(2 * BlockAge)
+			if m.mount(m.mem) == 0 {
+				t.Error("setup: nothing was deleted")
+			}
+		}), nil)
+		m.store("new", data)
+		m.want("new", data)
+	})
+}
+
+// A block that was there already counts from its upload, not from when it was found.
+func TestFoundBlockGetsOld(t *testing.T) {
+	m := newTwoMachines(t, true)
+	data := blockPayload(t, 1, int(cbs))
+	m.remove("old", m.store("old", data))
+	m.pass(reuseLimit - time.Hour)
+	var puts atomic.Int32
+	late := once("put", "/files/", func() {
+		if puts.Load() != 0 {
+			t.Error("setup: the blocks were not found")
+		}
+		m.pass(2 * time.Hour)
+	})
+	m.b.set(func(op, key string) error {
+		if op == "put" && strings.Contains(key, "/blocks/") {
+			puts.Add(1)
+		}
+		return late(op, key)
+	}, nil)
+	m.store("new", data)
+	if puts.Load() == 0 {
+		t.Error("the manifest counts on blocks that are too old")
+	}
+}
+
+// The machine sleeps between two tries with the real client, which repeats the request by itself.
+func TestStaleBetweenTries(t *testing.T) {
+	unit := minio.DefaultRetryUnit
+	minio.DefaultRetryUnit = time.Millisecond
+	defer func() { minio.DefaultRetryUnit = unit }()
+	var broken, whole atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); r.Method != http.MethodPut || err != nil {
+			return
+		}
+		if broken.CompareAndSwap(0, 1) {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				c.Close()
+			}
+			return
+		}
+		whole.Add(1)
+	}))
+	defer srv.Close()
+	b, err := store.OpenS3(config.Storage{
+		Endpoint: srv.URL, Region: "us-east-1", Bucket: "bkt", AccessKeyID: "test", SecretAccessKey: "test-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	man := &proto.Manifest{
+		Version: 1, FileUUID: "f", Space: "sp", Path: "f", Size: 1, BlockSize: cbs, MtimeUnix: 1,
+		Blocks: []proto.Block{{Key: payloadKey([]byte("x")), Len: 1}},
+	}
+	c := &Committer{b: b}
+	if err := c.putManifest(t.Context(), man, func() bool { return broken.Load() > 0 }); !errors.Is(err, errStale) || whole.Load() > 0 {
+		t.Errorf("%v, stored %d times", err, whole.Load())
+	}
+	broken.Store(0)
+	if err := c.putManifest(t.Context(), man, func() bool { return false }); err != nil || whole.Load() != 1 {
+		t.Errorf("not stale: %v, stored %d times", err, whole.Load())
+	}
+}
+
+// slow is a server that takes long for some requests.
+type slow struct {
+	store.Backend
+	takes func(op, key string) time.Duration
+}
+
+func (b *slow) wait(ctx context.Context, op, key string) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(b.takes(op, key)):
+		return nil
+	}
+}
+
+func (b *slow) List(ctx context.Context, prefix string) ([]store.ObjectInfo, error) {
+	if err := b.wait(ctx, "list", prefix); err != nil {
+		return nil, err
+	}
+	return b.Backend.List(ctx, prefix)
+}
+
+func (b *slow) Stat(ctx context.Context, key string) (store.ObjectInfo, error) {
+	if err := b.wait(ctx, "stat", key); err != nil {
+		return store.ObjectInfo{}, err
+	}
+	return b.Backend.Stat(ctx, key)
+}
+
+func (b *slow) Delete(ctx context.Context, key string) error {
+	if err := b.wait(ctx, "delete", key); err != nil {
+		return err
+	}
+	return b.Backend.Delete(ctx, key)
+}
+
+// A mount waits only so long for the clean-up. What is left goes away at later ones.
+func TestCleanUpTakesLong(t *testing.T) {
+	const blocks = 1000
+	hang := func(op, part string, from int32) func(string, string) time.Duration {
+		var n atomic.Int32
+		return func(o, key string) time.Duration {
+			if o == op && strings.Contains(key, part) && n.Add(1) >= from {
+				return 1000 * time.Hour
+			}
+			return 0
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		takes func(op, key string) time.Duration
+		bound int64
+		least int // blocks that go at the first mount
+	}{
+		{"slow", func(string, string) time.Duration { return 100 * time.Millisecond }, blocks, 350},
+		{"bound", func(string, string) time.Duration { return 100 * time.Millisecond }, 20, 20},
+		{"list of blocks hangs", hang("list", "/blocks/", 1), blocks, 0},
+		{"second look hangs", hang("list", "/files/", 2), blocks, 0},
+		{"stat hangs", hang("stat", "/blocks/", 21), blocks, 20},
+		{"delete hangs", hang("delete", "/blocks/", 21), blocks, 20},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mem := store.NewMemory()
+				for i := range blocks {
+					data := fmt.Appendf(nil, "block %d", i)
+					if err := mem.Put(t.Context(), proto.BlockKey("sp", payloadKey(data)), bytes.NewReader(data), int64(len(data))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(2 * BlockAge)
+				mount := func(b store.Backend, bound int64) int {
+					t.Helper()
+					stored, err := storageIndex(t.Context(), b, "sp", nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					began := time.Now()
+					n, err := deleteOrphans(t.Context(), b, "sp", stored,
+						RecoverOpts{MaxOrphanDeletes: bound, MinAge: BlockAge, OrphanTime: 10 * time.Second})
+					if took := time.Since(began); err != nil || took > 10*time.Second {
+						t.Errorf("%v after %v", err, took)
+					}
+					return n
+				}
+				n := mount(&slow{mem, c.takes}, c.bound)
+				if n < c.least || n == blocks || int64(n) > c.bound {
+					t.Errorf("%d blocks deleted, want at least %d", n, c.least)
+				}
+				if again := mount(mem, blocks); n+again != blocks {
+					t.Errorf("%d and then %d blocks deleted, want %d", n, again, blocks)
+				}
+			})
+		})
+	}
 }
 
 // Garbage goes away when it is old enough, and not before.

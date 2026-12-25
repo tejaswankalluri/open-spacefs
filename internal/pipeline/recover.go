@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ type RecoverStats struct {
 type RecoverOpts struct {
 	MaxOrphanDeletes int64            // bound deletions per sweep (default 1000)
 	MinAge           time.Duration    // of an orphan; 0 means BlockAge, and less than 0 any (tests)
+	OrphanTime       time.Duration    // for the whole orphan scan (default 10 s)
 	Now              func() time.Time // injectable clock (tests)
 	Log              *slog.Logger     // nil → slog.Default()
 }
@@ -45,8 +47,8 @@ type RecoverOpts struct {
 //     only evidence to discard.
 //  2. Throttled orphan scan: block objects not referenced by any current
 //     manifest are deleted up to MaxOrphanDeletes, if they are old enough that no
-//     machine can be about to store a manifest with them, see BlockAge. Leftovers
-//     wait for the next mount.
+//     machine can be about to store a manifest with them, see BlockAge. The mount
+//     waits for this, so it ends after OrphanTime. Leftovers wait for the next mount.
 func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 	space, stagingDir string, opts RecoverOpts,
 ) (*RecoverStats, error) {
@@ -55,6 +57,9 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 	}
 	if opts.MinAge == 0 {
 		opts.MinAge = BlockAge
+	}
+	if opts.OrphanTime <= 0 {
+		opts.OrphanTime = 10 * time.Second
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -91,7 +96,7 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 		return stats, err
 	}
 
-	orphans, err := deleteOrphans(ctx, b, space, stored, opts.MinAge, opts.MaxOrphanDeletes)
+	orphans, err := deleteOrphans(ctx, b, space, stored, opts)
 	if err != nil {
 		return stats, err
 	}
@@ -266,16 +271,28 @@ func isManifestKey(key, prefix string) bool {
 	return uuid != "" && !strings.Contains(uuid, "/") && strings.HasSuffix(uuid, ".manifest.json")
 }
 
-// deleteOrphans removes unreferenced block objects up to the bound. Reading stored can have
-// taken long, and the machine can have slept since, so it looks at the manifests once more
-// before the first block goes, and at the age of each block right before that one goes.
-func deleteOrphans(ctx context.Context, b store.Backend, space string,
-	stored *index, minAge time.Duration, maxDeletes int64,
-) (int, error) {
+// deleteOrphans removes unreferenced block objects up to the bound, and for OrphanTime at
+// most. Reading stored can have taken long, and the machine can have slept since, so it
+// looks at the manifests once more before the first block goes, and at the age of each
+// block right before that one goes.
+func deleteOrphans(ctx context.Context, b store.Backend, space string, stored *index, opts RecoverOpts) (int, error) {
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, opts.OrphanTime)
+	defer cancel()
+	timeUp := func() bool { return ctx.Err() != nil && parent.Err() == nil }
+	unfinished := func(deleted int64) {
+		slog.Warn("pipeline: the clean-up of unused blocks is not finished; the next mount goes on",
+			"space", space, "deleted", deleted)
+	}
+
 	prefix := proto.BlockKey(space, "")
 	var at store.ServerTime
 	objs, err := b.List(store.WithServerTime(ctx, &at), prefix)
 	if err != nil {
+		if timeUp() {
+			unfinished(0)
+			return 0, nil
+		}
 		return 0, fmt.Errorf("pipeline: orphan scan list: %w", err)
 	}
 	var orphans []string
@@ -283,7 +300,7 @@ func deleteOrphans(ctx context.Context, b store.Backend, space string,
 	for _, o := range objs {
 		switch key := o.Key[len(prefix):]; {
 		case stored.blocks[key]:
-		case oldEnough(o.ModTime, at.Time(), minAge):
+		case oldEnough(o.ModTime, at.Time(), opts.MinAge):
 			orphans = append(orphans, key)
 		default:
 			young++
@@ -291,38 +308,72 @@ func deleteOrphans(ctx context.Context, b store.Backend, space string,
 	}
 	if young > 0 {
 		slog.Info("pipeline: unused blocks are left for a later mount, another machine may be saving a file with them",
-			"space", space, "blocks", young, "min_age", minAge)
+			"space", space, "blocks", young, "min_age", opts.MinAge)
 	}
 	if len(orphans) == 0 {
 		return 0, nil
 	}
 	if stored, err = storageIndex(ctx, b, space, stored); err != nil {
+		if timeUp() {
+			unfinished(0)
+			return 0, nil
+		}
 		return 0, err
 	}
-	deleted := 0
-	for i, key := range orphans {
-		if stored.blocks[key] {
-			continue
-		}
-		if int64(deleted) >= maxDeletes {
-			slog.Warn("pipeline: orphan sweep bound reached; leftovers deferred",
-				"space", space, "remaining", len(orphans)-i)
-			break
-		}
-		if minAge > 0 {
-			uploaded, _, err := uploadTime(ctx, b, space, key)
-			if err != nil && !store.IsNotFound(err) {
-				slog.Error("pipeline: orphan is left, its age is unknown", "key", key, "err", err)
+	orphans = slices.DeleteFunc(orphans, func(key string) bool { return stored.blocks[key] })
+
+	var (
+		mu               sync.Mutex
+		next             int   // of orphans
+		running, deleted int64 // together never more than the bound
+		wg               sync.WaitGroup
+	)
+	for range min(orphanWorkers, len(orphans)) {
+		wg.Go(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for next < len(orphans) && running+deleted < opts.MaxOrphanDeletes && ctx.Err() == nil {
+				key := orphans[next]
+				next++
+				running++
+				mu.Unlock()
+				gone, err := deleteOrphan(ctx, b, space, key, stored.at, opts.MinAge)
+				mu.Lock()
+				running--
+				if gone {
+					deleted++
+				} else if err != nil && ctx.Err() == nil {
+					slog.Error("pipeline: unused block is left", "key", key, "err", err)
+				}
 			}
-			if err != nil || !oldEnough(uploaded, stored.at, minAge) {
-				continue
-			}
-		}
-		if derr := b.Delete(ctx, proto.BlockKey(space, key)); derr != nil && !store.IsNotFound(derr) {
-			slog.Error("pipeline: orphan delete failed", "key", key, "err", derr)
-			continue
-		}
-		deleted++
+		})
 	}
-	return deleted, nil
+	wg.Wait()
+	if err := parent.Err(); err != nil {
+		return int(deleted), err
+	}
+	if next < len(orphans) || timeUp() {
+		unfinished(deleted)
+	}
+	return int(deleted), nil
+}
+
+const orphanWorkers = 8
+
+// deleteOrphan deletes a block that is in no manifest that was listed at that time, if it
+// is old enough.
+func deleteOrphan(ctx context.Context, b store.Backend, space, key string, listed time.Time, minAge time.Duration) (bool, error) {
+	if minAge > 0 {
+		uploaded, _, err := uploadTime(ctx, b, space, key)
+		if store.IsNotFound(err) || err == nil && !oldEnough(uploaded, listed, minAge) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := b.Delete(ctx, proto.BlockKey(space, key)); err != nil && !store.IsNotFound(err) {
+		return false, err
+	}
+	return true, nil
 }

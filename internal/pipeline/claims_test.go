@@ -456,7 +456,7 @@ func TestOtherMachine(t *testing.T) {
 		// Its file with the same content is only in the list.
 		man := fetchRemote(t, r.b, "sp", "f")
 		man.FileUUID, man.Path = "theirs", "theirs"
-		if err := (&Committer{b: r.b}).putManifest(t.Context(), man); err != nil {
+		if err := (&Committer{b: r.b}).putManifest(t.Context(), man, nil); err != nil {
 			t.Fatal(err)
 		}
 		r.remove("f", s)

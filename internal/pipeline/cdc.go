@@ -110,10 +110,13 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 		if err := blocks.Err(); err != nil {
 			return nil, err
 		}
-		if claims.stale(remote) {
+		stale := func() bool { return claims.stale(remote) }
+		if stale() {
 			continue // the machine has slept; composeCDC uploads them again
 		}
-		if err := c.putManifest(ctx, man); err != nil {
+		if err := c.putManifest(ctx, man, stale); errors.Is(err, errStale) {
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 		sup := supersededKeys(remote, man)

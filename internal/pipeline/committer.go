@@ -103,11 +103,14 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 		if err := blocks.Err(); err != nil {
 			return nil, err
 		}
-		if claims.stale(remote) {
+		stale := func() bool { return claims.stale(remote) }
+		if stale() {
 			continue // the machine has slept; compose uploads them again
 		}
 
-		if err := c.putManifest(ctx, man); err != nil {
+		if err := c.putManifest(ctx, man, stale); errors.Is(err, errStale) {
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 
@@ -320,13 +323,18 @@ func (c *Committer) fetchManifest(ctx context.Context, s *Session) (*proto.Manif
 	return man, nil
 }
 
-func (c *Committer) putManifest(ctx context.Context, man *proto.Manifest) error {
+// putManifest stores man, but does not begin to once stale says so; nil never does.
+func (c *Committer) putManifest(ctx context.Context, man *proto.Manifest, stale func() bool) error {
 	var buf bytes.Buffer
 	if err := man.Encode(&buf); err != nil {
 		return err
 	}
 	key := proto.ManifestKey(man.Space, man.FileUUID)
-	err := c.b.Put(ctx, key, bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	var body io.Reader = bytes.NewReader(buf.Bytes())
+	if stale != nil {
+		body = &freshBody{bytes.NewReader(buf.Bytes()), stale}
+	}
+	err := c.b.Put(ctx, key, body, int64(buf.Len()))
 	c.gc.maybeStored(man) // after an error it can be there, too
 	if err != nil {
 		return fmt.Errorf("pipeline: put %s: %w", key, err)
