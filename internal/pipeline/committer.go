@@ -93,7 +93,7 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 			return nil, fmt.Errorf("pipeline: composed invalid manifest: %w", err)
 		}
 		// No-op commit: nothing dirty and composition matches what is stored.
-		if remote != nil && sameContent(man, remote) {
+		if remote != nil && sameContent(man, remote) && s.sameTime(remote) {
 			return &CommitResult{Manifest: remote}, nil
 		}
 		if err := blocks.Err(); err != nil {

@@ -100,7 +100,7 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 			return nil, fmt.Errorf("pipeline: composed invalid CDC manifest: %w", err)
 		}
 		// No-op commit: composition matches what is stored.
-		if remote != nil && sameContent(man, remote) {
+		if remote != nil && sameContent(man, remote) && s.sameTime(remote) {
 			c.markCommittedSpans(s, fv)
 			return &CommitResult{Manifest: remote}, nil
 		}

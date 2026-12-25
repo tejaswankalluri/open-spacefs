@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
+	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
 // ErrNotStaged is returned by Session.ReadAt when a requested range must be
@@ -154,11 +155,20 @@ func (s *Session) Mtime() time.Time {
 	return s.mtime
 }
 
-// SetMtime sets it to what a program wants. The next change sets it again.
+// SetMtime sets it to what a program wants. The next change sets it again. A commit that
+// runs may have the time before, so it does not count as having everything.
 func (s *Session) SetMtime(t time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mtime = t
+	s.seq++
+}
+
+// sameTime reports whether a stored version has the time of the last change, if there was
+// one here.
+func (s *Session) sameTime(man *proto.Manifest) bool {
+	t := s.Mtime()
+	return t.IsZero() || t.Unix() == man.MtimeUnix
 }
 
 // mtimeUnix is Mtime for a manifest.

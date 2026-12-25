@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -214,15 +215,18 @@ func TestStagedFilesThatCannotBeMoved(t *testing.T) {
 	}
 }
 
-// duringPut calls do in the middle of the first upload.
+// duringPut calls do in the middle of the first upload, or the first one of a manifest.
 type duringPut struct {
 	store.Backend
-	once sync.Once
-	do   func()
+	manifest bool
+	once     sync.Once
+	do       func()
 }
 
 func (b *duringPut) Put(ctx context.Context, key string, r io.Reader, n int64) error {
-	b.once.Do(b.do)
+	if !b.manifest || strings.HasSuffix(key, ".manifest.json") {
+		b.once.Do(b.do)
+	}
 	return b.Backend.Put(ctx, key, r, n)
 }
 
@@ -273,5 +277,43 @@ func TestStagedBytesGoneDuringCommit(t *testing.T) {
 				t.Errorf("the bucket has neither the old nor the new file (%d bytes, want %d)", len(got), len(want))
 			}
 		})
+	}
+}
+
+// cp -p sets the time just when the bytes are uploaded. The next commit brings it.
+func TestTimeSetDuringCommit(t *testing.T) {
+	st := newTestStaging(t, 1<<22)
+	s, err := st.Open("sp", "u", testPath, cbs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteAt([]byte("data"), 0); err != nil {
+		t.Fatal(err)
+	}
+	mem := store.NewMemory()
+	set := time.Unix(1e9, 0)
+	b := &duringPut{Backend: mem, manifest: true, do: func() { s.SetMtime(set) }}
+	f, err := NewFlusher(b, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gc := NewGC(mem, 0, nil)
+	defer gc.Close()
+	c, err := NewCommitter(b, f, gc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.Seq()
+	for range 2 {
+		if _, err := c.Commit(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.Seq() == before {
+		t.Error("the first commit counts as having everything")
+	}
+	if man := fetchRemote(t, mem, "sp", "u"); man.MtimeUnix != set.Unix() {
+		t.Errorf("stored time %v", time.Unix(man.MtimeUnix, 0))
 	}
 }
