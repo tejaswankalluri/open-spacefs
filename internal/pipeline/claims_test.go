@@ -334,8 +334,9 @@ func TestCommitWaitsForTheDelete(t *testing.T) {
 				}
 				go func() { done <- r.commit(s) }()
 				select {
-				case <-done:
+				case err := <-done:
 					t.Error("does not wait")
+					done <- err
 				case <-time.After(50 * time.Millisecond):
 				}
 			})
@@ -416,6 +417,27 @@ func TestEarlyUploadForNothing(t *testing.T) {
 				t.Errorf("%d blocks are left", n)
 			}
 		})
+	}
+}
+
+// Two files have a block, one stored and one only uploaded so far. The first is removed, and
+// the GC passes over the block because of the second. If that is given up, the block goes.
+func TestPassedOverComesBack(t *testing.T) {
+	r := newGCRig(t, false)
+	data := blockPayload(t, 3, int(cbs))
+	old, s := r.store("old", data), r.write("new", data)
+	if err := r.f.FlushAll(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	r.remove("old", old)
+	r.gc.drain()
+	if r.blocks() != 1 {
+		t.Fatal("the session needs the block")
+	}
+	_ = s.Release()
+	r.gc.drain()
+	if n := r.blocks(); n != 0 {
+		t.Errorf("%d blocks are left", n)
 	}
 }
 
