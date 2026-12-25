@@ -33,12 +33,15 @@ import (
 
 // These tests stop real daemons with real FUSE drives. Only the bucket is not real.
 
-// TestMain also plays the daemon.
+// TestMain also plays the daemon and ospacefs.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "ospacefsd" {
-		minio.DefaultRetryUnit, minio.DefaultRetryCap = 5*time.Millisecond, 20*time.Millisecond
+	minio.DefaultRetryUnit, minio.DefaultRetryCap = 5*time.Millisecond, 20*time.Millisecond
+	switch filepath.Base(os.Args[0]) {
+	case "ospacefsd":
 		main()
 		return
+	case "ospacefs":
+		cli.Main()
 	}
 	os.Exit(m.Run())
 }

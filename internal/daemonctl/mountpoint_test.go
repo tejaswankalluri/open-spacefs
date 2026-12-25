@@ -84,6 +84,17 @@ func TestPrepareCarefully(t *testing.T) {
 	if err := prepareCarefully(dir); !errors.As(err, &e) || e.Code != "folder-in-use" {
 		t.Errorf("a mount that hangs: %v", err)
 	}
+	fakeSystem(t)
+	hangs := &Entry{Space: "photos", MountPoint: dir, PID: 1 << 30, ProcStart: "1", Format: FormatNew}
+	if err := SaveEntry(hangs); err != nil {
+		t.Fatal(err)
+	}
+	if err := hangs.CleanUp(); !errors.Is(err, errSilent) {
+		t.Errorf("a mount that hangs is said to be gone: %v", err)
+	}
+	if left, err := LoadEntry("photos"); left == nil {
+		t.Errorf("the entry of a mount that is still there is gone, %v", err)
+	}
 
 	mountInfo = filepath.Join(t.TempDir(), "none")
 	if err := prepareCarefully(t.TempDir()); err == nil {
@@ -180,7 +191,9 @@ func TestMountDoesNotLookAtMounted(t *testing.T) {
 	if saved, _ := LoadEntry("photos"); saved == nil || saved.Folder != "1a2b3c4d" {
 		t.Errorf("saved %+v", saved)
 	}
-	opts.Careful = func() bool { t.Error("asked"); return true }
+	old := statMount
+	statMount = func(string) error { t.Error("asked"); return nil }
+	defer func() { statMount = old }()
 	if _, err := SpawnAndWait(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "already mounted") {
 		t.Error(err)
 	}

@@ -14,7 +14,7 @@ import (
 // StatusCmd shows mounted spaces and live cache stats.
 type StatusCmd struct {
 	Space   string `arg:"" optional:"" help:"Limit to one space"`
-	Details bool   `name:"details" hidden:"" help:"New format: also show technical values"`
+	Details bool   `name:"details" help:"New format: also show technical values"`
 }
 
 type statusRow struct {
@@ -29,6 +29,11 @@ type statusRow struct {
 
 	Format string          `json:"format,omitempty"`
 	Status *control.Status `json:"status,omitempty"` // only of the new format
+
+	// Finishing: it is unmounted, but the daemon still uploads what is left.
+	Finishing bool `json:"finishing,omitempty"`
+
+	folder string // of the entry
 }
 
 func (c *StatusCmd) Run(ctx *Context) error {
@@ -59,9 +64,11 @@ func (c *StatusCmd) Run(ctx *Context) error {
 			AdminAddr:  e.AdminAddr,
 			LogPath:    e.LogPath,
 			Format:     e.Format,
+			folder:     e.Folder,
 		}
 		if alive && e.Socket != "" {
 			row.ask(&e)
+			row.Finishing = e.Finishing()
 		} else if alive && e.AdminAddr != "" {
 			var snap admin.Snapshot
 			if err := daemonctl.FetchStatus(e.AdminAddr, &snap); err != nil {
@@ -105,7 +112,13 @@ func (c *StatusCmd) Run(ctx *Context) error {
 			continue
 		}
 		if r.Format == daemonctl.FormatNew {
-			c.printNew(ctx, r)
+			// One that has ended may have left changes. That is one drive, so one entry.
+			var left *waitingRow
+			if i := slices.IndexFunc(waiting, func(w waitingRow) bool { return w.Space == r.Space && w.Folder == r.folder && !w.other }); i >= 0 && !*r.Alive {
+				w := waiting[i]
+				left, waiting = &w, slices.Delete(waiting, i, i+1)
+			}
+			c.printNew(ctx, r, left)
 			continue
 		}
 		alive := "dead"

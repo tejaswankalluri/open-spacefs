@@ -45,6 +45,9 @@ func TestSocketPathIsShort(t *testing.T) {
 		if p := Socket("/home/somebody-with-a-long-name/.local/state/open-spacefs", a); len(p) > 100 {
 			t.Errorf("%d bytes: %s", len(p), p)
 		}
+		if Socket("/a", a) == Socket("/b", a) {
+			t.Error("two daemons with one socket")
+		}
 	}
 }
 

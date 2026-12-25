@@ -73,12 +73,17 @@ func Dir(state string, a Address) string { return filepath.Join(Drives(state), a
 
 // Socket returns where the daemon of the drive listens. It is not in the folder of
 // the drive, as the path of a socket must be shorter than about 100 bytes.
+//
+// Two state folders are two computers for a drive: each can have a daemon. So the name
+// depends on the state folder too.
 func Socket(state string, a Address) string {
+	sum := sha256.Sum256([]byte(state))
+	name := a.ID() + "-" + hex.EncodeToString(sum[:4]) + ".sock"
 	run := os.Getenv("XDG_RUNTIME_DIR") // only this user can open it
 	if run == "" {
-		return filepath.Join(state, "run", a.ID()+".sock")
+		return filepath.Join(state, "run", name)
 	}
-	return filepath.Join(run, "open-spacefs", a.ID()+".sock")
+	return filepath.Join(run, "open-spacefs", name)
 }
 
 // Drive is the content of DriveFile.

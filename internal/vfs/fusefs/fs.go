@@ -59,6 +59,10 @@ type FS struct {
 	mu      sync.Mutex
 	next    fuseops.HandleID
 	handles map[fuseops.HandleID]any // *drive.Handle or *dirHandle
+	// writers has the ID of the file for each handle that can write, for WriteBack.
+	writers map[fuseops.HandleID]fuseops.InodeID
+	// lost is for Lost.
+	lost map[uint64]error
 	// sent has the names for which a CreateFileOp was sent back, and when.
 	sent map[sentName]time.Time
 	// cached is the Drive.Seq that the kernel's copy of the content of a file has.
@@ -78,7 +82,7 @@ func New(o Options) *FS {
 	}
 	fs := &FS{
 		o: o, uid: uint32(os.Getuid()), gid: uint32(os.Getgid()),
-		handles: map[fuseops.HandleID]any{}, cached: map[uint64]uint64{}, sent: map[sentName]time.Time{},
+		handles: map[fuseops.HandleID]any{}, writers: map[fuseops.HandleID]fuseops.InodeID{}, lost: map[uint64]error{}, cached: map[uint64]uint64{}, sent: map[sentName]time.Time{},
 	}
 	fs.inval = newNotifier(fs)
 	return fs
@@ -392,6 +396,7 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		}
 		fs.keep(a.ID) // the kernel begins anew here
 		op.Handle = fs.addHandle(h)
+		fs.writes(op.Handle, fuseops.InodeID(a.ID), fl)
 		return nil
 
 	case *fuseops.CreateLinkOp:
@@ -428,6 +433,7 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		})
 		if err == nil {
 			op.Handle = fs.addHandle(h)
+			fs.writes(op.Handle, op.Inode, fl)
 		}
 		return err
 
@@ -446,7 +452,9 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		h, err := fs.file(op.Handle)
 		if err == nil {
 			if op.OpContext.Pid == 0 || !writesHavePid {
-				_, err = h.WriteBack(ctx, op.Data, op.Offset)
+				if _, err = h.WriteBack(ctx, op.Data, op.Offset); err != nil {
+					fs.lose(uint64(op.Inode), err)
+				}
 			} else {
 				_, err = h.WriteAt(ctx, op.Data, op.Offset)
 			}
@@ -587,6 +595,7 @@ func (fs *FS) release(id fuseops.HandleID) error {
 	fs.mu.Lock()
 	h := fs.handles[id]
 	delete(fs.handles, id)
+	delete(fs.writers, id)
 	fs.mu.Unlock()
 	fs.closeHandle(h)
 	return nil

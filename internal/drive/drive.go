@@ -143,6 +143,7 @@ type Drive struct {
 	flow      chan struct{} // closed while halt is not held
 	logID     metalog.ID    // of the local state, zero until it is known
 	repairing error         // why there is no engine
+	broken    time.Time     // since when
 	// noCheckpoints is why no more are made until the next Open.
 	noCheckpoints error
 	checked       Checked
@@ -650,6 +651,8 @@ func (d *Drive) acquire(ctx context.Context) (*engine, error) {
 		case <-ready:
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-d.ctx.Done():
+			return nil, ErrClosed
 		case <-limit:
 			return nil, fmt.Errorf("%w: %v", ErrRepairing, why)
 		}
@@ -785,12 +788,13 @@ func (d *Drive) setHalt(err error) {
 
 // repair starts to replace e, unless that has begun. The caller still holds e.
 func (d *Drive) repair(e *engine, why error) {
+	now := time.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.eng != e || d.closed {
 		return
 	}
-	d.eng, d.ready, d.repairing = nil, make(chan struct{}), why
+	d.eng, d.ready, d.repairing, d.broken = nil, make(chan struct{}), why, now
 	d.wg.Go(func() {
 		d.cfg.Logger.Warn("drive: local state is opened again", "err", why)
 		d.replace(e, why)
@@ -990,9 +994,12 @@ type Status struct {
 	// Checked is the last full check of the local database since the start.
 	Checked  Checked
 	Position metalog.Position
-	Upload   ingest.Stats
-	Read     readpath.Stats
-	Cache    chunkcache.Stats
+	// Counted says that Upload is there. While the local state is being opened again, and
+	// after Close, nobody knows what is pending.
+	Counted bool
+	Upload  ingest.Stats
+	Read    readpath.Stats
+	Cache   chunkcache.Stats
 }
 
 // Parked is a change that cannot be uploaded.
@@ -1021,7 +1028,7 @@ func (d *Drive) Status(ctx context.Context) Status {
 		}
 		s.Parked = append(s.Parked, p)
 	}
-	why := d.halt
+	why, broken := d.halt, d.broken
 	if isNewer(why) {
 		s.Newer = why
 	} else {
@@ -1032,9 +1039,11 @@ func (d *Drive) Status(ctx context.Context) Status {
 		e.refs++
 	}
 	d.mu.Unlock()
+	pending := -1
 	if e != nil {
 		s.Connected = e.caught.Load()
-		s.Upload = e.ing.Stats()
+		s.Upload, s.Counted = e.ing.Stats(), true
+		pending = s.Upload.Pending
 		s.Position, _ = e.db.Position(ctx)
 		for i := range s.Parked {
 			p := &s.Parked[i]
@@ -1049,9 +1058,45 @@ func (d *Drive) Status(ctx context.Context) Status {
 		}
 		d.release(e)
 	}
-	s.Problem = d.problem(why, s.Upload.Pending)
+	s.Problem = d.problem(why, pending)
+	if s.Problem == "" && e == nil && s.Repairing != nil && time.Since(broken) > d.cfg.RepairWait {
+		// Whoever has waited got an error by now.
+		s.Problem = "What this computer has stored about the drive cannot be opened, so its files cannot be used. ospacefs keeps trying. The reason: " + s.Repairing.Error()
+	}
 	s.Read, s.Cache = d.fetch.Stats(), d.cache.Stats()
 	return s
+}
+
+// PathOf returns the path of what an Event is about, from its Parent and Name, like
+// Parked.Path. It asks the local disk, so OnEvent must not call it.
+func (d *Drive) PathOf(ctx context.Context, parent uint64, name string) string {
+	d.mu.Lock()
+	e := d.eng
+	if e != nil {
+		e.refs++
+	}
+	d.mu.Unlock()
+	if e == nil {
+		return ".../" + name
+	}
+	defer d.release(e)
+	return e.path(d.numbered(ctx, e), metalog.Place{Parent: parent, Name: name})
+}
+
+// PathOfFile is like PathOf for the file with an ID, as far as it is known where that is.
+func (d *Drive) PathOfFile(ctx context.Context, id uint64) string {
+	d.mu.Lock()
+	n := d.ids[id]
+	if n == nil {
+		d.mu.Unlock()
+		return ""
+	}
+	p := n.place
+	d.mu.Unlock()
+	if p.Name == "" {
+		return ""
+	}
+	return d.PathOf(ctx, p.Parent, p.Name)
 }
 
 func kick(c chan struct{}) {

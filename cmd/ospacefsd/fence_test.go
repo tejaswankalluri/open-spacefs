@@ -11,7 +11,8 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
-// This version cannot use a drive of storage v3. It says so and changes nothing there.
+// Files of an old version under a name that is locked for the new format. The tests of
+// package fence show what an old daemon does there.
 func TestFencedDrive(t *testing.T) {
 	r := newRig(t)
 	block := proto.BlockKey(testSpace, strings.Repeat("0", 64))
@@ -20,7 +21,7 @@ func TestFencedDrive(t *testing.T) {
 	r.b.objects[block] = []byte("unused")
 	r.b.mu.Unlock()
 	out, code := r.run("mount", testSpace, "--at", r.mnt)
-	if code == 0 || !strings.Contains(out+r.log(), "PLEASE-UPDATE-OSPACEFS") {
+	if code == 0 || !strings.Contains(out, "locked out") {
 		t.Errorf("mount: %d, %s\n%s", code, out, r.log())
 	}
 	if files, err := os.ReadDir(r.mnt); err == nil && len(files) > 0 {

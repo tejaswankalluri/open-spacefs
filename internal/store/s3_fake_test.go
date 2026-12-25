@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -566,9 +567,13 @@ func TestCheckConditionalWritesStaleReads(t *testing.T) {
 	for _, always := range []bool{false, true} {
 		t.Run(fmt.Sprint("always ", always), func(t *testing.T) {
 			f := newFakeS3(t)
-			var gets atomic.Int64
-			f.Before = func(w http.ResponseWriter, r *http.Request, _ string) bool {
-				if r.Method != http.MethodGet || (gets.Add(1)%2 == 0 && !always) {
+			var gets sync.Map // of each key, as two are read at the same time
+			f.Before = func(w http.ResponseWriter, r *http.Request, key string) bool {
+				if r.Method != http.MethodGet {
+					return false
+				}
+				n, _ := gets.LoadOrStore(key, new(atomic.Int64))
+				if n.(*atomic.Int64).Add(1)%2 == 0 && !always {
 					return false
 				}
 				s3test.Error(w, http.StatusNotFound, "NoSuchKey") // from before the write
