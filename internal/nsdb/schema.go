@@ -1,5 +1,7 @@
 package nsdb
 
+import "strings"
+
 // schemaVersion covers the pages, the tables and the encoding of their values. There are no
 // migrations: a database of another version is moved aside and rebuilt.
 const (
@@ -50,6 +52,9 @@ const (
 	dirNone     = 3 // there is no row; never stored
 )
 
+// dirsAtOnce is how many inodes sDirsAmong looks for.
+const dirsAtOnce = 100
+
 type stmtID int
 
 // Statements, prepared once per connection when first used.
@@ -72,6 +77,7 @@ const (
 	sEntryDel
 	sList
 	sListUnknown
+	sNames
 	sCount
 	sWalk
 	sContent
@@ -85,6 +91,7 @@ const (
 	sAliasPut
 	sAliasDel
 	sDir
+	sDirsAmong
 	sDirPut
 	sUnloaded
 	sUnloadedScan
@@ -151,6 +158,7 @@ var statements = [numStmts]string{
 	sEntryDel:    `DELETE FROM entries WHERE parent = ? AND name = ?`,
 	sList:        `SELECT name, ino, v FROM entries WHERE parent = ? AND name > ? ORDER BY name LIMIT ?`,
 	sListUnknown: `SELECT ino FROM entries WHERE parent = ? AND substr(v, 1, 1) = x'00'`,
+	sNames:       `SELECT name FROM entries WHERE parent = ? AND name BETWEEN ? AND ? LIMIT ?`,
 	sCount:       `SELECT count(*) FROM entries WHERE parent = ?`,
 	sWalk:        `SELECT parent, name, ino, v FROM entries WHERE (parent, name) > (?, ?) ORDER BY parent, name`,
 
@@ -168,6 +176,7 @@ var statements = [numStmts]string{
 	sAliasDel: `DELETE FROM aliases WHERE ino = ?`,
 
 	sDir:          `SELECT state, changed, sum FROM dirs WHERE ino = ?`,
+	sDirsAmong:    `SELECT ino FROM dirs WHERE ino IN (?` + strings.Repeat(", ?", dirsAtOnce-1) + `)`,
 	sDirPut:       `INSERT INTO dirs (ino, state, changed, sum) VALUES (?, ?, ?, ?) ON CONFLICT (ino) DO UPDATE SET state = excluded.state, changed = excluded.changed, sum = excluded.sum`,
 	sUnloaded:     `SELECT 1 FROM dirs WHERE state = 0 UNION ALL SELECT 1 FROM patches LIMIT 1`,
 	sUnloadedScan: `SELECT 1 FROM dirs NOT INDEXED WHERE state = 0 LIMIT 1`,

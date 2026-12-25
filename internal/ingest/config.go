@@ -48,6 +48,13 @@ var (
 	ErrIsDir    = errors.New("ingest: is a directory")
 	ErrNotEmpty = errors.New("ingest: directory not empty")
 	ErrInvalid  = fmt.Errorf("ingest: %w", fs.ErrInvalid)
+
+	// ErrNumbers means that a number has got another meaning since the caller looked
+	// it up, so the call did nothing. Look it up again and repeat. See WithNumbers.
+	ErrNumbers = errors.New("ingest: inode numbers have changed")
+	// ErrNoNumbers means that the caller passes a number, but no WithNumbers. That is
+	// a mistake in the program. The call did nothing.
+	ErrNoNumbers = errors.New("ingest: call with an inode number and without WithNumbers")
 )
 
 // WAL is the local write log, a *wal.Log.
@@ -114,6 +121,10 @@ type Config struct {
 	// without locks, from the upload or from Open, and must not wait for either, nor
 	// for Close. Conflict copies of a content are not told here, see Event.
 	//
+	// A caller that keeps numbers reads its own table first and calls the Ingest then.
+	// Another file can get the number in between, so each such call needs WithNumbers.
+	// A File needs none of that, as it stays with its inode.
+	//
 	// Open may tell something again, as it does not know whether an Ingest before it
 	// got to that. By then the old number may lead to another file. So ignore what
 	// this process was told before.
@@ -131,6 +142,10 @@ type Config struct {
 	// The State is ahead of this, as the log applies a commit before it answers. A
 	// conflict copy can be found under its own number and name a little earlier.
 	//
+	// Two creations are not told: that of a file which others have deleted meanwhile, if
+	// what was written to it has brought it back, which is told as the "write"; and that
+	// of a folder which Open finds in the log without knowing the commit.
+	//
 	// It is called before the outcome is stored. After a crash in between the next Open
 	// submits the change again and then tells the outcome again, also within the same
 	// process after a repair. So it may come twice, but is not left out. The exception
@@ -144,6 +159,8 @@ type Config struct {
 	// another one, and a file that was deleted by others and came back with what was
 	// written here. A conflict copy of a content is told only here (and in OnEvent).
 	OnLanded func(Landing)
+	// AnyNumbers is for tests: calls without WithNumbers are not refused.
+	AnyNumbers bool
 	// Damaged reports whether an error of State.Load means that what it had to read is
 	// damaged for certain, such as checkpoint.ErrCorrupt. Then what should be created
 	// under a number that cannot be looked up gets another one. Without it the upload

@@ -231,8 +231,10 @@ func pageWrite(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 // checksum. SQLite never asks for one past the end of the file, unless the file was
 // cut off. It would take that for a page of zeros.
 //
-// The only other read is that of the header, when the file is opened. It tells SQLite
-// the size of the pages. If that is wrong, the next read is not of a whole page.
+// The only other reads are within the header. When the file is opened, it tells SQLite
+// the size of the pages; if that is wrong, the next read is not of a whole page. And
+// without a WAL, SQLite reads the 16 bytes at offset 24 to see if another process has
+// changed the file.
 func pageRead(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 	rc := goFunc[ioFunc](systemMethods(file).FxRead)(tls, file, buf, n, off)
 	if off+int64(n) <= headerSize {

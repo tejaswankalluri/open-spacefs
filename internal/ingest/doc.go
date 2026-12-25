@@ -75,9 +75,10 @@
 //  1. An inode is replayed as a whole or not at all. If one record about it
 //     cannot be used, all of its records are set aside, and those of each inode
 //     that it replaces or is replaced by, and of all that was put into it if it is
-//     a new folder. This process does nothing with them: it shows the inode as the
-//     log has it, does not add to those records, and does not finish them. It
-//     tells the user (Parked), and Flush fails. Every process decides this anew.
+//     a new folder that the State does not have. This process does nothing with
+//     them: it shows the inode as the log has it, does not add to those records,
+//     and does not finish them. It tells the user (Parked), and Flush fails. Every
+//     process decides this anew.
 //     So a build that can read all of them goes on with them, as if another
 //     machine had been offline meanwhile: content is based on the version it was
 //     made for, and becomes a conflict copy if there is a newer one.
@@ -117,7 +118,13 @@
 //
 // One lock is held while a record is appended and applied to memory, so the order
 // of the records is the order of the changes, and a restart that applies them
-// again gets the same state. For the log, a step depends on the one before it of
+// again gets the same state. This must hold: a commit names records, and one that does
+// not fit what they became counts as unreadable. So replay decides with what the
+// process knew that wrote a record, and where it cannot know that, by the commit
+// (replayer.apply). The tests compare both states all the time (checkReplay, which
+// also lists what may differ).
+//
+// For the log, a step depends on the one before it of
 // the same file, on the last change of each name it touches, and on the creation
 // of its folder; the removal of a folder depends on all that happened inside. A
 // step joins a group only if everything it depends on is in the log or comes

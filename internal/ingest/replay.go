@@ -37,6 +37,9 @@ type replayer struct {
 	ids     map[uint64]*node
 	txns    []*txn
 	refused []refusal
+	// again are changes that may have been sent in a commit that is not known any more.
+	// They are sent as new ones.
+	again map[*step]bool
 }
 
 // refusal is a change that is not carried out because it was set aside once.
@@ -259,11 +262,13 @@ func (r *replayer) read() error {
 // look finds the new files and folders whose number is in the State. If they had an
 // intent they have landed, as a number is used for one transaction only. Or else it is
 // taken.
+//
+// It also looks for those whose creation cannot be read, for spread.
 func (r *replayer) look() error {
 	r.landed = map[uint64]*metalog.Inode{}
 	return r.g.cfg.State.View(r.g.ctx, func(v metalog.View) error {
 		for _, e := range r.recs {
-			if _, ok := e.op.(*createRec); ok {
+			if e.Type == recCreate && e.id != 0 {
 				if i, err := r.g.follow(v, r.g.numberIn(e.id, e.Seq)); err != nil && !errors.Is(err, metalog.ErrNotLoaded) {
 					return err
 				} else if i != nil {
@@ -337,13 +342,17 @@ func (r *replayer) setAside(id uint64, err error) {
 
 // spread sets aside all that belongs to what is: both inodes of a rename that
 // replaces one, and what was put into a new folder.
+//
+// If the folder is in the State, nothing needs its creation. The user sees it there and
+// puts new files into it, whatever becomes of that record. Those must go on after the
+// next start too.
 func (r *replayer) spread() {
 	g := r.g
 	for more := true; more; {
 		more = false
 		folders := map[uint64]bool{} // by their numbers in the log
 		for _, e := range r.recs {
-			if e.Type == recCreate && r.aside[e.id] != nil {
+			if e.Type == recCreate && r.aside[e.id] != nil && r.landed[e.id] == nil {
 				folders[g.numberIn(e.id, e.Seq)] = true
 			}
 		}
@@ -365,7 +374,7 @@ func (r *replayer) spread() {
 			}
 			if !bad && (other != 0 && r.aside[other] != nil || into != 0 && folders[into]) {
 				r.aside[e.id], bad, more = errTied, true, true
-				if e.Type == recCreate {
+				if e.Type == recCreate && r.landed[e.id] == nil {
 					folders[g.numberIn(e.id, e.Seq)] = true
 				}
 			}
@@ -406,7 +415,7 @@ func (r *replayer) decide() {
 // set aside, or an intent that does not fit, the result is of no use.
 func (r *replayer) apply() {
 	g := r.g
-	r.ids, r.txns, r.refused = map[uint64]*node{}, nil, nil
+	r.ids, r.txns, r.refused, r.again = map[uint64]*node{}, nil, nil, map[*step]bool{}
 	at := func(seq uint64) *entry {
 		i, ok := slices.BinarySearchFunc(r.recs, seq, func(e entry, seq uint64) int { return cmp.Compare(e.Seq, seq) })
 		if !ok {
@@ -468,7 +477,56 @@ func (r *replayer) apply() {
 			}
 		}
 	}
+	// The records after g.sent were written by a process to which all void changes were
+	// pending ones again. What it made of the later ones depends on that: whether a new
+	// file is folded into a rename, or a write is dropped with its file. So they become
+	// pending here too, before the first of those records.
+	// foldOf counts the renames of a commit: those that it has no operation for were a
+	// part of the creation, and these are the first ones.
+	type renames struct{ recs, ops int }
+	folds := map[uint64]*renames{}
+	for _, t := range r.txns {
+		n := &renames{}
+		for _, op := range t.ops {
+			if _, ok := op.(*metalog.Rename); ok {
+				n.ops++
+			}
+		}
+		folds[t.seq] = n
+	}
 	for _, e := range r.recs {
+		if n := folds[covers[e.Seq]]; n != nil && e.Type == recRename {
+			n.recs++
+		}
+	}
+	foldOf := func(e entry) fold {
+		n := folds[covers[e.Seq]]
+		if n == nil || e.Type != recRename {
+			return foldOpen
+		}
+		if n.recs--; n.recs >= n.ops {
+			return foldDone
+		}
+		return foldNot
+	}
+	atSent := false
+	passSent := func() {
+		atSent = true
+		for _, s := range g.steps {
+			if s.intent != voidIntent || s.state == stepSettled {
+				continue
+			}
+			s.state, s.intent = stepPending, 0
+			if s.w != nil {
+				s.w.frozen = true
+			}
+			r.again[s] = true
+		}
+	}
+	for _, e := range r.recs {
+		if !atSent && e.Seq > g.sent {
+			passSent()
+		}
 		if e.id == 0 || r.aside[e.id] != nil || e.Type == recBase || e.Type == recNext {
 			continue
 		}
@@ -483,11 +541,15 @@ func (r *replayer) apply() {
 				continue
 			}
 		}
+		g.replayFold = foldOf(e)
 		if err := r.op(e); err != nil {
 			r.setAside(e.id, err)
 		}
 	}
-	g.replayIntent = 0
+	g.replayIntent, g.replayFold = 0, foldOpen
+	if !atSent {
+		passSent()
+	}
 
 	txns := map[uint64]*txn{}
 	for _, t := range r.txns {
@@ -530,24 +592,22 @@ func (r *replayer) open() {
 		}
 	}
 	for _, s := range g.steps {
-		if s.kind == stepCreate && s.state == stepPending && s.intent == 0 && r.landed[s.node.base.id] != nil {
-			g.tell(g.noteTaken(s))
-			g.unsaved = true
-		} else if s.kind == stepCreate && s.state == stepPending && s.intent == 0 {
-			_, partly := g.cfg.State.(metalog.Loader)
-			s.node.unsure, s.node.foreign = partly && g.cfg.Damaged != nil, true
+		if s.kind != stepCreate || s.state != stepPending {
+			continue
 		}
-		if s.intent == voidIntent && s.state != stepSettled {
+		switch _, partly := g.cfg.State.(metalog.Loader); {
+		case r.again[s]:
 			// It may have landed all the same. At worst there is a second copy.
-			s.state, s.intent = stepPending, 0
-			if s.kind == stepCreate && !g.isNewer(s.node.base.id, g.sent) {
+			if !g.isNewer(s.node.base.id, g.sent) {
 				g.taken[s.node.base.logIno] = true
 				g.renumber(s.node)
 				g.unsaved = true
 			}
-			if s.w != nil {
-				s.w.frozen = true
-			}
+		case r.landed[s.node.base.id] != nil:
+			g.tell(g.noteTaken(s))
+			g.unsaved = true
+		default:
+			s.node.unsure, s.node.foreign = partly && g.cfg.Damaged != nil, true
 		}
 	}
 	for i := range slices.Backward(r.refused) {
@@ -566,9 +626,10 @@ func (r *replayer) open() {
 		}
 	}
 	for _, s := range g.steps {
-		// If the older one is late, the user has gone on without its content.
+		// If the older one is late, the user has gone on without its content. That holds
+		// also if it is in a commit, as that can come back.
 		n := s.node
-		n.hidden = n.hidden || s.kind == stepWrite && s.state == stepPending && !n.created() && g.nodes[n.base.logIno] != n
+		n.hidden = n.hidden || s.kind == stepWrite && s.state != stepSettled && !n.created() && g.nodes[n.base.logIno] != n
 	}
 	for _, s := range slices.Clone(g.steps) {
 		if s.kind == stepCreate && s.state == stepPending && s.intent == 0 {
@@ -766,7 +827,8 @@ var errLate = errors.New("ingest: not carried out, because it was set aside for 
 // about its content. So of an inode that is in the log, a late rename, removal or
 // change of attributes is not carried out, only reported, and a late rename does
 // not replace such a file. Then nothing late can remove anything. An inode that
-// was never in the log has not been seen meanwhile.
+// was never in the log has not been seen meanwhile. What is carried out for that
+// reason is not late any more once the inode is in the log, see seen.
 func (r *replayer) op(e entry) error {
 	g := r.g
 	n := r.ids[e.id]
@@ -802,11 +864,14 @@ func (r *replayer) op(e entry) error {
 		g.applyAttr(n, op, e.Seq)
 	case *renameRec:
 		// The replaced file is unknown if all of it was dropped, see renameUnsent.
-		old := r.ids[op.replaced]
+		old, spares := r.ids[op.replaced], false
 		if old != nil && (old.dead || late && !old.created()) {
-			old = nil
+			old, spares = nil, !old.dead
 		}
 		g.applyRename(n, old, op, e.Seq)
+		if s := n.last(); spares && s != nil && s.kind == stepRename {
+			s.spares = true
+		}
 	case *removeRec:
 		g.applyRemove(n, op.from, e.Seq)
 	default:

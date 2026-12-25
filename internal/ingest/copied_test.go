@@ -216,8 +216,8 @@ func TestNumbersAfterRestart(t *testing.T) {
 				}
 			}
 		}
-		if len(old) > 0 || len(m.numbers) > 0 {
-			t.Errorf("%d have another number; told %v", len(old), m.numbers)
+		if len(old) > 0 || len(m.told()) > 0 {
+			t.Errorf("%d have another number; told %v", len(old), m.told())
 		}
 		m.noEvents()
 	})

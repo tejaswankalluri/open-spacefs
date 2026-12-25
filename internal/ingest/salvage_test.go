@@ -281,22 +281,7 @@ func TestAdoptNumbers(t *testing.T) {
 				sent()
 				m.crash()
 
-				from, to := m.mem, newMemWAL()
-				to.last = last
-				to.maxBytes, to.maxRecords, to.maxPayload = from.maxBytes, from.maxRecords, from.maxPayload
-				s := Salvaged{ID: from.id, Seqs: map[uint64]uint64{}}
-				for _, rec := range from.Live() {
-					if rec.Type == recIntent {
-						s.Gone = append(s.Gone, rec)
-						continue
-					}
-					loc, err := to.Append(bg, rec.Header, from.recs[rec.Seq].data)
-					check(t, err)
-					s.Seqs[rec.Seq] = loc.Seq
-				}
-				_, err = Adopt(bg, to, s)
-				check(t, err)
-				m.wal, m.mem = to, to
+				m.salvage(func(typ uint16) bool { return typ == recIntent }, last)
 				check(t, m.start(&gate{}))
 				number("salvaged")
 				b.down.Store(false)
@@ -310,4 +295,28 @@ func TestAdoptNumbers(t *testing.T) {
 			})
 		})
 	}
+}
+
+// salvage puts all records but those of the types that lose names into a new log, whose
+// Seqs begin after last. m must not run.
+func (m *machine) salvage(lose func(typ uint16) bool, last ...uint64) {
+	m.t.Helper()
+	from, to := m.mem, newMemWAL()
+	if len(last) > 0 {
+		to.last = last[0]
+	}
+	to.maxBytes, to.maxRecords, to.maxPayload = from.maxBytes, from.maxRecords, from.maxPayload
+	s := Salvaged{ID: from.id, Seqs: map[uint64]uint64{}}
+	for _, rec := range from.Live() {
+		if lose(rec.Type) {
+			s.Gone = append(s.Gone, rec)
+			continue
+		}
+		loc, err := to.Append(bg, rec.Header, from.recs[rec.Seq].data)
+		check(m.t, err)
+		s.Seqs[rec.Seq] = loc.Seq
+	}
+	_, err := Adopt(bg, to, s)
+	check(m.t, err)
+	m.wal, m.mem = to, to
 }

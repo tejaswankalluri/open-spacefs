@@ -382,6 +382,16 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 			l.m.t.Errorf("%s is submitted before its intent is on disk", r.ID)
 		}
 	}
+	if l.m.running.Load() {
+		// Only before the first of a commit. A delay between them could make two segments
+		// of it, and the tests of the credit count these.
+		if in := l.m.in; in.mu.TryLock() {
+			if len(in.steps) < 500 && len(in.open) > 0 && in.open[0].id == r.ID {
+				checkReplay(in)
+			}
+			in.mu.Unlock()
+		}
+	}
 	l.m.mu.Lock()
 	if l.m.txns == nil {
 		l.m.txns = map[metalog.TxnID]bool{}
@@ -862,7 +872,7 @@ func (m *machine) start(g *gate) error {
 	}
 	cfg := Config{
 		WAL: gatedWAL{m.wal, g, m}, Log: checked, State: m.st, Index: m.st, Reader: m.reader, Backend: b, Space: space,
-		Logger: quiet(), smallWAL: true,
+		Logger: quiet(), smallWAL: true, AnyNumbers: true,
 		OnEvent: func(e Event) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -886,7 +896,7 @@ func (m *machine) start(g *gate) error {
 		}
 		if m.running.Load() {
 			for _, ino := range []uint64{old, now} {
-				if s, err := m.in.Stat(bg, ino); errors.Is(err, ErrNotExist) {
+				if s, err := m.in.Stat(WithNumbers(bg, m.in.Numbers()), ino); errors.Is(err, ErrNotExist) {
 					// It was removed since.
 				} else if err != nil || s.LogIno != now && s.Type != metalog.TypeDir { // that can have been merged once more
 					m.t.Errorf("%d leads to %+v while the caller is told of %d: %v", ino, s, now, err)
@@ -1045,6 +1055,12 @@ func (m *machine) checkLanded() {
 	}
 }
 
+func (m *machine) told() [][2]uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.numbers)
+}
+
 // now is the number of what had the number ino once.
 func (m *machine) now(ino uint64) uint64 {
 	m.mu.Lock()
@@ -1055,6 +1071,15 @@ func (m *machine) now(ino uint64) uint64 {
 		}
 	}
 	return ino
+}
+
+// call repeats fn, which looks up numbers and uses them, until none changes on the way.
+func (m *machine) call(fn func(ctx context.Context) error) error {
+	for {
+		if err := fn(WithNumbers(bg, m.in.Numbers())); !errors.Is(err, ErrNumbers) {
+			return err
+		}
+	}
 }
 
 func (m *machine) takeEvents() []Event {
@@ -1174,6 +1199,18 @@ func describe(typ metalog.FileType, mode uint32, data []byte, target string) str
 // seen is the namespace as the user of the machine sees it.
 func (m *machine) seen() tree {
 	m.t.Helper()
+	for {
+		// The numbers must not change on the way.
+		n := len(m.told())
+		same := func() bool { return len(m.told()) == n }
+		if out := m.walk(same); same() {
+			return out
+		}
+	}
+}
+
+func (m *machine) walk(same func() bool) tree {
+	m.t.Helper()
 	out := tree{}
 	var walk func(dir uint64, path string)
 	walk = func(dir uint64, path string) {
@@ -1199,12 +1236,18 @@ func (m *machine) seen() tree {
 				continue
 			}
 			s, err := m.in.Lookup(bg, dir, name)
+			if !same() {
+				return
+			}
 			if err != nil || s.Name != name || s.Ino != m.in.callerIno(ino) {
 				m.t.Fatalf("lookup %q: %+v, %v; listed as %d", name, s, err, ino)
 			}
 			var data []byte
 			if s.Type == metalog.TypeFile {
 				f, err := m.in.Open(bg, s.Ino)
+				if !same() {
+					return
+				}
 				check(m.t, err)
 				data = m.readFile(f)
 				check(m.t, f.Close())

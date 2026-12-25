@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"cmp"
 	"errors"
 	"maps"
 	"slices"
@@ -42,12 +43,18 @@ type step struct {
 	seqs  []uint64
 	state stepState
 	tries uint8 // so many times it was sent and did not land
+	// spares: a late rename that does not replace the file that had the name.
+	spares bool
 	// deps are the changes that have to be in the log before this one, and some
 	// that are settled. next is the opposite: steps that may have this one in deps.
 	deps, next []*step
+	// was has the names that a new file had before the renames that are folded into its
+	// creation. What came first under one of them stays in front of it.
+	was []oldName
 	// held is the removal or replacement of the file that makes this change
-	// pointless, see hold.
-	held *step
+	// pointless, see hold. holds is the opposite: steps that may have this one in held.
+	held  *step
+	holds []*step
 	// intent is the seq of the transaction that covered the step when the process
 	// ended, 0 if there was none.
 	intent uint64
@@ -81,9 +88,15 @@ type write struct {
 type nameEdit struct {
 	step *step
 	node *node
+	seq  uint64 // of the record that did it
 	// left: the file was here before it was sent, see renameUnsent. Nothing has to
 	// wait for that.
 	left bool
+}
+
+type oldName struct {
+	metalog.Place
+	seq uint64 // as in nameEdit
 }
 
 // dirUse has the pending changes that need a directory to exist.
@@ -242,10 +255,76 @@ func (s *step) before(ok func(*step) bool) bool {
 	return !slices.ContainsFunc(s.deps, func(d *step) bool { return d.state != stepSettled && !ok(d) })
 }
 
+// after makes s wait for d. A step that is held waits too, for what becomes of the one
+// that holds it, and may never be sent. So if d waits for s in such a way, what came
+// after the held step now comes after those before it instead.
 func (s *step) after(d *step) {
-	if d != nil && d != s && d.state != stepSettled && !slices.Contains(s.deps, d) {
-		s.need(d)
+	if d == nil || d == s || d.state == stepSettled || slices.Contains(s.deps, d) {
+		return
 	}
+	for {
+		way := s.wayTo(d)
+		if way == nil {
+			s.need(d)
+			return
+		}
+		at := 1
+		for at < len(way) && way[at].held != way[at-1] {
+			at++
+		}
+		if at == len(way) {
+			return // d comes after s without that
+		}
+		held, x := way[at], s
+		if at+1 < len(way) {
+			x = way[at+1]
+			x.deps = slices.DeleteFunc(x.deps, func(d *step) bool { return d == held })
+		}
+		for _, d := range slices.Clone(held.deps) {
+			x.after(d)
+		}
+		if x == s {
+			return
+		}
+	}
+}
+
+// wayTo returns steps from s to d, each of which waits for the one before it, or nil.
+func (s *step) wayTo(d *step) []*step {
+	if len(s.next) == 0 && len(s.holds) == 0 {
+		return nil // as usual: s is new
+	}
+	from := map[*step]*step{s: nil}
+	todo := []*step{s}
+	for len(todo) > 0 {
+		at := todo[0]
+		todo = todo[1:]
+		if at == d {
+			var way []*step
+			for ; at != nil; at = from[at] {
+				way = append(way, at)
+			}
+			slices.Reverse(way)
+			return way
+		}
+		see := func(x *step) {
+			if _, ok := from[x]; !ok && x.state != stepSettled {
+				from[x] = at
+				todo = append(todo, x)
+			}
+		}
+		for _, x := range at.holds {
+			if x.held == at {
+				see(x)
+			}
+		}
+		for _, x := range at.next {
+			if slices.Contains(x.deps, at) {
+				see(x)
+			}
+		}
+	}
+	return nil
 }
 
 // need is after for a d that is pending and not in deps.
@@ -276,16 +355,18 @@ func (g *Ingest) editName(s *step, dir uint64, name string, n *node) {
 		if e.left {
 			continue
 		}
-		if e.step.held == s { // it may never be sent
-			for _, d := range e.step.deps {
-				s.after(d)
-			}
-		} else {
-			s.after(e.step)
-		}
+		s.after(e.step)
 		break
 	}
-	names[name] = append(edits, nameEdit{step: s, node: n})
+	names[name] = append(edits, nameEdit{step: s, node: n, seq: s.placed()})
+}
+
+// placed is the seq of the last record that gave s the place it has.
+func (s *step) placed() uint64 {
+	if s.kind == stepCreate { // and the renames that are folded into it
+		return s.seqs[len(s.seqs)-1]
+	}
+	return s.seqs[0]
 }
 
 // useDir puts s after the creation of dir, and the removal of dir after s.
@@ -407,6 +488,18 @@ func (g *Ingest) applyRename(n, old *node, r *renameRec, seq uint64) {
 	g.addStep(s)
 }
 
+// fold says whether a rename is a part of the creation of its file, see renameUnsent.
+// That depends on what else was pending, and on what was known of the numbers of
+// folders. After a restart both can look different. So what was sent is read as it was
+// sent, and only the rest is decided anew.
+type fold int
+
+const (
+	foldOpen fold = iota // not sent yet
+	foldDone
+	foldNot
+)
+
 func (g *Ingest) applyRemove(n *node, from metalog.Place, seq uint64) {
 	if g.dropAll(n) {
 		g.finish(seq) // nobody else ever saw it
@@ -427,7 +520,11 @@ func (g *Ingest) applyRemove(n *node, from metalog.Place, seq uint64) {
 // safe because a Create, other than a rename, always lands. Without this, each
 // save of an editor in an outage would keep all the earlier ones in the WAL.
 func (g *Ingest) renameUnsent(n, old *node, r *renameRec, seq uint64) bool {
-	if n.base.typ == metalog.TypeDir || !n.created() || !g.joins(n.steps[0]) || n.steps[0].held != nil || old != nil && !g.unsent(old) {
+	if n.base.typ == metalog.TypeDir || !n.created() || !g.joins(n.steps[0]) || n.steps[0].held != nil || g.replayFold == foldNot {
+		return false
+	}
+	sure := g.replayFold == foldDone // whatever it looks like now
+	if old != nil && !sure && !g.unsent(old) {
 		return false
 	}
 	for _, s := range n.steps[1:] {
@@ -436,7 +533,16 @@ func (g *Ingest) renameUnsent(n, old *node, r *renameRec, seq uint64) bool {
 		}
 	}
 	c := n.steps[0]
-	if slices.ContainsFunc(c.next, func(s *step) bool { return s.state != stepSettled && s.node != n }) {
+	others := func(s *step) bool { return s.state != stepSettled && s.node != n }
+	if sure {
+		// They do not wait, as for the process that did this there was nothing to wait for.
+		for _, s := range c.next {
+			if others(s) {
+				s.deps = slices.DeleteFunc(s.deps, func(d *step) bool { return d == c })
+			}
+		}
+		c.next = slices.DeleteFunc(c.next, others)
+	} else if slices.ContainsFunc(c.next, others) {
 		// Another file waits for the name that n has. This happens if one of them was
 		// set aside when the other was made, see replayer. The new name of n may have
 		// to wait for that file in turn.
@@ -449,15 +555,16 @@ func (g *Ingest) renameUnsent(n, old *node, r *renameRec, seq uint64) bool {
 	// else a file of another machine, which the user has not seen, could show up
 	// there, and the next save would replace it. After a restart everyone looks
 	// again, and it is not known what has landed under that name since.
-	from := metalog.Place{Parent: c.parent, Name: c.name}
+	from, since := metalog.Place{Parent: c.parent, Name: c.name}, c.placed()
 	g.leave(c, from)
+	c.was = append(c.was, oldName{from, since})
 	if !g.replaying {
 		g.left[c] = append(g.left[c], from)
 		dir := g.logIno(from.Parent)
 		if g.names[dir] == nil {
 			g.names[dir] = map[string][]nameEdit{}
 		}
-		g.names[dir][from.Name] = append(g.names[dir][from.Name], nameEdit{step: c, left: true})
+		g.names[dir][from.Name] = append(g.names[dir][from.Name], nameEdit{step: c, seq: since, left: true})
 	}
 	c.parent, c.name, c.parentName = r.parent, r.name, r.parentName
 	n.base.parent, n.base.name, n.base.parentName = r.parent, r.name, r.parentName
@@ -533,6 +640,7 @@ func (g *Ingest) hold(n *node, s *step) {
 	}
 	for _, w := range n.steps[from:] {
 		w.held = s
+		s.holds = append(s.holds, w)
 		g.discard(w)
 	}
 }
@@ -565,11 +673,30 @@ func (g *Ingest) unhold(n *node, s *step, gone bool) {
 	if i < len(n.steps)-1 {
 		n.steps[i+1].after(held[len(held)-1])
 	}
+	// What came after s because of its name now comes after the file that has the name
+	// again. The next process, which does not see s any more, orders them like that too.
+	if c := held[0]; c.kind == stepCreate {
+		for _, x := range s.next {
+			if x.state != stepSettled && x.node != n && slices.ContainsFunc(x.places(), func(p metalog.Place) bool {
+				return p.Name == c.name && g.logIno(p.Parent) == g.logIno(c.parent)
+			}) {
+				x.after(c)
+			}
+		}
+	}
 }
 
-// drop ends a step that was not sent, or was refused. What was to come after it
-// now comes after its deps.
+// drop ends a step that was not sent, or was refused.
 func (g *Ingest) drop(s *step) {
+	g.finish(s.seqs...)
+	g.settled(s)
+}
+
+// settled takes s out of everything that refers to it. What was to come after it now
+// comes after its deps. Also a step that has landed can have some: those before it were
+// sent with it, and must be sent again. The next process does not see s any more, and
+// orders the others by the records alone.
+func (g *Ingest) settled(s *step) {
 	s.deps = slices.DeleteFunc(s.deps, (*step).isSettled)
 	if len(s.deps) > 0 {
 		for _, x := range s.next {
@@ -582,17 +709,11 @@ func (g *Ingest) drop(s *step) {
 			}
 		}
 	}
-	g.finish(s.seqs...)
-	g.settled(s)
-}
-
-// settled takes s out of everything that refers to it.
-func (g *Ingest) settled(s *step) {
 	if s.state == stepParked {
 		g.parked--
 	}
 	s.state = stepSettled
-	s.deps, s.next = nil, nil
+	s.deps, s.next, s.holds = nil, nil, nil
 	g.pending--
 	g.discard(s)
 	for _, n := range []*node{s.node, s.other} {
@@ -724,7 +845,24 @@ func (g *Ingest) setIno(n *node, to uint64, same bool) {
 			g.names[to] = names
 		} else {
 			for name, edits := range names {
-				g.names[to][name] = append(g.names[to][name], edits...)
+				g.names[to][name] = joinEdits(g.names[to][name], edits)
+			}
+		}
+	}
+	defer g.orderSteps() // after what follows
+	for _, s := range g.steps {
+		if s.state == stepSettled {
+			continue
+		}
+		for _, w := range s.was {
+			if g.logIno(w.Parent) != to {
+				continue
+			}
+			for _, e := range slices.Backward(g.names[to][w.Name]) {
+				if !e.left && e.seq < w.seq && e.step != s {
+					s.after(e.step)
+					break
+				}
 			}
 		}
 	}
@@ -735,10 +873,63 @@ func (g *Ingest) setIno(n *node, to uint64, same bool) {
 			if o.maker == nil {
 				o.maker = u.maker
 			}
+			// What removes the folder comes after all that was done in both before.
+			for _, x := range g.steps {
+				if x.state == stepSettled || !(x.kind == stepRemove && x.node.base.logIno == to || x.other != nil && x.other.base.logIno == to) {
+					continue
+				}
+				for s := range o.users {
+					if s.placed() < x.placed() {
+						x.after(s)
+					}
+				}
+			}
 		} else {
 			g.dirs[to] = u
 		}
 	}
+}
+
+// joinEdits puts the changes of a name in two folders, which have become one, into the
+// order in which they were made. The last one says which file has the name now. After a
+// restart it is the same, as then there is one folder from the beginning.
+func joinEdits(a, b []nameEdit) []nameEdit {
+	if len(a) == 0 || len(b) == 0 {
+		return append(a, b...)
+	}
+	all := slices.Concat(a, b)
+	slices.SortStableFunc(all, func(x, y nameEdit) int { return cmp.Compare(x.seq, y.seq) })
+	var last *step
+	for _, e := range all {
+		if e.left { // see step.was
+			continue
+		}
+		if last != nil {
+			e.step.after(last)
+		}
+		last = e.step
+	}
+	return all
+}
+
+// orderSteps puts every step behind those it comes after, and leaves the rest as it is.
+func (g *Ingest) orderSteps() {
+	all, done := make([]*step, 0, len(g.steps)), make(map[*step]bool, len(g.steps))
+	var add func(*step)
+	add = func(s *step) {
+		if done[s] || s.state == stepSettled {
+			return
+		}
+		done[s] = true
+		for _, d := range s.deps {
+			add(d)
+		}
+		all = append(all, s)
+	}
+	for _, s := range g.steps {
+		add(s)
+	}
+	g.steps = all
 }
 
 // link makes from lead to to, and all that led to from. If from has got a number back
@@ -849,6 +1040,7 @@ func (g *Ingest) tellNumbers() {
 			delete(g.taken, old)
 		}
 	}
+	g.numbers.Add(1)
 }
 
 // fixParents gives all steps the numbers in the log for their parents, so that they do

@@ -89,33 +89,53 @@ func (x *unreadModel) run(seed uint64) {
 	x.check()
 }
 
+// step does what a user could do. The names are looked up again if a number changes on
+// the way, like in the drive.
 func (x *unreadModel) step(i int) {
-	m, r := x.m, x.r
-	dir, in := uint64(root), ""
-	for _, name := range []string{"dir", "dir2"} {
-		if s, err := m.in.Lookup(bg, root, name); err == nil && r.IntN(3) == 0 {
-			dir, in = s.Ino, name+"/"
+	in := []string{"", "", "", "", "dir", "dir", "dir2", "dir2", "dir2"}[x.r.IntN(9)]
+	k := x.r.IntN(24)
+	name, name2 := string("abcd"[x.r.IntN(4)]), string("abcd"[x.r.IntN(4)])
+	check(x.t, x.m.call(func(ctx context.Context) error {
+		dir := uint64(root)
+		if in != "" {
+			s, err := x.m.in.Lookup(ctx, root, in)
+			if errors.Is(err, ErrNumbers) {
+				return err
+			} else if err == nil {
+				dir = s.Ino
+			} else {
+				in = ""
+			}
 		}
+		if err := x.do(ctx, i, k, dir, in, name, name2); errors.Is(err, ErrNumbers) {
+			return err
+		}
+		return nil
+	}))
+}
+
+func (x *unreadModel) do(ctx context.Context, i, k int, dir uint64, in, name, name2 string) error {
+	m, r := x.m, x.r
+	old, ino, ok, err := x.read(ctx, dir, name)
+	if err != nil {
+		return err
 	}
-	name, name2 := string("abcd"[r.IntN(4)]), string("abcd"[r.IntN(4)])
-	old, ino, ok := x.read(dir, name)
 	var what string
-	var err error
-	switch k := r.IntN(24); {
+	switch {
 	case k < 7 && (ok || ino == 0):
 		var f *File
 		what = "append"
 		if ok {
-			f, err = m.in.Open(bg, ino)
+			f, err = m.in.Open(ctx, ino)
 		} else {
-			f, err = m.in.Create(bg, dir, name, 0, 1)
+			f, err = m.in.Create(ctx, dir, name, 0, 1)
 		}
 		if err == nil {
 			what, err = x.put(f, old)
 		}
 	case k < 9 && ok:
 		var f *File
-		if f, err = m.in.Open(bg, ino); err == nil {
+		if f, err = m.in.Open(ctx, ino); err == nil {
 			if err = f.Truncate(bg, 0, 1); err == nil {
 				x.removed(old)
 				what, err = x.put(f, "")
@@ -125,46 +145,57 @@ func (x *unreadModel) step(i int) {
 			}
 		}
 	case k < 13: // an editor
-		if _, tmp, _ := x.read(dir, "tmp"); tmp != 0 || ino != 0 && !ok {
-			return
+		if _, tmp, _, err := x.read(ctx, dir, "tmp"); err != nil || tmp != 0 || ino != 0 && !ok {
+			return err
 		}
 		var f *File
-		if f, err = m.in.Create(bg, dir, "tmp", 0, 1); err == nil {
+		if f, err = m.in.Create(ctx, dir, "tmp", 0, 1); err == nil {
 			if what, err = x.put(f, ""); err == nil {
 				x.removed(old)
-				err = m.in.Rename(bg, dir, "tmp", dir, name)
+				err = m.call(func(ctx context.Context) error { // the number of dir can be another one by now
+					dir := uint64(root)
+					if in != "" {
+						s, err := m.in.Lookup(ctx, root, in)
+						if err != nil {
+							return err
+						}
+						dir = s.Ino
+					}
+					return m.in.Rename(ctx, dir, "tmp", dir, name)
+				})
 			}
 			what = "editor, " + what
 		}
 	case k < 15 && ok && name != name2:
 		what = "rename to " + name2
-		over, ino2, ok2 := x.read(dir, name2)
-		if ino2 != 0 && !ok2 {
-			return
+		over, ino2, ok2, err2 := x.read(ctx, dir, name2)
+		if err2 != nil || ino2 != 0 && !ok2 {
+			return err2
 		}
 		x.removed(over)
-		err = m.in.Rename(bg, dir, name, dir, name2)
+		err = m.in.Rename(ctx, dir, name, dir, name2)
 	case k < 16 && ok:
 		what = "remove"
 		x.removed(old)
-		err = m.in.Remove(bg, dir, name, false)
+		err = m.in.Remove(ctx, dir, name, false)
 	case k < 18 && ino != 0 && x.mode < 0o777:
 		x.mode++
 		what = fmt.Sprintf("chmod %o", x.mode)
 		mode := x.mode
-		err = m.in.SetAttr(bg, ino, &mode, nil)
+		err = m.in.SetAttr(ctx, ino, &mode, nil)
 	case k < 19:
 		what, name = "mkdir", "dir"
-		_, err = m.in.Mkdir(bg, root, "dir", 0, 1)
+		_, err = m.in.Mkdir(ctx, root, "dir", 0, 1)
 	case k == 19:
 		what, name = "rename to dir2", "dir"
-		err = m.in.Rename(bg, root, "dir", root, "dir2")
+		err = m.in.Rename(ctx, root, "dir", root, "dir2")
 	default:
 		time.Sleep(time.Duration(r.IntN(3000)) * time.Millisecond)
 		x.b.down.Store(r.IntN(4) == 0)
-		return
+		return nil
 	}
-	x.log.add("%d %s%s (%d): %s: %v", i, in, name, ino, what, err)
+	x.log.add("%d %s/%s (%d): %s: %v", i, in, name, ino, what, err)
+	return err
 }
 
 // put appends a line and closes f.
@@ -187,29 +218,34 @@ func (x *unreadModel) removed(s string) {
 	}
 }
 
-func (x *unreadModel) read(dir uint64, name string) (data string, ino uint64, ok bool) {
-	s, err := x.m.in.Lookup(bg, dir, name)
-	if err != nil {
-		return "", 0, false
+// read returns ErrNumbers or no error.
+func (x *unreadModel) read(ctx context.Context, dir uint64, name string) (data string, ino uint64, ok bool, err error) {
+	s, err := x.m.in.Lookup(ctx, dir, name)
+	if errors.Is(err, ErrNumbers) {
+		return "", 0, false, err
+	} else if err != nil {
+		return "", 0, false, nil
 	}
 	if s.Type != metalog.TypeFile {
-		return "", s.Ino, false
+		return "", s.Ino, false, nil
 	}
-	f, err := x.m.in.Open(bg, s.Ino)
-	if err != nil {
-		return "", s.Ino, false
+	f, err := x.m.in.Open(ctx, s.Ino)
+	if errors.Is(err, ErrNumbers) {
+		return "", 0, false, err
+	} else if err != nil {
+		return "", s.Ino, false, nil
 	}
 	defer f.Close()
 	if n := f.Stat().Size; n > 0 {
 		if _, _, _, err := f.ReadAt(make([]byte, n), 0); errors.Is(err, errRecord) {
-			return "", s.Ino, false
+			return "", s.Ino, false, nil
 		}
 	}
 	data = string(x.m.readFile(f))
 	if !x.contents[data] {
 		x.fail("the user sees a content of %s that nobody ever saved: %.200q", name, data)
 	}
-	return data, s.Ino, true
+	return data, s.Ino, true, nil
 }
 
 // reboot starts another build. If all is not set, it can read everything.
