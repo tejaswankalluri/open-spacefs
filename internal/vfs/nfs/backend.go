@@ -5,7 +5,6 @@
 package nfs
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -113,25 +112,16 @@ func (b *backend) openRO(filename string) (billy.File, error) {
 	// after the first commit. Serve the live session so a separate reader
 	// (Phase A dd) sees staged bytes instead of NFS3ERR_ACCESS.
 	if b.w != nil {
-		if ent := b.w.EntryFor(clean); ent != nil {
+		if ent := b.w.EntryOf(n.File.UUID); ent != nil {
 			return &overlayROFile{rwFile: rwFile{reg: b.w, ent: ent, name: clean}}, nil
 		}
 	}
-	cr, err := b.readers.getOrAdd(clean, func() (*cache.CachedReader, error) {
-		// The store adapter retries transient failures itself.
-		r, rerr := fscore.OpenReader(context.Background(), b.backend, n.File)
-		if rerr != nil {
-			slog.Error("ospacefs-nfs: open reader", "path", clean, "err", rerr)
-			if store.IsNotFound(rerr) {
-				return nil, fs.ErrNotExist
-			}
-			return nil, rerr
-		}
-		return cache.NewCachedReader(b.cacheH, r,
-			n.File.Space, n.File.UUID, n.File.Version,
-			cache.ReaderOpts{MaxReadahead: b.maxAhead})
-	})
+	cr, err := b.reader(n.File)
 	if err != nil {
+		slog.Error("ospacefs-nfs: open reader", "path", clean, "err", err)
+		if store.IsNotFound(err) {
+			return nil, fs.ErrNotExist
+		}
 		return nil, err
 	}
 	return &roFile{name: clean, size: cr.Size(), cr: cr}, nil
@@ -241,7 +231,7 @@ func (b *backend) Stat(p string) (os.FileInfo, error) {
 	// Overlay-aware size/mtime for paths with a live write session: ls and
 	// WCC post-attrs reflect staged progress without waiting for a commit.
 	if b.w != nil && !node.IsDir && node.File != nil {
-		if ent := b.w.EntryFor(clean); ent != nil {
+		if ent := b.w.EntryOf(node.File.UUID); ent != nil {
 			info.overrideSize(ent.Size())
 		}
 	}

@@ -214,6 +214,29 @@ func TestRenameOfOpenFile(t *testing.T) {
 	}
 }
 
+// A program that has a file open reads and writes that file, also when another one has its
+// name since.
+func TestOpenFileStaysTheSame(t *testing.T) {
+	r := newRig(t)
+	r.mount()
+	must(t, write(r.path("a"), []byte("first"), false))
+	must(t, write(r.path("b"), []byte("second"), false))
+	r.wantRun(0, []string{"unmount", testSpace}, "unmounted")
+	r.mount()
+	first := open(t, r.path("a"), os.O_RDWR)
+	must(t, os.Rename(r.path("a"), r.path("c")))
+	must(t, os.Rename(r.path("b"), r.path("a")))
+	if got, err := io.ReadAll(first); err != nil || string(got) != "first" {
+		t.Errorf("read: %q, %v", got, err)
+	}
+	_, err := first.WriteString("!")
+	must(t, err)
+	must(t, first.Close())
+	r.wantStored("c", []byte("first!"))
+	r.wantStored("a", []byte("second"))
+	r.wantFile(r.path("a"), []byte("second"))
+}
+
 // rm and mv fail without a network. What another program has written to the file is still
 // there, and it hears the truth from fsync.
 func TestFailedRemoveOfOpenFile(t *testing.T) {

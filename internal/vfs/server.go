@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path"
 	"sync"
 	"sync/atomic"
@@ -76,7 +75,7 @@ func (s *server) fillEntry(e *fuseops.ChildInodeEntry, n *fscore.Node) {
 func (s *server) attrs(n *fscore.Node) fuseops.InodeAttributes {
 	a := s.tree.Attributes(n)
 	if s.writes != nil && !n.IsDir {
-		if ent := s.writes.EntryFor(n.AbsPath()); ent != nil {
+		if ent := s.writes.EntryOf(n.File.UUID); ent != nil {
 			a.Size = uint64(ent.Size())
 			if t := ent.Session().Mtime(); !t.IsZero() {
 				a.Mtime, a.Ctime = t, t
@@ -124,7 +123,7 @@ func (s *server) SetInodeAttributes(ctx context.Context, op *fuseops.SetInodeAtt
 		var ent *writes.Entry
 		if op.Handle != nil && *op.Size != 0 {
 			// The program has the file open, so close tells it whether this worked.
-			ent, err = s.writes.OpenWrite(p, os.O_RDWR)
+			ent, err = s.writes.OpenNode(n)
 			if err == nil && ent != nil {
 				err = s.writes.Truncate(ent, int64(*op.Size))
 			}
@@ -238,16 +237,8 @@ func (s *server) OpenFile(_ context.Context, op *fuseops.OpenFileOp) error {
 	if n.IsDir {
 		return syscall.EISDIR
 	}
-	p := n.AbsPath()
 	h := &fileHandle{node: n}
-
-	// Kernel may open O_RDWR even for reads; treat write-intent when stack present
-	// and file already has a live session, or when OpenWrite is needed for append.
-	if s.writes != nil {
-		if ent := s.writes.EntryFor(p); ent != nil {
-			h.ent = ent
-		}
-	}
+	s.entryOf(h)
 	id := fuseops.HandleID(s.nextHandle.Add(1))
 	s.mu.Lock()
 	s.files[id] = h
@@ -268,31 +259,16 @@ func (s *server) ReadFile(_ context.Context, op *fuseops.ReadFileOp) error {
 		op.BytesRead = 0
 		return nil
 	}
-	if h.ent != nil && s.writes != nil {
-		n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
+	if ent := s.entryOf(h); ent != nil {
+		n, err := s.writes.ReadAt(ent, op.Dst, op.Offset)
 		op.BytesRead = n
 		if err != nil && err != io.EOF {
-			return fmt.Errorf("vfs: overlay read %s@%d: %w", h.ent.Path(), op.Offset, err)
+			return fmt.Errorf("vfs: overlay read %s@%d: %w", ent.Path(), op.Offset, err)
 		}
 		return nil
 	}
-	p, there := s.pathOf(h)
-	if there && s.writes != nil {
-		if ent := s.writes.EntryFor(p); ent != nil {
-			s.setEntry(h, ent)
-			n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
-			op.BytesRead = n
-			if err != nil && err != io.EOF {
-				return err
-			}
-			return nil
-		}
-	}
-	if h.cr == nil && there && s.writeHost != nil {
-		h.cr = s.writeHost.CommittedReader(p)
-	}
-	if h.cr != nil {
-		n, err := h.cr.ReadAt(op.Dst, op.Offset)
+	if cr := s.storedReader(h); cr != nil {
+		n, err := cr.ReadAt(op.Dst, op.Offset)
 		op.BytesRead = n
 		if err != nil && err != io.EOF {
 			return err
@@ -331,38 +307,44 @@ func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
 	if !ok {
 		return fmt.Errorf("vfs: bad file handle %d", op.Handle)
 	}
-	if h.ent == nil {
-		p, there := s.pathOf(h)
-		if !there {
-			return fuse.ENOENT
-		}
-		ent, err := s.writes.OpenWrite(p, os.O_RDWR)
-		if err != nil {
+	ent := s.entryOf(h)
+	if ent == nil {
+		var err error
+		if ent, err = s.writes.OpenNode(h.node); err != nil {
 			return fuseErr(err)
 		}
-		if ent == nil {
-			return nil // meta noise sink
-		}
-		s.setEntry(h, ent)
+		s.mu.Lock()
+		h.ent = ent
+		s.mu.Unlock()
 	}
-	_, err := s.writes.WriteAt(h.ent, op.Data, op.Offset)
+	_, err := s.writes.WriteAt(ent, op.Data, op.Offset)
 	return fuseErr(err)
 }
 
-// pathOf returns where the file of a handle is now. It may have been renamed since open, or
-// removed, and then another file may have its name.
-func (s *server) pathOf(h *fileHandle) (string, bool) {
-	n, err := s.tree.Get(h.node.Inode)
-	if err != nil {
-		return "", false
-	}
-	return n.AbsPath(), true
-}
-
-func (s *server) setEntry(h *fileHandle, ent *writes.Entry) {
+// entryOf returns the entry of the file that a handle has open, or nil if it has none. The
+// file may have been renamed since, and another one may have its name.
+func (s *server) entryOf(h *fileHandle) *writes.Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	h.ent = ent
+	if h.ent == nil && s.writes != nil && h.node.File != nil {
+		h.ent = s.writes.EntryOf(h.node.File.UUID)
+	}
+	return h.ent
+}
+
+// storedReader returns a reader of the stored version of that file, or nil.
+func (s *server) storedReader(h *fileHandle) *cache.CachedReader {
+	s.mu.Lock()
+	cr := h.cr
+	s.mu.Unlock()
+	if cr != nil || s.writeHost == nil || h.node.File == nil {
+		return cr
+	}
+	cr = s.writeHost.CommittedReader(h.node.File)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h.cr = cr
+	return cr
 }
 
 // writing reports whether a program has written to a file and has it still open.

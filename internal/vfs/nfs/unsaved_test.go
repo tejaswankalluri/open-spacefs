@@ -229,6 +229,51 @@ func TestFailedRenameChangesNothing(t *testing.T) {
 	}
 }
 
+// A program reads and changes a file that mv uploads under the name of another file. If mv
+// fails, no bytes of the other one may be in it.
+func TestReadDuringFailedRename(t *testing.T) {
+	size := int(testBS) + 10
+	fx, st := seedFaulty(t, map[string][]byte{"a": bytes.Repeat([]byte("A"), size+5), "b": bytes.Repeat([]byte("B"), size+5)})
+	w := fx.b.w
+	ent, err := w.OpenWrite("/a", os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Truncate(ent, int64(size)); err != nil {
+		t.Fatal(err)
+	}
+	st.SetLatency(scaletest.OpPut, 200*time.Millisecond)
+	st.Inject(&scaletest.Fault{Op: scaletest.OpPut})
+	done := make(chan error, 1)
+	go func() { done <- fx.b.Rename("/a", "/b") }()
+	for ent.Path() != "/b" {
+		time.Sleep(time.Millisecond)
+	}
+	want := bytes.Repeat([]byte("A"), size)
+	read := func() {
+		t.Helper()
+		got := make([]byte, size)
+		if n, err := w.ReadAt(ent, got, 0); err != nil && err != io.EOF || !bytes.Equal(got[:n], want) {
+			t.Errorf("a reads %d bytes, %.10q, %v", n, got, err)
+		}
+	}
+	read()
+	if err := <-done; err == nil {
+		t.Fatal("mv reports success")
+	}
+	read()
+	if _, err := w.WriteAt(ent, []byte("x"), 5); err != nil {
+		t.Fatal(err)
+	}
+	want[5] = 'x'
+	read()
+	st.ClearFaults()
+	st.SetLatency(scaletest.OpPut, 0)
+	flush(t, fx, ent)
+	wantStored(t, st, "a", string(want))
+	wantStored(t, st, "b", strings.Repeat("B", size+5))
+}
+
 // A file gets a new name while its upload runs.
 func TestRenameDuringUpload(t *testing.T) {
 	st := &slowFirst{Backend: store.NewMemory(), held: make(chan struct{})}

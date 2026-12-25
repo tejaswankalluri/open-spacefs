@@ -180,31 +180,27 @@ func (h *fuseHost) Clean(p string) string {
 	}
 	return p
 }
-func (h *fuseHost) InvalidateReaders(p string) {
+func (h *fuseHost) InvalidateReaders(uuid string) {
 	if h.readers != nil {
-		h.readers.Remove(p)
+		h.readers.Remove(uuid)
 	}
 }
 
-func (h *fuseHost) CommittedReader(p string) *cache.CachedReader {
+func (h *fuseHost) CommittedReader(f *fscore.FileEntry) *cache.CachedReader {
 	if h.cacheH == nil {
 		return nil
 	}
-	node, err := h.tree.Resolve(p)
-	if err != nil || node.File == nil {
-		return nil
-	}
-	cr, cerr := h.readers.getOrAdd(p, func() (*cache.CachedReader, error) {
+	cr, cerr := h.readers.getOrAdd(f, func() (*cache.CachedReader, error) {
 		// The store adapter retries transient failures itself.
-		r, rerr := fscore.OpenReader(context.Background(), h.store, node.File)
+		r, rerr := fscore.OpenReader(context.Background(), h.store, f)
 		if rerr != nil {
 			return nil, rerr
 		}
-		return cache.NewCachedReader(h.cacheH, r, node.File.Space, node.File.UUID,
-			node.File.Version, cache.ReaderOpts{MaxReadahead: h.maxAhead})
+		return cache.NewCachedReader(h.cacheH, r, f.Space, f.UUID, r.Version(),
+			cache.ReaderOpts{MaxReadahead: h.maxAhead})
 	})
 	if cerr != nil {
-		slog.Warn("vfs: committed reader", "path", p, "err", cerr)
+		slog.Warn("vfs: committed reader", "uuid", f.UUID, "err", cerr)
 		return nil
 	}
 	return cr
@@ -212,36 +208,44 @@ func (h *fuseHost) CommittedReader(p string) *cache.CachedReader {
 
 // Minimal reader cache (mirrors nfs/rofile.go) so FUSE commits invalidate cleanly.
 type readerCache struct {
-	mu     sync.Mutex // not held while a reader is opened
-	byPath map[string]*cache.CachedReader
+	mu   sync.Mutex // not held while a reader is opened
+	byID map[string]*cache.CachedReader
 }
 
 func newReaderCache(_ int) *readerCache {
-	return &readerCache{byPath: map[string]*cache.CachedReader{}}
+	return &readerCache{byID: map[string]*cache.CachedReader{}}
 }
 
-func (rc *readerCache) getOrAdd(p string, add func() (*cache.CachedReader, error)) (*cache.CachedReader, error) {
+// getOrAdd returns the reader of a file. One of an older version is replaced.
+func (rc *readerCache) getOrAdd(f *fscore.FileEntry, add func() (*cache.CachedReader, error)) (*cache.CachedReader, error) {
 	rc.mu.Lock()
-	r := rc.byPath[p]
+	r := rc.byID[f.UUID]
 	rc.mu.Unlock()
-	if r != nil {
+	if r != nil && r.Version() >= f.Version {
 		return r, nil
 	}
-	r, err := add()
+	added, err := add()
 	if err != nil {
 		return nil, err
 	}
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	rc.byPath[p] = r
-	return r, nil
+	if r = rc.byID[f.UUID]; r != nil {
+		if r.Version() >= added.Version() {
+			_ = added.Release()
+			return r, nil
+		}
+		_ = r.Release()
+	}
+	rc.byID[f.UUID] = added
+	return added, nil
 }
 
-func (rc *readerCache) Remove(p string) {
+func (rc *readerCache) Remove(uuid string) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	if r, ok := rc.byPath[p]; ok {
+	if r, ok := rc.byID[uuid]; ok {
 		_ = r.Release()
-		delete(rc.byPath, p)
+		delete(rc.byID, uuid)
 	}
 }

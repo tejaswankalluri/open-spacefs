@@ -124,5 +124,5 @@ func (h *memHost) Clean(p string) string {
 	}
 	return filepath.ToSlash(filepath.Clean(p))
 }
-func (h *memHost) InvalidateReaders(string)                   {}
-func (h *memHost) CommittedReader(string) *cache.CachedReader { return nil }
+func (h *memHost) InvalidateReaders(string)                              {}
+func (h *memHost) CommittedReader(*fscore.FileEntry) *cache.CachedReader { return nil }

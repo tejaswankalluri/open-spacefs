@@ -149,7 +149,7 @@ func (w *Registry) Stop(o StopOptions) {
 		_ = ent.sess.Release()
 	}
 	w.mu.Lock()
-	w.byPath = map[string]*Entry{}
+	w.entries = map[string]*Entry{}
 	w.mu.Unlock()
 	w.pendingMu.Lock()
 	w.files, w.bytes = 0, 0 // that is no progress
