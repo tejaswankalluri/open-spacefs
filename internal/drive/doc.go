@@ -1,0 +1,187 @@
+// Package drive puts the parts of storage v3 (ADR-020 to ADR-023) together: it
+// opens one space and offers file operations on it. It knows nothing of FUSE; a
+// front end such as internal/vfs/fusefs translates requests into calls.
+//
+// # Parts
+//
+//	wal         changes that are saved here and not uploaded yet
+//	Namespace   the local copy of the committed names and attributes, an nsdb.DB
+//	            or something that loads what it lacks
+//	metalog     the shared log. Its State is the Namespace, seen through a wrapper
+//	            that learns of every segment (state.go)
+//	ingest      takes changes, uploads them
+//	readpath    reads committed content, with the chunk cache
+//
+// The first four belong together and are called the engine here. If one of them
+// breaks, all four are closed and opened again, while the Drive, its open files
+// and the front end stay. The read path stays too: content never changes.
+//
+// # Life cycle
+//
+// Open starts in this order: chunk cache, read path, write log, namespace, metadata
+// log with CatchUp, and only then ingest, because that begins to commit at once.
+// Nothing special is needed after a crash. The write log has what was saved, and
+// ingest goes on with it.
+//
+// If the store cannot be reached and the namespace is not empty, the drive opens
+// all the same, with what is known here. Ingest then gets a stand-in for the log
+// that lets it wait, until the log was opened and has caught up (lateLog). The
+// first Open of a space needs the network.
+//
+// Close refuses new calls, waits for Flush until its context ends, and then closes
+// all parts in the opposite order. If something is not uploaded by then it says so,
+// with ErrNotUploaded. That is no loss: it is in the write log, and the next Open
+// uploads it.
+//
+// # Goroutines
+//
+//	poll    asks for new segments: every 2 s in use, 5 s after hours of that, 30 s
+//	        when idle, at once when use begins again or the machine woke up, and
+//	        after errors less and less often. It also looks whether the upload has
+//	        stopped, and starts repairs.
+//	keeper  follows what became of changes: see "What is touched"
+//	repair  only while the engine is being replaced
+//
+// Ingest, the log, the read path and the cache have their own.
+//
+// # Locks
+//
+// In this order; no lock is taken while one further down is held:
+//
+//	engine    a reference that each call holds while it uses the engine. A repair
+//	          waits until all are given back. It is never awaited with another lock
+//	names     one Remove or Rename at a time, as both may have to keep the content
+//	          of an open file
+//	file.mu   one per open file. Shared: read a source, write. Exclusive: change the
+//	          source, see "Open files"
+//	(ingest and the namespace have locks of their own here)
+//	d.mu      the tables of this package. Held for a few map accesses, never during a
+//	          call of another package
+//
+// The network is awaited with file.mu only where ingest waits for room in the write
+// log, which is bounded by FullWait. Reads take what they need under the lock, and
+// fetch without it and without the engine.
+//
+// # Numbers
+//
+// The log knows an inode by a number that can change for the one who has it open:
+// if an edit became a conflict copy, the open file goes on with the copy, and the
+// old number is the file of the other machine. A kernel cannot follow that. So
+// callers see an ID. It is the number in the log, unless that is taken by something
+// that the caller still knows under it; then it is a random one. An ID stays with
+// its file as long as the caller holds a reference (Lookup, Create, ... give one,
+// Forget takes it back) or a Handle.
+//
+// Ingest can also give a new file another number before it lands, and a new folder
+// can be merged with one of the same name. The keeper notices, and moves the ID to
+// the new number. For a folder all names in it are reported as changed then.
+//
+// Should a caller have looked up the new number just before that, there are two IDs
+// for one file for a while. Both work. Nothing about them may be cached
+// (Attr.Cache).
+//
+// # What is touched
+//
+// Names and attributes come from the namespace, as it answers in microseconds and
+// without waiting for anybody. But changes that are not in the log yet are only
+// known to ingest. So the Drive remembers what it has changed: places (folder and
+// name) and inodes. For these it asks ingest first. An entry is made before the
+// change, and goes away when ingest has nothing pending for it any more and the
+// namespace agrees. A change that begins while this is being checked keeps it.
+//
+// After a restart it is not known what is pending in the write log. Until ingest
+// has nothing pending for the first time, everything counts as touched.
+//
+// A listing is made of what ingest.Overlay says and of the namespace, in this order:
+// a change that lands in between is then in both, and not in neither. The same goes
+// for touched inodes. Listings go on after a name, so an entry that is there all the
+// time comes once, whatever happens to the others.
+//
+// # Open files
+//
+// All handles of a file have the same content, because a kernel has one page cache
+// for it. It comes from one of three sources:
+//
+//	committed  a version in the log, through a readpath.File of each handle. If a
+//	           newer version arrives, the handles go over to it, as with NFS
+//	local      an ingest.File, from the first write on, or if something is pending
+//	           from before. It gives data and gaps, and the gaps are read from the
+//	           committed content below. Changes of other machines do not show here;
+//	           ours become a conflict copy
+//	kept       the file was removed or replaced here while it is open. Its content is
+//	           kept until the last handle is closed: the version in the log, and what
+//	           was local in an unnamed temporary file. Writes go there too. Nothing of
+//	           it is uploaded
+//
+// Once all changes are in the log, the keeper closes the ingest.File and the handles
+// are back at "committed". So a program that keeps a file open for days sees what
+// others write, and its next write builds on that instead of making a copy each
+// time. The other side: a program that writes a part of a file, based on what it had
+// read before a change of another machine arrived, writes into the newer version.
+// That is what happens between two programs on one machine.
+//
+// If another machine removes a file that is open here, reading goes on. A write
+// fails with ErrStale, because it would be lost without anybody noticing.
+//
+// A handle for appending writes at the end of the file as it is now, even if the
+// kernel had not heard of the last change (Handle.WriteAt).
+//
+// # What the front end has to forget
+//
+// A kernel caches names, attributes, content and that a name does not exist. The
+// Drive says what changed, by Config.OnChange:
+//
+//   - for each record of a segment that is not the outcome of something touched
+//     here: the names, folders and inodes in it;
+//   - when ingest reports a conflict or a refusal: the inode and all places where a
+//     touched change had put it or taken it from;
+//   - when the last pending change of an inode has landed, or its ingest.File is
+//     closed: its attributes, if they are not the ones that were given out last;
+//   - when an ID moves to another number: the inode, and for a folder all names;
+//   - after the engine was replaced: everything known.
+//
+// It is called after the change is visible to calls of this package, and Version
+// grows before that. So whoever reads Version, asks something, and finds Version
+// unchanged, has an answer that is either new, or for which OnChange is still to
+// come. OnChange must not wait for anything. How fusefs makes sure that nothing old
+// stays in the kernel, and that this cannot deadlock, is in its doc.
+//
+// # Errors
+//
+// Classify maps every error to what has to be done about it, Errno to what a program
+// sees:
+//
+//	Answer   the caller gets it: no such file, not empty, no space, ...
+//	Retry    may work later: network, a canceled request
+//	Reopen   the engine has to be opened again: a failed disk sync, a writer id that
+//	         somebody else uses, or a part that is closed because of a repair
+//	Reload   the namespace is behind the truncated log: load the checkpoint. With a
+//	         namespace that cannot, this is Stop
+//	Rebuild  the local database is wrong: condemn it, start from empty
+//	Stop     the log is at fault, or needs a newer build. Nothing may be skipped
+//
+// A call that meets one of the middle ones starts the repair, waits for it for up to
+// RepairWait, and is made again. This is safe, because each of these errors comes
+// before a change is taken. If a rebuild leads to the same error again, it is Stop.
+//
+// After Stop, changes fail with ErrHalted (EROFS). What was known can be read, and
+// what was saved stays in the write log. The poll still looks from time to time, and
+// goes on if the cause has gone, as with a segment that is back.
+//
+// Without a network, everything known is there, saving goes on until the write log
+// is full (then ENOSPC, after a wait), and reading what is not cached fails with EIO
+// after ReadTimeout at the latest.
+//
+// An interrupt ends a read, and the wait for room. It never ends a change half way.
+//
+// # Limits
+//
+//   - Folders have no time of change in the log. The Drive sets it when it sees an
+//     entry change, but keeps that in memory: after a restart it is again the time
+//     the folder was made.
+//   - There is one time per file: ctime and atime are mtime. The owner is whoever
+//     mounted it. There are no hard links, extended attributes or special files.
+//   - Removing a file that is open copies what is pending of it to a temporary file,
+//     which takes as long as the disk does.
+//   - What is known about each inode that the kernel knows takes about 150 bytes.
+package drive
