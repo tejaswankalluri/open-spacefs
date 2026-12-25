@@ -33,7 +33,7 @@ func (c *Collector) truncate(ctx context.Context, plan *Plan, rules Rules, rep *
 			err = errors.Join(err, c.update(func(f *file) { f.Freed += did.Bytes }))
 		}
 		switch {
-		case (errors.Is(err, metalog.ErrRootChanged) || errors.Is(err, metalog.ErrClock)) && n < tries:
+		case (rootMoved(err) || errors.Is(err, metalog.ErrClock)) && n < tries:
 			// Most likely a new checkpoint, or the machine slept after it had read ROOT.
 		case err != nil:
 			return fmt.Errorf("collector: truncate the log: %w", err)

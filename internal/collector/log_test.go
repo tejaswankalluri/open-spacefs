@@ -152,6 +152,35 @@ func TestSleepsWhileTruncating(t *testing.T) {
 	}
 }
 
+// TestManyRootsWhileAsleep: the machine sleeps before it changes ROOT, and others change it
+// so often that ROOT does not say any more whether that change was among them.
+func TestManyRootsWhileAsleep(t *testing.T) {
+	puts := 0
+	for at := 1; at <= max(puts, 1); at++ {
+		w, m, _ := daily(t, 119, 16)
+		o := m.options(w.b)
+		puts = 0
+		o.Store.Backend = &hooked{Backend: w.b, before: func(key string) error {
+			if key != metalog.RootKey(testSpace) {
+				return nil
+			}
+			if puts++; puts == at {
+				for range 25 {
+					must[*metalog.StoredRoot](t)(metalog.UpdateRoot(ctx, w.b, testSpace, w.storedRoot(), func(*metalog.Root) error { return nil }))
+				}
+			}
+			return nil
+		}}
+		run(t, open(t, o), Order{Act: true})
+		if root := w.storedRoot(); root.GC == nil || root.LogFloor == 1 {
+			t.Errorf("at %d: %+v", at, root.Root)
+		}
+	}
+	if puts < 2 {
+		t.Errorf("only %d changes of ROOT", puts)
+	}
+}
+
 // ready to delete segments: the floor was raised two days ago.
 func raised(t *testing.T, seed uint64) (w *world, m *machine, o Options) {
 	w, m, _ = daily(t, seed, 16)

@@ -91,6 +91,14 @@ func (c *Collector) setLease(ctx context.Context, r *metalog.StoredRoot, l metal
 	})
 }
 
+// rootMoved reports whether a change of ROOT has to be decided again by a new ROOT. That
+// also goes for one of which nobody can say whether it has landed, as when the machine
+// slept meanwhile and there are many newer ones: the lease and the floor are in ROOT, so
+// it does no harm to ask for the same once more.
+func rootMoved(err error) bool {
+	return errors.Is(err, metalog.ErrRootChanged) || errors.Is(err, metalog.ErrOutcomeUnknown)
+}
+
 // checkAlarm compares what this machine knows about an alarm with ROOT, and returns an
 // *AlarmError if there is one.
 func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error {
@@ -164,7 +172,7 @@ func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, 
 			}
 			since = since.UTC().Truncate(time.Millisecond)
 			r, err = c.setLease(ctx, r, metalog.Lease{Owner: alarmOwner, Epoch: epoch(r.GC) + 1, Expires: since.UnixMilli() + alarmFor})
-			if errors.Is(err, metalog.ErrRootChanged) && n < 2*tries {
+			if rootMoved(err) && n < 2*tries {
 				continue
 			}
 			if err != nil {
@@ -200,7 +208,7 @@ func (c *Collector) ClearAlarm(ctx context.Context) error {
 		}
 		if _, ok := alarmIn(r.GC); ok {
 			_, err = c.setLease(ctx, r, metalog.Lease{Owner: c.known().Owner, Epoch: r.GC.Epoch + 1, Expires: 1})
-			if errors.Is(err, metalog.ErrRootChanged) && n < 2*tries {
+			if rootMoved(err) && n < 2*tries {
 				continue
 			}
 			if err != nil {
@@ -289,7 +297,7 @@ func (c *Collector) hold(ctx context.Context, log metalog.ID, take, always bool)
 				l.Epoch++
 			}
 			r, err = c.setLease(ctx, r, l)
-			if errors.Is(err, metalog.ErrRootChanged) && n < 2*tries {
+			if rootMoved(err) && n < 2*tries {
 				continue
 			}
 			if err != nil {
