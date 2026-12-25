@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -75,6 +77,54 @@ func TestNothingBeforeConnect(t *testing.T) {
 			}
 			eq(t, "PUTs into another drive", n.puts.Load(), 0)
 		})
+	}
+}
+
+// TestNothingWhileHeld saves large files while the drive is held, because a newer
+// build has raised the format of ROOT. They have to stay here, and to go up after the
+// update.
+func TestNothingWhileHeld(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &late{flaky: &flaky{Backend: b}}
+	m := boot(t, testConfig(f, t.TempDir()))
+	ok(t, m.put("old", "old"))
+	m.flush()
+	key := metalog.RootKey("s")
+	root := object(t, b, key)
+	ok(t, b.Delete(bg, key))
+	_, err := b.PutIfAbsent(bg, key, raise(t, root))
+	ok(t, err)
+	f.by.Store(int64(2 * time.Hour))
+	eventually(t, "held", func() error {
+		if s := m.Status(bg); s.Newer == nil {
+			return fmt.Errorf("%q", s.Problem)
+		}
+		return nil
+	})
+	time.Sleep(300 * time.Millisecond) // for what was on its way
+	before := b.Snapshot()
+	want := map[string]string{"old": "644 old"}
+	for i := range 3 {
+		p, s := fmt.Sprint("large", i), noise(5<<20)
+		ok(t, m.put(p, s))
+		want[p] = "644 " + s
+	}
+	time.Sleep(2 * time.Second)
+	eq(t, "PUTs while it is held", b.Snapshot().Diff(before).Of(scaletest.OpPut), 0)
+
+	ok(t, b.Delete(bg, key))
+	_, err = b.PutIfAbsent(bg, key, root)
+	ok(t, err)
+	eventually(t, "going on", func() error {
+		if s := m.Status(bg); s.Newer != nil {
+			return s.Newer
+		}
+		return nil
+	})
+	m.flush()
+	if d := diffTrees(boot(t, testConfig(b, t.TempDir())).tree(), want); d != "" {
+		t.Fatal(d)
 	}
 }
 
