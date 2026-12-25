@@ -224,7 +224,9 @@
 // version, which is random, together with the file it was meant for. If it landed where it
 // should, that is the same number, and nobody waits. A copy that a third machine has
 // changed already has another version and is not recognized. After a restart it only
-// matters if the file is open again, so without a network a copy can be changed then.
+// matters if the file is open again, so without a network a copy can be changed then. The
+// drive, which opens an Ingest again under programs that go on, says what is still open
+// (Config.InUse).
 //
 // A program may have read a version before it opens the file for writing, and
 // another one may have arrived since. OpenBase takes the version that it has
