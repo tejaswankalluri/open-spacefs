@@ -185,7 +185,7 @@ func open(ctx context.Context, cfg Config, tune func(*Log)) (*Log, error) {
 	if l.pos.LogID != l.root.LogID {
 		return nil, fmt.Errorf("%w: state is of log %s, the space has %s", ErrForked, l.pos.LogID, l.root.LogID)
 	}
-	if err := l.checkRoot(ctx, l.pos.Seq+1); err != nil {
+	if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
 		return nil, err
 	}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
@@ -408,11 +408,14 @@ func (l *Log) HasNew(ctx context.Context) (bool, error) {
 	l.mu.Lock()
 	root, at := l.root, l.rootAt
 	l.mu.Unlock()
-	if l.fresh(at) && pos.LogID == root.LogID {
+	if l.fresh(root, at, time.Time{}) && pos.LogID == root.LogID {
 		if err := aboveFloor(root, pos.Seq+1); err != nil {
 			return false, err
 		}
-		return l.exists(ctx, pos.Seq+1)
+		found, date, err := l.exists(ctx, pos.Seq+1)
+		if err != nil || l.fresh(root, at, date) {
+			return found, err
+		}
 	}
 	if err := l.enter(ctx); err != nil {
 		return false, err
@@ -594,7 +597,7 @@ func (l *Log) commit(ctx context.Context, paused bool) (b *batch, done bool, err
 			return nil, false, err
 		}
 	}
-	if err := l.checkRoot(ctx, l.pos.Seq+1); err != nil {
+	if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
 		return nil, false, err
 	}
 	if b, err = l.buildLoaded(ctx); err != nil {
@@ -622,28 +625,27 @@ func (l *Log) commit(ctx context.Context, paused bool) (b *batch, done bool, err
 // chase catches up when at most a few segments can be missing. It reads the
 // next ones at once, which takes half the time of listing first.
 func (l *Log) chase(ctx context.Context) error {
-	if err := l.checkRoot(ctx, l.pos.Seq+1); err != nil {
+	if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
 		return err
 	}
-	var segs [chaseAhead]*Segment
-	var errs [chaseAhead]error
+	var got [chaseAhead]fetched
 	var wg sync.WaitGroup
-	for i := range segs {
+	for i := range got {
 		seq := l.pos.Seq + 1 + uint64(i)
-		wg.Go(func() { segs[i], _, errs[i] = l.fetch(ctx, seq) })
+		wg.Go(func() { got[i] = l.fetch(ctx, seq) })
 	}
 	wg.Wait()
-	for i, seg := range segs {
-		if store.IsNotFound(errs[i]) {
-			return nil
+	for _, f := range got {
+		if store.IsNotFound(f.err) {
+			return l.checkRoot(ctx, l.pos.Seq+1, f.at)
 		}
-		if errs[i] != nil {
-			return errs[i]
+		if f.err != nil {
+			return f.err
 		}
-		if err := l.advance(ctx, seg); err != nil {
+		if err := l.advance(ctx, f); err != nil {
 			return err
 		}
-		l.turns.landed(seg.Seq, seg.Writer, seg.Writer == l.writer, time.Now())
+		l.turns.landed(f.seg.Seq, f.seg.Writer, f.seg.Writer == l.writer, time.Now())
 	}
 	return l.catchUp(ctx)
 }
@@ -894,28 +896,27 @@ func (l *Log) settle(ctx context.Context) (won bool, err error) {
 	more := false
 	for n := 1; ; n++ {
 		var sent time.Time // the last attempt: an outage says nothing about the usual time
-		_, open, err := putDecided(ctx, l.retry, func(ctx context.Context) (string, error) {
+		_, at, open, err := putDecided(ctx, l.retry, func(ctx context.Context) (string, error) {
 			sent = time.Now()
 			return l.b.PutIfAbsent(ctx, key, p.body)
 		})
 		p.open = p.open || open
-		seg := p.seg
+		f := fetched{seg: p.seg, at: at}
 		switch {
 		case err == nil:
 			l.turns.put(time.Since(sent))
 		case store.IsPreconditionFailed(err):
 			// Something is there. It may be ours: from an attempt whose answer
 			// was lost, or from a request that was repeated on the way.
-			var h Header
 			start := time.Now()
 			// A loser is often further behind than one segment. Look at the next
 			// one too, or it would run after the others and never win.
 			peek := make(chan bool, 1)
-			go func() { _, _, err := l.fetch(ctx, p.seg.Seq+1); peek <- err == nil }()
-			seg, h, err = l.fetch(ctx, p.seg.Seq)
+			go func() { peek <- l.fetch(ctx, p.seg.Seq+1).err == nil }()
+			f = l.fetch(ctx, p.seg.Seq)
 			more = <-peek
-			if err != nil {
-				if h.Nonce != (ID{}) && !(h.Nonce == p.seg.Nonce && h.Writer == p.seg.Writer) {
+			if err := f.err; err != nil {
+				if h := f.head; h.Nonce != (ID{}) && !(h.Nonce == p.seg.Nonce && h.Writer == p.seg.Writer) {
 					l.setPending(nil) // another's, in a format we cannot read
 					return false, err
 				}
@@ -940,9 +941,10 @@ func (l *Log) settle(ctx context.Context) (won bool, err error) {
 			}
 			return false, err
 		}
+		seg := f.seg
 		won := seg.Nonce == p.seg.Nonce && seg.Writer == p.seg.Writer
 		p.open = p.open || won
-		if err := l.advance(ctx, seg); err != nil {
+		if err := l.advance(ctx, f); err != nil {
 			return won, err
 		}
 		l.turns.landed(seg.Seq, seg.Writer, won, time.Now())
@@ -957,7 +959,8 @@ func (l *Log) settle(ctx context.Context) (won bool, err error) {
 
 // advance applies the segment after the current position. Every segment goes
 // through here, the Log's own included.
-func (l *Log) advance(ctx context.Context, seg *Segment) error {
+func (l *Log) advance(ctx context.Context, f fetched) error {
+	seg := f.seg
 	mine := seg.Writer == l.writer
 	if mine && (l.pending == nil || l.pending.seg.Nonce != seg.Nonce) {
 		return fmt.Errorf("%w: segment %d", ErrWriterReused, seg.Seq)
@@ -965,7 +968,7 @@ func (l *Log) advance(ctx context.Context, seg *Segment) error {
 	// A segment is part of the history only if it was not created in the place
 	// of a deleted one. This also covers the Log's own PUT, because here it is
 	// already done.
-	if err := l.checkRoot(ctx, seg.Seq); err != nil {
+	if err := l.checkRoot(ctx, seg.Seq, f.at); err != nil {
 		return err
 	}
 	if err := l.state.Apply(ctx, seg); err != nil {
@@ -976,18 +979,31 @@ func (l *Log) advance(ctx context.Context, seg *Segment) error {
 }
 
 // checkRoot returns ErrNeedCheckpoint if segment seq may have been deleted. It
-// reads ROOT again if the known one is too old to say.
-func (l *Log) checkRoot(ctx context.Context, seq uint64) error {
-	if !l.fresh(l.rootAt) {
+// reads ROOT again if the known one is too old to say. at is the server's time of
+// the answer that the caller wants to rely on, or zero if there is none. ROOT is
+// read only once here: a server whose time makes no sense costs one request more
+// for each answer, but holds up nothing.
+func (l *Log) checkRoot(ctx context.Context, seq uint64, at time.Time) error {
+	if !l.fresh(l.root, l.rootAt, at) {
 		return l.reloadRoot(ctx, seq)
 	}
 	return aboveFloor(l.root, seq)
 }
 
-// fresh reports whether a ROOT that was requested at this moment can be trusted.
-func (l *Log) fresh(at stamp) bool {
-	age, ok := l.clock().since(at)
-	return ok && age < RootMaxAge
+// fresh reports whether root, which was requested at sent, says what an answer
+// from the server at the time at is worth. No clock may see RootMaxAge between
+// them. The local ones can all stand still, in a virtual machine that is paused.
+// The server's cannot, but it may not have told.
+func (l *Log) fresh(root *StoredRoot, sent stamp, at time.Time) bool {
+	age, ok := l.clock().since(sent)
+	if !ok || age >= RootMaxAge {
+		return false
+	}
+	if at.IsZero() || root.At.IsZero() {
+		return true
+	}
+	age = at.Sub(root.At)
+	return age > -backwards && age < RootMaxAge
 }
 
 func aboveFloor(root *StoredRoot, seq uint64) error {
@@ -1013,41 +1029,58 @@ func (l *Log) reloadRoot(ctx context.Context, seq uint64) error {
 }
 
 func (l *Log) hasNew(ctx context.Context) (bool, error) {
-	if err := l.checkRoot(ctx, l.pos.Seq+1); err != nil {
+	if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
 		return false, err
 	}
-	return l.exists(ctx, l.pos.Seq+1)
-}
-
-func (l *Log) exists(ctx context.Context, seq uint64) (bool, error) {
-	_, err := l.b.Stat(ctx, SegmentKey(l.space, seq))
-	if store.IsNotFound(err) {
-		return false, nil
+	found, at, err := l.exists(ctx, l.pos.Seq+1)
+	if err != nil {
+		return false, err
 	}
-	return err == nil, err
+	if err := l.checkRoot(ctx, l.pos.Seq+1, at); err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
-// fetch reads one segment. If it cannot be decoded, the header is still set
-// when the frame is intact.
-func (l *Log) fetch(ctx context.Context, seq uint64) (*Segment, Header, error) {
+func (l *Log) exists(ctx context.Context, seq uint64) (found bool, at time.Time, err error) {
+	var date store.ServerTime
+	_, err = l.b.Stat(store.WithServerTime(ctx, &date), SegmentKey(l.space, seq))
+	if store.IsNotFound(err) {
+		return false, date.Time(), nil
+	}
+	return err == nil, date.Time(), err
+}
+
+// fetched is the answer to the request for a segment.
+type fetched struct {
+	seg  *Segment
+	head Header    // also set if only the rest cannot be decoded
+	at   time.Time // the server's, or zero
+	err  error
+}
+
+// fetch reads one segment.
+func (l *Log) fetch(ctx context.Context, seq uint64) (f fetched) {
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
-	b, _, err := readObject(ctx, l.b, SegmentKey(l.space, seq), maxObject)
+	var date store.ServerTime
+	b, _, err := readObject(store.WithServerTime(ctx, &date), l.b, SegmentKey(l.space, seq), maxObject)
+	f.at, f.err = date.Time(), err
 	if err != nil {
-		return nil, Header{}, err
+		return f
 	}
-	seg, err := DecodeSegment(b, seq)
-	if err != nil {
-		h, _ := DecodeHeader(b)
-		return nil, h, err
+	if f.seg, f.err = DecodeSegment(b, seq); f.err != nil {
+		f.head, _ = DecodeHeader(b)
+	} else {
+		f.head = f.seg.Header
 	}
-	return seg, seg.Header, nil
+	return f
 }
 
 func (l *Log) catchUp(ctx context.Context) error {
 	prefix := LogPrefix(l.space)
 	for {
-		if err := l.checkRoot(ctx, l.pos.Seq+1); err != nil {
+		if err := l.checkRoot(ctx, l.pos.Seq+1, time.Time{}); err != nil {
 			return err
 		}
 		objs, err := l.b.ListAfter(ctx, prefix, SegmentKey(l.space, l.pos.Seq), listPage)
@@ -1055,7 +1088,7 @@ func (l *Log) catchUp(ctx context.Context) error {
 			return fmt.Errorf("metalog: list segments: %w", err)
 		}
 		if len(objs) == 0 {
-			return nil
+			return nil // and not truncated, or there would be later ones
 		}
 		n := 0
 		for ; n < len(objs); n++ {
@@ -1070,17 +1103,17 @@ func (l *Log) catchUp(ctx context.Context) error {
 		if n == 0 {
 			// A listing is not a snapshot: it can miss a segment and show the
 			// next if both appear while it runs. Ask for the segment itself.
-			seg, _, err := l.fetch(ctx, l.pos.Seq+1)
-			if store.IsNotFound(err) {
+			f := l.fetch(ctx, l.pos.Seq+1)
+			if store.IsNotFound(f.err) {
 				if err := l.reloadRoot(ctx, l.pos.Seq+1); err != nil {
 					return err
 				}
 				return fmt.Errorf("%w: segment %d is missing, %s exists", ErrGap, l.pos.Seq+1, objs[0].Key)
 			}
-			if err != nil {
-				return err
+			if f.err != nil {
+				return f.err
 			}
-			if err := l.advance(ctx, seg); err != nil {
+			if err := l.advance(ctx, f); err != nil {
 				return err
 			}
 			continue
@@ -1107,10 +1140,6 @@ func parseSeq(s string) (uint64, error) {
 // order. Slots and bytes are handed out in order too, so the segment that is
 // needed next always has its share.
 func (l *Log) applyRange(ctx context.Context, objs []store.ObjectInfo) error {
-	type fetched struct {
-		seg *Segment
-		err error
-	}
 	type job struct {
 		weight int64
 		out    chan fetched
@@ -1133,8 +1162,7 @@ func (l *Log) applyRange(ctx context.Context, objs []store.ObjectInfo) error {
 				return ctx.Err()
 			}
 			g.Go(func() error {
-				seg, _, err := l.fetch(ctx, first+uint64(i))
-				j.out <- fetched{seg, err}
+				j.out <- l.fetch(ctx, first+uint64(i))
 				return nil // the applier reports it, in order
 			})
 		}
@@ -1151,7 +1179,7 @@ func (l *Log) applyRange(ctx context.Context, objs []store.ObjectInfo) error {
 			if f.err != nil {
 				return f.err
 			}
-			if err := l.advance(ctx, f.seg); err != nil {
+			if err := l.advance(ctx, f); err != nil {
 				return err
 			}
 			if len(objs) <= fetchParallel { // more than that is history

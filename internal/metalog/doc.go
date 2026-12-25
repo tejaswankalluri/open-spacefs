@@ -135,12 +135,12 @@
 //
 // Whoever truncates (T6-11, T6-13) must
 //
-//  1. raise ROOT.LogFloor first and keep the segments below it for at least
-//     TruncateGrace (48 h, by the server's clock) after that,
+//  1. raise ROOT.LogFloor first, with the time that StoredRoot.ServerTime gives
+//     in LogFloorAt, and keep the segments below it until StoredRoot.MayTruncate
+//     allows to delete them. That is at least TruncateGrace (48 h) later,
 //  2. leave the floor alone in that time and first delete what is below it.
 //     Raising it starts the wait again, so whoever raises it with every
-//     checkpoint never deletes anything. UpdateRoot refuses this, and wants the
-//     server's time in LogFloorAt with every new floor,
+//     checkpoint never deletes anything. UpdateRoot refuses this,
 //  3. never raise it above Checkpoint.Seq, so that the log is never empty, and
 //  4. delete by listing from the start of the log up to the floor, as there may
 //     be a stray segment of a sleeper.
@@ -155,14 +155,25 @@
 // ErrOutcomeUnknown, because the segment may have been real and covered by the
 // checkpoint. Loading the checkpoint and submitting the same TxnID settles it.
 //
-// This fails if all clocks of a machine stand still and are not set right in
-// time, as in a virtual machine that was paused for days. Its next PUT may take
-// the number of a deleted segment. The Log then reports success, although nobody
-// else will ever read that segment, and finds out only when it meets the real
-// history (ErrForked, ErrGap or ErrNeedCheckpoint). Nothing the store returns
-// today shows this for less than one more request per commit: a PUT does not
-// return the server's time. If it did, the Log could compare it with the server's
-// time in the answer for ROOT.
+// The clocks of a machine can all stand still, as in a virtual machine that was
+// paused for days. Its next PUT may then take the number of a deleted segment, and
+// succeed. So the Log also compares the server's time in the answer it is about to
+// rely on, be it a PUT, a segment or that there is none, with the server's time in
+// the answer for ROOT. If RootMaxAge or more lies between them, or the time went
+// back, it reads ROOT again as above. It does so once for each answer. A server
+// whose time makes no sense thus costs requests, but neither stops the Log nor
+// makes it trust more. Whether the local clock shows the right time does not
+// matter here, only that it moves.
+//
+// If the server does not send its time, only the local clocks are left. Then a
+// machine on which they all stood still can report a commit that nobody else will
+// ever read, until it meets the real history (ErrForked, ErrGap or
+// ErrNeedCheckpoint) or its ROOT is an hour old.
+//
+// Deleting is stricter, since it cannot be undone. MayTruncate needs the server's
+// time, and needs the local clock to agree with it to within MaxClockError. With
+// either one missing or wrong the result is ErrClock, and nothing is deleted. The
+// same goes for raising the floor, and should for ending a lease (T6-13).
 //
 // Two checks catch what is left. Each segment names the nonce of the one before
 // it, so a state never continues on another history (ErrForked). And a listing

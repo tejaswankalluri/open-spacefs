@@ -16,5 +16,5 @@ func now() stamp { return stamp{time.Now(), bootTime()} }
 // false if the wall clock went backwards, so that nothing is certain.
 func (s stamp) since(from stamp) (d time.Duration, ok bool) {
 	wall := s.wall.Round(0).Sub(from.wall.Round(0))
-	return max(s.wall.Sub(from.wall), wall, s.boot-from.boot), wall > -time.Minute
+	return max(s.wall.Sub(from.wall), wall, s.boot-from.boot), wall > -backwards
 }
