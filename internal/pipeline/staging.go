@@ -91,7 +91,6 @@ func (st *Staging) open(space, uuid, path string, blockSize, baseSize int64, cdc
 	s := &Session{
 		space:     space,
 		uuid:      uuid,
-		path:      path,
 		blockSize: blockSize,
 		baseSize:  baseSize,
 		cdc:       cdc,
@@ -101,6 +100,7 @@ func (st *Staging) open(space, uuid, path string, blockSize, baseSize int64, cdc
 	}
 	// No truncate applied yet: every committed byte is eligible for backfill.
 	s.lowWater.Store(math.MaxInt64)
+	s.path.Store(path)
 	st.sessions[key] = s
 	return s, nil
 }

@@ -83,7 +83,7 @@ type Registry struct {
 type Entry struct {
 	path string
 	sess *pipeline.Session
-	cr   *cache.CachedReader // committed-data fallback; nil for new files
+	cr   atomic.Pointer[cache.CachedReader] // committed-data fallback; nil for new files
 
 	lastWrite  atomic.Int64 // unix nano of last mutation
 	dirtySince atomic.Int64 // unix nano staging began; 0 = clean
@@ -217,26 +217,37 @@ func (w *Registry) getOrAdd(p string, sess *pipeline.Session) *Entry {
 	ent := &Entry{
 		path:       p,
 		sess:       sess,
-		cr:         w.readerFor(p),
 		submitted:  map[int64]uint32{},
 		committing: make(chan struct{}, 1),
 	}
-	if ent.cr != nil {
-		cr := ent.cr
-		sess.SetBackfill(func(idx int64, dst []byte) error {
-			// On failure the block stays unstaged and reads self-heal through
-			// the committed reader; commit-time composition merges base data.
-			_, err := cr.ReadAt(dst, idx*sess.BlockSize())
-			if err != nil && !errors.Is(err, io.EOF) {
-				slog.Warn("ospacefs-writes: backfill read failed",
-					"path", p, "idx", idx, "err", err)
-				return err
-			}
-			return nil
-		})
-	}
+	ent.cr.Store(w.readerFor(p))
+	sess.SetBackfill(func(idx int64, dst []byte) error {
+		cr := w.committed(ent)
+		if cr == nil {
+			return errNoBase
+		}
+		_, err := cr.ReadAt(dst, idx*sess.BlockSize())
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return nil
+	})
 	w.byPath[p] = ent
 	return ent
+}
+
+// errNoBase means that the stored version of a file cannot be read now.
+var errNoBase = errors.New("ospacefs-writes: the stored version cannot be read")
+
+// committed returns the reader of the stored version. If the network was away when
+// it was needed first, this tries again.
+func (w *Registry) committed(ent *Entry) *cache.CachedReader {
+	if ent.cr.Load() == nil {
+		if cr := w.readerFor(RelClean(ent.sess.Path())); cr != nil {
+			ent.cr.CompareAndSwap(nil, cr)
+		}
+	}
+	return ent.cr.Load()
 }
 
 // readerFor fetches the committed-data fallback reader for a writable open.
@@ -282,10 +293,11 @@ func (w *Registry) ReadAt(ent *Entry, p []byte, off int64) (int, error) {
 		switch {
 		case err == nil:
 		case errors.Is(err, pipeline.ErrNotStaged):
-			if ent.cr == nil {
-				break
+			cr := w.committed(ent)
+			if cr == nil { // the end of the file would look like the truth
+				return total, errNoBase
 			}
-			m, rerr := ent.cr.ReadAt(p[total:], off+int64(total))
+			m, rerr := cr.ReadAt(p[total:], off+int64(total))
 			total += m
 			if rerr != nil && !errors.Is(rerr, io.EOF) {
 				return total, rerr
@@ -313,6 +325,9 @@ func (w *Registry) MetaNoise(p string) bool { return IsMetaNoise(p) }
 func RelPath(clean string) string {
 	return strings.TrimPrefix(clean, "/")
 }
+
+// RelClean is the inverse of RelPath.
+func RelClean(rel string) string { return "/" + rel }
 
 // create registers a brand-new empty file. It becomes visible in the tree
 // immediately at zero size — go-nfs Lstats the path right after CREATE
@@ -749,7 +764,7 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 	}
 	// Cached readers hold the old version; force re-open on next read.
 	w.host.InvalidateReaders(ent.path)
-	ent.cr = w.readerFor(ent.path)
+	ent.cr.Store(w.readerFor(ent.path))
 	if ent.dirtySince.Load() != 0 {
 		ent.dirtySince.Store(0)
 	}

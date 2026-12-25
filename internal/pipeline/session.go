@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -61,7 +60,7 @@ type block struct {
 type Session struct {
 	space     string
 	uuid      string
-	path      string // slash path in the space; immutable for the session
+	path      atomic.Value // string, the slash path in the space
 	blockSize int64
 	baseSize  int64 // committed size the overlay falls back against
 	// cdc is nil in v1 mode. Set, the session commits v2 manifests through
@@ -71,8 +70,8 @@ type Session struct {
 
 	// backfill, when set, seeds a freshly-touched block with the committed
 	// bytes it should inherit (partial overwrites inside existing files).
-	// A non-nil error means nothing usable was loaded: the block stays
-	// unstaged so reads fall through to committed data instead of zeros.
+	// A non-nil error means nothing usable was loaded: the write fails unless
+	// it replaces all of them.
 	// lowWater is the smallest size any Truncate ever applied: committed
 	// bytes at or beyond it were logically discarded and must not backfill.
 	backfill atomic.Pointer[func(idx int64, dst []byte) error]
@@ -103,7 +102,7 @@ func (s *Session) Space() string { return s.space }
 func (s *Session) UUID() string { return s.uuid }
 
 // Path returns the slash path this session publishes the file under.
-func (s *Session) Path() string { return s.path }
+func (s *Session) Path() string { return s.path.Load().(string) }
 
 // SetPath republishes the session under a new path (rename with an active
 // write). The stored manifest picks the new path up at the next commit; a
@@ -111,7 +110,7 @@ func (s *Session) Path() string { return s.path }
 // writer's rename flow).
 func (s *Session) SetPath(p string) {
 	s.mu.Lock()
-	s.path = p
+	s.path.Store(p)
 	s.mu.Unlock()
 }
 
@@ -291,7 +290,8 @@ func (s *Session) grow(b *block, want int64) ([]byte, error) {
 	return nb, nil
 }
 
-func (s *Session) blockForWrite(idx int64) (*block, error) {
+// blockForWrite returns block idx for a write of [bo, bo+want).
+func (s *Session) blockForWrite(idx, bo, want int64) (*block, error) {
 	b := s.blocks[idx]
 	if b == nil {
 		b = &block{resident: true}
@@ -305,13 +305,15 @@ func (s *Session) blockForWrite(idx int64) (*block, error) {
 				if err != nil {
 					return nil, err
 				}
+				// Seeded bytes are valid staged data: track them so reads,
+				// snapshots and spill see the full inherited prefix.
+				b.length = n
 				if ferr := (*fn)(idx, buf); ferr != nil {
-					slog.Warn("pipeline: backfill read failed",
-						"uuid", s.uuid, "idx", idx, "err", ferr)
-				} else {
-					// Seeded bytes are valid staged data: track them so reads,
-					// snapshots and spill see the full inherited prefix.
-					b.length = n
+					b.length = 0
+					if bo > 0 || want < n { // zeros would take the place of the rest
+						s.dropBlockLocked(idx, b)
+						return nil, fmt.Errorf("pipeline: %s#%d: read what is around the change: %w", s.uuid, idx, ferr)
+					}
 				}
 			}
 		}
@@ -375,7 +377,7 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 		if rem := s.blockSize - bo; want > rem {
 			want = rem
 		}
-		b, err := s.blockForWrite(idx)
+		b, err := s.blockForWrite(idx, bo, want)
 		if err != nil {
 			return int64(total), err
 		}

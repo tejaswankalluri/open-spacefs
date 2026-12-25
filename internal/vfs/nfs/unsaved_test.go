@@ -13,9 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
+
+func seedFaulty(t *testing.T, files map[string][]byte) (*fixture, *scaletest.Instrumented) {
+	t.Helper()
+	b := scaletest.Wrap(store.NewMemory())
+	return seedWithStore(t, files, b), b
+}
 
 // stored returns what other computers see under a path.
 func stored(t *testing.T, st store.Backend, path string) (data []byte, ok bool) {
@@ -94,4 +101,26 @@ func TestOlderBytesDoNotWin(t *testing.T) {
 	}
 	time.Sleep(700 * time.Millisecond) // until the first one is there
 	wantStored(t, st, "a", "two and more")
+}
+
+// Without the stored version nobody knows what is around a change.
+func TestNoZerosAroundAChange(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"a": []byte("0123456789")})
+	st.Inject(&scaletest.Fault{Op: scaletest.OpGet})
+	fh, err := fx.b.OpenFile("/a", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.Seek(5, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.Write([]byte("x")); err == nil {
+		t.Error("the write reports success")
+	}
+	if n, err := fh.ReadAt(make([]byte, 10), 0); err == nil || err == io.EOF {
+		t.Errorf("a read got %d bytes, %v", n, err)
+	}
+	st.ClearFaults()
+	rpcRound(t, fx, "/a", os.O_RDWR, 5, io.SeekStart, []byte("x"))
+	wantStored(t, st, "a", "01234x6789")
 }
