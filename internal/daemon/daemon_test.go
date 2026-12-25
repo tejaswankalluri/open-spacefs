@@ -122,6 +122,7 @@ func TestSyncsAtOnce(t *testing.T) {
 					return err.Error()
 				}
 			}
+			_, _ = here.Read(make([]byte, 1)) // until sync has returned: it notes what was told last
 			if r.Error != nil {
 				return r.Error.Code
 			}
