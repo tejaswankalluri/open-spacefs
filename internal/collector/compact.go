@@ -146,9 +146,6 @@ func (c *Collector) compact(ctx context.Context, p *permit, plan *Plan, rep *Rep
 	left := map[pack.ID]bool{} // that are not retiring yet and will be
 	for _, s := range plan.sources {
 		if x := since.packs[s.id]; x != nil {
-			if x.paged {
-				continue
-			}
 			s.inos = append(slices.Clone(s.inos), x.inos...)
 		}
 		if !remapped[s.id] {
@@ -250,12 +247,8 @@ func (c *Collector) look(ctx context.Context, s source) (*moving, error) {
 				if err != nil {
 					return err
 				}
-				if old == nil {
+				if old == nil { // else it was copied earlier
 					m.chunks, m.size = append(m.chunks, ref), m.size+ref.Len
-				} else if to, err := present(v, ref); err != nil {
-					return err
-				} else if to == nil { // the copy is on its way out, and a remap has one end only
-					alone = true
 				}
 			}
 			if uses {

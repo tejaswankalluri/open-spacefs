@@ -566,6 +566,151 @@ func TestAlarmWhileCopying(t *testing.T) {
 	}
 }
 
+// TestSinceTheSweep: what happens between the sweep and the compaction counts too.
+func TestSinceTheSweep(t *testing.T) {
+	for name, test := range map[string]struct {
+		do    func(w *world, m *machine, is []metalog.Inode, id pack.ID, o *Options)
+		moved int
+		fails bool
+	}{
+		"a new file": {moved: 5, do: func(w *world, m *machine, is []metalog.Inode, _ pack.ID, _ *Options) {
+			m.create(metalog.Inode{
+				Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: "new", Type: metalog.TypeFile, Ver: metalog.NewVersion(), Content: is[0].Content,
+			})
+		}},
+		"a new long file": {do: func(w *world, m *machine, is []metalog.Inode, _ pack.ID, _ *Options) {
+			ref, _ := is[0].Content.Chunks[0].Ref()
+			j := &job{m: m, paged: true, parts: []part{{hash: ref.Hash, ref: &ref}, {hash: w.bytes()}}}
+			j.prepare(false)
+			for _, p := range j.packs {
+				m.upload(p)
+				must[metalog.Result](w.t)(m.commit(&metalog.AddPack{Pack: p.id, Size: int64(len(p.body)), Kind: p.kind}))
+			}
+			m.create(metalog.Inode{Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: "long", Type: metalog.TypeFile, Ver: metalog.NewVersion(), Content: j.content})
+		}},
+		"a remap that leads there": {do: func(w *world, m *machine, is []metalog.Inode, _ pack.ID, _ *Options) {
+			// Only this file has the chunk, and it still names the other pack.
+			ref, _ := is[3].Content.Chunks[0].Ref()
+			b := w.builder[pack.KindData]
+			old := must[pack.Ref](w.t)(b.Add(w.data[ref.Hash]))
+			p := &upload{b.ID(), pack.KindData, slices.Clone(must[[]byte](w.t)(b.Seal()))}
+			b.Reset()
+			m.upload(p)
+			must[metalog.Result](w.t)(m.commit(&metalog.AddPack{Pack: p.id, Size: int64(len(p.body)), Kind: p.kind},
+				&metalog.Create{ParentName: "p", Inode: metalog.Inode{
+					Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: "old", Type: metalog.TypeFile, Ver: metalog.NewVersion(), Content: metalog.NewContent(metalog.PackedChunk(old)),
+				}}))
+			m.remove(is[3])
+			must[metalog.Result](w.t)(m.commit(&metalog.SetPackState{Pack: p.id, State: metalog.PackRetiring}, &metalog.RemapChunk{From: p.id, To: ref}))
+		}},
+		"it is retiring": {do: func(w *world, m *machine, _ []metalog.Inode, id pack.ID, _ *Options) {
+			must[metalog.Result](w.t)(m.commit(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring}))
+		}},
+		"the state is behind": {fails: true, do: func(_ *world, _ *machine, _ []metalog.Inode, _ pack.ID, o *Options) {
+			o.Log.(*behindLog).behind = true
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, m, is, id := halfEmpty(t, 74, 20, 4)
+			puts := 0
+			o := m.options(&hooked{Backend: w.b, before: func(key string) error {
+				if key != metalog.RootKey(testSpace) {
+					puts++
+				}
+				return nil
+			}})
+			o.Checkpoint = m.options(w.b).Checkpoint
+			o.Log = &behindLog{Log: m.log}
+			o.planned = func(*Plan) { test.do(w, w.machines[1], is, id, &o) }
+			check(t, w.machines[1].log.CatchUp(ctx))
+			rep, err := open(t, o).Run(ctx, Order{Act: true})
+			if errors.Is(err, ErrBehind) != test.fails || err != nil && !test.fails {
+				t.Fatal(err)
+			}
+			if rep.Moved != test.moved || test.moved == 0 && puts+rep.Emptied > 0 {
+				t.Errorf("%d PUTs, %+v", puts, rep)
+			}
+			w.verify()
+			w.days2(3, m.options(w.b))
+		})
+	}
+}
+
+// behindLog says that nothing is known yet.
+type behindLog struct {
+	Log
+	behind bool
+}
+
+func (l *behindLog) Position(ctx context.Context) (metalog.Position, error) {
+	p, err := l.Log.Position(ctx)
+	if l.behind {
+		p.Seq = 1
+	}
+	return p, err
+}
+
+// TestMoreThanBegun: a pack that an earlier sweep has begun with stays as it is if more
+// than half of it would have to be copied after all.
+func TestMoreThanBegun(t *testing.T) {
+	w := newWorld(t, 75, 1)
+	w.rules.minGain = 1
+	m := w.machines[0]
+	is, id := m.together(names(10), 500)
+	ref, _ := is[0].Content.Chunks[0].Ref()
+	b := w.builder[pack.KindData]
+	to := must[pack.Ref](t)(b.Add(w.data[ref.Hash]))
+	p := &upload{b.ID(), pack.KindData, slices.Clone(must[[]byte](t)(b.Seal()))}
+	b.Reset()
+	m.upload(p)
+	must[metalog.Result](t)(m.commit(&metalog.AddPack{Pack: p.id, Size: int64(len(p.body)), Kind: p.kind},
+		&metalog.SetPackState{Pack: id, State: metalog.PackRetiring}, &metalog.RemapChunk{From: id, To: to}))
+	w.write()
+	rep := run(t, open(t, m.options(w.b)), Order{Act: true})
+	if rep.Copied+int64(rep.Moved) > 0 || w.packs()[id] != 10 {
+		t.Errorf("%+v", rep)
+	}
+	for _, i := range is[5:] {
+		m.remove(i)
+	}
+	w.finish(m.options(w.b), id)
+}
+
+// readHook calls do before something is read from the pack id.
+type readHook struct {
+	store.Backend
+	key string
+	do  func()
+}
+
+func (r *readHook) GetWithInfo(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
+	if do := r.do; key == r.key && do != nil {
+		r.do = nil
+		do()
+	}
+	return r.Backend.GetWithInfo(ctx, key, off, n)
+}
+
+// TestLeaseBeforePut: who has lost the lease while it read does not upload anything.
+func TestLeaseBeforePut(t *testing.T) {
+	w, m, _, id := halfEmpty(t, 76, 20, 4)
+	puts := 0
+	o := m.options(&hooked{Backend: &readHook{Backend: w.b, key: pack.Key(testSpace, id), do: func() {
+		w.ahead += 20 * day
+		oo := w.machines[1].options(w.b)
+		oo.State = nil
+		run(t, open(t, oo), Order{Act: true, TakeLease: true})
+	}}, before: func(key string) error {
+		if key != metalog.RootKey(testSpace) {
+			puts++
+		}
+		return nil
+	}})
+	if rep, err := open(t, o).Run(ctx, Order{Act: true}); err == nil || puts > 0 || rep.Emptied > 0 {
+		t.Errorf("%v, %d PUTs, %+v", err, puts, rep)
+	}
+}
+
 // killer stops everything at the nth request or transaction, before or after it.
 type killer struct {
 	store.Backend
