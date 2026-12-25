@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -27,6 +26,7 @@ type Entry struct {
 	ProcStart  string    `json:"proc_start,omitempty"`
 	MountPoint string    `json:"mountpoint"`
 	AdminAddr  string    `json:"admin_addr"`
+	Socket     string    `json:"socket,omitempty"` // only of drives of the new format
 	LogPath    string    `json:"log_path"`
 	StartedAt  time.Time `json:"started_at"`
 }
@@ -151,20 +151,6 @@ func ListEntries() ([]Entry, error) {
 	return out, nil
 }
 
-// Alive reports whether there is a process with this number, whichever it is. Use
-// Entry.Running for a daemon.
-func Alive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = p.Signal(syscall.Signal(0))
-	return err == nil
-}
-
 // ScrubStale deletes registry entries whose daemon is not running any more.
 func ScrubStale() error {
 	ents, err := ListEntries()
@@ -231,119 +217,6 @@ func FindDaemon() (string, error) {
 	return "", fmt.Errorf("ospacefsd not found (place it next to ospacefs or on PATH)")
 }
 
-// MountOpts controls SpawnAndWait.
-type MountOpts struct {
-	Space      string
-	MountPoint string
-	ConfigPath string // optional; empty = daemon defaults + env
-	Timeout    time.Duration
-}
-
-// SpawnAndWait launches a detached ospacefsd and waits until /readyz succeeds.
-func SpawnAndWait(opts MountOpts) (*Entry, error) {
-	if opts.Timeout <= 0 {
-		opts.Timeout = 60 * time.Second
-	}
-	if err := ScrubStale(); err != nil {
-		return nil, err
-	}
-	if existing, _ := LoadEntry(opts.Space); existing != nil && existing.Running() {
-		return nil, fmt.Errorf("already mounted: space %q (pid %d at %s)",
-			opts.Space, existing.PID, existing.MountPoint)
-	}
-	_ = DeleteEntry(opts.Space)
-
-	if err := PrepareMountPoint(opts.MountPoint); err != nil {
-		return nil, err
-	}
-
-	adminAddr, err := FreePort()
-	if err != nil {
-		return nil, err
-	}
-	state, err := EnsureDirs()
-	if err != nil {
-		return nil, err
-	}
-	logPath := filepath.Join(logsDir(state), opts.Space+".log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, err
-	}
-
-	daemon, err := FindDaemon()
-	if err != nil {
-		_ = logFile.Close()
-		return nil, err
-	}
-	args := []string{
-		"-mount", opts.MountPoint,
-		"-space", opts.Space,
-		"-admin-addr", adminAddr,
-	}
-	if opts.ConfigPath != "" {
-		args = append(args, "-config", opts.ConfigPath)
-	}
-	cmd := exec.Command(daemon, args...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.SysProcAttr = detachSysProcAttr()
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		return nil, fmt.Errorf("spawn ospacefsd: %w", err)
-	}
-	pid := cmd.Process.Pid
-	// Nobody has waited for it, so the number is still its own.
-	started, _ := procStart(pid) // without it, Entry.running looks at the command line
-	_ = cmd.Process.Release()
-	_ = logFile.Close()
-
-	if err := WaitReady(adminAddr, opts.Timeout, pid); err != nil {
-		_ = SignalStop(pid)
-		return nil, err
-	}
-	if !IsMountPoint(opts.MountPoint) {
-		_ = SignalStop(pid)
-		return nil, fmt.Errorf("daemon ready but %s is not a mountpoint", opts.MountPoint)
-	}
-
-	e := &Entry{
-		Space:      opts.Space,
-		PID:        pid,
-		ProcStart:  started,
-		MountPoint: opts.MountPoint,
-		AdminAddr:  adminAddr,
-		LogPath:    logPath,
-		StartedAt:  time.Now().UTC(),
-	}
-	if err := SaveEntry(e); err != nil {
-		_ = SignalStop(pid)
-		return nil, err
-	}
-	return e, nil
-}
-
-// WaitReady polls GET /readyz until 200 or timeout.
-func WaitReady(adminAddr string, timeout time.Duration, pid int) error {
-	deadline := time.Now().Add(timeout)
-	url := "http://" + adminAddr + "/readyz"
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	for time.Now().Before(deadline) {
-		if pid > 0 && !Alive(pid) {
-			return fmt.Errorf("daemon pid %d died during startup", pid)
-		}
-		resp, err := client.Get(url)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("timeout waiting for daemon ready at %s", adminAddr)
-}
-
 // FetchStatus GETs /v1/status JSON into dest (map or struct via json).
 func FetchStatus(adminAddr string, dest any) error {
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -371,15 +244,6 @@ func Unmount(e *Entry) error {
 		_ = ForceUnmount(e.MountPoint)
 	}
 	return DeleteEntry(e.Space)
-}
-
-// SignalStop sends SIGTERM. Only for a process that this one has started.
-func SignalStop(pid int) error {
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return err
-	}
-	return p.Signal(syscall.SIGTERM)
 }
 
 // PrepareMountPoint creates the directory and recovers poisoned NFS mountpoints.

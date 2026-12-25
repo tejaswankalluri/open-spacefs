@@ -253,6 +253,10 @@ func Explain(err error, a About) Message {
 	if err == nil {
 		return Message{}
 	}
+	var done *Error
+	if errors.As(err, &done) {
+		return done.Message
+	}
 	e := entry{
 		code: "internal", pending: true,
 		text: "ospacefs has stopped because of an error that it cannot explain. Nothing that is saved on this computer was deleted.",

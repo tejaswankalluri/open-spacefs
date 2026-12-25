@@ -1,10 +1,18 @@
 // Package control has what ospacefs and its daemon say to each other about a drive of
 // the new format. All of it is JSON, one value per line.
 //
-// When a daemon starts, it writes StartEvents into a pipe until one of them has
-// Ready or Error. Later it answers on a socket: a Request, then Replies until one
-// has End. The two programs may be of different builds, so fields are only ever
-// added, and unknown ones are ignored.
+// When a daemon starts, it writes StartEvents into the pipe that StartFD names, until
+// one of them has Ready or Error. Later it answers on a socket: a Request, then
+// Replies until one has End. The two programs may be of different builds, so fields
+// are only ever added, and unknown ones are ignored.
+//
+// The daemon of an old drive writes nothing into the pipe, and ospacefs asks its
+// address for /readyz instead. So a daemon that does write must send its first event
+// before it listens there, and must not be ready there before it has sent Ready.
+//
+// While there is something to do, however long it takes, the daemon says something at
+// least every Heartbeat. An event or reply without any field will do. After Silence
+// ospacefs takes it for stuck.
 package control
 
 import (
@@ -12,6 +20,16 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
+)
+
+// StartFD is the environment variable with the number of the file descriptor for
+// StartEvents. The daemon must set close-on-exec on it, or programs that it starts
+// keep the pipe open.
+const StartFD = "OSPACEFS_START_FD"
+
+const (
+	Heartbeat = 10 * time.Second
+	Silence   = 60 * time.Second
 )
 
 // StartEvent is what a daemon says while it starts.

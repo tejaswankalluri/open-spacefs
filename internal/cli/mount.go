@@ -2,10 +2,13 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
@@ -38,11 +41,12 @@ func (c *MountCmd) Run(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	e, err := daemonctl.SpawnAndWait(daemonctl.MountOpts{
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	e, err := daemonctl.SpawnAndWait(runCtx, daemonctl.MountOpts{
 		Space:      c.Space,
 		MountPoint: mp,
 		ConfigPath: cfgPath,
-		Timeout:    60 * time.Second,
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "already mounted") {

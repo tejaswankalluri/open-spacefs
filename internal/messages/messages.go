@@ -17,6 +17,11 @@ type Message struct {
 
 func (m Message) String() string { return strings.TrimSpace(m.Text + "\n" + m.Next) }
 
+// Error is an error that has been explained already, perhaps by another process.
+type Error struct{ Message }
+
+func (e *Error) Error() string { return e.String() }
+
 // About is what the caller knows of the situation. Give what there is.
 type About struct {
 	Drive string
