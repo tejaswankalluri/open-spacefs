@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Open-SpaceFS
+Comment=Folders on this computer whose files are kept in your bucket
+Exec=/usr/bin/ospacefs-desktop
+Icon=io.github.tejaswankalluri.OpenSpaceFS
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=drive;cloud;storage;sync;S3;R2;
+StartupWMClass=io.github.tejaswankalluri.OpenSpaceFS

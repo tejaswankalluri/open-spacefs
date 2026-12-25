@@ -192,7 +192,7 @@ func (a *App) readSettings(ctx context.Context, p *program.Program) {
 	a.update(func() {
 		a.settings = Settings{
 			Endpoint: v["storage.endpoint"], Region: v["storage.region"], Bucket: v["storage.bucket"],
-			AccessKeyID: v["storage.access_key_id"], HasSecret: v["storage.secret_access_key"] != "", // stars
+			HasKey: v["storage.access_key_id"] != "" && v["storage.secret_access_key"] != "", // stars
 		}
 		a.settings.service()
 	})
@@ -458,6 +458,9 @@ func openFolder(folder string) error {
 
 // Create makes a new space. It returns when it is there or cannot be made.
 func (a *App) Create(name string) error {
+	if s, err := a.space(name); err == nil && s.Name != "" { // ospacefs has no objection if it is empty
+		return &program.Message{Code: "exists", Text: "There is a space with this name already.", Next: buttons["exists"]}
+	}
 	a.mu.Lock()
 	p := a.program
 	if p == nil || a.creating != "" {

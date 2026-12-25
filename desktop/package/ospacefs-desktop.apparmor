@@ -1,0 +1,11 @@
+# WebKit shows the window in a sandbox, for which it needs user namespaces. This profile
+# allows nothing else than what every program without a profile may do, and only that more.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ospacefs-desktop /usr/bin/ospacefs-desktop flags=(unconfined) {
+  userns,
+
+  include if exists <local/ospacefs-desktop>
+}

@@ -211,10 +211,12 @@ async function openSettings() {
   let s = {};
   try { s = await (await fetch("/api/settings")).json(); } catch { /* the form is empty then */ }
   form.elements.service.value = s.service || "r2";
-  for (const [id, key] of [["account", "account"], ["region", "region"], ["endpoint", "endpoint"], ["bucket-name", "bucket"], ["key", "accessKeyID"]]) $(id).value = s[key] || "";
-  $("secret").value = "";
-  $("secret-help").hidden = !s.hasSecret;
-  $("secret").setAttribute("aria-describedby", s.hasSecret ? "secret-help" : "");
+  for (const [id, key] of [["account", "account"], ["region", "region"], ["endpoint", "endpoint"], ["bucket-name", "bucket"]]) $(id).value = s[key] || "";
+  $("key").value = $("secret").value = "";
+  for (const id of ["key", "secret"]) {
+    $(id + "-help").hidden = !s.hasKey;
+    $(id).setAttribute("aria-describedby", s.hasKey ? id + "-help" : "");
+  }
   hideSecret();
   chooseService();
   form.elements[state.setup ? "account" : "service"].focus?.();

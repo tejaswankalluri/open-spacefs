@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,18 +20,137 @@ func TestPageList(t *testing.T) {
 	f := newFake(t)
 	f.says("status", manySpaces)
 	f.says("spaces list", manySizes)
-	f.put("mount -- music", reply{Out: []byte(`{}`), Wait: 3 * time.Second})
+	f.put("mount -- music", reply{Out: []byte(`{"about":"What does not work: <b>nothing</b>"}`), Wait: 4 * time.Second})
 	_, url := serve(t, f)
 	p := newBrowser(t).tab(url, 1000, 700)
 	p.has("6 spaces take 74 GB in the bucket")
 	p.click("#hint-read")
 	p.until(`document.getElementById("hint").hidden`)
-	p.click(`[data-state=unmounted]:nth-child(3) .does button:not([hidden])`)
-	p.has("Mounting")
-	p.picture("list")
-	if len(p.logs) > 0 {
-		t.Errorf("the page complains: %s", p.logs)
+
+	// With the keyboard only. The focus stays in the row while its buttons come and go.
+	name := func() string { return p.js(`document.activeElement.textContent`) }
+	p.js(`[...document.querySelectorAll(".does button:not([hidden])")].find((b) => b.textContent === "Mount music").focus()`)
+	p.key("Enter", 13)
+	p.until(`document.querySelector(".space[data-busy] h2")?.textContent === "music"`)
+	if got := name(); got != "music" {
+		t.Errorf("the focus is at %q", got)
 	}
+	p.picture("list")
+	p.has("What does not work: <b>nothing</b>") // it is text, whatever is in it
+	if p.js(`document.querySelector("#spaces b") === null`) != "true" {
+		t.Error("a text became HTML")
+	}
+	if got := name(); got != "Mount music" {
+		t.Errorf("the focus is at %q", got)
+	}
+	if got := p.js(`document.getElementById("said").textContent`); got != "music: Not mounted" { // the status is still the old one
+		t.Errorf("said: %q", got)
+	}
+	if p.js(`document.querySelectorAll("button:not([hidden])").length`) == "0" || p.js(`[...document.querySelectorAll("button")].every((b) => b.textContent.trim())`) != "true" {
+		t.Error("a button has no name")
+	}
+	for _, width := range []int{420, 700} {
+		p.do("Emulation.setDeviceMetricsOverride", map[string]any{"width": width, "height": 700, "deviceScaleFactor": 1, "mobile": false}, nil)
+		if got := p.js(`document.documentElement.scrollWidth > innerWidth`); got != "false" {
+			t.Errorf("%d wide: something is outside", width)
+		}
+	}
+	p.quiet()
+}
+
+// quiet fails if the page complains, also about its own policy.
+func (p *tab) quiet() {
+	p.t.Helper()
+	for _, log := range p.logs {
+		if !strings.Contains(log, "status of 409") { // the answer with an error of ospacefs
+			p.t.Errorf("the page complains: %s", log)
+		}
+	}
+}
+
+// All texts can be read in both looks, as WCAG AA wants it.
+func TestPageContrast(t *testing.T) {
+	f := newFake(t)
+	_, url := serve(t, f)
+	p := newBrowser(t).tab(url, 1000, 700)
+	p.has("No spaces yet")
+	const worst = `(() => {
+	  const style = getComputedStyle(document.documentElement);
+	  const light = (name) => {
+	    const hex = style.getPropertyValue("--" + name).trim();
+	    const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+	    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+	  };
+	  const bad = [];
+	  const check = (a, b, least) => {
+	    const [x, y] = [light(a), light(b)].sort((m, n) => n - m);
+	    const got = (x + 0.05) / (y + 0.05);
+	    if (!(got >= least)) bad.push(a + " on " + b + " " + got.toFixed(2));
+	  };
+	  for (const text of ["text", "quiet", "accent", "warn", "bad"]) check(text, "ground", 4.5);
+	  for (const text of ["text", "quiet"]) for (const on of ["hover", "field", "good-ground", "bad-ground"]) check(text, on, 4.5);
+	  check("on-accent", "accent", 4.5); check("on-accent", "accent-hover", 4.5);
+	  check("edge", "ground", 3); check("edge", "field", 3);
+	  return bad.join(", ");
+	})()`
+	ground := func() string { return p.js(`getComputedStyle(document.body).backgroundColor`) }
+	p.dark(false)
+	day := ground()
+	if got := p.js(worst); got != "" {
+		t.Errorf("light: %s", got)
+	}
+	p.dark(true) // it follows the system
+	night := ground()
+	if got := p.js(worst); got != "" || night == day {
+		t.Errorf("dark: %s, %s", got, night)
+	}
+
+	// The switch goes before the system, and is remembered.
+	p.click("#open-settings")
+	p.click(`#theme input[value="light"]`)
+	p.until(`getComputedStyle(document.body).backgroundColor === "` + day + `"`)
+	p.dark(false)
+	p.click(`#theme input[value="dark"]`)
+	p.until(`getComputedStyle(document.body).backgroundColor === "` + night + `"`)
+	p.picture("settings")
+	p.do("Page.reload", nil, nil)
+	p.has("No spaces yet")
+	if ground() != night {
+		t.Error("the look is forgotten")
+	}
+	p.quiet()
+}
+
+func TestPageCreate(t *testing.T) {
+	f := newFake(t)
+	f.fails("create", "bad-name", "A name has only a to z.", "")
+	a, url := serve(t, f)
+	p := newBrowser(t).tab(url, 1000, 700)
+	p.click("#new-first")
+	p.until(`document.activeElement.id === "name"`)
+	p.write("Bad Name")
+	p.key("Enter", 13)
+	p.has("A name has only a to z.")
+	if p.js(`document.getElementById("name").getAttribute("aria-invalid") + document.getElementById("name").getAttribute("aria-describedby")`) != "truename-help name-wrong" {
+		t.Error("the field does not say what is wrong")
+	}
+	p.picture("new-space")
+	p.key("Escape", 27)
+	p.until(`!document.getElementById("create").open`)
+	f.says("create -- photos", `{"about":"Good to know."}`)
+	f.says("spaces list", `{"spaces":["photos"],"sizes":{"photos":{"bytes":200}}}`)
+	p.click("#new-first")
+	p.until(`document.activeElement.id === "name"`)
+	p.write("photos")
+	p.key("Enter", 13)
+	p.has("Good to know.")
+	p.until(`document.activeElement.textContent === "Mount photos"`)
+	if err := a.Create("photos"); codeOf(err) != "exists" {
+		t.Error(err)
+	}
+	a.askNew() // as the menu of the icon does it
+	p.until(`document.getElementById("create").open`)
+	p.quiet()
 }
 
 func TestPageEmpty(t *testing.T) {
@@ -61,4 +181,30 @@ func TestPageSetup(t *testing.T) {
 	p.click("#save")
 	p.has("The access key is refused")
 	p.picture("setup-error")
+	if p.js(`document.getElementById("secret").type`) != "password" {
+		t.Error("the secret can be seen")
+	}
+	f.fails("setup --stdin", "check-bucket", "There is no such bucket.", "Nothing was saved.")
+	p.click("#save")
+	p.has("There is no such bucket.")
+	p.until(`document.activeElement.id === "bucket-name" && document.activeElement.getAttribute("aria-invalid") === "true"`)
+	f.says("setup --stdin", `{"status":"unchecked"}`)
+	f.says("config get", `{"storage.endpoint":"https://s3.example.com","storage.region":"x","storage.bucket":"my-files","storage.access_key_id":"***","storage.secret_access_key":"***"}`)
+	f.says("spaces list", `{"spaces":[],"sizes":{}}`)
+	p.click("#save-anyway")
+	p.has("No spaces yet")
+	if last := f.calls("setup"); len(last) != 3 || !strings.Contains(last[2].Stdin, `"secret_access_key":"hush-hush"`) || last[2].Args[3] != "--save-anyway" {
+		t.Errorf("%q", last)
+	}
+	if got := p.js(`[...document.querySelectorAll("input")].some((i) => i.value.includes("hush")) + " " + (localStorage.length + sessionStorage.length) + location.search`); got != "false 0" {
+		t.Errorf("the secret is still in the page: %s", got)
+	}
+	p.click("#open-settings")
+	p.has("One is saved. Leave this empty to keep it.")
+	if got := p.js(`["endpoint", "region", "bucket-name", "key", "secret"].map((id) => document.getElementById(id).value).join()`); got != "https://s3.example.com,x,my-files,," {
+		t.Error(got)
+	}
+	p.key("Escape", 27)
+	p.has("No spaces yet")
+	p.quiet()
 }

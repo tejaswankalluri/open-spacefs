@@ -16,15 +16,15 @@ const (
 
 const r2Domain = ".r2.cloudflarestorage.com"
 
-// Settings are the saved ones. The secret never gets here, only whether there is one.
+// Settings are the saved ones. ospacefs hides the access key and its secret, so the app only
+// knows whether they are there.
 type Settings struct {
-	Service     string `json:"service"`
-	Account     string `json:"account"` // of R2: the ID, or the address if it is an unusual one
-	Endpoint    string `json:"endpoint"`
-	Region      string `json:"region"`
-	Bucket      string `json:"bucket"`
-	AccessKeyID string `json:"accessKeyID"`
-	HasSecret   bool   `json:"hasSecret"`
+	Service  string `json:"service"`
+	Account  string `json:"account"` // of R2: the ID, or the address if it is an unusual one
+	Endpoint string `json:"endpoint"`
+	Region   string `json:"region"`
+	Bucket   string `json:"bucket"`
+	HasKey   bool   `json:"hasKey"`
 }
 
 // service finds out which form fits.
@@ -46,7 +46,7 @@ func (s *Settings) service() {
 	}
 }
 
-// Input is what the user has entered. An empty secret means the saved one.
+// Input is what the user has entered. An empty access key or secret means the saved one.
 type Input struct {
 	Service   string `json:"service"`
 	Account   string `json:"account"`
@@ -111,9 +111,6 @@ func (in Input) values() (values, error) {
 	}
 	if v.Bucket == "" && !strings.Contains(strings.TrimPrefix(v.Endpoint, "https://"), "/") {
 		return no("bad-bucket", "The name of the bucket is missing.")
-	}
-	if v.AccessKeyID == "" {
-		return no("bad-access-key", "The access key ID is missing.")
 	}
 	return v, nil
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/testenv"
 )
 
 // The test program is also a fake ospacefs, if this variable names a folder. There it finds
@@ -26,7 +28,7 @@ func TestMain(m *testing.M) {
 	if dir := os.Getenv(fakeEnv); dir != "" && filepath.Base(os.Args[0]) == "ospacefs" {
 		os.Exit(fakeMain(dir))
 	}
-	os.Exit(m.Run())
+	os.Exit(testenv.Run(m)) // never the settings, spaces or bucket of whoever runs this
 }
 
 func fakeMain(dir string) int {

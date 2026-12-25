@@ -210,9 +210,12 @@ func (p *tab) write(text string) {
 
 func (p *tab) key(key string, code int) {
 	p.t.Helper()
-	for _, kind := range []string{"rawKeyDown", "keyUp"} {
-		p.do("Input.dispatchKeyEvent", map[string]any{"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code}, nil)
+	down := map[string]any{"type": "rawKeyDown", "key": key, "code": key, "windowsVirtualKeyCode": code}
+	if key == "Enter" {
+		down["type"], down["text"] = "keyDown", "\r"
 	}
+	p.do("Input.dispatchKeyEvent", down, nil)
+	p.do("Input.dispatchKeyEvent", map[string]any{"type": "keyUp", "key": key, "code": key, "windowsVirtualKeyCode": code}, nil)
 }
 
 func (p *tab) dark(dark bool) {
@@ -253,10 +256,15 @@ func serve(t *testing.T, f *fake) (*App, string) {
 	t.Helper()
 	a := New([]string{f.program()}, t.TempDir())
 	a.open = func(folder string) error { f.t.Logf("open %s", folder); return nil }
+	run(t, a)
+	s := httptest.NewServer(a.Handler())
+	t.Cleanup(s.Close)
+	return a, s.URL
+}
+
+func run(t *testing.T, a *App) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
 	go func() { a.Run(ctx); close(ended) }()
-	s := httptest.NewServer(a.Handler())
-	t.Cleanup(func() { s.Close(); cancel(); <-ended })
-	return a, s.URL
+	t.Cleanup(func() { cancel(); <-ended })
 }
