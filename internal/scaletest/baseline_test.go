@@ -308,7 +308,7 @@ func TestBaselineGCRefCheck(t *testing.T) {
 	fs := FileSet{Seed: 3, Count: pick(100, 5000), Size: 1 << 10}
 	r := newV1Rig(t)
 	r.commitFiles(t, fs)
-	gc := pipeline.NewGC(r.b, 0, pipeline.NewSpaceRefs(r.b, space, time.Hour))
+	gc := pipeline.NewGC(r.b, 0, pipeline.NewSpaceRefs(r.b, space, time.Hour, 0))
 	defer gc.Close()
 	full := map[Op]int64{OpList: ListPages(fs.Count), OpGet: int64(fs.Count), OpDelete: 1}
 

@@ -408,7 +408,7 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [x] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
   Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
   `mount`, with status, sync and forget. Before real files are copied to a v3 drive:
-  `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
+  `rescue`, `changes`, `cleanup`, a 1-hour soak and the live run. Old drives go on as they
   are.
   **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
   daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
@@ -427,7 +427,7 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   copied bucket needs `forget` first.
   → **Daemon merged 2026-12-25** (e8d3fcd), reviewed: the first version of v3 to try, on Linux, with
   files that also exist elsewhere. Soak: 20 minutes, two computers, 53 kills, network cuts, no wrong
-  file. Follow-ups in T6-D37. Still to come before real files: 12-hour soak, `rescue`,
+  file. Follow-ups in T6-D37. Still to come before real files: 1-hour soak, `rescue`,
   `changes`, `cleanup`, T6-D35.
 - [ ] T6-17 Remove what v3 replaces. **Approved by the owner 2026-12-25.** In two parts:
   1. → **Done 2026-12-25:** `internal/importer` and its texts, 10,000 lines. The fence, which
@@ -439,6 +439,12 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   2. Only when v3 has replaced it in daily use: the v1/v2 write paths and the old cache
      (`pipeline`, `vfs/writes`, `vfs/nfs`, `fscore`, `cache`, `meta`). Until then it is the
      version that the owner uses, and macOS has no other.
+- [ ] T6-18 One program and one command to install it. **Wanted by the owner 2026-12-25.** `ospacefs`
+  has the daemon in it, so `go install .../cmd/ospacefs@latest` is enough; version numbers;
+  `ospacefs setup` for the keys; `mount` of an unknown name makes no old drive on Linux; release
+  files for linux amd64 and arm64 with checksums and licences, a workflow for tags, install.sh,
+  README. First release v0.1.0, published only with the owner's OK. Before it: T6-D11.
+  Tried 2026-12-25: `go install .../cmd/...@m6-scale` works in an empty folder, 78 s, two programs.
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
 macOS code must keep compiling. v3 stays off by default there until tested on a real Mac.
@@ -511,11 +517,21 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   → **Done 2026-12-25**: checked with a model without layers over 1,550 histories; correct
   logs replay the same on old and new builds. For T6-13: `Settled` followed by `DropStream`
   of one stream before the next commit publishes the floor again (harmless).
-- [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
+- [x] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
   be minutes old and deletes without checking again (`pipeline/recover.go`,
   `deleteOrphans`), so mounting on one machine while another saves can delete the new
   file's blocks. Found in the T6-14 review; the same is possible in the GC of a running
   client (`refs.go`). *Fix before the next release if v1/v2 stays in use.*
+  → **Done 2026-12-26** (4fda65d, 796d641), reviewed twice. A block is deleted only if it is in no
+  manifest and was uploaded 72 h before the manifests were listed, by the server's clock; a manifest
+  is stored only within 48 h of the upload of its blocks. This comes on top of `gc_grace_seconds`.
+  The clean-up at mount ends after 10 s. **For the release notes:** all machines that share an old
+  drive need this version, and deleted data keeps its space for at least 72 h. Known gaps: a DELETE
+  that is cut off can land later (after a network outage perhaps not only seconds later), and takes
+  the block with it if the same content was saved again meanwhile, after 72 h unused; from about
+  100,000 blocks on (estimate) nothing is cleaned up at mount; at 100 ms per request one mount
+  deletes about 400 blocks, so a machine that never runs for 72 h at a stretch can gain garbage.
+  Test gaps: a mount given up during the clean-up, `maybeStored` after a failed PUT.
 - [x] T6-D5 Write log salvage tool (`internal/wal/`, `OpenSalvage`).
   → **Done 2026-12-25**: four review rounds. Reads a damaged log without changing it, writes
   the readable records to a new log, and swaps it in with one atomic exchange or not at all
@@ -761,10 +777,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   and a GET that a reader waits for is repeated until `ReadTimeout`. Soak with network cuts: no
   failed read in 8 minutes, before 370 in 20 minutes.
 - [ ] T6-D37 Follow-ups for the daemon of v3 from its review (none loses data in normal use):
-  1. Two `sync` at the same time: only one names the files that were not saved, the other can say
-     "Everything is uploaded."
+  1. → **Done 2026-12-25** (81dc408): each of two `sync` at the same time names every file that nobody
+     had been told of when it began. Gap: `ospacefs` dies after the answer and before it prints it.
   2. `mount` of an unknown name makes a drive of the old format. Say "run `ospacefs create` first"
-     instead, once v3 has replaced it.
+     instead, in T6-18.
   3. Drive also visible through a bind mount: a daemon that hangs after a kill is not freed.
   4. `/debug/pprof` can be read by other users of the computer (no secrets found).
   5. After a failed mount the text can speak of changes that may not be uploaded, with none left;
@@ -773,9 +789,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      by statfs only, planted mistakes for the new code, CRASH_FULL=1, a disk that is really full,
      kernels before 6.15. Delete trydrive when nothing uses it.
   7. The review findings under T6-16 that can wait.
-  8. The soak keeps the bucket in memory, about 65 MB more each minute, so one run cannot last
-     longer than about an hour. For the 12-hour soak s3test needs a bucket on disk. In the night of
-     2026-12-25 it runs in pieces of 40 minutes, each with a new seed.
+  8. → **Done 2026-12-25** (f126c61, db682b8): the bucket is on disk, about 4 GB in 12 hours. From
+     3 hours on it compares the memory of one daemon in the last hour with the second.
+     **Owner, 2026-12-25: no 12-hour runs, to spare the SSD; one hour at most.** So the memory over many
+     hours stays untested; look at it in daily use. The run begun at 23:45 was stopped after 13 minutes
+     without a failure. It does not see a leak below about 8 MB an hour, and only logs the
+     open cache files, 2 to 3 more with each start (T6-D38).
 - [ ] T6-D38 Follow-ups for the fast reading (T6-D33) from its review, none loses data:
   1. The short last chunk of a large file counts as a small file: reading the start and end of
      60 photos of 3 MB fetched 220 MB instead of 65 MB, with 72 requests instead of 120.

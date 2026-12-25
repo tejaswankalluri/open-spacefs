@@ -198,7 +198,7 @@ func gcHistory(t *testing.T, seed uint64) {
 	}
 	mounts := 2 + rng.IntN(2)
 	for mount := range mounts {
-		if _, err := pipeline.Recover(t.Context(), st, mdb, "s", filepath.Join(dir, "staging"), pipeline.RecoverOpts{}); err != nil {
+		if _, err := pipeline.Recover(t.Context(), st, mdb, "s", filepath.Join(dir, "staging"), pipeline.RecoverOpts{MinAge: -1}); err != nil {
 			t.Fatal(err)
 		}
 		tree, err := fscore.LoadSpace(t.Context(), st, mdb, "s")
@@ -275,7 +275,7 @@ func gcHistory(t *testing.T, seed uint64) {
 		}
 	}
 	// Whatever has failed, the next mount finds little to do.
-	stats, err := pipeline.Recover(t.Context(), st, mdb, "s", filepath.Join(dir, "staging"), pipeline.RecoverOpts{})
+	stats, err := pipeline.Recover(t.Context(), st, mdb, "s", filepath.Join(dir, "staging"), pipeline.RecoverOpts{MinAge: -1})
 	if err != nil {
 		t.Fatal(err)
 	}

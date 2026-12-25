@@ -498,7 +498,7 @@ func TestGCCollectsAfterStaleSpaceRefs(t *testing.T) {
 	mem := store.NewMemory()
 	seedRemote(t, mem, "sp", "victim", "media/victim.bin", [][]byte{payload})
 
-	refs := NewSpaceRefs(mem, "sp", 100*time.Millisecond)
+	refs := NewSpaceRefs(mem, "sp", 100*time.Millisecond, 0)
 	refs.read(t.Context())
 	if !refs.known[key] {
 		t.Fatal("expected key referenced before unlink")

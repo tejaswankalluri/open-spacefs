@@ -224,6 +224,7 @@ func (f *Flusher) PutBlock(ctx context.Context, space string, data []byte) (*Cla
 
 func (f *Flusher) putClaimed(ctx context.Context, block *Claim, data []byte) error {
 	objKey := proto.BlockKey(block.id.space, block.id.key)
+	block.uploaded = wallClock()
 	if err := f.put(ctx, objKey, data); err != nil {
 		return fmt.Errorf("pipeline: put %s: %w", objKey, err)
 	}

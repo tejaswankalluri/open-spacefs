@@ -248,7 +248,7 @@ func TestPutBlockTotalAttemptsAgainstFailingS3(t *testing.T) {
 func TestManifestPutSurvivesFailureBurst(t *testing.T) {
 	b, requests := openFlakyS3(t, 6)
 	c := &Committer{b: b}
-	if err := c.putManifest(t.Context(), &proto.Manifest{Space: "sp", FileUUID: "u"}); err != nil {
+	if err := c.putManifest(t.Context(), &proto.Manifest{Space: "sp", FileUUID: "u"}, nil); err != nil {
 		t.Fatalf("putManifest: %v", err)
 	}
 	if got := requests.Load(); got != 7 {
