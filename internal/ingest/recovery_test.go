@@ -766,3 +766,81 @@ func TestWrongRecord(t *testing.T) {
 		}
 	}
 }
+
+// TestWrittenAfterLanding: a new file has landed, and before that is stored, it is
+// changed through a new handle. That is another inode in the write log. After a
+// crash, and until the outcome of the first is known again, all ways to look at the
+// file must show what the user has written.
+func TestWrittenAfterLanding(t *testing.T) {
+	for _, stateLost := range []bool{false, true} {
+		for _, want := range []string{"abcdef", "a", "", "new"} {
+			t.Run(fmt.Sprintf("%q, state lost %v", want, stateLost), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.save(root, "f", []byte("abc"))
+					m.mem.noDone.Store(true)
+					time.Sleep(5 * time.Second)
+					f := m.open(root, "f")
+					ino := f.Ino()
+					switch want {
+					case "abcdef":
+						m.write(f, 3, []byte("def"))
+					case "new":
+						check(t, f.Truncate(bg, 0, 7))
+						m.write(f, 0, []byte("new"))
+					default:
+						check(t, f.Truncate(bg, int64(len(want)), 7))
+					}
+					check(t, f.Close())
+					mode := uint32(0o600)
+					check(t, m.in.SetAttr(bg, ino, &mode, nil))
+					check(t, m.in.Sync(bg))
+					m.crash()
+					ids := map[uint64]bool{}
+					for _, r := range m.mem.Live() {
+						if id, _ := parseIDs(r.Header); id != 0 {
+							ids[id] = true
+						}
+					}
+					if len(ids) != 2 {
+						t.Fatalf("%d inodes in the write log", len(ids))
+					}
+					m.mem.noDone.Store(false)
+					b.down.Store(true)
+					if stateLost {
+						m.st, m.behind = b.newState(t), true
+					}
+					check(t, m.start(&gate{}))
+					look := func(when string) {
+						t.Helper()
+						l, err := m.in.Lookup(bg, root, "f")
+						check(t, err)
+						s, err := m.in.Stat(bg, ino)
+						check(t, err)
+						if l != s || s.Size != int64(len(want)) || s.Mode != mode || s.Ino != ino {
+							t.Errorf("%s: Lookup %+v, Stat %+v", when, l, s)
+						}
+						// A folder is read as names with inodes, and Stat of each.
+						if x, ok := m.in.Overlay(root)["f"]; ok && x != ino {
+							t.Errorf("%s: the folder has inode %d", when, x)
+						}
+						f := m.open(root, "f")
+						if have := m.readFile(f); string(have) != want || f.Stat().Size != s.Size {
+							t.Errorf("%s: a read returns %q", when, have)
+						}
+						check(t, f.Close())
+					}
+					look("offline")
+					time.Sleep(time.Hour)
+					look("an hour later")
+					b.down.Store(false)
+					m.flush()
+					look("uploaded")
+					if have := contents(t, b); !slices.Equal(have, []string{want}) {
+						t.Errorf("the log has %q", have)
+					}
+					m.noEvents()
+				})
+			})
+		}
+	}
+}

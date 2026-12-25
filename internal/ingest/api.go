@@ -63,6 +63,12 @@ func (g *Ingest) Lookup(ctx context.Context, dir uint64, name string) (s Stat, e
 		}
 		if err == nil {
 			s, err = g.stat(v, n)
+			// After a restart there may be two nodes of a new file that had landed, see
+			// replayer.open. The name belongs to the older one, and all that was changed
+			// since to the newer one, which is also what Stat and Open find.
+			if x := g.nodes[n.base.logIno]; x != nil && x != n {
+				s.Mode, s.Mtime, s.Size = x.view.mode, x.view.mtime, x.view.size
+			}
 		}
 		return err
 	})

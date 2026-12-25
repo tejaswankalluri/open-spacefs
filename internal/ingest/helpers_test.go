@@ -119,6 +119,7 @@ func (g *gate) isDead() bool {
 // memWAL is a WAL in memory that can lose power.
 type memWAL struct {
 	id         uint64
+	noDone     atomic.Bool // no room for a done record
 	mu         sync.Mutex
 	recs       map[uint64]*memRec
 	last       uint64
@@ -164,7 +165,7 @@ func (w *memWAL) Append(ctx context.Context, h wal.Header, parts ...[]byte) (wal
 	if w.syncErr != nil {
 		return wal.Location{}, wal.ErrSyncFailed
 	}
-	if w.used+n > w.maxBytes || len(w.recs) >= w.maxRecords {
+	if w.noDone.Load() && h.Type == recDone || w.used+n > w.maxBytes || len(w.recs) >= w.maxRecords {
 		// The real one waits. Here that would be forever: the caller has a lock that
 		// others wait for, and meanwhile the time of a test stands still.
 		return wal.Location{}, context.DeadlineExceeded
