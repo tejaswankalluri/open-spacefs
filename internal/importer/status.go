@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -28,11 +29,11 @@ import (
 // Never delete it by hand: that would leave two drives that both seem to be valid.
 // GoBack deletes it, after it has closed the new drive for everybody.
 func FenceKey(space string) string {
-	return filesPrefix(space) + "MOVED-TO-STORAGE-V3-PLEASE-UPDATE-OSPACEFS" + manifestSuffix
+	return fence.Key(space)
 }
 
 // FenceBody is the content for FenceKey.
-const FenceBody = `{"moved":"This drive uses storage v3. Update ospacefs on this machine. Do not delete this file, it protects the data."}` + "\n"
+const FenceBody = fence.Body
 
 // Status says how far the import of a space is.
 type Status int
