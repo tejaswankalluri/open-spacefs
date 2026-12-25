@@ -318,17 +318,32 @@ func (r *Reader) inodes(ctx context.Context, at map[uint64]metalog.Place) ([]*me
 // folder, and that no content lacks a part or belongs to nobody. It takes about
 // 0.2 GB of traffic for a million files.
 func (r *Reader) Verify(ctx context.Context) error {
+	_, err := r.Walk(ctx, nil)
+	return err
+}
+
+// Walk does the same and calls fn for each inode, with its content, in no useful
+// order. That the checkpoint is whole is known only at the end: after an error,
+// also one of fn, nothing that fn was told counts.
+func (r *Reader) Walk(ctx context.Context, fn func(*metalog.Inode) error) (*Lists, error) {
 	g, err := r.loadGlobals(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if err := r.verify(ctx, g, fn); err != nil {
+		return nil, err
+	}
+	return r.lists(g), nil
+}
+
+func (r *Reader) verify(ctx context.Context, g *globals, fn func(*metalog.Inode) error) error {
 	parents := map[uint64]uint64{} // of folders
 	uses := map[uint64]bool{}      // numbers of parents
 	var n, parts, inline uint64
 	var s, places sum
 	// Both tables are sorted by the folder, so a part of one needs a part of the
 	// other. Contents are few or the files are large, so ask for what is needed.
-	err = r.c.each(ctx, r.tables[tEntries], "", "", window, func(rows []row) error {
+	err := r.c.each(ctx, r.tables[tEntries], "", "", window, func(rows []row) error {
 		es, err := decodeEntries(rows)
 		if err != nil {
 			return err
@@ -370,6 +385,11 @@ func (r *Reader) Verify(ctx context.Context) error {
 					return corrupt("inode %d has %d bytes of payload, the list says %d", x.Ino, got, g.inline[x.Ino])
 				} else if got > 0 {
 					inline++
+				}
+				if fn != nil {
+					if err := fn(x); err != nil {
+						return err
+					}
 				}
 			}
 			es, keys = es[k:], keys[want:]

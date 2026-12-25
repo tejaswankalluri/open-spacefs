@@ -14,48 +14,31 @@ type view struct {
 	partial *bool
 	// quick is set if there is no transaction. A miss then says nothing.
 	quick bool
-	// confirm makes sure of a miss, see neighbours.
-	confirm bool
+	// rest is called now and then by a Check that has time.
+	rest func()
 }
 
 func (v *view) isPartial() (bool, error) {
 	if v.partial == nil {
-		r, err := v.row(sUnloaded, 1)
+		n, err := v.metaNumber(metaPartial)
 		if err != nil {
 			return false, err
 		}
-		p := r != nil
+		if n > 1 {
+			return false, damaged("value %d in meta", metaPartial)
+		}
+		p := n == 1
 		v.partial = &p
 	}
 	return *v.partial, nil
 }
 
-// neighbours is called before the answer is that something does not exist. A
-// writer publishes changes on the strength of that, which all others would
-// refuse if it were wrong. A row with a damaged key is not found, but it is still
-// in its old place, and that is where the search ended: just before or after the
-// key. So look checks the rows there against their checksums.
-func (v *view) neighbours(before, after stmtID, cols int, look func(r []driver.Value) error, key ...driver.Value) error {
-	if !v.confirm {
-		return nil
-	}
-	for _, id := range []stmtID{before, after} {
-		r, err := v.row(id, cols, key...)
-		if err != nil {
-			return err
-		}
-		if r != nil {
-			if err := look(append([]driver.Value(nil), r...)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // meta returns a value of meta without its checksum, or nil.
 func (v *view) meta(k uint64) ([]byte, error) {
 	r, err := v.row(sMetaGet, 1, int64(k))
+	if err == nil && r == nil && alwaysThere(k) {
+		err = damaged("value %d is not in meta", k)
+	}
 	if err != nil || r == nil {
 		return nil, err
 	}
@@ -97,9 +80,16 @@ func (v *view) Position() (metalog.Position, error) { return v.metaPosition(meta
 // dir returns the row of dirs, or dirNone.
 func (v *view) dir(ino uint64) (state, changed uint64, err error) {
 	r, err := v.row(sDir, 3, int64(ino))
-	if err != nil || r == nil {
+	if err != nil {
 		return dirNone, 0, err
 	}
+	if r == nil {
+		return dirNone, 0, nil
+	}
+	return dirRow(ino, r)
+}
+
+func dirRow(ino uint64, r []driver.Value) (state, changed uint64, err error) {
 	n, err := nums(newSum(tagDir).num(ino), r)
 	if err == nil && n[0] > dirRemoved {
 		err = damaged("directory %d has state %d", ino, n[0])
@@ -156,27 +146,7 @@ func (v *view) noInode(ino uint64) error {
 		}
 		return &metalog.NotLoadedError{Ino: ino}
 	}
-	return v.neighbours(sInoBefore, sInoAfter, 3, func(r []driver.Value) error {
-		// The table is read by its own key, because SQLite skips an entry of the
-		// index that leads nowhere.
-		other, err := num(r[0])
-		if err != nil {
-			return err
-		}
-		parent, err := num(r[1])
-		if err != nil {
-			return err
-		}
-		name, _ := r[2].([]byte)
-		e, err := v.find(parent, append([]byte{}, name...)) // not nil, which is NULL
-		if err != nil {
-			return err
-		}
-		if e == nil || e.Ino != other || other == ino {
-			return damaged("inode %d is in the index only", other)
-		}
-		return nil
-	}, int64(ino))
+	return nil
 }
 
 func (v *view) find(parent uint64, name []byte) (*row, error) {
@@ -208,30 +178,41 @@ func (v *view) named(parent uint64, name string) (*row, error) {
 	} else if missing {
 		return nil, &metalog.NotLoadedError{Ino: parent, Entries: true, Name: name}
 	}
-	return nil, v.noEntry(parent, name)
+	return nil, nil
 }
 
 // unloaded reports whether a folder may have entries that are not known.
 func (v *view) unloaded(dir uint64) (bool, error) {
-	partial, err := v.isPartial()
-	if err != nil || !partial || dir == 0 {
+	if dir == 0 {
+		return false, nil
+	}
+	if partial, err := v.isPartial(); err != nil || !partial {
 		return false, err
 	}
 	state, _, err := v.dir(dir)
 	if err != nil || state != dirNone {
 		return state == dirUnloaded, err
 	}
+	// It is a file, or not known, or was made in this transaction.
 	r, err := v.entry(dir)
-	return r == nil || !r.known(), err // or else it is a file, or was made in this transaction
+	return r == nil || !r.known(), err
 }
 
-// noEntry makes sure that the entry does not exist, or with the name "" that
-// there is none in the folder.
-func (v *view) noEntry(dir uint64, name string) error {
-	return v.neighbours(sEntryBefore, sEntryAfter, 4, func(r []driver.Value) error {
-		_, err := scanRow(r)
-		return err
-	}, int64(dir), []byte(name))
+// list calls fn for the entries of a folder after a name, in order.
+func (v *view) list(dir uint64, after string, limit int64, fn func(r *row) error) error {
+	var r row // here, so that not each one is allocated
+	return v.each(sList, 3, func(c []driver.Value) error {
+		name, _ := c[0].([]byte)
+		ino, err := num(c[1])
+		if err != nil {
+			return err
+		}
+		r, err = decodeRow(dir, name, ino, c[2])
+		if err != nil {
+			return err
+		}
+		return fn(&r)
+	}, int64(dir), []byte(after), limit)
 }
 
 // data returns the encoded content or the target of r.
@@ -321,13 +302,10 @@ func (v *view) ChildCount(ino uint64) (int64, error) {
 		return 0, err
 	}
 	n, err := num(r[0])
-	if err == nil && n == 0 {
-		err = v.noEntry(ino, "")
-	}
 	return int64(n), err
 }
 
-func (v *view) copyOf(origin, ver uint64) (uint64, error) {
+func (v *view) CopyOf(origin, ver uint64) (uint64, error) {
 	r, err := v.row(sCopy, 2, int64(origin), int64(ver))
 	if err != nil || r == nil {
 		return 0, err
@@ -336,56 +314,13 @@ func (v *view) copyOf(origin, ver uint64) (uint64, error) {
 	return n[0], err
 }
 
-func (v *view) CopyOf(origin, ver uint64) (uint64, error) {
-	ino, err := v.copyOf(origin, ver)
-	if err != nil || ino != 0 {
-		return ino, err
-	}
-	return 0, v.neighbours(sCopyBefore, sCopyAfter, 2, v.checkCopy, int64(origin), int64(ver))
-}
-
-// checkCopy, and the others like it, check the row whose key r is.
-func (v *view) checkCopy(r []driver.Value) error {
-	origin, err := num(r[0])
-	if err != nil {
-		return err
-	}
-	ver, err := num(r[1])
-	if err != nil {
-		return err
-	}
-	if ino, err := v.copyOf(origin, ver); err != nil || ino != 0 {
-		return err
-	}
-	return damaged("copy of %d has no inode", origin)
-}
-
-func (v *view) alias(ino uint64) (uint64, error) {
+func (v *view) Alias(ino uint64) (uint64, error) {
 	r, err := v.row(sAlias, 2, int64(ino))
 	if err != nil || r == nil {
 		return 0, err
 	}
 	n, err := nums(newSum(tagAlias).num(ino), r)
 	return n[0], err
-}
-
-func (v *view) Alias(ino uint64) (uint64, error) {
-	to, err := v.alias(ino)
-	if err != nil || to != 0 {
-		return to, err
-	}
-	return 0, v.neighbours(sAliasBefore, sAliasAfter, 1, v.checkAlias, int64(ino))
-}
-
-func (v *view) checkAlias(r []driver.Value) error {
-	ino, err := num(r[0])
-	if err != nil {
-		return err
-	}
-	if to, err := v.alias(ino); err != nil || to != 0 {
-		return err
-	}
-	return damaged("alias of %d has no target", ino)
 }
 
 func (v *view) packRow(id pack.ID) (*packRow, error) {
@@ -416,24 +351,10 @@ func (v *view) packByN(n uint64) (*packRow, error) {
 
 func (v *view) Pack(id pack.ID) (*metalog.PackInfo, error) {
 	p, err := v.packRow(id)
-	if err != nil {
+	if err != nil || p == nil {
 		return nil, err
 	}
-	if p == nil {
-		return nil, v.neighbours(sPackBefore, sPackAfter, 1, v.checkPack, id[:])
-	}
 	return &p.PackInfo, nil
-}
-
-func (v *view) checkPack(r []driver.Value) error {
-	b, _ := r[0].([]byte)
-	if len(b) != len(pack.ID{}) {
-		return damaged("a pack has an id of %d bytes", len(b))
-	}
-	if p, err := v.packRow(pack.ID(b)); err != nil || p != nil {
-		return err
-	}
-	return damaged("pack %s is in the index only", pack.ID(b))
 }
 
 func (v *view) Remap(from pack.ID, h pack.Hash) (*pack.Ref, error) {
@@ -477,28 +398,8 @@ func (v *view) stream(id metalog.ID) (*stream, error) {
 	return &stream{id: id, n: n, floor: f[0]}, err
 }
 
-// aStream returns a stream, or nil after making sure that there is none.
-func (v *view) aStream(id metalog.ID) (*stream, error) {
-	s, err := v.stream(id)
-	if err != nil || s != nil {
-		return s, err
-	}
-	return nil, v.neighbours(sStreamBefore, sStreamAfter, 1, v.checkStream, id[:])
-}
-
-func (v *view) checkStream(r []driver.Value) error {
-	b, _ := r[0].([]byte)
-	if len(b) != len(metalog.ID{}) {
-		return damaged("a stream has an id of %d bytes", len(b))
-	}
-	if s, err := v.stream(metalog.ID(b)); err != nil || s != nil {
-		return err
-	}
-	return damaged("stream %s is in the index only", metalog.ID(b))
-}
-
 func (v *view) Floor(id metalog.ID) (uint64, error) {
-	s, err := v.aStream(id)
+	s, err := v.stream(id)
 	if err != nil || s == nil {
 		return 0, err
 	}
@@ -542,7 +443,7 @@ func (v *view) runAt(id stmtID, s *stream, args ...driver.Value) (*run, error) {
 }
 
 func (v *view) TxnSeq(id metalog.TxnID) (uint64, error) {
-	s, err := v.aStream(id.Stream)
+	s, err := v.stream(id.Stream)
 	if err != nil || s == nil {
 		return 0, err
 	}
@@ -561,14 +462,7 @@ func (v *view) txnSeq(s *stream, n uint64) (uint64, error) {
 	if r != nil && r.first <= n {
 		return r.seq, nil
 	}
-	return 0, v.noTxn(s, n)
-}
-
-func (v *view) noTxn(s *stream, n uint64) error {
-	return v.neighbours(sTxnBefore, sTxnAfter, 5, func(r []driver.Value) error {
-		_, err := decodeStreamRun(r)
-		return err
-	}, int64(s.n), order(n))
+	return 0, nil
 }
 
 // decodeStreamRun takes the id of the stream first.
@@ -581,14 +475,11 @@ func decodeStreamRun(r []driver.Value) (*run, error) {
 }
 
 func (v *view) HasTxn(id metalog.ID, from uint64) (bool, error) {
-	s, err := v.aStream(id)
+	s, err := v.stream(id)
 	if err != nil || s == nil {
 		return false, err
 	}
 	from = max(from, s.floor)
 	r, err := v.runAt(sTxnFrom, s, int64(s.n), order(from))
-	if err != nil || r != nil {
-		return r != nil, err
-	}
-	return false, v.noTxn(s, from)
+	return r != nil, err
 }

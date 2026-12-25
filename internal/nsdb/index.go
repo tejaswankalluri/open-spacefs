@@ -169,14 +169,16 @@ type cursor struct {
 var start = cursor{num: -1, name: []byte{0}}
 
 // Reindex rebuilds the dedup index: it drops the entries of dead packs and adds
-// the chunks of all files, at the places they have now if they were moved. The index stays usable, and segments can be applied
-// meanwhile. If it is interrupted, also by a crash, the next call goes on where
-// it stopped. Run it in the background after packs were deleted, after folders
-// were loaded, and if Reindexing reports true after Open.
+// the chunks of all files, at the places they have now if they were moved. The
+// index stays usable, and segments can be applied meanwhile. If it is interrupted,
+// also by a crash, the next call goes on where it stopped. Run it in the background
+// after packs were deleted, after folders were loaded, and if Reindexing reports
+// true after Open.
 //
 // A file that is moved meanwhile, from a folder still to come to one already
 // done, is not seen. Its chunks may then be missing, which is only a waste.
 func (d *DB) Reindex(ctx context.Context) error {
+	packs := map[uint64]*packRow{} // a stale one keeps a useless entry at worst
 	for first := true; ; first = false {
 		var phase byte
 		err := d.update(ctx, func(t *tx) error {
@@ -191,7 +193,7 @@ func (d *DB) Reindex(ctx context.Context) error {
 			}
 			switch phase {
 			case reindexSweep:
-				if at, more, err = t.sweep(at); err == nil && !more {
+				if at, more, err = t.sweep(at, packs); err == nil && !more {
 					phase, at = reindexFill, start
 				}
 			case reindexFill:
@@ -245,9 +247,8 @@ func (t *tx) setReindex(phase byte, at cursor) error {
 	return t.setMeta(metaReindex, append(v, at.name...))
 }
 
-func (t *tx) sweep(at cursor) (next cursor, more bool, err error) {
+func (t *tx) sweep(at cursor, packs map[uint64]*packRow) (next cursor, more bool, err error) {
 	next = at
-	packs := map[uint64]*packRow{}
 	var drop []int64
 	n := 0
 	err = t.each(sChunkScan, 2, func(r []driver.Value) error {
@@ -259,7 +260,7 @@ func (t *tx) sweep(at cursor) (next cursor, more bool, err error) {
 		if err != nil {
 			return err
 		}
-		if packs[c.n] == nil {
+		if _, ok := packs[c.n]; !ok {
 			if packs[c.n], err = t.packByN(c.n); err != nil {
 				return err
 			}

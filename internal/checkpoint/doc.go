@@ -256,6 +256,11 @@
 // renewing the lease for example, and after that the lists read once more. Any swap
 // based on an older ROOT fails then.
 //
+// Write may then try again from the new ROOT. A virtual machine that was paused
+// doesn't notice, as all its clocks stood still, so Write also compares the server's
+// time in the two ROOTs. If more than 6 hours are between them, or if the server does
+// not say its time, it starts again with new packs.
+//
 // If a pack is gone all the same, reads say ErrGone. State then looks for a newer
 // checkpoint and loads from that.
 //

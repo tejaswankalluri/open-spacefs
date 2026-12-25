@@ -386,6 +386,11 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
   The grace period before a pack is deleted must outlast any running fetch, and remaps must
   outlive every open file handle that still holds old content.
+  Done 2026-12-25: a paused checkpoint writer publishes no deleted packs; the planner
+  (`internal/collector/`), which reads only. Open: lease, the step that carries out a plan,
+  a way out of `ErrHistory`, an alarm that all machines obey, compaction. **Off by default**;
+  the conditions are B1-B5, T6-D17, a 21-day test drive with 3 machines and a dry run on the
+  real drive.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
   100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
@@ -397,6 +402,10 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 **Wave 4 — switch over**
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
 - [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
+  Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
+  `mount`, with status, sync and forget. Before the import of the real drive: `move`,
+  `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
+  are. The first mount of an imported drive ends the way back, so it must be asked for.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
@@ -415,10 +424,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `rewriteManifestPath`), so a repeat after a lost response can overwrite a newer
   manifest from another machine. v3 avoids this by design. *Fix only if v1/v2 is used
   from several machines before the switch.*
-- [ ] T6-D7 Repair of a poisoned log. **Before v3 holds real data (T6-16).** Record type 14
-  voids a transaction that healthy machines refuse, and judges its operations again so the
-  save survives as a conflict copy. Only a freshly rebuilt, complete replica may write it.
-  Prototype: `TestR07VoidRecord` in the T6-07 review tests.
+- [ ] T6-D7 Repair of a poisoned log, in two parts. Design reviewed 2026-12-25; it replaces
+  the void record (type 14) of ADR-023 by a healed checkpoint.
+  **Part A, done 2026-12-25 (metalog; the drive rules come with T6-15):** tests that today's build stops cleanly at a ROOT of a newer
+  format, keeps its write log and reports nothing as saved that isn't; ROOT is read every
+  10 minutes; in `internal/drive` no rebuild and a clear message then. No new format.
+  **Part B, after T6-16:** `ospacefs repair`: a dry run that names every affected file, then
+  freeze by raising ROOT's format, wait, write the healed checkpoint, one swap of ROOT.
+  Needs all machines updated. Covers a reused inode number and lost segments too.
 - [x] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
   → **Done 2026-12-25**: `store.WithServerTime`, `StoredRoot.ServerTime` and `MayTruncate`.
@@ -440,6 +453,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+  Merged 2026-12-25: a checksum for every page, checked at every read, schema version 5
+  (1,028 random damages, none unnoticed but lost writes). Open: the list of written
+  checksums, which finds those.
 - [ ] T6-D14 Save one round trip when mounting (`internal/checkpoint/mount.go`): give the Log
   the ROOT read first if it is at most 10 s old, with its server time and that of each
   fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
@@ -467,6 +483,35 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   (killed 3,750 times, a complete log was always in place). The command comes in T6-16;
   its steps are in the `Salvage` doc comment. Small follow-up: `Rewrite` should check that
   the directory is still the one examined, or it can report losses that aren't real.
+- [ ] T6-D15 Compare chunking algorithms before v3 holds real files (T6-16); a change later
+  means that edited files find fewer of their old chunks again. `jc-v1.1.0` of the library
+  we use (go-cdc-chunkers) against `fastcdc-v1.0.0`, at 256 KiB / 1 MiB / 4 MiB. First
+  measurement on a busy laptop, 256 MiB of random data, one core: fastcdc-v1.0.0 325-380
+  MB/s, jc (legacy) 1,270-1,630 MB/s, SHA-256 460 MB/s. Not a bottleneck for uploads, so
+  switch only if reuse after edits is as good and the chunk sizes stay close to 1 MiB.
+- [ ] T6-D16 Skip versions that nobody needs (`internal/ingest/`). A file that is saved many
+  times while offline is uploaded once per save: 200 saves of 1 MiB through a temporary
+  file and rename took 200 MiB and 31 minutes, 2 MiB and 25 s when saved in place. Drop
+  versions in between that were never sent. After T6-09. Found in its second review (N9).
+- [ ] T6-D17 Ingest and packs that the collector has refused or deleted (`internal/ingest/`).
+  **Before deletion of packs is switched on (T6-13).** After a refusal keep the packs that
+  were accepted, or a slow upload starts over again and again (repro in the T6-13 design
+  review); an event after several refusals; a complete later save replaces a parked change
+  of the same file; list, save elsewhere and discard parked changes.
+- [x] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
+  (`internal/daemonctl/`): the registry knows a daemon only by its process number, which can
+  belong to another program after a restart of the computer; SIGTERM, then SIGKILL after
+  15 s. Store the start time of the process and signal only a match. In the current
+  version too. Found in the T6-16 design.
+  Later, all rare: a folder name that is not valid UTF-8 in an entry of an older build; a
+  "cannot tell" that lasts because of another user's process; one state folder shared by a
+  container and its host.
+- [ ] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
+  (`internal/vfs/mount.go`, `internal/vfs/writes`, `internal/daemonctl`): the daemon uploads
+  for at most 15 s and is killed then, `unmount` reports success, and the next mount
+  deletes the files that wait for upload. Show how much is left, wait for it, and say so
+  if something was not uploaded. Never delete staged files of a stop that was not clean.
+  v3 does not have this. Found in the review of T6-D18.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold

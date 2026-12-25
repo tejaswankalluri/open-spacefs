@@ -38,10 +38,13 @@ var (
 	ErrSuperseded = errors.New("checkpoint: the one it is based on was replaced")
 	// ErrNothingNew means that there is no segment after the last checkpoint.
 	ErrNothingNew = errors.New("checkpoint: nothing new since the last one")
+
+	errTooSlow = errors.New("checkpoint: it took too long since ROOT was read, start again")
 )
 
 const (
-	// maxWriteTime is how long after it has read ROOT a writer may still publish.
+	// maxWriteTime is how long after it has read ROOT a writer may still publish, by
+	// its own clocks and, once ROOT has changed, by the server's.
 	// Its packs are in no list until then, and T6-13 deletes such packs, but only
 	// ones that are much older.
 	maxWriteTime = 6 * time.Hour
@@ -904,7 +907,7 @@ func (w *writer) publish(ctx context.Context, at *metalog.Checkpoint) (*metalog.
 			return nil, err
 		}
 		if longerThan(w.start, maxWriteTime) {
-			return nil, errors.New("checkpoint: it took too long since ROOT was read, start again")
+			return nil, errTooSlow
 		}
 		root, err := metalog.UpdateRoot(ctx, w.c.b, w.c.space, w.root, func(r *metalog.Root) error {
 			r.Checkpoint = at
@@ -921,6 +924,14 @@ func (w *writer) publish(ctx context.Context, at *metalog.Checkpoint) (*metalog.
 		}
 		if !sameCheckpoint(w.root, base) {
 			return nil, ErrSuperseded
+		}
+		// The clocks of a virtual machine stand still while it is paused, all of them.
+		// So the new ROOT may be from days later, and the packs written here deleted.
+		if base.At.IsZero() || w.root.At.IsZero() {
+			return nil, fmt.Errorf("%w: ROOT has changed, and the server does not say its time", errTooSlow)
+		}
+		if gap := w.root.At.Sub(base.At); tooLong(gap, gap, maxWriteTime) {
+			return nil, fmt.Errorf("%w: %v by the server's clock", errTooSlow, gap)
 		}
 	}
 }

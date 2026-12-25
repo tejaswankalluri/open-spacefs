@@ -45,8 +45,11 @@ type GoBackReport struct {
 
 const (
 	// removalWait is how long the tombstone must have been there before anything is
-	// deleted. By then every client has read ROOT again.
-	removalWait = 2 * metalog.RootMaxAge
+	// deleted. It has to be twice as long as any build in use trusts a ROOT, some for
+	// an hour, so it does not depend on metalog.RootMaxAge, which may become less.
+	// The rest keeps a stray segment of before well apart from the next import, see
+	// found.used.
+	removalWait = 2 * time.Hour
 	// A DELETE must have ended deleteTimeout after a look at ROOT. A call that takes
 	// over from another waits deleteGrace, so that none of that one can come later.
 	deleteTimeout = 30 * time.Second

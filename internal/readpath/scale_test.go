@@ -284,8 +284,8 @@ func TestSmallFileRequests(t *testing.T) {
 		for i, c := range files {
 			wantRead(t, s.open(c), parts[i], 0, set.Size)
 		}
-		scaletest.AssertOps(t, fmt.Sprintf("warm %v", warm), b.Snapshot(), map[scaletest.Op]int64{scaletest.OpGet: want})
 		s.settle()
+		scaletest.AssertOps(t, fmt.Sprintf("warm %v", warm), b.Snapshot(), map[scaletest.Op]int64{scaletest.OpGet: want})
 		b.Reset()
 		for i, c := range files {
 			wantRead(t, s.open(c), parts[i], 0, set.Size)

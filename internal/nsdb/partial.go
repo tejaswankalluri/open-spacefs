@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -282,6 +283,9 @@ func (d *DB) Replace(ctx context.Context, pos metalog.Position, fn func(*Base) e
 			if err = t.setMeta(metaReindex, nil); err == nil {
 				err = t.setNumber(metaBase, pos.Seq)
 			}
+			if err == nil {
+				err = t.setNumber(metaPartial, 1)
+			}
 		}
 		if err == nil {
 			err = t.SetPosition(pos)
@@ -324,7 +328,9 @@ type Missing struct {
 // again with them, in Inodes or Absent, and with the same Folders. Fill does the
 // same for a folder that is loaded, but got an inode that is not.
 //
-// It returns metalog.ErrDiverged if the part contradicts what is known.
+// It returns metalog.ErrDiverged if the part contradicts what is known. As that could
+// also come from a damaged row, it runs Check first, and returns ErrDamaged if that
+// finds something.
 func (d *DB) Fill(ctx context.Context, seq uint64, part Part) ([]Missing, error) {
 	var missing []Missing
 	err := d.update(ctx, func(t *tx) error {
@@ -357,25 +363,58 @@ func (d *DB) Fill(ctx context.Context, seq uint64, part Part) ([]Missing, error)
 			}
 			missing = append(missing, more...)
 		}
+		if err := stillMissing(missing, part); err != nil {
+			return err
+		}
 		return t.flush()
 	})
+	if errors.Is(err, metalog.ErrDiverged) && !errors.Is(err, ErrDamaged) {
+		if cerr := d.awaitCheck(ctx, anew); cerr != nil {
+			err = cerr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	return missing, nil
 }
 
-// isOpen reports whether ino may exist without being loaded. r is its row.
-func (t *tx) isOpen(ino uint64, r *row) (bool, error) {
-	if r != nil {
-		return !r.known(), nil
+// stillMissing returns ErrDamaged if something is missing that part had. Or else the
+// caller would load it again and again.
+func stillMissing(missing []Missing, part Part) error {
+	if len(missing) == 0 {
+		return nil
+	}
+	had := map[uint64]bool{}
+	for _, n := range part.Inodes {
+		had[n.Ino] = true
+	}
+	for _, ino := range part.Absent {
+		had[ino] = true
+	}
+	for _, m := range missing {
+		if had[m.Ino] {
+			return damaged("inode %d was loaded and is still not known", m.Ino)
+		}
+	}
+	return nil
+}
+
+// isOpen reports whether ino may exist without being loaded. r is its row, and state
+// is that in dirs, if it is open.
+func (t *tx) isOpen(ino uint64, r *row) (open bool, state uint64, err error) {
+	if r != nil && r.known() {
+		return false, 0, nil
 	}
 	partial, err := t.isPartial()
-	if err != nil || !partial {
-		return false, err
+	if err == nil && r != nil && !partial {
+		err = damaged("inode %d is not known, but everything is loaded", ino)
 	}
-	state, _, err := t.dir(ino)
-	return state != dirRemoved, err
+	if err != nil || !partial {
+		return false, 0, err
+	}
+	state, _, err = t.dir(ino)
+	return state != dirRemoved, state, err
 }
 
 func (t *tx) fillInode(n *metalog.Inode, seq uint64) error {
@@ -383,7 +422,8 @@ func (t *tx) fillInode(n *metalog.Inode, seq uint64) error {
 	if err != nil {
 		return err
 	}
-	if open, err := t.isOpen(n.Ino, r); err != nil || !open {
+	open, state, err := t.isOpen(n.Ino, r)
+	if err != nil || !open {
 		return err
 	}
 	now := *n
@@ -405,17 +445,13 @@ func (t *tx) fillInode(n *metalog.Inode, seq uint64) error {
 		return err
 	}
 	if now.Origin != 0 {
-		if ino, err := t.copyOf(now.Origin, now.Ver); err != nil {
+		if ino, err := t.CopyOf(now.Origin, now.Ver); err != nil {
 			return err
 		} else if ino != now.Ino {
 			return diverged("inode %d is not among the copies of %d", now.Ino, now.Origin)
 		}
 	}
 	if err := t.put(&now, r, loading); err != nil {
-		return err
-	}
-	state, _, err := t.dir(n.Ino)
-	if err != nil {
 		return err
 	}
 	if n.Type != metalog.TypeDir {
@@ -435,11 +471,8 @@ func (t *tx) fillAbsent(ino uint64) error {
 	if err != nil {
 		return err
 	}
-	if open, err := t.isOpen(ino, r); err != nil || !open {
-		return err
-	}
-	state, _, err := t.dir(ino)
-	if err != nil {
+	open, state, err := t.isOpen(ino, r)
+	if err != nil || !open {
 		return err
 	}
 	if r != nil || state != dirNone {
@@ -453,7 +486,7 @@ func (t *tx) fillFolder(dir, seq uint64) ([]Missing, error) {
 	if err != nil {
 		return nil, err
 	}
-	if open, err := t.isOpen(dir, r); err != nil {
+	if open, _, err := t.isOpen(dir, r); err != nil {
 		return nil, err
 	} else if open {
 		m := Missing{Ino: dir}
@@ -494,6 +527,9 @@ func (t *tx) fillFolder(dir, seq uint64) ([]Missing, error) {
 	state, seqChanged, err := t.dir(dir)
 	if err != nil || state == dirLoaded {
 		return nil, err
+	}
+	if state != dirUnloaded {
+		return nil, damaged("directory %d has state %d", dir, state)
 	}
 	return nil, t.putDir(dir, dirLoaded, seqChanged)
 }

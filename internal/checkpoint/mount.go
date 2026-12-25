@@ -35,8 +35,8 @@ const (
 // and ROOT again with a listing.
 //
 // ROOT is read again because the machine may have slept for days meanwhile. The
-// Log trusts the ROOT it gets for an hour, and the segments after an old one may
-// have been deleted, and their numbers be free again.
+// Log trusts the ROOT it gets for metalog.RootMaxAge, and the segments after an old
+// one may have been deleted, and their numbers be free again.
 func Mount(ctx context.Context, cfg Config) (s *State, l *metalog.Log, err error) {
 	err = again(ctx, cfg.Store, func(root *metalog.StoredRoot) error {
 		s, l, err = mount(ctx, cfg, root)
