@@ -490,11 +490,20 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   were accepted, or a slow upload starts over again and again (repro in the T6-13 design
   review); an event after several refusals; a complete later save replaces a parked change
   of the same file; list, save elsewhere and discard parked changes.
-- [ ] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
+- [x] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
   (`internal/daemonctl/`): the registry knows a daemon only by its process number, which can
   belong to another program after a restart of the computer; SIGTERM, then SIGKILL after
   15 s. Store the start time of the process and signal only a match. In the current
   version too. Found in the T6-16 design.
+  Later, all rare: a folder name that is not valid UTF-8 in an entry of an older build; a
+  "cannot tell" that lasts because of another user's process; one state folder shared by a
+  container and its host.
+- [ ] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
+  (`internal/vfs/mount.go`, `internal/vfs/writes`, `internal/daemonctl`): the daemon uploads
+  for at most 15 s and is killed then, `unmount` reports success, and the next mount
+  deletes the files that wait for upload. Show how much is left, wait for it, and say so
+  if something was not uploaded. Never delete staged files of a stop that was not clean.
+  v3 does not have this. Found in the review of T6-D18.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
