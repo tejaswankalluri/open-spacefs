@@ -521,7 +521,7 @@ func TestBoundaries(t *testing.T) {
 			}
 			for range 5 {
 				before := bytes.Clone(l.want)
-				p, err := m.in.prepare(bg, &old, &l.layer)
+				p, err := m.in.prepare(bg, 1, &old, &l.layer)
 				check(t, err)
 				if p.isRaw {
 					if !bytes.Equal(p.raw, before) {

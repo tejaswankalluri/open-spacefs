@@ -61,7 +61,7 @@ func TestBuildRandom(t *testing.T) {
 						l.write(t, r.Int64N(size+1), noise(r.Uint64(), 1+r.IntN(4<<20)))
 					}
 				}
-				p, err := m.in.prepare(bg, &old, &l.layer)
+				p, err := m.in.prepare(bg, 1, &old, &l.layer)
 				check(t, err)
 				if p.isRaw {
 					if !bytes.Equal(p.raw, l.want) {
@@ -111,7 +111,7 @@ func TestChangeAtBoundary(t *testing.T) {
 		data := noise(3, 5<<20)
 		l := &lay{m: m}
 		l.write(t, 0, data)
-		first, err := m.in.prepare(bg, &metalog.Content{}, &l.layer)
+		first, err := m.in.prepare(bg, 1, &metalog.Content{}, &l.layer)
 		check(t, err)
 		m.in.data.flush()
 		for o := range first.packs {
@@ -124,7 +124,7 @@ func TestChangeAtBoundary(t *testing.T) {
 			off += c.Len
 			l := &lay{m: m, want: bytes.Clone(data), layer: layer{cut: int64(len(data)), size: int64(len(data))}}
 			l.write(t, off, noise(uint64(off), 300<<10))
-			p, err := m.in.prepare(bg, &old, &l.layer)
+			p, err := m.in.prepare(bg, 1, &old, &l.layer)
 			check(t, err)
 			cuts, err := mustChunker().Split(l.want)
 			check(t, err)

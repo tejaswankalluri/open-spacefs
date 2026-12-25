@@ -57,6 +57,7 @@ type WAL interface {
 	Append(ctx context.Context, h wal.Header, payload ...[]byte) (wal.Location, error)
 	Sync(ctx context.Context) error
 	Read(loc wal.Location) ([]byte, error)
+	ReadRecord(loc wal.Location) (wal.Header, []byte, error)
 	ReadAt(loc wal.Location, p []byte, off int64) (int, error)
 	Live() []wal.Record
 	Release(seqs ...uint64) error

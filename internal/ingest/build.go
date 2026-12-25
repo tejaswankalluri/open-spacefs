@@ -53,6 +53,7 @@ var errDamaged = errors.New("ingest: saved data cannot be read")
 type build struct {
 	g    *Ingest
 	ctx  context.Context
+	id   uint64 // of the inode, as in the records
 	l    *layer // frozen
 	old  []metalog.Chunk
 	at   []int64 // where each old chunk begins, and the end
@@ -71,8 +72,8 @@ type build struct {
 
 // prepare builds the content that base becomes under l. l must not change any
 // more. The caller owns the result, see releasePrep.
-func (g *Ingest) prepare(ctx context.Context, base *metalog.Content, l *layer) (*prep, error) {
-	b := &build{g: g, ctx: ctx, l: l, base: base, prep: &prep{packs: packSet{}, meta: packSet{}}, live: map[pack.ID]bool{}, chunkI: -1}
+func (g *Ingest) prepare(ctx context.Context, id uint64, base *metalog.Content, l *layer) (*prep, error) {
+	b := &build{g: g, ctx: ctx, id: id, l: l, base: base, prep: &prep{packs: packSet{}, meta: packSet{}}, live: map[pack.ID]bool{}, chunkI: -1}
 	err := b.run()
 	if err != nil {
 		g.data.release(b.prep.packs)
@@ -461,7 +462,7 @@ func (b *build) copyPiece(p []byte, c piece) error {
 	case pieceData:
 		if b.recB == nil || b.rec.Seq != c.ext.loc.Seq {
 			// All of the record, so that its checksum is verified.
-			data, err := b.g.cfg.WAL.Read(c.ext.loc)
+			h, data, err := b.g.cfg.WAL.ReadRecord(c.ext.loc)
 			if errors.Is(err, wal.ErrCorrupt) || errors.Is(err, wal.ErrReleased) {
 				// If it was released because the file was deleted meanwhile, nobody looks
 				// at this error. Otherwise it is a mistake here, and trying again is no use.
@@ -472,6 +473,12 @@ func (b *build) copyPiece(p []byte, c piece) error {
 			}
 			if err := dataVersion(data); err != nil {
 				return fmt.Errorf("%w: %w", errDamaged, err)
+			}
+			// The checksum says that the record is intact, not that it is the right one.
+			// This is the last chance to find a wrong reference: what is read here is
+			// uploaded.
+			if id, _ := parseIDs(h); h.Type != recData || id != b.id {
+				return fmt.Errorf("%w: record %d has type %d and is about inode %d, but should be data of inode %d", errDamaged, c.ext.loc.Seq, h.Type, id, b.id)
 			}
 			b.rec, b.recB = c.ext.loc, data
 		}

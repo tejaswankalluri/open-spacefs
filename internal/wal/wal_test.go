@@ -899,3 +899,71 @@ func BenchmarkAppend128K(b *testing.B)       { benchAppend(b, 128<<10, 1, false)
 func BenchmarkAppendSync4Kx1(b *testing.B)   { benchAppend(b, 4<<10, 1, true) }
 func BenchmarkAppendSync4Kx16(b *testing.B)  { benchAppend(b, 4<<10, 16, true) }
 func BenchmarkAppendSync4Kx128(b *testing.B) { benchAppend(b, 4<<10, 128, true) }
+
+// TestReadRecord: the header comes from the disk, and any damage to it or to the
+// payload is found, also if another intact frame is in its place.
+func TestReadRecord(t *testing.T) {
+	fs := newSimFS()
+	l := mustOpen(t, fs, 4096, 1<<20)
+	want := map[uint64]Header{}
+	add := func(typ uint16, b []byte) Location {
+		h := Header{Type: typ, File: [16]byte{byte(typ), 1, 15: 9}, Offset: int64(typ) * 100}
+		loc, err := l.Append(soon(t), h, b)
+		noErr(t, err)
+		want[loc.Seq] = h
+		return loc
+	}
+	add(1, fill(50, 'a'))
+	loc := add(2, fill(50, 'b'))
+	add(3, fill(50, 'c'))
+	add(4, nil)
+	same := func(l *Log) {
+		t.Helper()
+		for _, r := range l.Live() {
+			h, b, err := l.ReadRecord(r.Location)
+			noErr(t, err)
+			p, err := l.Read(r.Location)
+			noErr(t, err)
+			if h != want[r.Seq] || !bytes.Equal(b, p) {
+				t.Errorf("record %d: %+v, %q", r.Seq, h, b)
+			}
+		}
+	}
+	same(l)
+	noErr(t, l.Sync(bg))
+
+	node := fs.names[seg1]
+	from := loc.Offset - frameHeaderSize
+	n := frameHeaderSize + loc.Length
+	corrupt := func(what string) {
+		t.Helper()
+		_, _, err := l.ReadRecord(loc)
+		var ce *CorruptError
+		if !errors.As(err, &ce) || ce.Offset != from {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	for off := from; off < from+n; off++ {
+		node.cache[off] ^= 1 << (off % 8)
+		corrupt(fmt.Sprint("a flip at ", off-from))
+		node.cache[off] ^= 1 << (off % 8)
+	}
+	frame := bytes.Clone(node.cache[from:][:n])
+	copy(node.cache[from:], node.cache[from-n:][:n]) // of the same size
+	corrupt("the frame before")
+	copy(node.cache[from:], frame)
+	h, _ := decodeFrameHeader(frame)
+	h.logID++
+	h.encode(node.cache[from:])
+	corrupt("the frame of another log")
+	copy(node.cache[from:], frame)
+	node.cache = node.cache[:from+n-1]
+	corrupt("a short segment")
+	node.cache = append(node.cache, frame[n-1])
+
+	noErr(t, l.Release(loc.Seq))
+	if _, _, err := l.ReadRecord(loc); !errors.Is(err, ErrReleased) {
+		t.Error(err)
+	}
+	noErr(t, l.Close())
+}

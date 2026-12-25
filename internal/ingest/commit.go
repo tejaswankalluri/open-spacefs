@@ -159,7 +159,7 @@ func (g *Ingest) isSmall(s *step) bool {
 }
 
 func (g *Ingest) runBuild(s *step, base *metalog.Content) {
-	p, err := g.prepare(g.ctx, base, &s.w.layer)
+	p, err := g.prepare(g.ctx, s.node.base.id, base, &s.w.layer)
 	if err != nil && !errors.Is(err, errDamaged) && g.isFatal(err) {
 		g.halt(err)
 	}
@@ -473,7 +473,7 @@ func (g *Ingest) prepareSmall() bool {
 	for from := 0; from < len(fresh); from += batch {
 		eg.Go(func() error {
 			for i := from; i < min(from+batch, len(fresh)); i++ {
-				preps[i], errs[i] = g.prepare(g.ctx, &bases[i], &fresh[i].w.layer)
+				preps[i], errs[i] = g.prepare(g.ctx, fresh[i].node.base.id, &bases[i], &fresh[i].w.layer)
 			}
 			return nil
 		})

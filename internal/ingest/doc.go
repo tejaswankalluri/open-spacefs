@@ -186,7 +186,9 @@
 //
 // If the content of a file cannot be made, for example because a committed chunk
 // cannot be read, others go on. It is tried again after 1 s to 1 min, and the user
-// is told once (Delayed). Damaged data in the WAL parks the change.
+// is told once (Delayed). Damaged data in the WAL parks the change. So does a record
+// that is intact but not data of this file, which would be a mistake here: each is
+// read with the header that is on the disk, before its bytes go into a pack.
 //
 // # Requests
 //

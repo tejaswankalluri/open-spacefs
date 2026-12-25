@@ -201,6 +201,11 @@ func (w *memWAL) Sync(ctx context.Context) error {
 }
 
 func (w *memWAL) Read(loc wal.Location) ([]byte, error) {
+	_, b, err := w.ReadRecord(loc)
+	return b, err
+}
+
+func (w *memWAL) ReadRecord(loc wal.Location) (wal.Header, []byte, error) {
 	w.mu.Lock()
 	if fn := w.onRead; fn != nil {
 		w.onRead = nil
@@ -211,9 +216,9 @@ func (w *memWAL) Read(loc wal.Location) ([]byte, error) {
 	defer w.mu.Unlock()
 	r := w.recs[loc.Seq]
 	if r == nil {
-		return nil, wal.ErrReleased
+		return wal.Header{}, nil, wal.ErrReleased
 	}
-	return slices.Clone(r.data), nil
+	return r.Header, slices.Clone(r.data), nil
 }
 
 func (w *memWAL) ReadAt(loc wal.Location, p []byte, off int64) (int, error) {
@@ -760,6 +765,7 @@ type machine struct {
 	tune    func(*Config)
 	host    string
 	behind  bool // start without CatchUp
+	broken  bool // checkNeeded finds nothing
 	// onSubmit may change what the log gets, or let time pass.
 	onSubmit func(*metalog.Request)
 
@@ -837,7 +843,7 @@ func (m *machine) start(g *gate) error {
 func (m *machine) checkNeeded(released []uint64) {
 	m.in.mu.Lock()
 	defer m.in.mu.Unlock()
-	if m.mem == nil {
+	if m.mem == nil || m.broken {
 		return
 	}
 	m.mem.mu.Lock()

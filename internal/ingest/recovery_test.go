@@ -726,3 +726,43 @@ func TestReadReleased(t *testing.T) {
 		}
 	})
 }
+
+// TestWrongRecord: a change refers to a record that is intact, but not data of its
+// file. That can only be a mistake here. It must not be uploaded as content.
+func TestWrongRecord(t *testing.T) {
+	for _, typ := range []uint16{recData, recBase, recCreate} {
+		for _, size := range []int{4, 300 << 10} { // built by commitLoop, and on its own
+			t.Run(fmt.Sprintf("type %d, %d bytes", typ, size), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.broken = true
+					m.save(root, "old", noise(1, size))
+					m.flush()
+					m.save(root, "f", noise(2, size))
+					ino := m.lookup(root, "f").Ino
+					old := m.open(root, "old")
+					m.write(old, 0, noise(3, size))
+					check(t, old.Close())
+					wrong := lastOf(t, m, typ).Location // of old, or its own create record
+					m.in.mu.Lock()
+					for _, s := range m.in.steps {
+						if s.node.base.logIno == ino && s.w != nil {
+							if s.w.building || s.w.prep != nil {
+								t.Error("it is too late")
+							}
+							s.w.ext[0].loc = wrong
+						}
+					}
+					m.in.mu.Unlock()
+					time.Sleep(time.Hour)
+					e := m.takeEvents()
+					if len(e) != 1 || e[0].Kind != Parked || e[0].Name != "f" || !strings.Contains(e[0].Err.Error(), fmt.Sprintf("has type %d", typ)) {
+						t.Errorf("%+v", e)
+					}
+					if have := contents(t, b); len(have) != 1 || have[0] != string(noise(3, size)) {
+						t.Errorf("%d files", len(have))
+					}
+				})
+			})
+		}
+	}
+}
