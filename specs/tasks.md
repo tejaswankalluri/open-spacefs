@@ -409,7 +409,8 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
   daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
   `cache clear` no longer deletes waiting files if the entry of a drive is damaged.
-  Open: the commands (create, mount, unmount, status, sync, forget), then the daemon itself.
+  **Commands merged 2026-12-25** (create, mount, unmount, status, sync, forget), hidden until
+  the daemon of v3 exists; tested against a fake one. Open: the daemon, then `copy-out`, `move`.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
@@ -435,7 +436,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   10 minutes; in `internal/drive` no rebuild and a clear message then. No new format.
   **Part B, after T6-16:** `ospacefs repair`: a dry run that names every affected file, then
   freeze by raising ROOT's format, wait, write the healed checkpoint, one swap of ROOT.
-  Needs all machines updated. Covers a reused inode number and lost segments too.
+  Needs all machines updated. Covers a reused inode number and lost segments too, and a
+  damaged page of a checkpoint: today it stops all further checkpoints.
 - [x] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
   → **Done 2026-12-25**: `store.WithServerTime`, `StoredRoot.ServerTime` and `MayTruncate`.
@@ -522,12 +524,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Also in this task, found 2026-12-25 while building it: a save during the background upload
   of the same file can be replaced by the older state; a change in the middle of a file whose
   stored version cannot be read right then stores zeros around it. Both without an error.
-- [ ] T6-D20 A machine never publishes an inode number that it has not judged
+- [x] T6-D20 A machine never publishes an inode number that it has not judged
   (`internal/metalog`). Today a number that the partly loaded state does not know counts as
   free, so a copied or restored state folder can create one that is taken, and then no
   machine can replay the log any more. Look up every number that this open Log has not handed
   out itself. No format change. **Before the first release of v3**, as older builds in use
   would keep the gap. Found in the review of T6-15.
+  → **Done 2026-12-25**: ADR-023 item 14, `(*Log).NewIno`. 10,000 new files cost no extra
+  request; 1,000 left over from before a restart cost 54 reads at 200,000 files.
 - [ ] T6-D21 Follow-ups for `internal/drive` from its review (none loses data). After T6-15.
   **Before the owner uses it daily:** status says that the number of waiting changes is not
   known during a repair, not 0; a write log that cannot be opened again shows up as a problem;

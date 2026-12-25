@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"os"
@@ -76,24 +77,26 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	if err := sanitizeSpace(c.Space); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}
-	e, err := daemonctl.LoadEntry(c.Space)
-	if err != nil { // there may be a daemon, with files that are not uploaded
-		return err
-	}
-	if e != nil && e.Running() {
-		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
-	}
 	cfg, err := loadEffective(ctx)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Join(cfg.Cache.Dir, "spaces", c.Space)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("clear cache %s: %w", dir, err)
+	mounted, err := daemonctl.WhileUnmounted(context.Background(), c.Space, func() error {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("clear cache %s: %w", dir, err)
+		}
+		// Staging spill for the space.
+		staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
+		_ = os.RemoveAll(staging)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	// Staging spill for the space.
-	staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
-	_ = os.RemoveAll(staging)
+	if mounted {
+		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
+	}
 
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{"cleared": c.Space, "dir": dir})

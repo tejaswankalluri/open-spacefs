@@ -6,12 +6,14 @@ import (
 	"strings"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
+	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 )
 
 // StatusCmd shows mounted spaces and live cache stats.
 type StatusCmd struct {
-	Space string `arg:"" optional:"" help:"Limit to one space"`
+	Space   string `arg:"" optional:"" help:"Limit to one space"`
+	Details bool   `name:"details" hidden:"" help:"New format: also show technical values"`
 }
 
 type statusRow struct {
@@ -23,6 +25,9 @@ type statusRow struct {
 	LogPath    string          `json:"log_path,omitempty"`
 	Daemon     *admin.Snapshot `json:"daemon,omitempty"`
 	Error      string          `json:"error,omitempty"`
+
+	Format string          `json:"format,omitempty"`
+	Status *control.Status `json:"status,omitempty"` // only of the new format
 }
 
 func (c *StatusCmd) Run(ctx *Context) error {
@@ -52,8 +57,11 @@ func (c *StatusCmd) Run(ctx *Context) error {
 			MountPoint: e.MountPoint,
 			AdminAddr:  e.AdminAddr,
 			LogPath:    e.LogPath,
+			Format:     e.Format,
 		}
-		if alive && e.AdminAddr != "" {
+		if alive && e.Socket != "" {
+			row.ask(&e)
+		} else if alive && e.AdminAddr != "" {
 			var snap admin.Snapshot
 			if err := daemonctl.FetchStatus(e.AdminAddr, &snap); err != nil {
 				row.Error = err.Error()
@@ -63,19 +71,31 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		}
 		rows = append(rows, row)
 	}
-	if c.Space != "" && len(rows) == 0 {
+	waiting, err := c.waiting(ents, damaged)
+	if err != nil {
+		return err
+	}
+	if c.Space != "" && len(rows)+len(waiting) == 0 {
 		return exitf(ExitNotMounted, "not mounted: %s", c.Space)
 	}
 	if ctx.JSON {
-		return ctx.printJSON(map[string]any{"mounts": rows})
+		out := map[string]any{"mounts": rows}
+		if len(waiting) > 0 {
+			out["waiting"] = waiting
+		}
+		return ctx.printJSON(out)
 	}
-	if len(rows) == 0 {
+	if len(rows)+len(waiting) == 0 {
 		ctx.println("no mounts")
 		return nil
 	}
 	for _, r := range rows {
 		if r.Alive == nil {
 			ctx.println("%s  unknown: %s", r.Space, r.Error)
+			continue
+		}
+		if r.Format == daemonctl.FormatNew {
+			c.printNew(ctx, r)
 			continue
 		}
 		alive := "dead"
@@ -91,6 +111,9 @@ func (c *StatusCmd) Run(ctx *Context) error {
 			line += " err=" + r.Error
 		}
 		ctx.println("%s", line)
+	}
+	for _, w := range waiting {
+		w.print(ctx)
 	}
 	return nil
 }

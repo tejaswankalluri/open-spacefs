@@ -204,3 +204,102 @@ func TestChanges(t *testing.T) {
 		})
 	}
 }
+
+func TestList(t *testing.T) {
+	state := t.TempDir()
+	if got, err := List(state); err != nil || got != nil {
+		t.Errorf("without any: %v, %v", got, err)
+	}
+	write(t, Drives(state), "a-1/"+DriveFile, `{"format":1,"space":"a","bucket":"b","log_id":"00112233445566778899aabbccddeeff"}`)
+	write(t, Drives(state), "c-3/"+DriveFile, "{")
+	write(t, Drives(state), "my-music-2/"+UnsentFile, "") // killed before it could write more
+	write(t, Drives(state), "file", "")
+	got, err := List(state)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	if f := got[0]; f.Space != "a" || f.Bucket != "b" || f.Err != nil || f.Unsent != maybe.No || f.ID() != "1" {
+		t.Errorf("%+v", f)
+	}
+	if f := got[1]; f.Space != "c" || f.Err == nil || f.Unsent != maybe.No {
+		t.Errorf("%+v", f)
+	}
+	if f := got[2]; f.Space != "my-music" || f.Err == nil || f.Unsent != maybe.Yes || f.ID() != "2" {
+		t.Errorf("%+v", f)
+	}
+}
+
+func TestForget(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		file    string // beside those of every folder, or instead of one
+		data    string
+		deletes bool
+	}{
+		{"nothing waits", "", "", true},
+		{"nothing waited at the end", StatusFile, `{"pending":0}`, true},
+		{"mark", UnsentFile, "", false},
+		{"unreadable log", WALDir, "", false},
+		{"damaged log", OldWALPrefix + "1/x", "", false},
+		{"saved", SavedDir + "/x", "", false},
+		{"newer", DriveFile, `{"format":2,"bucket":"b","space":"photos"}`, false},
+		{"damaged drive file", DriveFile, "{}", false},
+		{"changes at the end", StatusFile, `{"pending":3}`, false},
+		{"nobody knew at the end", StatusFile, "{}", false},
+		{"damaged status", StatusFile, "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			state := t.TempDir()
+			dir := filepath.Join(Drives(state), "photos-1")
+			write(t, dir, DriveFile, `{"format":1,"bucket":"b","space":"photos"}`)
+			write(t, Forgotten(state), deleting+"earlier/x", "")
+			write(t, Forgotten(state), "kept/x", "")
+			if c.file != "" {
+				write(t, dir, c.file, c.data)
+			}
+			moved, err := Forget(state, dir, false)
+			_, gone := os.Stat(dir)
+			if c.deletes {
+				left, _ := os.ReadDir(Forgotten(state))
+				if err != nil || moved != "" || !errors.Is(gone, os.ErrNotExist) || len(left) != 1 || left[0].Name() != "kept" {
+					t.Errorf("%q, %v, folder %v, left %v", moved, err, gone, left)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnsent) || gone != nil {
+				t.Fatalf("%v, folder: %v", err, gone)
+			}
+			if moved, err = Forget(state, dir, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(moved, c.file)); err != nil || filepath.Dir(moved) != Forgotten(state) {
+				t.Errorf("moved to %q: %v", moved, err)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("still there: %v", err)
+			}
+		})
+	}
+	state := t.TempDir()
+	write(t, state, "other/x", "")
+	if _, err := Forget(state, filepath.Join(state, "other"), false); err == nil {
+		t.Error("deleted a folder that is not that of a drive")
+	}
+}
+
+// Whoever moves a folder with changes must learn where it is, whatever happens.
+func TestForgetSaysWhere(t *testing.T) {
+	defer func(f func(string) error) { syncDir = f }(syncDir)
+	broken := errors.New("the disk is on fire")
+	syncDir = func(string) error { return broken }
+	state := t.TempDir()
+	dir := filepath.Join(Drives(state), "photos-1")
+	write(t, dir, UnsentFile, "")
+	moved, err := Forget(state, dir, true)
+	if _, there := os.Stat(filepath.Join(moved, UnsentFile)); !errors.Is(err, broken) || moved == "" || there != nil {
+		t.Errorf("moved to %q, %v; %v", moved, err, there)
+	}
+	if moved, err = Forget(state, dir, true); err == nil || moved != "" { // it is not there any more
+		t.Errorf("moved to %q, %v", moved, err)
+	}
+}

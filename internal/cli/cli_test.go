@@ -151,6 +151,7 @@ func TestDamagedEntry(t *testing.T) {
 		{"--json cache clear --space photos", ExitRuntime},
 		{"unmount photos", ExitRuntime},
 		{"logs", ExitRuntime},
+		{"sync photos", ExitRuntime},
 		{"status photos", ExitRuntime},
 		{"cache stats --space photos", ExitRuntime},
 		{"status", ExitOK},
@@ -170,6 +171,20 @@ func TestDamagedEntry(t *testing.T) {
 	for _, file := range files {
 		if _, err := os.Stat(file); err != nil {
 			t.Error(err)
+		}
+	}
+
+	// Without an entry there is no daemon.
+	if err := os.Remove(filepath.Join(dir, "open-spacefs", "mounts", "photos.json")); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--config", cfgPath, "cache", "clear", "--space", "photos"}, &out, &errb); code != ExitOK {
+		t.Errorf("clear: code %d, %s", code, errb.String())
+	}
+	for _, file := range files {
+		if _, err := os.Stat(file); err == nil {
+			t.Errorf("%s is still there", file)
 		}
 	}
 }
