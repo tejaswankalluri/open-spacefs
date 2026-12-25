@@ -615,6 +615,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   and at the end), and ask the list for what has changed instead of reading every manifest.
   v3 has no manifest per file and doesn't need this. Also: the GC section of
   specs/architecture.md after T6-D26.
+- [ ] T6-D31 Notice a copied state folder (backup, cloned machine, restored folder) when it is
+  opened, and give it an identity of its own before it sends anything. **Before real files go
+  on a v3 drive.** Several bugs in `internal/ingest` needed two processes with one write log
+  (B14, B16, B19, B20: second copies, a file in the wrong folder, a lost change). Each is fixed
+  for itself; this closes the kind. Must also cover a copy taken while the drive is in use, and
+  must not lose what is only in the copy. Input: the report of T6-09.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
