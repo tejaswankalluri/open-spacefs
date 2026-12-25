@@ -58,10 +58,29 @@ func TestPageList(t *testing.T) {
 	if p.js(`document.querySelectorAll("button:not([hidden])").length`) == "0" || p.js(`[...document.querySelectorAll("button")].every((b) => b.textContent.trim())`) != "true" {
 		t.Error("a button has no name")
 	}
-	for _, width := range []int{420, 700} {
+
+	// Nothing is wider than the window, however long the names are.
+	file, space, wrong := strings.Repeat("IMG_2026_", 12)+".jpg", strings.Repeat("a", 63), strings.Repeat("B", 63)
+	f.says("spaces list", `{"spaces":["`+space+`"],"sizes":{"`+space+`":{"bytes":52300000000}}}`)
+	f.says("status", strings.NewReplacer("Plan.odt", file, `"notes"`, `"`+space+`"`).Replace(manySpaces))
+	f.fails("sync -- "+space, "failed", "No "+file, file)
+	f.fails("create -- "+wrong, "bad-name", `"`+wrong+`" cannot be the name of a space.`, "")
+	p.click("#refresh")
+	p.has(`"` + file)
+	p.js(`[...document.querySelectorAll(".does button:not([hidden])")].find((b) => b.textContent === "Sync now ` + space + `").click()`)
+	p.has("No " + file)
+	p.click("#new")
+	p.until(`document.getElementById("create").open`)
+	p.write(wrong)
+	p.click("#create-go")
+	p.has(wrong + `" cannot be the name`)
+	for _, width := range []int{420, 700, 1000} {
 		p.do("Emulation.setDeviceMetricsOverride", map[string]any{"width": width, "height": 700, "deviceScaleFactor": 1, "mobile": false}, nil)
 		if got := p.js(`document.documentElement.scrollWidth > innerWidth`); got != "false" {
 			t.Errorf("%d wide: something is outside", width)
+		}
+		if got := p.js(`document.getElementById("create").scrollWidth > document.getElementById("create").clientWidth`); got != "false" {
+			t.Errorf("%d wide: something is outside of the dialog", width)
 		}
 	}
 	p.quiet()

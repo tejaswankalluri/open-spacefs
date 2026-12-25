@@ -61,7 +61,7 @@ body { background: var(--ground); color: var(--text); min-height: 100vh; }
 main { max-width: 860px; margin: 0 auto; padding: 32px 40px 40px; }
 h1 { font-size: 26px; line-height: 1.25; font-weight: 650; letter-spacing: -0.01em; }
 h2 { font-size: 17px; line-height: 1.35; font-weight: 620; }
-p { max-width: 68ch; }
+p { max-width: 68ch; overflow-wrap: anywhere; } /* names of files can be long */
 .quiet, .help { color: var(--quiet); }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
