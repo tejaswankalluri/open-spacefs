@@ -929,7 +929,7 @@ func (g *Ingest) createIno(n *node) uint64 {
 // they get the number from n.base when they are sent.
 func (g *Ingest) renumber(n *node) {
 	n.spent = false
-	g.setIno(n, metalog.NewIno(), true)
+	g.setIno(n, g.cfg.Log.NewIno(), true)
 }
 
 // stop reports a failure that trying again cannot solve, and waits for Resume.

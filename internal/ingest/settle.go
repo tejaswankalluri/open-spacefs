@@ -136,8 +136,34 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 	old := g.old // only changed under doneMu, which is held
 	g.mu.Unlock()
 	ended := make([]bool, len(old))
+	loader, _ := g.cfg.State.(metalog.Loader) // if it holds only a part
+	var need []*metalog.NotLoadedError
+	for range 4 { // the inode, its alias or copy, and that one
+		need = nil
+		if dead, err = g.examineIn(old, ended, &need); err != nil || len(need) == 0 || loader == nil {
+			break
+		}
+		if err := loader.Load(g.ctx, need); err != nil {
+			// Such as a damaged page. That must not stop everything: what is not found
+			// is sent again, at worst as a second copy.
+			g.cfg.Logger.Warn("ingest: cannot look up what became of older changes", "inodes", len(need), "err", err)
+			break
+		}
+	}
+	if err == nil {
+		g.mu.Lock()
+		for i := range old {
+			old[i].ended = ended[i]
+		}
+		g.mu.Unlock()
+	}
+	return dead, err
+}
+
+// examineIn does the work of examine in one View. need gets what the State would
+// have to load to be sure.
+func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLoadedError) (dead []*outPack, err error) {
 	err = g.cfg.State.View(g.ctx, func(v metalog.View) error {
-		dead = nil
 		seen := map[*outPack]bool{}
 		for at, t := range g.open {
 			t.effects = t.res.Effects
@@ -145,7 +171,7 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 				t.effects = make([]metalog.Effect, len(t.ops))
 				t.shows = make([]bool, len(t.ops))
 				for i, op := range t.ops {
-					if t.effects[i], t.shows[i], err = whereIs(v, op, renamedAfter(g.open, at, i)); err != nil {
+					if t.effects[i], t.shows[i], err = whereIs(v, op, renamedAfter(g.open, at, i), need); err != nil {
 						return err
 					}
 				}
@@ -181,13 +207,6 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 		}
 		return nil
 	})
-	if err == nil {
-		g.mu.Lock()
-		for i := range old {
-			old[i].ended = ended[i]
-		}
-		g.mu.Unlock()
-	}
 	return dead, err
 }
 
@@ -213,12 +232,14 @@ func renamedAfter(group []*txn, txn, op int) bool {
 
 // whereIs finds out what became of op, which may have landed long ago. shows says
 // that the State has its result. If not, it never landed, or someone has changed
-// it since. If renamed is set, we did.
-func whereIs(v metalog.View, op metalog.Op, renamed bool) (e metalog.Effect, shows bool, err error) {
+// it since. If renamed is set, we did. An inode that is not loaded counts as gone
+// and is added to need.
+func whereIs(v metalog.View, op metalog.Op, renamed bool, need *[]*metalog.NotLoadedError) (e metalog.Effect, shows bool, err error) {
 	inode := func(ino uint64) (*metalog.Inode, error) {
 		n, err := v.Inode(ino)
-		if errors.Is(err, metalog.ErrNotLoaded) {
-			err = nil
+		var m *metalog.NotLoadedError
+		if errors.As(err, &m) {
+			*need, err = append(*need, m), nil
 		}
 		return n, err
 	}
@@ -329,7 +350,14 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 			again(s)
 			g.rebuild(s)
 		}
-	case errors.Is(t.err, metalog.ErrInodeExists),
+	case errors.Is(t.err, metalog.ErrInodeExists):
+		// Somebody else has used the number, such as a copy of this folder. Theirs can
+		// be elsewhere by now, so that nobody would hear of a second one.
+		events = append(events, g.event(Conflict, s, nil))
+		for _, s := range t.steps {
+			again(s)
+		}
+	case s.kind != stepCreate && s.w == nil && s.node.created(), // the creation was refused, this was for theirs
 		errors.Is(t.err, metalog.ErrChanged) && s.w == nil && g.decideAgain(t):
 		for _, s := range t.steps {
 			again(s)

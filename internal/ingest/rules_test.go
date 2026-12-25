@@ -136,7 +136,13 @@ func TestCreateAgain(t *testing.T) {
 					m.flush()
 					o.at("dir", "later")
 				}
-				m.noEvents()
+				told := map[string]bool{}
+				for _, e := range m.takeEvents() {
+					told[fmt.Sprint(e.Kind, e.Op, e.Name)] = true
+				}
+				if len(told) != 2 || !told["conflictcreatedir"] || !told["conflictcreatefile"] {
+					t.Errorf("events: %v", told)
+				}
 			})
 		})
 	}

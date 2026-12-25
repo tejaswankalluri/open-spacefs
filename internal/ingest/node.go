@@ -759,6 +759,16 @@ func (g *Ingest) callerIno(ino uint64) uint64 {
 	}
 }
 
+// recIno is the number of a folder for a record. One that is not in the log can have
+// another number after a restart, and only its first one, the id, always leads there.
+func (g *Ingest) recIno(dir uint64) uint64 {
+	dir = g.logIno(dir)
+	if n := g.nodes[dir]; n != nil && n.created() {
+		return n.base.id
+	}
+	return dir
+}
+
 // setIntro notes that the record seq, of type 2, holds the base of n now. A staged
 // one is older, and may be without the content. n stays in g.rebased if it is there:
 // there can be changes from before seq that are not in this base, and only a record

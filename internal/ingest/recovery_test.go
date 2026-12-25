@@ -443,7 +443,7 @@ func TestWhereIsCreate(t *testing.T) {
 		{"gone", nil, metalog.Effect{}},
 	} {
 		op := &metalog.Create{Inode: inode(ino, ver, 0, "f")}
-		e, shows, err := whereIs(inodeView{inodes: c.inodes}, op, false)
+		e, shows, err := whereIs(inodeView{inodes: c.inodes}, op, false, nil)
 		if e != c.want || shows != (c.inodes != nil) || err != nil {
 			t.Errorf("%s: %+v, %v, %v", c.name, e, shows, err)
 		}

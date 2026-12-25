@@ -141,17 +141,27 @@
 // # Inode numbers
 //
 // An inode number belongs to one TxnID for good. If two published it, every
-// machine that knows the first would stop at the second. Three things prevent
-// that:
+// machine that knows the first would stop at the second. The metadata log refuses
+// the second, but if the State holds only a part of the namespace it has to look up
+// each number that it has not handed out itself since it was opened (Log.NewIno).
+// Four things make that rare:
 //
 //   - Only createIno hands out the number for a Create. A number that was in a
 //     stored intent is spent. If that ends without landing, the next attempt has
-//     a fresh one from metalog.NewIno.
+//     a fresh one.
+//   - The number of a creation that Open finds in the WAL is spent too, if no
+//     intent has it. The folder with the WAL can have been copied, or restored from
+//     a backup, and the file is in the log long since. Then there is a second copy.
+//     A creation that has an intent is sent again under its number and TxnID, and
+//     lands once, whoever sends it.
 //   - The done record that finishes the first attempt has the new number too, so
 //     there is no moment at which a restart could use the old one again.
 //   - No intent is stored that creates an inode which another one in the WAL
 //     creates (Ingest.creates). Should Open find two all the same, it submits
 //     none of them, see "What cannot be read".
+//
+// If a number is taken all the same, the file is created under another one, with an
+// event, and all that was to follow follows it.
 //
 // The caller keeps the number it got first. The pending changes of the file, and
 // those inside a folder, are resolved through Ingest.moved when they are sent.

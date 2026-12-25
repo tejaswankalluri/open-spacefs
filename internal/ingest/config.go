@@ -68,6 +68,7 @@ type WAL interface {
 
 // Log is the shared metadata log, a *metalog.Log.
 type Log interface {
+	NewIno() uint64
 	Submit(metalog.Request) *metalog.Ticket
 	Settled(stream metalog.ID, n uint64)
 	CatchUp(ctx context.Context) error

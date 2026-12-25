@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -776,6 +777,10 @@ type machine struct {
 	tune    func(*Config)
 	host    string
 	behind  bool // start without CatchUp
+	// mounted is a folder for a State that begins with the checkpoint and loads the
+	// rest when it is needed, and part that State. seen does not work with it.
+	mounted string
+	part    *checkpoint.State
 	broken  bool // checkNeeded finds nothing
 	// onSubmit may change what the log gets, or let time pass.
 	onSubmit func(*metalog.Request)
@@ -807,7 +812,13 @@ func (m *machine) start(g *gate) error {
 	m.gate = g
 	b := gatedStore{m.b, g}
 	down := m.b.down.Swap(false) // the metadata log cannot be opened without a network
-	l, err := metalog.Open(bg, metalog.Config{Backend: b, Space: space, Host: m.host, State: m.st})
+	var l *metalog.Log
+	var err error
+	if m.mounted == "" {
+		l, err = metalog.Open(bg, metalog.Config{Backend: b, Space: space, Host: m.host, State: m.st})
+	} else if m.part, l, err = checkpoint.Mount(bg, checkpoint.Config{Store: checkpoint.Store{Backend: b, Space: space}, Dir: m.mounted, Host: m.host}); err == nil {
+		m.st.State = m.part
+	}
 	if err == nil {
 		m.log = l
 		if !m.behind {
@@ -837,6 +848,9 @@ func (m *machine) start(g *gate) error {
 			defer m.mu.Unlock()
 			m.events = append(m.events, e)
 		},
+	}
+	if m.part != nil {
+		cfg.State = m.part
 	}
 	if m.tune != nil {
 		m.tune(&cfg)
@@ -902,6 +916,10 @@ func (m *machine) stop() {
 		cancel()
 		_ = m.log.Close(ctx)
 		m.log = nil
+	}
+	if m.part != nil {
+		_ = m.part.Close()
+		m.part = nil
 	}
 }
 

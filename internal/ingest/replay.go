@@ -515,18 +515,22 @@ func (r *replayer) open() {
 		}
 	}
 	for _, s := range g.steps {
+		if s.kind == stepCreate && s.state != stepSettled && (s.intent == 0 || s.intent == voidIntent) {
+			// The number is of an earlier process, and somebody else can have used it,
+			// such as a copy of this folder. The log would have to look it up. So the
+			// creation gets another one when it is sent. The caller may still have the
+			// old one, if it has only opened this package again, and so have the
+			// records of what is inside a folder.
+			s.node.spent = true
+		}
 		if s.intent == voidIntent && s.state != stepSettled {
 			// It may have landed all the same. At worst there is a second copy.
 			s.state, s.intent = stepPending, 0
-			if s.kind == stepCreate {
-				s.node.spent = true
-				if s.node.base.typ != metalog.TypeDir {
-					// The first copy, if there is one, is a file of its own, so the numbers
-					// must not be the same for the caller. Those of folders are, because
-					// the changes inside have the old one.
-					s.node.spent = false
-					g.setIno(s.node, metalog.NewIno(), false)
-				}
+			if s.kind == stepCreate && s.node.base.typ != metalog.TypeDir {
+				// The first copy, if there is one, is a file of its own, so the numbers
+				// must not be the same for the caller. Those of folders are.
+				s.node.spent = false
+				g.setIno(s.node, g.cfg.Log.NewIno(), false)
 			}
 			if s.w != nil {
 				s.w.frozen = true

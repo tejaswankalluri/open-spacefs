@@ -155,7 +155,7 @@ func (g *Ingest) create(ctx context.Context, r createRec, made func(*node)) (uin
 	if r.mode > metalog.MaxMode {
 		return 0, fmt.Errorf("%w: mode %o", ErrInvalid, r.mode)
 	}
-	r.id = metalog.NewIno()
+	r.id = g.cfg.Log.NewIno()
 	err := g.change(ctx, int64(len(r.target)), func() error {
 		return g.cfg.State.View(ctx, func(v metalog.View) error {
 			d, err := g.find(v, r.parent, metalog.TypeDir)
@@ -168,7 +168,7 @@ func (g *Ingest) create(ctx context.Context, r createRec, made func(*node)) (uin
 				return ErrExist
 			}
 			rec := r
-			rec.parent, rec.parentName = d.base.logIno, d.view.name
+			rec.parent, rec.parentName = g.recIno(d.base.logIno), d.view.name
 			loc, err := g.append(recHeader(recCreate, rec.id, 0), rec.encode())
 			if err != nil {
 				return err
@@ -294,8 +294,8 @@ func (g *Ingest) Rename(ctx context.Context, dir uint64, name string, newDir uin
 			}
 		}
 		r := renameRec{
-			id: n.base.id, from: metalog.Place{Parent: g.logIno(dir), Name: name},
-			parent: to.base.logIno, name: newName, parentName: to.view.name,
+			id: n.base.id, from: metalog.Place{Parent: g.recIno(dir), Name: name},
+			parent: g.recIno(to.base.logIno), name: newName, parentName: to.view.name,
 		}
 		if old != nil {
 			switch oldDir := old.base.typ == metalog.TypeDir; {
@@ -358,7 +358,7 @@ func (g *Ingest) Remove(ctx context.Context, dir uint64, name string, rmdir bool
 			}
 		}
 		return g.record(n, func() error {
-			r := removeRec{id: n.base.id, from: metalog.Place{Parent: d.base.logIno, Name: name}}
+			r := removeRec{id: n.base.id, from: metalog.Place{Parent: g.recIno(d.base.logIno), Name: name}}
 			loc, err := g.append(recHeader(recRemove, r.id, 0), r.encode())
 			if err == nil {
 				g.applyRemove(n, r.from, loc.Seq)
