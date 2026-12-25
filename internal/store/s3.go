@@ -77,7 +77,7 @@ func openS3(cfg config.Storage, tune func(*http.Transport)) (*S3, error) {
 		Creds:     credentials.NewStaticV4(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
 		Secure:    secure,
 		Region:    cfg.Region,
-		Transport: transport,
+		Transport: datedTransport{transport},
 	}
 	opts.MaxRetries = maxAttempts
 	client, err := minio.New(u.Host, &opts)

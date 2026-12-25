@@ -446,7 +446,7 @@ func truncate(t testing.TB, b store.Backend, st *MemState, floor uint64, del boo
 	pos, _ := st.l.Position()
 	must[*StoredRoot](t)(UpdateRoot(ctx, b, testSpace, root, func(r *Root) error {
 		r.Checkpoint = &Checkpoint{Seq: pos.Seq, Nonce: pos.Nonce, Root: testRef(fill16(7), "page", 100)}
-		r.LogFloor, r.LogFloorAt = floor, max(time.Now().UnixMilli(), r.LogFloorAt+TruncateGrace.Milliseconds())
+		r.LogFloor, r.LogFloorAt = floor, root.At.UnixMilli()
 		return nil
 	}))
 	if del {
