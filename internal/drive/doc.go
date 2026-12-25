@@ -131,7 +131,9 @@
 // A listing is made of what ingest.Overlay says and of the namespace, in this order:
 // a change that lands in between is then in both, and not in neither. The same goes
 // for touched inodes. Listings go on after a name, so an entry that is there all the
-// time comes once, whatever happens to the others.
+// time comes once, whatever happens to the others. Overlay is asked once for a listing,
+// when it begins (Listing): what it had then can only have come into the namespace since.
+// Names that are changed here meanwhile are added.
 //
 // # Open files
 //

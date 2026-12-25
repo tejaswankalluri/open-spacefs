@@ -32,8 +32,9 @@ type node struct {
 	seq uint64
 	// told is the size that the caller was told last. It may not have taken that, or
 	// not yet: olds are others that it was told since the last write.
-	told int64
-	olds []int64
+	told  int64
+	olds  []int64
+	lists []*Listing // of this folder, that run now
 }
 
 // maxOlds bounds node.olds. The caller does not ignore as many answers in a row.
@@ -170,6 +171,11 @@ func (d *Drive) touchPlace(p metalog.Place, inos ...uint64) {
 	}
 	t.gen = d.gen
 	t.inos = append(t.inos, inos...)
+	if n := d.inos[p.Parent]; n != nil {
+		for _, l := range n.lists {
+			l.added = append(l.added, p.Name)
+		}
+	}
 }
 
 // begin notes that a change begins, like touchIno and touchPlace. It may have to wait,

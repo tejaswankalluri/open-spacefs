@@ -1,0 +1,292 @@
+package drive
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+)
+
+// TestListPending lists a large folder of which nothing is uploaded. No call may do work
+// for all that is still to come: then twice the files take four times as long.
+func TestListPending(t *testing.T) {
+	t.Parallel()
+	f := &flaky{Backend: newStore()}
+	m := boot(t, testConfig(f, t.TempDir()))
+	f.down.Store(true)
+	const n, limit = 2000, 50
+	d, err := m.Mkdir(bg, RootID, "d", 0o755)
+	ok(t, err)
+	for i := range n {
+		a, h, err := m.Create(bg, d.ID, fmt.Sprintf("%06d", i), 0o644, Flags{})
+		ok(t, err)
+		ok(t, h.Close())
+		m.Forget(a.ID, 1)
+	}
+	l, after, got := m.List(d.ID), "", 0
+	defer l.Close()
+	var first *string
+	for {
+		c, err := l.Read(bg, after, limit, false, func(e *Entry) bool {
+			eq(t, "name", e.Name, fmt.Sprintf("%06d", got))
+			after = e.Name
+			got++
+			return true
+		})
+		ok(t, err)
+		if c == 0 {
+			break
+		}
+		if c > 2*limit {
+			t.Fatalf("asked for %d entries at once", c)
+		}
+		if first == nil {
+			first = &l.names[0]
+		}
+		eq(t, "the names were made again", &l.names[0] != first, false)
+	}
+	eq(t, "entries", got, n)
+}
+
+// TestListDense has many pending names between a few that are uploaded, and the other
+// way round, so that one of the two has to wait for the other.
+func TestListDense(t *testing.T) {
+	t.Parallel()
+	f := &noCommit{Backend: newStore()}
+	m := boot(t, testConfig(f, t.TempDir()))
+	ok(t, m.mkdir("d"))
+	all := map[string]bool{}
+	put := func(format string, n int) {
+		for i := range n {
+			name := fmt.Sprintf(format, i)
+			ok(t, m.put("d/"+name, ""))
+			all[name] = true
+		}
+	}
+	put("%02d", 10)
+	put("05-%02d", 30)
+	m.flush()
+	m.settled()
+	f.down.Store(true)
+	put("03-%02d", 30)
+	put("05-15-%d", 2)
+	put("x%02d", 30)
+	a, err := m.Resolve(bg, "d")
+	ok(t, err)
+	want := slices.Sorted(maps.Keys(all))
+	for _, limit := range []int{1, 2, 5, 29, 200} {
+		var got []string
+		l, after := m.List(a.ID), ""
+		for {
+			c, err := l.Read(bg, after, limit, false, func(e *Entry) bool {
+				got, after = append(got, e.Name), e.Name
+				return true
+			})
+			ok(t, err)
+			if c == 0 || len(got) > len(want) {
+				break
+			}
+		}
+		l.Close()
+		if !slices.Equal(got, want) {
+			t.Errorf("limit %d: %q", limit, got)
+		}
+	}
+	f.down.Store(false)
+}
+
+// TestListChanges has all that can happen to entries happen during a listing. What is
+// there all the time has to come once, in order.
+func TestListChanges(t *testing.T) {
+	t.Parallel()
+	f := &noCommit{Backend: newStore()}
+	m := boot(t, testConfig(f, t.TempDir()))
+	ok(t, m.mkdir("d"))
+	for i := range 40 {
+		ok(t, m.put(fmt.Sprintf("d/%02d", 2*i), "old"))
+	}
+	m.flush()
+	m.settled()
+	for _, when := range []int{0, 1, 3, 5} { // reads before it lands
+		f.down.Store(true)
+		for i := range 40 {
+			ok(t, m.put(fmt.Sprintf("d/%02d", 2*i+1), fmt.Sprint("new ", when)))
+			if i%4 == 0 {
+				ok(t, m.put(fmt.Sprintf("d/%02d", 2*i), strings.Repeat("c", 10+when)))
+			}
+		}
+		ok(t, m.put("d/85", "is removed before"))
+		ok(t, m.remove("d/85", false))
+		a, err := m.Resolve(bg, "d")
+		ok(t, err)
+		l, after, reads := m.List(a.ID), "", 0
+		seen := map[string]int64{}
+		for {
+			if reads == when {
+				f.down.Store(false)
+				m.flush()
+				m.settled()
+			}
+			reads++
+			c, err := l.Read(bg, after, 7, true, func(e *Entry) bool {
+				if e.Name <= after {
+					t.Fatalf("%s after %s", e.Name, after)
+				}
+				after, seen[e.Name] = e.Name, e.Size
+				return true
+			})
+			ok(t, err)
+			if c == 0 {
+				break
+			}
+		}
+		if reads <= when {
+			t.Fatalf("only %d reads", reads)
+		}
+		eq(t, "entries", len(seen), 80)
+		for i := range 40 {
+			eq(t, "size of a new one", seen[fmt.Sprintf("%02d", 2*i+1)], 5)
+			if i%4 == 0 {
+				eq(t, "size of a changed one", seen[fmt.Sprintf("%02d", 2*i)], int64(10+when))
+			}
+		}
+		for i := range 40 {
+			ok(t, m.remove(fmt.Sprintf("d/%02d", 2*i+1), false))
+		}
+		m.flush()
+		m.settled()
+	}
+}
+
+// TestListRename renames files while their folder is listed, to names that are still to
+// come, and has all of it land, or not, or has the local database made anew from a
+// checkpoint. No file may be missing under both names.
+func TestListRename(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		then func(m *machine)
+	}{
+		{"not uploaded", func(m *machine) {}},
+		{"landed", func(m *machine) { m.flush(); m.settled() }},
+		{"reopened", func(m *machine) { m.reopen() }},
+		{"from a checkpoint", func(m *machine) {
+			for i := range 10 { // so that there is one with all of it
+				ok(m.t, m.put("top", fmt.Sprint(i)))
+				m.flush()
+			}
+			m.checkpointed(m.Status(bg).Position.Seq - 5)
+			e, err := m.acquire(bg)
+			ok(m.t, err)
+			m.repair(e, metalog.ErrDiverged)
+			m.release(e)
+			m.rebuilt(e)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := &noCommit{Backend: newStore()}
+			m := boot(t, often(testConfig(f, t.TempDir())))
+			ok(t, m.mkdir("d"))
+			for i := range 60 {
+				ok(t, m.put(fmt.Sprintf("d/%02d", i), fmt.Sprint(i)))
+			}
+			m.flush()
+			m.settled()
+			f.down.Store(true)
+			for i := 60; i < 90; i++ { // these are pending from before
+				ok(t, m.put(fmt.Sprintf("d/%02d", i), fmt.Sprint(i)))
+			}
+			a, err := m.Resolve(bg, "d")
+			ok(t, err)
+			l, after := m.List(a.ID), ""
+			defer l.Close()
+			seen := map[string]bool{}
+			for reads := 0; ; reads++ {
+				if reads == 3 { // committed ones, some read already, and pending ones
+					for i := 5; i < 90; i += 10 {
+						ok(t, m.rename(fmt.Sprintf("d/%02d", i), fmt.Sprintf("d/x%02d", i)))
+					}
+					f.down.Store(c.name == "not uploaded")
+					c.then(m)
+				}
+				n, err := l.Read(bg, after, 7, true, func(e *Entry) bool {
+					if e.Name <= after || seen[e.Name] {
+						t.Errorf("%s after %s", e.Name, after)
+					}
+					after, seen[e.Name] = e.Name, true
+					return true
+				})
+				ok(t, err)
+				if n == 0 {
+					break
+				}
+			}
+			for i := range 90 {
+				old, now := seen[fmt.Sprintf("%02d", i)], seen[fmt.Sprintf("x%02d", i)]
+				if i%10 == 5 {
+					eq(t, fmt.Sprintf("%d under one of its names", i), old || now, true)
+					eq(t, fmt.Sprintf("%d under its new name", i), now, true)
+				} else {
+					eq(t, fmt.Sprint(i), old, true)
+				}
+			}
+			f.down.Store(false)
+		})
+	}
+}
+
+// TestListNumber has files get other numbers while they are listed.
+func TestListNumber(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &noCommit{Backend: b}
+	m := boot(t, testConfig(f, t.TempDir()))
+	m.others = true
+	ok(t, m.mkdir("d"))
+	m.flush()
+	m.settled()
+	f.down.Store(true)
+	var ops []metalog.Op
+	for i := range 40 {
+		p := fmt.Sprintf("d/%02d", i)
+		ok(t, m.put(p, "mine"))
+		if i%5 == 0 {
+			a, err := m.Resolve(bg, p)
+			ok(t, err)
+			ops = append(ops, &metalog.Create{Inode: metalog.Inode{Ino: m.ino(m.ids[a.ID]), Parent: metalog.RootIno, Name: fmt.Sprint("taken", i),
+				Type: metalog.TypeFile, Mode: 0o644, Mtime: 1, Ver: metalog.NewVersion(), Content: metalog.NewContent(metalog.InlineChunk([]byte("theirs, longer")))}})
+		}
+	}
+	a, err := m.Resolve(bg, "d")
+	ok(t, err)
+	l, after := m.List(a.ID), ""
+	defer l.Close()
+	seen := map[string]bool{}
+	for reads := 0; ; reads++ {
+		if reads == 2 {
+			o, err := metalog.Open(bg, metalog.Config{Backend: b, Space: "s", State: metalog.NewMemState()})
+			ok(t, err)
+			_, err = o.Commit(bg, metalog.Request{ID: metalog.TxnID{Stream: metalog.NewID(), N: 1}, Ops: ops})
+			ok(t, err)
+			ok(t, o.Close(bg))
+			f.down.Store(false)
+			m.flush()
+		}
+		n, err := l.Read(bg, after, 7, true, func(e *Entry) bool {
+			if e.Name <= after || e.Size != 4 {
+				t.Errorf("%s of %d bytes after %s", e.Name, e.Size, after)
+			}
+			after, seen[e.Name] = e.Name, true
+			return true
+		})
+		ok(t, err)
+		if n == 0 {
+			break
+		}
+	}
+	eq(t, "entries", len(seen), 40)
+}

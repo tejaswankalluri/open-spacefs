@@ -401,7 +401,7 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		// The kernel must not keep the listing. It makes one copy out of what all who
 		// read the folder get, by position, and asks one handle for what comes after a
 		// position that another one was given.
-		op.Handle = fs.addHandle(&dirHandle{id: uint64(op.Inode)})
+		op.Handle = fs.addHandle(&dirHandle{id: uint64(op.Inode), list: fs.d.List(uint64(op.Inode))})
 		return nil
 	case *fuseops.ReadDirOp:
 		return fs.readDir(ctx, op, false)
@@ -586,5 +586,7 @@ func (fs *FS) closeHandle(h any) {
 	switch h := h.(type) {
 	case *drive.Handle:
 		_ = h.Close()
+	case *dirHandle:
+		h.list.Close()
 	}
 }

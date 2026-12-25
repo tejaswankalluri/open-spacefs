@@ -23,7 +23,8 @@ import (
 type dirHandle struct {
 	id uint64
 
-	mu sync.Mutex
+	mu   sync.Mutex
+	list *drive.Listing
 	// names[i] is the name before position i+3; 1 and 2 are after "." and "..".
 	names []string
 }
@@ -89,7 +90,7 @@ func (fs *FS) readDir(ctx context.Context, op *fuseops.ReadDirOp, plus bool) err
 		limit := (len(op.Dst)-op.BytesRead)/(size+16) + 1
 		full := false
 		v := fs.d.Version()
-		n, err := fs.d.ReadDir(ctx, h.id, after, limit, plus, func(e *drive.Entry) bool {
+		n, err := h.list.Read(ctx, after, limit, plus, func(e *drive.Entry) bool {
 			var entry *fuseops.ChildInodeEntry
 			if plus {
 				entry = &fuseops.ChildInodeEntry{}

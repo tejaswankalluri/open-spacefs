@@ -19,13 +19,17 @@ import (
 	"github.com/jacobsa/fuse/fuseops"
 	"github.com/jacobsa/fuse/fuseutil"
 
+	"errors"
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
+	"strings"
+	"sync/atomic"
 )
 
 // TestInsertion saves a large file again with a few bytes inserted, which moves all
@@ -162,6 +166,56 @@ func TestMeasureList(t *testing.T) {
 		}
 		m.stop()
 	}
+}
+
+// TestMeasurePending lists large folders before and after they are uploaded.
+func TestMeasurePending(t *testing.T) {
+	measure(t)
+	for _, n := range []int{10_000, 20_000, 50_000} {
+		b := newStore()
+		var down atomic.Bool
+		m := start(t, noLog{b, &down}, t.TempDir(), tune{drive: real})
+		ok(t, os.Mkdir(m.path("many"), 0o755))
+		down.Store(true)
+		began := time.Now()
+		for i := range n {
+			ok(t, os.WriteFile(m.path(fmt.Sprintf("many/a file with a name %06d", i)), nil, 0o644))
+		}
+		made := time.Since(began)
+		list := func(what string) {
+			t.Helper()
+			for _, arg := range []string{"-f", "-l"} {
+				var ds []time.Duration
+				for range 3 {
+					_, d := sh(t, m.dir, "ls", arg, "many")
+					ds = append(ds, d.Round(time.Millisecond))
+				}
+				t.Logf("%s, ls %s of %d files: %v", what, arg, n, ds)
+			}
+		}
+		t.Logf("%d files made in %v", n, made.Round(time.Millisecond))
+		list("not uploaded")
+		down.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ok(t, m.d.Flush(ctx))
+		cancel()
+		time.Sleep(2 * time.Second)
+		list("uploaded")
+		m.stop()
+	}
+}
+
+// noLog is a store that takes no segments while down is set.
+type noLog struct {
+	store.Backend
+	down *atomic.Bool
+}
+
+func (n noLog) PutIfAbsent(ctx context.Context, key string, body []byte) (string, error) {
+	if n.down.Load() && strings.Contains(key, "/log/") {
+		return "", errors.New("dial tcp: network is unreachable")
+	}
+	return n.Backend.PutIfAbsent(ctx, key, body)
 }
 
 func TestMeasureSmall(t *testing.T) {

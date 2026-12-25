@@ -288,28 +288,96 @@ type Entry struct {
 	Ino uint64
 }
 
-// ReadDir calls emit with the entries of a folder in the order of their names,
-// beginning after the given name, until it returns false. It asks for limit entries
-// and returns how many there were: only after 0 is the listing complete.
+// A Listing reads the entries of a folder, a few at a time and in the order of their names.
+// Entries that are there all the time come exactly once. Those that come or go meanwhile
+// may be in it or not. One that is renamed can come under both names, and is missing only
+// if it goes from a name that is still to come to one that would have been before.
+type Listing struct {
+	d   *Drive
+	dir uint64
+	n   *node // nil if the folder is not known
+	// names are those of which ingest had changes when the listing began, in order. To
+	// ask for them each time would take longer the more there are, for each few entries.
+	names []string
+	have  bool
+	added []string // names that were changed since. Guarded by Drive.mu
+}
+
+// List returns a Listing of a folder. It is for one caller at a time, who has to Close it
+// and has a reference to the ID until then.
+func (d *Drive) List(dir uint64) *Listing {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	l := &Listing{d: d, dir: dir, n: d.ids[dir]}
+	if l.n != nil {
+		l.n.lists = append(l.n.lists, l)
+	}
+	return l
+}
+
+// Close ends it.
+func (l *Listing) Close() {
+	l.d.mu.Lock()
+	defer l.d.mu.Unlock()
+	if l.n != nil {
+		l.n.lists = slices.DeleteFunc(l.n.lists, func(o *Listing) bool { return o == l })
+	}
+}
+
+// news adds the names that were changed here since the last call.
+func (l *Listing) news() {
+	l.d.mu.Lock()
+	added := l.added
+	l.added = nil
+	l.d.mu.Unlock()
+	if l.have && len(added) > 0 {
+		l.names = append(l.names, added...)
+		slices.Sort(l.names)
+		l.names = slices.Compact(l.names)
+	}
+}
+
+// Read calls emit with the entries in the order of their names, beginning after the given
+// name, until it returns false. It asks for limit entries and returns how many there
+// were: only after 0 is the listing complete. With "" it begins again.
 //
 // If give is set, emit gets a reference to each ID and the attributes, unless it
 // returns false: then the caller has not taken the entry. They are right at that
 // moment, so they must not be kept for a later answer. emit must not call the Drive.
-func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int, give bool, emit func(*Entry) bool) (int, error) {
-	var is []info
+func (l *Listing) Read(ctx context.Context, after string, limit int, give bool, emit func(*Entry) bool) (int, error) {
+	n, d := 0, l.d
+	l.have = l.have && after != ""
+	l.news()
 	err := d.do(ctx, func(ctx context.Context, e *engine) error {
-		ino, err := d.folder(dir)
+		ino, err := d.folder(l.dir)
 		if err != nil {
 			return err
 		}
-		is, err = d.list(ctx, e, ino, after, limit)
-		return err
+		is, names, err := d.list(ctx, e, ino, l, after, limit)
+		if err != nil {
+			return err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		n, l.names, l.have = len(is), names, true
+		d.emit(is, give, emit)
+		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	return n, nil
+}
+
+// ReadDir is Read of a new Listing.
+func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int, give bool, emit func(*Entry) bool) (int, error) {
+	l := d.List(dir)
+	defer l.Close()
+	return l.Read(ctx, after, limit, give, emit)
+}
+
+// emit is the end of ReadDir. d.mu is held.
+func (d *Drive) emit(is []info, give bool, emit func(*Entry) bool) {
 	for i := range is {
 		x := &is[i]
 		en := Entry{Name: x.place.Name, Ino: x.ino, Attr: Attr{Type: x.typ, Mode: x.mode, Mtime: x.mtime, Size: x.size}}
@@ -332,44 +400,67 @@ func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int
 		}
 		n.refs++
 	}
-	return len(is), nil
 }
 
-func (d *Drive) list(ctx context.Context, e *engine, dir uint64, after string, limit int) ([]info, error) {
+// list returns the next entries, and the names for l. An entry is in what ingest had when
+// the listing began, or in the namespace, or in both: it only goes from the first to the
+// second, and the first was read before. What the entry is now is asked anew.
+func (d *Drive) list(ctx context.Context, e *engine, dir uint64, l *Listing, after string, limit int) ([]info, []string, error) {
 	limit = max(limit, 1)
-	for {
+	pending := l.names
+	for first := !l.have; ; {
 		in, isNew := dir, false // in is the number that the log has
 		if d.isDirty(dir) {
 			s, err := e.ing.Stat(ctx, dir)
 			if err != nil {
-				return nil, stale(err)
+				return nil, nil, stale(err)
 			}
 			if s.Type != metalog.TypeDir {
-				return nil, ingest.ErrNotDir
+				return nil, nil, ingest.ErrNotDir
 			}
 			i := d.ofStat(&s)
 			dir, in, isNew = i.ino, s.LogIno, i.pending
 		}
-		over := e.ing.Overlay(dir) // before the namespace, see "What is touched"
+		if first {
+			first, pending = false, nil
+			for name, ino := range e.ing.Overlay(dir) {
+				if ino != 0 {
+					pending = append(pending, name)
+				}
+			}
+			slices.Sort(pending)
+		}
 		es, err := e.ns.ReadDir(ctx, in, after, limit)
 		if isGone(err) && isNew {
 			err = nil
 		}
 		if err != nil {
-			return nil, stale(err)
+			return nil, nil, stale(err)
 		}
-		// More may follow after the last entry, so say nothing about names there.
+		// Both have more after the last that they return, so say nothing about names there.
+		at, found := slices.BinarySearch(pending, after)
+		if found {
+			at++
+		}
+		names := pending[at:]
 		last, more := "", len(es) >= limit
 		if more {
 			last = es[len(es)-1].Name
 		}
-		names := make([]string, 0, len(over))
-		for name, ino := range over {
-			if ino != 0 && name > after && (!more || name <= last) {
-				names = append(names, name)
+		if len(names) > limit {
+			names = names[:limit]
+			if s := names[limit-1]; !more || s < last {
+				last, more = s, true
 			}
 		}
-		slices.Sort(names)
+		if more {
+			for len(es) > 0 && es[len(es)-1].Name > last {
+				es = es[:len(es)-1]
+			}
+			for len(names) > 0 && names[len(names)-1] > last {
+				names = names[:len(names)-1]
+			}
+		}
 		out := make([]info, 0, len(es)+len(names))
 		ask := func(name string) error {
 			i, err := d.find(ctx, e, dir, name)
@@ -384,31 +475,29 @@ func (d *Drive) list(ctx context.Context, e *engine, dir uint64, after string, l
 		for i := range es {
 			for len(names) > 0 && names[0] < es[i].Name {
 				if err := ask(names[0]); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				names = names[1:]
 			}
-			if _, ok := over[es[i].Name]; ok || dirty[i] {
-				if len(names) > 0 && names[0] == es[i].Name {
-					names = names[1:]
-				}
-				if err := ask(es[i].Name); err != nil {
-					return nil, err
-				}
-				continue
+			if len(names) > 0 && names[0] == es[i].Name {
+				names = names[1:]
 			}
-			out = append(out, ofEntry(&es[i]))
+			if !dirty[i] { // whatever ingest has pending is marked here
+				out = append(out, ofEntry(&es[i]))
+			} else if err := ask(es[i].Name); err != nil {
+				return nil, nil, err
+			}
 		}
 		for _, name := range names {
 			if err := ask(name); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if len(out) == 0 && more { // all of them are gone here
 			after = last
 			continue
 		}
-		return out, nil
+		return out, pending, nil
 	}
 }
 
