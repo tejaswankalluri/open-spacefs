@@ -574,6 +574,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   4. A waiting `mv` holds up all others, and `ls` of the same folder; two files of one name
      after a kill between the steps of `mv`; a manifest upload that was given up can arrive
      after `rm` and bring the file back.
+     Soon: if the delete of the replaced file fails, its changes were uploaded after the new
+     file, and the daemon ends before it has deleted it, the old content wins at the next mount
+     and hides the new one, which is still in the bucket.
   5. Tests for planted mistakes that nothing catches (mut3-result.txt): readers keep the old
      version after an upload (take over `TestRV2Holes`); a read behind the stored end doesn't
      clear the buffer; a write while the daemon stops is accepted; the old name is not uploaded
