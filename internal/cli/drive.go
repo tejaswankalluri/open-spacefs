@@ -54,7 +54,6 @@ func interruptible() (context.Context, context.CancelFunc) {
 var phases = map[string]string{
 	control.PhaseOpen:    "reading what this computer knows",
 	control.PhaseCatchUp: "reading what is new in the bucket",
-	control.PhaseVerify:  "comparing with the old files",
 	control.PhaseMount:   "mounting",
 	control.PhaseUpload:  "uploading",
 	control.PhaseStop:    "waiting for ospacefsd to stop",

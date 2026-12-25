@@ -16,16 +16,15 @@ const (
 	Unknown   Kind = iota // nobody could look; never act on it
 	None                  // nothing
 	Old                   // an old drive that can be used, perhaps an empty one
-	OldLocked             // an old drive that is locked for the move
+	OldLocked             // files of an old drive, but old versions are locked out
 	Begun                 // Create was interrupted
 	V3                    // a drive of the new format
-	GoingBack             // the way back to the old format was interrupted
 	Newer                 // a format that this build does not know
 	Damaged               // parts of a drive; change nothing
 	Gone                  // this computer has used a drive that the bucket does not have
 )
 
-var kinds = [...]string{"unknown", "none", "old", "old-locked", "begun", "v3", "going-back", "newer", "damaged", "gone"}
+var kinds = [...]string{"unknown", "none", "old", "old-locked", "begun", "v3", "newer", "damaged", "gone"}
 
 func (k Kind) String() string {
 	if k < 0 || int(k) >= len(kinds) {
@@ -34,7 +33,7 @@ func (k Kind) String() string {
 	return kinds[k]
 }
 
-// Info is what there is of a drive. Whoever mounts, makes, moves or deletes one gets it
+// Info is what there is of a drive. Whoever mounts, makes or deletes one gets it
 // from Detect, never from the bucket alone: see Gone.
 type Info struct {
 	Name string
@@ -44,11 +43,7 @@ type Info struct {
 	// HasOldFiles says whether there are manifests of the old format. Beside V3 it is
 	// Unknown until somebody has looked.
 	HasOldFiles maybe.Bool
-	// CleanUp says whether the drive went back to the old format, and this has to be
-	// ended before another move.
-	CleanUp maybe.Bool
-	// UsedHere says whether this computer has used the drive in the new format. Unless
-	// it is No, never advise to go back to the old one.
+	// UsedHere says whether this computer has used the drive in the new format.
 	UsedHere maybe.Bool
 
 	// Only for V3:
@@ -70,8 +65,7 @@ func combine(info Info, dir string) Info {
 	default:
 		return info
 	}
-	// A first mount that failed leaves a folder. That alone must not keep the user from
-	// going back to the old format.
+	// A first mount that failed leaves a folder. That alone does not count as use.
 	if info.UsedHere == maybe.No && localstate.Changes(dir) == maybe.No {
 		return info
 	}

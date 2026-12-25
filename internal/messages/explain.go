@@ -13,7 +13,6 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
-	"github.com/tejaswankalluri/open-spacefs/internal/importer"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
@@ -24,13 +23,12 @@ import (
 )
 
 // entry is what to say about some errors. In the texts {drive} is the name of the
-// drive, and other names in braces are those of Commands.
+// drive.
 //
 // The rules for texts: say whether something may have been changed before "again".
 // Never say that files are safe, or that nothing was changed or deleted, unless the
 // code that returns the error knows it for sure. Never advise to delete the state
-// folder. Never advise {go-back} if this computer may have used the drive: changes
-// would be lost. Never advise to stop an old version before it has uploaded its files.
+// folder. Never advise to stop an old version before it has uploaded its files.
 type entry struct {
 	code string
 	errs []error
@@ -45,94 +43,13 @@ type entry struct {
 var yes, no = new(true), new(false)
 
 // table is in order: the first entry that fits counts, since an error can wrap
-// several others. What the user has to finish comes first. Then come failures of the
-// connection, before all that speaks of damage: such an error proves nothing about
-// the drive.
+// several others. Failures of the connection come before all that speaks of damage:
+// such an error proves nothing about the drive.
 var table = []entry{
 	{
 		code: "no-checkpoints", errs: []error{ErrNoCheckpoints},
 		text: `This computer cannot write the summary of "{drive}" that makes mounting fast. So mounting gets slower with time. Uploads do not depend on it.`, pending: true,
 		next: "Unmount the drive, then mount it once: ospacefs unmount {drive}. If this comes back, look at: ospacefs logs {drive}",
-	}, {
-		code: "going-back", errs: []error{importer.ErrGoingBack},
-		text: `Going back to the old version of "{drive}" was interrupted. The drive cannot be used until that is finished.`,
-		next: "Finish it with: {go-back}",
-	}, {
-		code: "went-back", errs: []error{importer.ErrReopened},
-		text: `"{drive}" went back to the old version. Parts of the new version have not been cleaned up yet.`,
-		next: "Before you move it again, run: {go-back}",
-	}, {
-		code: "move-finished", errs: []error{importer.ErrFinished}, used: yes,
-		text: `"{drive}" has already been moved, and this computer uses it.`,
-		next: "Use it with: ospacefs mount {drive}",
-	}, {
-		code: "move-finished", errs: []error{importer.ErrFinished},
-		text: `"{drive}" has already been moved.`,
-		next: "Check the result: {verify}",
-	}, {
-		code: "move-unfinished", errs: []error{importer.ErrUnfinished},
-		text: `The move of "{drive}" is not finished. The move does not change the old files.`,
-		next: "Go on with: {import}",
-	}, {
-		code: "not-moved", errs: []error{importer.ErrNotImported},
-		text: `"{drive}" has files of the old version that were not moved.`, pending: true,
-		next: "Read how to move them: ospacefs move guide {drive}",
-	}, {
-		code: "move-problems", errs: []error{importer.ErrProblems},
-		text: `Some files of "{drive}" cannot be moved. The move is not finished. The move does not change the old files.`,
-		next: "Read the report. It names these files and says how to go on without them.",
-	}, {
-		code: "old-files", errs: []error{importer.ErrOldFiles},
-		text: `An old version of ospacefs has saved files that "{drive}" does not show.`, pending: true,
-		next: "On each computer that has the old version: wait until its files are uploaded, then unmount it. Then copy the files to a folder: ospacefs copy-out {drive} FOLDER --old",
-	}, {
-		code: "not-locked", errs: []error{importer.ErrNotLocked}, used: yes,
-		text: `Nothing locks old versions of ospacefs out of "{drive}" any more. If one is still running, it can delete data that the drive needs.`, pending: true,
-		next: "On each computer that has the old version: wait until its files are uploaded, then unmount it. Then run: {lock}",
-	}, {
-		code: "not-locked", errs: []error{importer.ErrNotLocked},
-		text: importer.NoFenceAdvice,
-	}, {
-		// Here it may be a drive that has lost its beginning.
-		code: "drive-damaged", errs: []error{importer.ErrDebris}, used: yes,
-		text: `Parts of "{drive}" are missing in the bucket.`, pending: true,
-		next: "Do not delete anything. Copy the files that can be read: ospacefs copy-out {drive} FOLDER",
-	}, {
-		code: "move-debris", errs: []error{importer.ErrDebris},
-		text: `There are parts of an earlier move of "{drive}" in the bucket.`,
-		next: "See whether they can be removed: {go-back}",
-	}, {
-		code: "move-broken", errs: []error{importer.ErrStray}, used: no,
-		text: `The new version of "{drive}" is broken. Do not use it.`,
-		next: "See whether you can go back and move again: {go-back}",
-	}, {
-		code: "only-copy", errs: []error{importer.ErrOnlyCopy},
-		text: `Some files are only in the new version of "{drive}", or are different there.`,
-		next: "Copy them to a folder first: {copy-out}",
-	}, {
-		code: "foreign", errs: []error{importer.ErrForeign},
-		text: `Something was written to the new version of "{drive}" before the move was finished. It is only there.`,
-		next: "Copy it to a folder first: {copy-out}",
-	}, {
-		code: "in-use", errs: []error{importer.ErrInUse, importer.ErrOldEmpty},
-		text: `The new version of "{drive}" is in use, or has the only list of the files. It must stay.`,
-		next: "Use it with: ospacefs mount {drive}",
-	}, {
-		code: "no-old-drive", errs: []error{importer.ErrNothing},
-		text: `There are no files of the old version with the name "{drive}".`,
-		next: "See which names there are: ospacefs spaces list",
-	}, {
-		code: "move-elsewhere", errs: []error{importer.ErrSuperseded},
-		text: `Another computer, or another window, is working on the move of "{drive}" too. This one has stopped. The move does not change the old files.`,
-		next: "Wait until the other one has ended. Then run the same command again.",
-	}, {
-		code: "old-drive-changing", errs: []error{importer.ErrChanging},
-		text: `The old files of "{drive}" kept changing, so the move is not finished. The move does not change the old files.`,
-		next: "Stop ospacefs on every computer. Then go on with: {import}",
-	}, {
-		code: "move-mismatch", errs: []error{importer.ErrMismatch},
-		text: `The new version of "{drive}" is not the same as the old one, so the move is not finished. The move does not change the old files.`,
-		next: "Do not mount it. Keep the report, and go back: {go-back}",
 	}, {
 		code: "bad-storage", errs: []error{store.ErrConditionalWritesUnsupported},
 		text: "This storage service cannot be used for the new format, because it ignores a safety check.",
@@ -272,7 +189,6 @@ var table = []entry{
 var historyDamaged = []error{
 	metalog.ErrGap, metalog.ErrForked, metalog.ErrDiverged, metalog.ErrCorrupt,
 	checkpoint.ErrCorrupt, checkpoint.ErrGone, checkpoint.ErrBadLog, nsdb.ErrBadSegment,
-	importer.ErrStray,
 }
 
 // Explain says what err means. An error without a text of its own gets a general one.
@@ -310,7 +226,7 @@ func Explain(err error, a About) Message {
 }
 
 func fill(text, drive string) string {
-	return strings.TrimSpace(strings.ReplaceAll(Commands(text, drive), "{drive}", drive))
+	return strings.TrimSpace(strings.ReplaceAll(text, "{drive}", drive))
 }
 
 func (e *entry) fits(err error, used bool) bool {
