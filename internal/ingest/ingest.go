@@ -1,0 +1,372 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/wal"
+)
+
+// Ingest saves changes in the local write log and uploads them in the
+// background. It is safe for concurrent use. There must be one per WAL.
+type Ingest struct {
+	cfg     Config
+	chunker *chunker.Chunker
+	data    *packer // of file content
+	meta    *packer // of the chunk lists of very long files
+	credit  credit
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	plan, commit, resume chan struct{} // wake-up calls, one waiting at most
+
+	// mu guards everything below. It is held while a record is appended, so that
+	// the order of the changes in memory is the order of their records, and a done
+	// record knows every record before it. It is never taken inside State.View.
+	mu     sync.Mutex
+	closed bool
+	walErr error         // a failed sync, permanent
+	room   chan struct{} // closed and replaced when records were released
+	// pressure is set while a change waits for room: everything is uploaded then.
+	pressure bool
+
+	nodes       map[uint64]*node // by their number in the log
+	steps       []*step          // all pending ones in order, and some settled
+	pending     int
+	parked      int
+	names       map[uint64]map[string][]nameEdit
+	dirs        map[uint64]*dirUse
+	lastDirMove *step
+	left        map[*step][]metalog.Place // where files were before they were sent
+	// moved has the numbers of the caller that others do not know, callers is the
+	// opposite. Rare, so they are kept as long as the process lives.
+	moved, callers map[uint64]uint64
+	// creates has the transactions in the WAL that create an inode. It is what
+	// keeps two from publishing the same number, see intend.
+	creates map[uint64]createTxn
+
+	live     []uint64           // records that a restart needs, ascending
+	finished []uint64           // no longer needed, but not yet in a done record
+	rebased  map[*node]struct{} // whose base is newer than its record
+	lastDone uint64
+	opened   uint64 // the last record of earlier processes
+
+	stream  metalog.ID // zero until its first use
+	nextN   uint64
+	old     []oldStream
+	open    []*txn // submitted, or about to be, without an outcome
+	flushTo uint64 // upload everything up to this record now
+	// flushing counts the calls of Flush that wait.
+	flushing int
+	notices  []Event // to be sent by commitLoop
+
+	building int
+	rawBytes int64 // of small files that wait in memory for a commit
+	lastErr  error
+	stopErr  error
+	// While the upload is stopped, or about to be because of haltErr, resumed is
+	// closed by its end.
+	haltErr error
+	resumed chan struct{}
+
+	replaying    bool
+	replayIntent uint64 // see step.intent; 0 except during Open
+
+	doneMu sync.Mutex // one done record at a time; taken before mu
+}
+
+type createTxn struct {
+	id  metalog.TxnID
+	seq uint64 // of the intent
+}
+
+type oldStream struct {
+	id  metalog.ID
+	seq uint64 // of its record
+	// next is the first transaction that a later process may submit again, although
+	// this one does not. It is lastN unless there are records it cannot read.
+	next uint64
+	// ended: the log knows that nothing of it is open, so the record can go.
+	ended bool
+}
+
+// Open replays the write log and starts the upload. It makes no requests, so it
+// works without a network.
+func Open(cfg Config) (*Ingest, error) {
+	if err := cfg.setDefaults(); err != nil {
+		return nil, err
+	}
+	st := cfg.WAL.Stats()
+	if st.LiveBytes > st.MaxBytes || st.LiveRecords > st.MaxRecords {
+		return nil, fmt.Errorf("%w: it holds %d bytes in %d records, its limits are %d and %d", ErrSmallWAL, st.LiveBytes, st.LiveRecords, st.MaxBytes, st.MaxRecords)
+	}
+	if st.TornBytes > 0 {
+		cfg.Logger.Warn("write log: dropped an incomplete tail that was never synced", "bytes", st.TornBytes)
+	}
+	g := &Ingest{
+		cfg: cfg, chunker: mustChunker(),
+		credit: credit{size: cfg.Credit, every: cfg.CreditEvery},
+		plan:   make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
+		nodes: map[uint64]*node{}, names: map[uint64]map[string][]nameEdit{}, dirs: map[uint64]*dirUse{},
+		moved: map[uint64]uint64{}, callers: map[uint64]uint64{}, creates: map[uint64]createTxn{}, rebased: map[*node]struct{}{}, left: map[*step][]metalog.Place{}, nextN: 1,
+	}
+	g.ctx, g.cancel = context.WithCancel(context.Background())
+	g.data = newPacker(g, pack.KindData, cfg.Uploads+1)
+	g.meta = newPacker(g, pack.KindMeta, 2)
+	if err := g.replay(); err != nil {
+		g.cancel()
+		return nil, err
+	}
+	if !g.hasRoom(0) {
+		cfg.Logger.Warn("ingest: the write log holds more than it may, so everything is uploaded now and new changes wait", "bytes", st.UsedBytes, "limit", g.most(st))
+	}
+	g.wg.Go(g.planLoop)
+	g.wg.Go(g.commitLoop)
+	g.kick()
+	return g, nil
+}
+
+// Close stops the upload at once and waits until it has ended. What is pending
+// stays in the WAL and goes on after the next Open; call Flush before to wait
+// for it. Close does not close anything of Config.
+func (g *Ingest) Close() error {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return ErrClosed
+	}
+	g.closed = true
+	g.mu.Unlock()
+	g.cancel()
+	g.data.stop()
+	g.meta.stop()
+	g.wg.Wait()
+	return nil
+}
+
+// Sync makes everything saved so far survive a power loss.
+func (g *Ingest) Sync(ctx context.Context) error {
+	return g.noteWAL(g.cfg.WAL.Sync(ctx))
+}
+
+// noteWAL remembers a failed disk sync: no change is accepted after it.
+func (g *Ingest) noteWAL(err error) error {
+	if errors.Is(err, wal.ErrSyncFailed) {
+		g.mu.Lock()
+		g.walErr = err
+		g.mu.Unlock()
+	}
+	return err
+}
+
+// Flush uploads everything that was saved before the call, also of open files,
+// and waits until it is committed. It returns ErrStopped if the upload cannot go
+// on, or the reason if a change is parked.
+func (g *Ingest) Flush(ctx context.Context) error {
+	g.mu.Lock()
+	if len(g.live) > 0 {
+		g.flushTo = max(g.flushTo, g.live[len(g.live)-1])
+	}
+	to := g.flushTo
+	g.flushing++
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.flushing--
+		g.mu.Unlock()
+	}()
+	for {
+		g.kick()
+		g.mu.Lock()
+		left, err := 0, g.stopErr
+		for _, s := range g.steps {
+			if s.state != stepSettled && len(s.seqs) > 0 && s.seqs[0] <= to {
+				left++
+			}
+		}
+		if err == nil && left > 0 && g.parked > 0 && left <= g.blocked() {
+			err = fmt.Errorf("ingest: %d changes are parked: %w", g.parked, g.lastErr)
+		}
+		if g.closed {
+			err = ErrClosed
+		}
+		room := g.room
+		g.mu.Unlock()
+		if left == 0 || err != nil {
+			return err
+		}
+		select {
+		case <-room:
+		case <-time.After(g.cfg.Interval):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// blocked counts the changes that are parked or wait for one that is.
+func (g *Ingest) blocked() int {
+	bad := map[*step]bool{}
+	for _, s := range g.steps {
+		if s.kind == stepCreate && len(s.node.steps) > 1 && s.node.steps[1].kind == stepWrite && s.node.steps[1].state == stepParked {
+			bad[s] = true // goes with its content
+		}
+		if s.state == stepParked || s.state != stepSettled && !s.before(func(d *step) bool { return !bad[d] }) {
+			bad[s] = true
+		}
+	}
+	for _, s := range g.steps {
+		if s.held != nil && bad[s.held] {
+			bad[s] = true
+		}
+	}
+	return len(bad)
+}
+
+// Resume tries again at once after the upload has stopped or while it waits after
+// a failure. Call it after the cause was repaired, such as once a checkpoint was
+// loaded into the State. If the metalog.Log or the WAL has to be opened again,
+// close the Ingest and open a new one instead.
+func (g *Ingest) Resume() {
+	select {
+	case g.resume <- struct{}{}:
+	default:
+	}
+}
+
+// Stats is a snapshot.
+type Stats struct {
+	Pending int // changes without an outcome
+	Parked  int // of these, the ones that need a restart, see Parked
+	// Stopped says why the upload has stopped, see Resume. It wraps ErrStopped.
+	Stopped error
+	// LastErr is the latest failure of the upload, nil after a commit.
+	LastErr error
+	// WALErr is set once the WAL refuses changes, until it is opened again.
+	WALErr error
+	WAL    wal.Stats
+}
+
+func (g *Ingest) Stats() Stats {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return Stats{Pending: g.pending, Parked: g.parked, Stopped: g.stopErr, LastErr: g.lastErr, WALErr: g.walErr, WAL: g.cfg.WAL.Stats()}
+}
+
+func kick(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
+func (g *Ingest) kick() {
+	kick(g.plan)
+	kick(g.commit)
+}
+
+// errNoRoom is internal: try again once there is room.
+var errNoRoom = errors.New("ingest: no room")
+
+// append stores a record. g.mu is held, so it must not wait: whoever makes room
+// needs g.mu too.
+func (g *Ingest) append(h wal.Header, payload ...[]byte) (wal.Location, error) {
+	if g.walErr != nil {
+		return wal.Location{}, g.walErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	loc, err := g.cfg.WAL.Append(ctx, h, payload...)
+	switch {
+	case err == nil:
+		g.live = append(g.live, loc.Seq)
+	case errors.Is(err, context.DeadlineExceeded):
+		err = errNoRoom
+	case errors.Is(err, wal.ErrSyncFailed):
+		g.walErr = err
+	}
+	return loc, err
+}
+
+// change runs fn, which appends about n bytes, once the WAL has room for them.
+// fn is called with g.mu held and may be called again after errNoRoom.
+func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
+	var timeout <-chan time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		g.mu.Lock()
+		err := errNoRoom
+		switch {
+		case g.closed:
+			err = ErrClosed
+		case g.walErr != nil:
+			err = g.walErr
+		case g.hasRoom(n):
+			err = fn()
+		}
+		if !errors.Is(err, errNoRoom) {
+			if err == nil {
+				g.pressure = false
+			}
+			g.mu.Unlock()
+			return err
+		}
+		g.pressure = true
+		room := g.room
+		g.mu.Unlock()
+		g.kick()
+		if g.cfg.FullWait < 0 {
+			return g.full()
+		}
+		if timeout == nil {
+			t := time.NewTimer(g.cfg.FullWait)
+			defer t.Stop()
+			timeout = t.C
+		}
+		select {
+		case <-room:
+		case <-timeout:
+			return g.full()
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-g.ctx.Done():
+			return ErrClosed
+		}
+	}
+}
+
+// most is how many bytes of the WAL changes may use. The rest is for the upload.
+func (g *Ingest) most(st wal.Stats) int64 {
+	return min(g.cfg.MaxBytes, st.MaxBytes-max(st.MaxBytes/8, 2*g.cfg.WAL.MaxPayload()))
+}
+
+// hasRoom reports whether a change of n bytes may be saved now. g.mu is held.
+func (g *Ingest) hasRoom(n int64) bool {
+	st := g.cfg.WAL.Stats()
+	return st.UsedBytes+n+1024 <= g.most(st) && st.LiveRecords < st.MaxRecords-st.MaxRecords/8 && g.pending < g.cfg.MaxPending
+}
+
+// nearlyFull reports whether changes will soon have to wait. g.mu is held.
+func (g *Ingest) nearlyFull() bool {
+	st := g.cfg.WAL.Stats()
+	return st.LiveBytes > g.most(st)/4*3 || st.LiveRecords > st.MaxRecords/4*3 || g.pending > g.cfg.MaxPending/4*3
+}
+
+func (g *Ingest) full() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.lastErr != nil {
+		return fmt.Errorf("%w: %w", ErrFull, g.lastErr)
+	}
+	return ErrFull
+}
