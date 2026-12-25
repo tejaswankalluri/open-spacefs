@@ -20,11 +20,13 @@ import (
 type deletes struct {
 	store.Backend
 	n, roots int
+	key      string // the last one
 	do       func(n int) error
 }
 
 func (d *deletes) Delete(ctx context.Context, key string) error {
 	d.n++
+	d.key = key
 	if d.do != nil {
 		if err := d.do(d.n); err != nil {
 			return err
@@ -237,6 +239,31 @@ func TestNothingCanBeDeleted(t *testing.T) {
 	rep, err := c.Run(ctx, Order{Act: true})
 	if !errors.Is(err, errWrite) || rep.Deleted != 4 || rep.Retired != 1 || w.state(more[0]) != metalog.PackRetiring {
 		t.Errorf("%+v, %v", rep, err)
+	}
+}
+
+// TestOneStuckObject: one object can never be deleted. All later files are.
+func TestOneStuckObject(t *testing.T) {
+	w, m, ids := givenUp(t, 56, 1)
+	w.write()
+	b := &deletes{Backend: w.b}
+	o := m.options(b)
+	b.do = func(int) error {
+		if b.key == pack.Key(testSpace, ids[0]) {
+			return errWrite
+		}
+		return nil
+	}
+	i, later := m.file("b", 1)
+	m.remove(i)
+	for range 20 {
+		if _, err := open(t, o).Run(ctx, Order{Act: true}); err == nil {
+			t.Fatal("no error")
+		}
+		w.ahead += day
+	}
+	if !w.exists(ids[0]) || w.exists(later[0]) {
+		t.Errorf("stuck one there: %v, later one there: %v", w.exists(ids[0]), w.exists(later[0]))
 	}
 }
 

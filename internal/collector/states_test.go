@@ -108,6 +108,28 @@ func TestUsedAfterSweep(t *testing.T) {
 	}
 }
 
+// TestTruncatedAfterSweep: the machine sleeps after the sweep, and the log goes on and is
+// truncated. That is no damage.
+func TestTruncatedAfterSweep(t *testing.T) {
+	w, m, o, ids, _ := ready(t, 78, 1, Retire)
+	o.planned = func(*Plan) {
+		m.file("b", 2)
+		w.write()
+		root := w.storedRoot()
+		must[*metalog.StoredRoot](t)(metalog.UpdateRoot(ctx, w.b, testSpace, root, func(r *metalog.Root) error {
+			r.LogFloor, r.LogFloorAt = root.Checkpoint.Seq, root.At.UnixMilli()
+			return nil
+		}))
+		for n := uint64(1); n < root.Checkpoint.Seq; n++ {
+			check(t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, n)))
+		}
+		o.planned = nil
+	}
+	if _, err := open(t, o).Run(ctx, Order{Act: true}); !errors.Is(err, metalog.ErrRootChanged) || w.state(ids[0]) != metalog.PackLive {
+		t.Errorf("%v, state %d", err, w.state(ids[0]))
+	}
+}
+
 // TestAnotherWasFaster: what the log refuses is left out, and the rest goes on, also if
 // it is more than fits in one transaction.
 func TestAnotherWasFaster(t *testing.T) {

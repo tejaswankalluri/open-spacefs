@@ -18,6 +18,8 @@ const permitFor = time.Minute
 // maxFailed is how many DELETEs in a row may fail before a run stops.
 const maxFailed = 3
 
+var errGaveUp = errors.New("collector: the run has stopped early")
+
 // opsAtOnce is how many packs change their state in one transaction.
 const opsAtOnce = 200
 
@@ -80,7 +82,7 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 		want = want || x.Reason == GivenUp && x.next == Keep && len(plan.Alarm) == 0
 	}
 	derr := c.delete(ctx, p, plan, steps, rep)
-	if derr != nil && rep.Deleted == 0 {
+	if errors.Is(derr, errGaveUp) || ctx.Err() != nil {
 		return derr // most likely nothing works
 	}
 	if err := c.states(ctx, p, plan, steps, rep); err != nil {
@@ -110,13 +112,13 @@ func (c *Collector) delete(ctx context.Context, p *permit, plan *Plan, steps []S
 			continue
 		}
 		if perr := p.check(ctx); perr != nil {
-			return errors.Join(err, perr)
+			return errors.Join(err, perr, errGaveUp)
 		}
 		if derr := c.o.Store.Backend.Delete(ctx, pack.Key(c.o.Store.Space, s.ID)); derr != nil && !store.IsNotFound(derr) {
 			// One that can't be deleted must not keep all others for ever.
 			err = errors.Join(err, fmt.Errorf("collector: delete pack %s: %w", s.ID, derr))
 			if failed++; failed == maxFailed {
-				return err
+				return errors.Join(err, errGaveUp)
 			}
 			continue
 		}
@@ -180,15 +182,13 @@ func (c *Collector) usedSince(ctx context.Context, pos metalog.Position) (map[pa
 		}
 		return nil
 	}); err != nil {
+		// It may have slept since the sweep.
+		if r, rerr := c.root(ctx); rerr == nil && r.LogFloor > pos.Seq+1 {
+			err = fmt.Errorf("%w: the log was truncated after the sweep", metalog.ErrRootChanged)
+		}
 		return nil, err
 	}
-	known := map[pack.Hash]List(nil)
-	if m := c.known().Memory; m != nil {
-		known = m.Lists
-	}
-	if err := u.readLists(ctx, c.o.Store, known); err != nil {
-		return nil, err
-	}
+	// The packs of chunk lists are in Content.PagePacks too, so nobody has to read them.
 	for id := range u.packs {
 		used[id] = true
 	}
