@@ -61,6 +61,9 @@ type Config struct {
 	Poll, PollIdle time.Duration
 	// ReadTimeout bounds one read. 60 s.
 	ReadTimeout time.Duration
+	// FlushLimit is how long Flush and Close wait for uploads at most, whatever their
+	// context says. While they wait, ingest does not save requests. 5 min.
+	FlushLimit time.Duration
 	// RepairWait is how long a call waits while the engine is replaced. 30 s.
 	RepairWait time.Duration
 	// StartWait is how long Open waits for the store if it can do without. 10 s.
@@ -77,6 +80,7 @@ func (c *Config) defaults() {
 	set(&c.PollIdle, 30*time.Second)
 	set(&c.ReadTimeout, time.Minute)
 	set(&c.RepairWait, 30*time.Second)
+	set(&c.FlushLimit, 5*time.Minute)
 	set(&c.StartWait, 10*time.Second)
 	set(&c.Upkeep, 15*time.Second)
 	if c.Policy == (checkpoint.Policy{}) {
@@ -115,6 +119,8 @@ type Drive struct {
 	repairing error // why there is no engine
 	// noCheckpoints is why no more are made until the next Open.
 	noCheckpoints error
+	// parked has what the present ingest has reported as parked, by inode and name.
+	parked map[parkedKey]ingest.Event
 	// attached counts attempts in a row to get from a start without network to a
 	// whole namespace, and attachAt is when the next one may begin.
 	attached int
@@ -136,6 +142,15 @@ type Drive struct {
 	// time.
 	times map[uint64]int64
 }
+
+type parkedKey struct {
+	ino  uint64
+	name string
+	op   string
+}
+
+// maxParked is how many parked changes Status names.
+const maxParked = 1000
 
 // engine is what is replaced as a whole when one of its parts breaks.
 type engine struct {
@@ -181,6 +196,9 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 	root := &node{id: RootID, ino: metalog.RootIno, typ: metalog.TypeDir, refs: 1}
 	d.ids[RootID], d.inos[root.ino] = root, root
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := checkFormat(cfg.Dir, oldestFormat, stateFormat); err != nil {
 		return nil, err
 	}
 
@@ -279,6 +297,9 @@ func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration
 // openEngine opens the four parts. It waits for the store only if it has to, and
 // then not longer than wait.
 func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, err error) {
+	d.mu.Lock()
+	d.parked = map[parkedKey]ingest.Event{} // they are tried again
+	d.mu.Unlock()
 	e := &engine{own: newOwnLog(d), lock: make(chan struct{}, 1)}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	defer func() {
@@ -681,15 +702,21 @@ func (d *Drive) Sync(ctx context.Context) error {
 	return d.do(ctx, func(ctx context.Context, e *engine) error { return e.ing.Sync(ctx) })
 }
 
-// Flush waits until everything saved before the call is uploaded.
+// Flush waits until everything saved before the call is uploaded, but not longer
+// than Config.FlushLimit. Nothing in this package calls it. It is for people who are
+// about to switch the machine off, not for programs that call fsync.
 func (d *Drive) Flush(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.FlushLimit)
+	defer cancel()
 	return d.do(ctx, func(ctx context.Context, e *engine) error { return e.ing.Flush(ctx) })
 }
 
 // Close closes the Drive. It waits for the upload of what is pending until ctx
-// ends, and returns ErrNotUploaded if that was not enough. The Drive is closed in
-// any case.
+// ends, at most Config.FlushLimit, and returns ErrNotUploaded if that was not
+// enough. The Drive is closed in any case.
 func (d *Drive) Close(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.FlushLimit)
+	defer cancel()
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -726,6 +753,9 @@ type Status struct {
 	// ReadOnly is why nothing can be changed, or nil. The drive looks again from
 	// time to time whether the reason has gone.
 	ReadOnly error
+	// Parked names changes that cannot be uploaded and stay in the write log. There
+	// may be more, see Upload.Parked. The next Open tries them again.
+	Parked []ingest.Event
 	// Repairing is why the local state is being opened again, or nil.
 	Repairing error
 	// Connected is false until the log was read once since the start.
@@ -744,6 +774,9 @@ type Status struct {
 func (d *Drive) Status(ctx context.Context) Status {
 	d.mu.Lock()
 	s := Status{ReadOnly: d.halt, Repairing: d.repairing, NoCheckpoints: d.noCheckpoints}
+	for _, ev := range d.parked {
+		s.Parked = append(s.Parked, ev)
+	}
 	e := d.eng
 	if e != nil {
 		e.refs++

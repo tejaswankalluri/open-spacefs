@@ -255,3 +255,34 @@ func TestFullWriteLog(t *testing.T) {
 		eq(t, p, o.mustGet(p) == s, true)
 	}
 }
+
+// TestSyncDoesNotUpload checks that fsync works without a network, that Flush gives
+// up in time, and that Status names what is parked.
+func TestSyncDoesNotUpload(t *testing.T) {
+	f := &flaky{Backend: newStore()}
+	c := testConfig(f, t.TempDir())
+	c.FlushLimit = 300 * time.Millisecond
+	m := boot(t, c)
+	f.down.Store(true)
+	ok(t, m.put("a", "a"))
+	h, err := m.open("a", Flags{Write: true})
+	ok(t, err)
+	start := time.Now()
+	ok(t, h.Sync(bg))
+	ok(t, m.Sync(bg))
+	ok(t, h.Close())
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("fsync took %v", d)
+	}
+	start = time.Now()
+	if err := m.Flush(bg); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("flush: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("flush gave up after %v", d)
+	}
+	m.event(ingest.Event{Kind: ingest.Parked, Op: "write", Ino: 7, Name: "bad", Err: errDown})
+	if p := m.Status(bg).Parked; len(p) != 1 || p[0].Name != "bad" {
+		t.Fatalf("parked: %+v", p)
+	}
+}

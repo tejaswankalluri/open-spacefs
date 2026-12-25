@@ -146,7 +146,10 @@ func TestPendingAcrossReplace(t *testing.T) {
 	o.checkpointed(o.Status(bg).Position.Seq - 3)
 	root, err := metalog.LoadRoot(bg, f, "s")
 	ok(t, err)
-	_, err = metalog.UpdateRoot(bg, f, "s", root, func(r *metalog.Root) error { r.LogFloor, r.LogFloorAt = r.Checkpoint.Seq, time.Now().UnixMilli(); return nil })
+	_, err = metalog.UpdateRoot(bg, f, "s", root, func(r *metalog.Root) error {
+		r.LogFloor, r.LogFloorAt = r.Checkpoint.Seq, time.Now().UnixMilli()
+		return nil
+	})
 	ok(t, err)
 
 	m = boot(t, c)
