@@ -21,8 +21,14 @@ import (
 )
 
 const (
-	// RootMaxAge is how long a Log trusts the ROOT it has read.
-	RootMaxAge = time.Hour
+	// RootMaxAge is how long a Log trusts the ROOT it has read. It is a promise to
+	// every other build: a later one may use less, but never more, and can only
+	// count on what the oldest build in use does. See "Newer formats" in the
+	// package doc.
+	RootMaxAge = 10 * time.Minute
+	// listMaxAge is how long CatchUp goes without a LIST. That costs much more than
+	// reading ROOT, and only bounds how late a lost segment is noticed.
+	listMaxAge = time.Hour
 	// TruncateGrace is how long segments must be kept after ROOT.LogFloor was
 	// raised above them. It has to be much longer than RootMaxAge; see "Log
 	// truncation" in the package doc.
@@ -48,6 +54,9 @@ type Config struct {
 	Space   string // already validated
 	Host    string // used in the names of conflict copies
 	State   State  // used by this Log only, except for View
+	// RootMaxAge replaces the constant if it is not 0. It is for tests, and can
+	// only be less.
+	RootMaxAge time.Duration
 }
 
 // Log is a client of the log of one space. It is safe for concurrent use. A
@@ -62,6 +71,7 @@ type Log struct {
 	retry      retry
 	batchBytes int
 	clock      func() stamp
+	rootMaxAge time.Duration
 
 	// lane is held by whoever moves the state forward or writes segments. It
 	// guards the fields below. root, rootAt and pending are also only changed
@@ -162,9 +172,15 @@ func (t *Ticket) finish(res Result, err error) {
 func Open(ctx context.Context, cfg Config) (*Log, error) { return open(ctx, cfg, nil) }
 
 func open(ctx context.Context, cfg Config, tune func(*Log)) (*Log, error) {
+	if cfg.RootMaxAge == 0 {
+		cfg.RootMaxAge = RootMaxAge
+	}
+	if cfg.RootMaxAge < 0 || cfg.RootMaxAge > RootMaxAge {
+		return nil, fmt.Errorf("metalog: ROOT cannot be trusted for %v, at most %v", cfg.RootMaxAge, RootMaxAge)
+	}
 	l := &Log{
 		b: cfg.Backend, space: cfg.Space, host: cleanHost(cfg.Host), state: cfg.State, writer: NewID(),
-		retry: defaultRetry, batchBytes: defaultBatchBytes, clock: now,
+		retry: defaultRetry, batchBytes: defaultBatchBytes, clock: now, rootMaxAge: cfg.RootMaxAge,
 		lane: make(chan struct{}, 1), wake: make(chan struct{}, 1), done: make(chan struct{}),
 		streams: map[ID]*stream{}, settled: map[ID]uint64{},
 	}
@@ -1096,19 +1112,19 @@ func (l *Log) checkRoot(ctx context.Context, seq uint64, at time.Time) error {
 }
 
 // fresh reports whether root, which was requested at sent, says what an answer
-// from the server at the time at is worth. No clock may see RootMaxAge between
+// from the server at the time at is worth. No clock may see rootMaxAge between
 // them. The local ones can all stand still, in a virtual machine that is paused.
 // The server's cannot, but it may not have told.
 func (l *Log) fresh(root *StoredRoot, sent stamp, at time.Time) bool {
 	age, ok := l.clock().since(sent)
-	if !ok || age >= RootMaxAge {
+	if !ok || age >= l.rootMaxAge {
 		return false
 	}
 	if at.IsZero() || root.At.IsZero() {
 		return true
 	}
 	age = at.Sub(root.At)
-	return age > -backwards && age < RootMaxAge
+	return age > -backwards && age < l.rootMaxAge
 }
 
 func aboveFloor(root *StoredRoot, seq uint64) error {
@@ -1118,18 +1134,22 @@ func aboveFloor(root *StoredRoot, seq uint64) error {
 	return nil
 }
 
+// reloadRoot reads ROOT. If that fails, or if it is not one for this Log, the known
+// one is not trusted any more either: on a machine whose clocks stand still it would
+// seem new for ever, and each call could send another segment.
 func (l *Log) reloadRoot(ctx context.Context, seq uint64) error {
 	at := l.clock()
 	root, err := LoadRoot(ctx, l.b, l.space)
-	if err != nil {
-		return err
-	}
-	if root.LogID != l.pos.LogID {
-		return fmt.Errorf("%w: the space now has log %s", ErrForked, root.LogID)
+	if err == nil && root.LogID != l.pos.LogID {
+		err = fmt.Errorf("%w: the space now has log %s", ErrForked, root.LogID)
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err != nil {
+		l.rootAt = stamp{}
+		return err
+	}
 	l.root, l.rootAt = root, at
-	l.mu.Unlock()
 	return aboveFloor(root, seq)
 }
 
@@ -1242,6 +1262,10 @@ func (l *Log) foundGap(ctx context.Context, seq uint64) error {
 // checkGap returns ErrGap if the known gap is still there. It costs no LIST.
 func (l *Log) checkGap(ctx context.Context) error {
 	if l.gap == l.pos.Seq+1 {
+		// ROOT may have a better reason to stop than what is found here.
+		if err := l.checkRoot(ctx, l.gap, time.Time{}); err != nil {
+			return err
+		}
 		got := l.read(ctx, l.gap, 2)
 		seg, after := got[0], got[1]
 		switch {
@@ -1261,14 +1285,14 @@ func (l *Log) checkGap(ctx context.Context) error {
 // catchUp applies what is new. LIST is far scarcer than GET where requests are
 // limited, and only worth it if there is a lot to read. But a GET that finds
 // nothing cannot tell the end of the log from a segment that was lost. So the log
-// is also listed the first time and then every RootMaxAge.
+// is also listed the first time and then every listMaxAge.
 func (l *Log) catchUp(ctx context.Context) error {
 	if l.gap != 0 {
 		if err := l.checkGap(ctx); err != nil {
 			return err
 		}
 	}
-	if age, ok := l.clock().since(l.listed); ok && age < RootMaxAge {
+	if age, ok := l.clock().since(l.listed); ok && age < listMaxAge {
 		if end, err := l.walk(ctx, 1, 2, chaseAhead); end || err != nil {
 			return err
 		}

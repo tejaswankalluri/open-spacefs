@@ -44,11 +44,11 @@ type found struct {
 // used reports whether people have worked with this drive, although the log does not
 // show it any more because segments are lost or damaged. Work begins after the
 // import. A stray segment, though, was made while its writer still trusted the ROOT
-// of an earlier drive, for at most RootMaxAge after the tombstone, and this import
-// began at least 2*RootMaxAge after it. S3 refuses requests from clocks that are
-// further off than MaxClockError. So with twice that as a margin, wrong clocks
-// cannot make work look like a stray, and an hour is enough for real strays. Two
-// strays at once are too unlikely to be believed.
+// of an earlier drive: for at most metalog.RootMaxAge after the tombstone, or an hour
+// with an older build. This import began at least removalWait after it. S3 refuses
+// requests from clocks that are further off than MaxClockError. So with twice that
+// as a margin, wrong clocks cannot make work look like a stray, and the rest is
+// enough for real strays. Two strays at once are too unlikely to be believed.
 func (s *found) used() bool {
 	const margin = 2 * metalog.MaxClockError
 	return len(s.others) > 1 || len(s.others) == 1 && s.firstImport != 0 &&

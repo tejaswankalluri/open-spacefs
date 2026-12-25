@@ -137,7 +137,8 @@ type Options struct {
 	catchUpPause time.Duration // after one that failed
 	missingFor   time.Duration // how long the log is not asked again for a missing pack
 	warmWait     time.Duration
-	beforeInsert func() // called where the cache may hang
+	beforeInsert func()           // called where the cache may hang
+	now          func() time.Time // the clock of the readahead
 }
 
 func setDefault[T int | int64 | time.Duration](v *T, def T) {
@@ -228,6 +229,9 @@ func New(o Options) (*Fetcher, error) {
 	setDefault(&o.catchUpPause, 5*time.Second)
 	setDefault(&o.missingFor, time.Second)
 	setDefault(&o.warmWait, 2*time.Second)
+	if o.now == nil {
+		o.now = time.Now
+	}
 
 	r := &Fetcher{
 		o:           o,

@@ -93,6 +93,17 @@ func TestRootServerTime(t *testing.T) {
 	}
 }
 
+// oldestTrust is how long the builds before T6-D7 trust a ROOT. Some are in use.
+const oldestTrust = time.Hour
+
+// TestRootSettled: whoever deletes waits until no build in use can still have the
+// ROOT of before. TestRemovalWait in the importer is the same for its own wait.
+func TestRootSettled(t *testing.T) {
+	if longest := max(oldestTrust, RootMaxAge); rootSettled < 2*longest {
+		t.Errorf("deletes after %v, but a ROOT is trusted for up to %v", rootSettled, longest)
+	}
+}
+
 func TestMayTruncate(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	ago := func(d time.Duration) time.Time { return now.Add(-d) }
@@ -109,11 +120,11 @@ func TestMayTruncate(t *testing.T) {
 		local   time.Time
 		want    error
 	}{
-		{"both waits are over", root(old, ago(2*RootMaxAge), now), nil, now, nil},
+		{"both waits are over", root(old, ago(rootSettled), now), nil, now, nil},
 		{"floor too new", root(ago(TruncateGrace-time.Second), ago(5*time.Hour), now), nil, now, ErrTooEarly},
 		// The update that raised it was under way for days.
-		{"root too new", root(old, ago(2*RootMaxAge-time.Second), now), nil, now, ErrTooEarly},
-		{"root was seen before", root(old, now, now), root(old, ago(2*RootMaxAge), ago(time.Hour)), now, nil},
+		{"root too new", root(old, ago(rootSettled-time.Second), now), nil, now, ErrTooEarly},
+		{"root was seen before", root(old, now, now), root(old, ago(rootSettled), ago(time.Hour)), now, nil},
 		{"seen before, but not for long", root(old, now, now), root(old, ago(time.Hour), now), now, ErrTooEarly},
 		{"another floor was seen", root(old, now, now), other(func(r *StoredRoot) { r.LogFloor = 4 }), now, ErrTooEarly},
 		{"another log was seen", root(old, now, now), other(func(r *StoredRoot) { r.LogID = NewID() }), now, ErrTooEarly},

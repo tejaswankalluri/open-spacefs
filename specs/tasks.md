@@ -386,6 +386,11 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
   The grace period before a pack is deleted must outlast any running fetch, and remaps must
   outlive every open file handle that still holds old content.
+  Done 2026-12-25: a paused checkpoint writer publishes no deleted packs; the planner
+  (`internal/collector/`), which reads only. Open: lease, the step that carries out a plan,
+  a way out of `ErrHistory`, an alarm that all machines obey, compaction. **Off by default**;
+  the conditions are B1-B5, T6-D17, a 21-day test drive with 3 machines and a dry run on the
+  real drive.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
   100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
@@ -421,7 +426,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   from several machines before the switch.*
 - [ ] T6-D7 Repair of a poisoned log, in two parts. Design reviewed 2026-12-25; it replaces
   the void record (type 14) of ADR-023 by a healed checkpoint.
-  **Part A, before T6-16:** tests that today's build stops cleanly at a ROOT of a newer
+  **Part A, done 2026-12-25 (metalog; the drive rules come with T6-15):** tests that today's build stops cleanly at a ROOT of a newer
   format, keeps its write log and reports nothing as saved that isn't; ROOT is read every
   10 minutes; in `internal/drive` no rebuild and a clear message then. No new format.
   **Part B, after T6-16:** `ospacefs repair`: a dry run that names every affected file, then
@@ -445,9 +450,15 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   so it can't land in a gap unnoticed (one class B request per commit). Checked live on R2.
   Polling rule for T6-16 in metalog's doc.go. Known limit: the loss of the newest segments,
   or of several in a row, is noticed late.
-- [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
+- [x] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+  → **Done 2026-12-25**: a checksum for every page, checked at every read; old frames in the
+  WAL are noticed; a list of all written checksums finds writes that the disk has lost.
+  Schema version 5. 2,400 trials with random damage: no wrong answer and no false alarm on
+  the last version. Stays unnoticed: an old page that is first read after a kill; a lost
+  write of the WAL header together with the frames after it; a flip in the -shm file
+  (belongs into doc.go). Idea for later: a row count and sum per table in `meta`.
 - [ ] T6-D14 Save one round trip when mounting (`internal/checkpoint/mount.go`): give the Log
   the ROOT read first if it is at most 10 s old, with its server time and that of each
   fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
@@ -490,11 +501,20 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   were accepted, or a slow upload starts over again and again (repro in the T6-13 design
   review); an event after several refusals; a complete later save replaces a parked change
   of the same file; list, save elsewhere and discard parked changes.
-- [ ] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
+- [x] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
   (`internal/daemonctl/`): the registry knows a daemon only by its process number, which can
   belong to another program after a restart of the computer; SIGTERM, then SIGKILL after
   15 s. Store the start time of the process and signal only a match. In the current
   version too. Found in the T6-16 design.
+  Later, all rare: a folder name that is not valid UTF-8 in an entry of an older build; a
+  "cannot tell" that lasts because of another user's process; one state folder shared by a
+  container and its host.
+- [ ] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
+  (`internal/vfs/mount.go`, `internal/vfs/writes`, `internal/daemonctl`): the daemon uploads
+  for at most 15 s and is killed then, `unmount` reports success, and the next mount
+  deletes the files that wait for upload. Show how much is left, wait for it, and say so
+  if something was not uploaded. Never delete staged files of a stop that was not clean.
+  v3 does not have this. Found in the review of T6-D18.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold

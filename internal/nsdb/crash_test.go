@@ -30,7 +30,12 @@ type saved struct {
 
 func newSaved(t testing.TB, steps int) *saved {
 	t.Helper()
-	w := newWorld(t, rand.Uint64(), metalog.NewMemState(), metalog.NewMemState())
+	return newSavedOf(t, rand.Uint64(), steps)
+}
+
+func newSavedOf(t testing.TB, seed uint64, steps int) *saved {
+	t.Helper()
+	w := newWorld(t, seed, metalog.NewMemState(), metalog.NewMemState())
 	w.run(steps)
 	h := &saved{}
 	h.logID, h.segs = w.history()
