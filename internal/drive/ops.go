@@ -455,7 +455,7 @@ func (d *Drive) list(ctx context.Context, e *engine, dir uint64, l *Listing, aft
 	limit = max(limit, 1)
 	pending := l.names
 	for first := !l.have; ; {
-		in, isNew := dir, false // in is the number that the log has
+		in, isNew := dir, false // in is the number that the log has, 0 if that is not known
 		if d.isDirty(dir) {
 			s, err := e.ing.Stat(ctx, dir)
 			if err != nil {
@@ -466,6 +466,9 @@ func (d *Drive) list(ctx context.Context, e *engine, dir uint64, l *Listing, aft
 			}
 			i := d.ofStat(&s)
 			dir, in, isNew = i.ino, s.LogIno, i.pending
+			if s.New { // the log may have a folder of somebody else under this number
+				in = 0
+			}
 		}
 		if first {
 			first, pending = false, nil
@@ -476,7 +479,11 @@ func (d *Drive) list(ctx context.Context, e *engine, dir uint64, l *Listing, aft
 			}
 			slices.Sort(pending)
 		}
-		es, err := e.names().ReadDir(ctx, in, after, limit)
+		var es []nsdb.Entry
+		var err error
+		if in != 0 {
+			es, err = e.names().ReadDir(ctx, in, after, limit)
+		}
 		if isGone(err) && isNew {
 			err = nil
 		}
