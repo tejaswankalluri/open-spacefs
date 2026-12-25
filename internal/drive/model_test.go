@@ -372,11 +372,8 @@ func (w *model) closeAll() {
 // uploaded, the engine is replaced, the drive is opened again or another machine
 // takes over.
 func TestModel(t *testing.T) {
-	steps := 1500
-	if testing.Short() {
-		steps = 300
-	}
-	for seed := range uint64(6) {
+	steps := few(1500, 400)
+	for seed := range uint64(few(6, 3)) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			b := newStore()
@@ -455,11 +452,8 @@ func TestModel(t *testing.T) {
 // show the same, and no content is lost without an event or somebody who removed or
 // replaced it.
 func TestConverge(t *testing.T) {
-	rounds := 12
-	if testing.Short() {
-		rounds = 3
-	}
-	for seed := range uint64(4) {
+	rounds := few(12, 4)
+	for seed := range uint64(few(4, 2)) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			b := newStore()

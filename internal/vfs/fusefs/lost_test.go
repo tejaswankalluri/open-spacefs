@@ -37,10 +37,7 @@ func (m *mount) contents() (map[string]string, error) {
 // three mounts append words to the same files, also through files that stay open,
 // and rename them, while the network of each comes and goes.
 func TestNothingLost(t *testing.T) {
-	rounds := 4
-	if testing.Short() {
-		rounds = 1
-	}
+	rounds := few(4, 1)
 	b := newStore()
 	var ms []*mount
 	var nets []*cable

@@ -15,6 +15,7 @@ import (
 // the end the chunks have to be the same. All that may go up twice is the end of the
 // file as it was each time.
 func TestPieces(t *testing.T) {
+	t.Parallel()
 	const size = 40 << 20
 	b := newStore()
 	m := boot(t, testConfig(b, t.TempDir()))

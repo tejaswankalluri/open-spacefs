@@ -50,6 +50,17 @@ type tune struct {
 	fs    func(*Options)
 }
 
+// full runs all that is good before a release, see also internal/drive.
+var full = os.Getenv("DRIVE_FULL") != ""
+
+// few returns n, or less of it if not all is to run.
+func few(n, less int) int {
+	if full {
+		return n
+	}
+	return less
+}
+
 func start(t testing.TB, b store.Backend, state string, tn tune) *mount {
 	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -45,6 +46,18 @@ type machine struct {
 	mu     sync.Mutex
 	events []ingest.Event
 	log    *testLog
+}
+
+// full runs the random tests as long as is good before a release. Otherwise they only
+// look whether something is broken altogether.
+var full = os.Getenv("DRIVE_FULL") != ""
+
+// few returns n, or less of it if not all is to run.
+func few(n, less int) int {
+	if full {
+		return n
+	}
+	return less
 }
 
 func newStore() *scaletest.Instrumented { return scaletest.Wrap(store.NewMemory()) }

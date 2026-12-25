@@ -330,10 +330,7 @@ func TestKill(t *testing.T) {
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
 	}
-	rounds := 6
-	if testing.Short() {
-		rounds = 2
-	}
+	rounds := few(6, 2)
 	objects, state, dir := t.TempDir(), t.TempDir(), t.TempDir()
 	seed := rand.Uint64()
 	t.Log("seed", seed)
@@ -389,10 +386,7 @@ func TestKillAtLanding(t *testing.T) {
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("no /dev/fuse")
 	}
-	rounds := 12
-	if testing.Short() {
-		rounds = 4
-	}
+	rounds := few(12, 3)
 	objects, state, dir := t.TempDir(), t.TempDir(), t.TempDir()
 	have := map[string]string{}
 	writes := 0

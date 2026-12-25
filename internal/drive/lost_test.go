@@ -69,11 +69,8 @@ func TestFormat(t *testing.T) {
 // know. Nobody removes or replaces anything, so in the end each word must be
 // somewhere.
 func TestNothingLost(t *testing.T) {
-	rounds := 6
-	if testing.Short() {
-		rounds = 2
-	}
-	for seed := range uint64(6) {
+	rounds := few(6, 2)
+	for seed := range uint64(few(6, 3)) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			b := newStore()
@@ -218,6 +215,7 @@ func TestNothingLost(t *testing.T) {
 // another machine saves a new version, and writes. Its write must become a conflict
 // copy that is based on what it has read, unless it has read something since.
 func TestWriteOverUnseen(t *testing.T) {
+	t.Parallel()
 	const theirs = "644 VERSION 2"
 	write := func(t *testing.T, h *Handle, s string, off int64) {
 		t.Helper()
@@ -344,6 +342,7 @@ func TestWriteOverUnseen(t *testing.T) {
 // TestCloseUploads closes the drive right after a small change of a file whose
 // content is only in the store: Close needs the rest of the changed chunk.
 func TestCloseUploads(t *testing.T) {
+	t.Parallel()
 	b := newStore()
 	m := boot(t, testConfig(b, t.TempDir()))
 	old := strings.Repeat("0123456789abcdef", 1<<16)

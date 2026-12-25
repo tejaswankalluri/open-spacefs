@@ -104,6 +104,7 @@ func TestCloseInRepair(t *testing.T) {
 // TestCloseWhileWaiting closes a drive whose packs wait for the network. That must
 // not take longer than Close was given.
 func TestCloseWhileWaiting(t *testing.T) {
+	t.Parallel()
 	f := &flaky{Backend: newStore()}
 	c := testConfig(f, t.TempDir())
 	boot(t, c).halt(time.Second)

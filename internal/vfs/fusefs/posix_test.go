@@ -229,7 +229,7 @@ func TestFullMount(t *testing.T) {
 func TestListing(t *testing.T) {
 	m := start(t, newStore(), t.TempDir(), tune{})
 	ok(t, os.Mkdir(m.path("d"), 0o755))
-	const n = 3000
+	n := few(3000, 1000)
 	for i := range n {
 		f, err := os.Create(m.path(fmt.Sprintf("d/stay%05d", i)))
 		ok(t, err)
@@ -277,11 +277,8 @@ func TestListing(t *testing.T) {
 // TestFsx does random things to one file in all the ways there are, and compares
 // each with a plain file in memory. Now and then all is uploaded or started again.
 func TestFsx(t *testing.T) {
-	steps := 3000
-	if testing.Short() {
-		steps = 600
-	}
-	for seed := range uint64(3) {
+	steps := few(3000, 500)
+	for seed := range uint64(few(3, 2)) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			const most = 3 << 20
 			r := rand.New(rand.NewPCG(seed, 9))
@@ -438,7 +435,7 @@ func TestPrograms(t *testing.T) {
 		}
 	}
 	src := t.TempDir()
-	for i := range 300 {
+	for i := range few(300, 100) {
 		p := filepath.Join(src, fmt.Sprintf("d%d/e%d/f%d", i%7, i%3, i))
 		ok(t, os.MkdirAll(filepath.Dir(p), 0o755))
 		ok(t, os.WriteFile(p, bytes.Repeat(fmt.Appendf(nil, "%d,", i), i*10), 0o644))

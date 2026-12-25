@@ -30,13 +30,13 @@ import (
 // TestInsertion saves a large file again with a few bytes inserted, which moves all
 // that follows. Only the chunks around them may be uploaded.
 func TestInsertion(t *testing.T) {
-	const size = 64 << 20
+	size := few(64, 32) << 20
 	b := newStore()
 	m, o := start(t, b, t.TempDir(), tune{}), start(t, b, t.TempDir(), tune{})
 	all := func(at int64) []byte {
-		r := scaletest.Random(1, size)
+		r := scaletest.Random(1, int64(size))
 		if at >= 0 {
-			r = scaletest.WithInsert(1, size, at, []byte("some bytes"))
+			r = scaletest.WithInsert(1, int64(size), at, []byte("some bytes"))
 		}
 		p, err := io.ReadAll(r)
 		ok(t, err)
@@ -68,21 +68,21 @@ func TestInsertion(t *testing.T) {
 		}
 	}
 	inPlace := func(p []byte) func() { return func() { ok(t, os.WriteFile(m.path("f"), p, 0o644)) } }
-	orig, first, middle := all(-1), all(0), all(size/2)
+	orig, first, middle := all(-1), all(0), all(int64(size)/2)
 	// The chunk of the change and the next, which are 16 MiB at most, and seldom that.
 	// Besides, the end of a file that is still being written goes up with each commit
 	// that comes in between, here every 20 ms: see TestPieces in internal/drive.
-	const few = 3 * 16 << 20 / 2
-	check("first save", "f", orig, 2*size, inPlace(orig))
-	check("10 bytes at the start, by rename", "f", first, few, replace(first))
-	check("back again, by rename", "f", orig, few, replace(orig))
-	check("10 bytes in the middle, by rename", "f", middle, few, replace(middle))
-	check("back again, in place", "f", orig, few, inPlace(orig))
+	most := int64(size) * 3 / 8
+	check("first save", "f", orig, 2*int64(size), inPlace(orig))
+	check("10 bytes at the start, by rename", "f", first, most, replace(first))
+	check("back again, by rename", "f", orig, most, replace(orig))
+	check("10 bytes in the middle, by rename", "f", middle, most, replace(middle))
+	check("back again, in place", "f", orig, most, inPlace(orig))
 	fresh := append([]byte("other bytes"), orig...)
-	check("11 bytes at the start, in place", "f", fresh, few, inPlace(fresh))
+	check("11 bytes at the start, in place", "f", fresh, most, inPlace(fresh))
 	mid := append(append(append([]byte(nil), orig[:size/3]...), "new"...), orig[size/3:]...)
-	check("3 bytes at a third, in place", "f", mid, few, inPlace(mid))
-	check("a copy", "copy", mid, few, func() {
+	check("3 bytes at a third, in place", "f", mid, most, inPlace(mid))
+	check("a copy", "copy", mid, most, func() {
 		out, err := exec.Command("cp", m.path("f"), m.path("copy")).CombinedOutput()
 		if err != nil {
 			t.Fatalf("cp: %s", out)

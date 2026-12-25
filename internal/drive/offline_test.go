@@ -94,9 +94,12 @@ func (f *flaky) ListAfter(ctx context.Context, p, after string, n int) ([]store.
 }
 
 func noise(n int) string {
-	b := make([]byte, n)
+	b, x := make([]byte, n), uint64(0)
 	for i := range b {
-		b[i] = byte(rand.Uint32())
+		if i%8 == 0 {
+			x = rand.Uint64()
+		}
+		b[i] = byte(x >> (i % 8 * 8))
 	}
 	return string(b)
 }
@@ -203,6 +206,7 @@ func TestFirstStart(t *testing.T) {
 }
 
 func TestFullWriteLog(t *testing.T) {
+	t.Parallel()
 	f := &flaky{Backend: newStore()}
 	c := testConfig(f, t.TempDir())
 	c.WAL = wal.Options{SegmentSize: 16 << 20, MaxBytes: 64 << 20}

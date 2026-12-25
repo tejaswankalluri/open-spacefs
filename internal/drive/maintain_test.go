@@ -57,6 +57,7 @@ func withCheckpoint(t *testing.T, f *flaky) (*machine, map[string]string) {
 }
 
 func TestFromCheckpoint(t *testing.T) {
+	t.Parallel()
 	f := &flaky{Backend: newStore()}
 	o, want := withCheckpoint(t, f)
 	c := testConfig(f, t.TempDir())
@@ -118,6 +119,7 @@ func TestFromCheckpoint(t *testing.T) {
 // TestPendingAcrossReplace has changes waiting while the namespace falls so far
 // behind that it starts again from a checkpoint and has forgotten the folder.
 func TestPendingAcrossReplace(t *testing.T) {
+	t.Parallel()
 	f := &flaky{Backend: newStore()}
 	o, want := withCheckpoint(t, f)
 	c := testConfig(f, t.TempDir())
@@ -188,6 +190,7 @@ func (f failing) Checkpoint(ctx context.Context, commit func(context.Context, []
 }
 
 func TestCheckpointErrors(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name    string
 		errs    []error
@@ -270,6 +273,7 @@ func TestSameAction(t *testing.T) {
 
 // TestCheckpointInTheWay measures saves and lookups while checkpoints are made.
 func TestCheckpointInTheWay(t *testing.T) {
+	t.Parallel()
 	m := boot(t, often(testConfig(newStore(), t.TempDir())))
 	for i := range 40 {
 		ok(t, m.mkdir(fmt.Sprint(i)))
@@ -315,6 +319,7 @@ func (n newerPages) Lookup(ctx context.Context, dir uint64, name string) (nsdb.E
 // TestNewerPage checks that a page of a newer build stops all uploads, for good, but
 // not the saving of files.
 func TestNewerPage(t *testing.T) {
+	t.Parallel()
 	f := &flaky{Backend: newStore()}
 	_, _ = withCheckpoint(t, f)
 	c := testConfig(f, t.TempDir())
