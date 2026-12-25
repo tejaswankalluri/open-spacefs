@@ -640,6 +640,15 @@ func TestSums(t *testing.T) {
 	}
 }
 
+// saveMemory saves it as a Collector does.
+func saveMemory(path string, m *Memory) error {
+	b, err := (&file{Format: fileFormat, Space: testSpace, Owner: metalog.NewID(), Generation: "g", Memory: m}).encode()
+	if err != nil {
+		return err
+	}
+	return replace(path, b)
+}
+
 func TestMemory(t *testing.T) {
 	w := newWorld(t, 11, 1)
 	m := w.machines[0]
@@ -652,9 +661,9 @@ func TestMemory(t *testing.T) {
 	if got, err := Load(path, testSpace); got != nil || err != nil {
 		t.Errorf("no file: %v, %v", got, err)
 	}
-	check(t, mem.Save(path))
+	check(t, saveMemory(path, mem))
 	mem.Alarm = ids
-	check(t, mem.Save(path)) // over the old one
+	check(t, saveMemory(path, mem)) // over the old one
 	got, err := Load(path, testSpace)
 	check(t, err)
 	if !reflect.DeepEqual(got, mem) || len(got.Packs) == 0 || len(got.Lists) == 0 {
@@ -802,7 +811,7 @@ func TestForShow(t *testing.T) {
 	_, mem, err := Sweep(ctx, real, nil)
 	check(t, err)
 	path := filepath.Join(t.TempDir(), "gc")
-	check(t, mem.Save(path))
+	check(t, saveMemory(path, mem))
 	saved := must[[]byte](t)(os.ReadFile(path))
 	w.ahead += 2 * day
 
@@ -814,7 +823,7 @@ func TestForShow(t *testing.T) {
 	if got := p.of(ids[0]).NextStep(); got != "retire" {
 		t.Errorf("for show, the next step is %q", got)
 	}
-	if err := shown.Save(path); !errors.Is(err, ErrForShow) {
+	if err := saveMemory(path, shown); !errors.Is(err, ErrForShow) {
 		t.Errorf("save for show: %v", err)
 	}
 	if !bytes.Equal(saved, must[[]byte](t)(os.ReadFile(path))) {
@@ -833,7 +842,7 @@ func TestForShow(t *testing.T) {
 	if err != nil || len(steps) != 1 || steps[0].ID != ids[0] || steps[0].Do != Retire {
 		t.Errorf("steps: %+v, %v", steps, err)
 	}
-	check(t, mem.Save(path))
+	check(t, saveMemory(path, mem))
 }
 
 // after calls do right before a request for a key with this prefix, the nth of them.

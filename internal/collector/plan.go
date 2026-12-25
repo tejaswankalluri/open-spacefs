@@ -76,6 +76,7 @@ type Plan struct {
 	// Total is what the drive takes up: all packs and the v1/v2 blocks that files
 	// still use, but not log segments and unused blocks.
 	Total  int64
+	Limit  int64 // Rules.Full
 	Blocks int64 // these blocks
 	// HalfEmpty is what files do not use any more of the packs that they use. It is
 	// freed only by compaction.
@@ -86,6 +87,8 @@ type Plan struct {
 	WantCheckpoint bool
 	// Alarm are packs that were dead and are in use now. There are no steps then.
 	Alarm []pack.ID
+	// AlarmFiles are paths that use those that are new, as far as the checkpoint has them.
+	AlarmFiles []string
 
 	checked bool // there was a Config.Local
 }
@@ -109,7 +112,7 @@ func (p *Plan) Steps() ([]Step, error) {
 func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 	p := &Plan{
 		Space: f.space, LogID: f.root.LogID, Checkpoint: f.seq, End: f.end, Time: f.begin,
-		Foreign: f.foreign, Blocks: f.uses.oldBlocks(), Alarm: slices.Clone(old.Alarm),
+		Foreign: f.foreign, Limit: rules.Full, Blocks: f.uses.oldBlocks(), Alarm: slices.Clone(old.Alarm),
 	}
 	m := &Memory{
 		Format: memoryFormat, Space: f.space, LogID: f.root.LogID, Time: f.now.UnixMilli(), End: f.end.Seq, EndNonce: f.end.Nonce,
@@ -250,11 +253,53 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 
 // Sum is how many packs there are for a reason, and their size.
 type Sum struct {
-	Packs int
-	Bytes int64
-	Ready int64 // bytes of those that can go one step on now
+	Packs int   `json:"packs"`
+	Bytes int64 `json:"bytes"`
+	Ready int64 `json:"ready"` // bytes of those that can go one step on now
 	// Oldest is since when the first of them is garbage.
-	Oldest time.Time
+	Oldest time.Time `json:"oldest,omitzero"`
+}
+
+// Summary is what a person wants to know about a Plan.
+type Summary struct {
+	Time      time.Time      `json:"time,omitzero"` // of the sweep, by the server's clock
+	Total     int64          `json:"total"`         // see Plan
+	Limit     int64          `json:"limit"`
+	HalfEmpty int64          `json:"half_empty"`
+	Blocks    int64          `json:"blocks"`
+	Sums      map[Reason]Sum `json:"sums,omitempty"`
+	// Waiting are the bytes that nobody needs and that are still there.
+	Waiting int64 `json:"waiting"`
+	// Next is when the wait of the first of them is over, and NextBytes how many can go
+	// within a day after that. They are really gone one or two sweeps later. Next is
+	// zero if there is nothing, or if all of it waits for a checkpoint or a second look.
+	Next      time.Time `json:"next,omitzero"`
+	NextBytes int64     `json:"next_bytes,omitempty"`
+	// AtOnce are the bytes that would not have to wait any more with Order.AtOnce.
+	AtOnce int64 `json:"at_once"`
+}
+
+// Summary returns the sums of a plan.
+func (p *Plan) Summary() Summary {
+	s := Summary{Time: p.Time, Total: p.Total, Limit: p.Limit, HalfEmpty: p.HalfEmpty, Blocks: p.Blocks, Sums: p.Sums()}
+	for _, x := range p.Packs {
+		if !x.Object || x.Reason == Used || x.Reason == Own || x.Reason == Stuck {
+			continue
+		}
+		s.Waiting += x.Size
+		if x.next == Delete || x.Reason == GivenUp || x.Reason == Dead && !x.Since.Add(MinWait).After(p.Time) {
+			s.AtOnce += x.Size
+		}
+		if x.Reason != Unused && !x.Due.IsZero() && (s.Next.IsZero() || x.Due.Before(s.Next)) {
+			s.Next = x.Due
+		}
+	}
+	for _, x := range p.Packs {
+		if x.Object && x.Reason != Unused && !x.Due.IsZero() && x.Due.Before(s.Next.Add(day)) {
+			s.NextBytes += x.Size
+		}
+	}
+	return s
 }
 
 // Sums adds the packs up.

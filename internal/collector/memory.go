@@ -1,15 +1,6 @@
 package collector
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -18,7 +9,8 @@ import (
 
 const memoryFormat = 1
 
-// Memory is what a machine knows from its earlier sweeps of one drive.
+// Memory is what a machine knows from its earlier sweeps of one drive. A Collector
+// keeps it in its file.
 type Memory struct {
 	Format int        `json:"format"`
 	Space  string     `json:"space"`
@@ -57,59 +49,6 @@ type List struct {
 	Block int64             `json:"blocks,omitempty"` // bytes in blocks of v1/v2
 }
 
-// Load reads the memory file. If there is none, or it cannot be used, the result is
-// nil: then all waiting begins again. The error is only for the log.
-func Load(path, space string) (*Memory, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("collector: read memory: %w", err)
-	}
-	sum, body, _ := bytes.Cut(b, []byte("\n"))
-	if want := sha256.Sum256(body); string(sum) != hex.EncodeToString(want[:]) {
-		return nil, fmt.Errorf("collector: %s is damaged", path)
-	}
-	m := &Memory{}
-	if err := json.Unmarshal(body, m); err != nil {
-		return nil, fmt.Errorf("collector: read memory: %w", err)
-	}
-	if m.Format != memoryFormat || m.Space != space {
-		return nil, fmt.Errorf("collector: %s has format %d and is of space %q", path, m.Format, m.Space)
-	}
-	return m, nil
-}
-
-// Save replaces the memory file. The memory of a sweep that was only for show must not
-// take the place of a real one, so it returns ErrForShow for that.
-func (m *Memory) Save(path string) (err error) {
-	if m.show {
-		return ErrForShow
-	}
-	body, err := json.Marshal(m)
-	if err != nil {
-		return fmt.Errorf("collector: %w", err)
-	}
-	sum := sha256.Sum256(body)
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("collector: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			_ = os.Remove(f.Name())
-			err = fmt.Errorf("collector: write memory: %w", err)
-		}
-	}()
-	_, err = f.Write(append([]byte(hex.EncodeToString(sum[:])+"\n"), body...))
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	// If the new name is lost in a crash, the old file is there, which only delays.
-	return os.Rename(f.Name(), path)
-}
-
 // usable returns m if it is about this log and not from the future, or else an
 // empty one. now is the server's time.
 func (m *Memory) usable(space string, logID metalog.ID, now time.Time) *Memory {
@@ -124,4 +63,12 @@ func (m *Memory) usable(space string, logID metalog.ID, now time.Time) *Memory {
 		return &c
 	}
 	return m
+}
+
+// restart returns a memory in which all waits begin again. An alarm stays.
+func (m *Memory) restart() *Memory {
+	if m == nil {
+		return nil
+	}
+	return &Memory{Format: m.Format, Space: m.Space, LogID: m.LogID, Alarm: m.Alarm}
 }
