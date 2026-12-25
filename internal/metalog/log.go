@@ -87,6 +87,8 @@ type Log struct {
 	pending *pending
 	turns   turns
 
+	given numbers // has its own lock
+
 	mu      sync.Mutex
 	queue   list.List // of *Ticket
 	streams map[ID]*stream
@@ -133,8 +135,7 @@ type Request struct {
 	// Resubmit says that this ID was submitted before, by this process or an
 	// earlier one, and that the outcome is not known. Without it a failure would
 	// be reported as definite although the earlier attempt may have landed or
-	// still be on its way. It makes refusals more expensive, and a partly loaded
-	// State has to look up the inodes the request creates.
+	// still be on its way. It makes refusals more expensive.
 	Resubmit bool
 }
 
@@ -182,7 +183,7 @@ func open(ctx context.Context, cfg Config, tune func(*Log)) (*Log, error) {
 		b: cfg.Backend, space: cfg.Space, host: cleanHost(cfg.Host), state: cfg.State, writer: NewID(),
 		retry: defaultRetry, batchBytes: defaultBatchBytes, clock: now, rootMaxAge: cfg.RootMaxAge,
 		lane: make(chan struct{}, 1), wake: make(chan struct{}, 1), done: make(chan struct{}),
-		streams: map[ID]*stream{}, settled: map[ID]uint64{},
+		streams: map[ID]*stream{}, settled: map[ID]uint64{}, given: numbers{keep: keepNumbers},
 	}
 	if tune != nil {
 		tune(l)
@@ -477,6 +478,7 @@ func (l *Log) refresh(ctx context.Context) error {
 	case pos.LogID != l.pos.LogID || pos.Seq <= l.pos.Seq:
 		return fmt.Errorf("%w: state is at %+v, the log client at %+v", ErrForked, pos, l.pos)
 	}
+	l.given.clear() // nobody has seen what is in the segments between
 	l.moved(pos)
 	return nil
 }
@@ -805,9 +807,7 @@ func (l *Log) build(ctx context.Context) (b *batch, missing []*NotLoadedError, e
 					b.judged = len(b.tickets)
 				}
 				missing = appendMissing(missing, m)
-				if t.req.Resubmit {
-					missing = appendNumbers(missing, state, t.req.Ops)
-				}
+				missing = l.appendNumbers(missing, state, t.req.Ops)
 				if len(missing) >= maxMissing {
 					return nil
 				}
@@ -847,13 +847,13 @@ func (l *Log) build(ctx context.Context) (b *batch, missing []*NotLoadedError, e
 	return b, missing, err
 }
 
-// appendNumbers adds the inodes that ops create to missing if the state cannot
-// say whether they exist. After a restart there may be thousands, too many to
-// load one by one.
-func appendNumbers(missing []*NotLoadedError, v View, ops []Op) []*NotLoadedError {
+// appendNumbers adds the inodes that ops create to missing if nobody can say
+// whether they exist. After a restart there may be thousands, too many to load one
+// by one.
+func (l *Log) appendNumbers(missing []*NotLoadedError, v View, ops []Op) []*NotLoadedError {
 	for _, op := range ops {
 		c, ok := op.(*Create)
-		if !ok || len(missing) >= maxMissing {
+		if !ok || len(missing) >= maxMissing || l.given.has(c.Inode.Ino) {
 			continue
 		}
 		var m *NotLoadedError
@@ -937,7 +937,7 @@ func (l *Log) admit(state *layer, enc *encoder, req Request, seq uint64) (out ou
 		return outcome{res: Result{Seq: old, Duplicate: true}}, true, nil
 	}
 	r := newResolver(l.host, time.Now(), state)
-	r.resubmit = req.Resubmit
+	r.unused = l.given.has
 	effects, err := r.run(req.Ops)
 	if err != nil {
 		var rej *RejectError
@@ -1095,6 +1095,7 @@ func (l *Log) advance(ctx context.Context, f fetched) error {
 	if err := l.state.Apply(ctx, seg); err != nil {
 		return fmt.Errorf("metalog: apply segment %d: %w", seg.Seq, err)
 	}
+	l.given.used(seg)
 	l.moved(Position{LogID: l.pos.LogID, Seq: seg.Seq, Nonce: seg.Nonce})
 	return nil
 }
