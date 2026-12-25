@@ -347,3 +347,80 @@ func TestNewerPage(t *testing.T) {
 	eq(t, "far/1", m.mustGet("far/1"), "far1")
 	eq(t, "here", m.mustGet("here"), "here")
 }
+
+// TestCheckpointNow asks for checkpoints that no policy wants.
+func TestCheckpointNow(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	cfg := testConfig(b, t.TempDir())
+	cfg.Policy = checkpoint.Policy{Segments: 1 << 30, Backlog: 1 << 30, Records: 1 << 30, IdleSegments: 1 << 30}
+	calls := make(chan error, 10)
+	cfg.Namespace = func(ctx context.Context, dir string) (Namespace, error) {
+		s, err := checkpoint.Open(ctx, checkpoint.Config{Store: checkpoint.Store{Backend: b, Space: "s"}, Dir: dir})
+		return failing{checkpointed{s}, calls}, err
+	}
+	m := boot(t, cfg)
+	now := func() error {
+		ctx, cancel := context.WithTimeout(bg, 20*time.Second)
+		defer cancel()
+		e, err := m.acquire(ctx)
+		ok(t, err)
+		defer m.release(e)
+		return m.checkpointNow(ctx, e)
+	}
+	at := func() uint64 { return m.Status(bg).Checkpoint.Checkpoint }
+	change := func(s string) {
+		ok(t, m.put("a", s))
+		m.flush()
+	}
+	for i := range 3 {
+		change(fmt.Sprint(i))
+		before := at()
+		ok(t, now())
+		if at() <= before {
+			t.Fatalf("%d: the checkpoint is still at %d", i, before)
+		}
+		before = at()
+		ok(t, now()) // nothing new
+		eq(t, "checkpoint", at(), before)
+	}
+
+	change("superseded")
+	calls <- checkpoint.ErrSuperseded
+	ok(t, now())
+	lost := errors.New("the network is gone")
+	calls <- lost
+	if err := now(); !errors.Is(err, lost) {
+		t.Errorf("got %v", err)
+	}
+	ok(t, now()) // also if it was asked for again at once
+
+	// An engine that is given up. Who waits must let go of it, or the repair waits for ever.
+	change("damaged")
+	e := m.engine()
+	calls <- checkpoint.ErrMismatch
+	if err := now(); err == nil {
+		t.Error("no error")
+	}
+	eventually(t, "a new engine", func() error {
+		if n := m.engine(); n == nil || n == e {
+			return errors.New("not yet")
+		}
+		return nil
+	})
+	change("after")
+	ok(t, now())
+	if err := m.checkpointNow(bg, e); err == nil {
+		t.Error("no error for an engine that is gone")
+	}
+
+	// One that will never work.
+	change("bad")
+	calls <- checkpoint.ErrCorrupt
+	for range 2 {
+		if err := now(); !errors.Is(err, checkpoint.ErrCorrupt) {
+			t.Errorf("got %v", err)
+		}
+	}
+	eq(t, "saved", m.mustGet("a"), "bad")
+}

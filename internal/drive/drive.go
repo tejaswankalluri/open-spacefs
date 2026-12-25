@@ -126,6 +126,7 @@ type Drive struct {
 	wg     sync.WaitGroup
 	wake   chan struct{} // for poll
 	keep   chan struct{} // for keeper
+	wanted chan wanted   // for maintain
 
 	version atomic.Uint64
 	lastUse atomic.Int64 // Unix nanoseconds
@@ -247,7 +248,7 @@ type engine struct {
 func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 	cfg.defaults()
 	d := &Drive{
-		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
+		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1), wanted: make(chan wanted),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, busy: map[uint64]int{}, under: map[uint64]map[*node]bool{}, unsure: true,
 		streams: map[metalog.ID]bool{}, copies: map[uint64][]*file{}, twins: map[uint64][]*node{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}),
