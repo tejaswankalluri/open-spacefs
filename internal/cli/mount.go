@@ -7,14 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
+	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
@@ -22,6 +22,12 @@ import (
 type MountCmd struct {
 	Space string `arg:"" help:"Space name to mount"`
 	At    string `name:"at" help:"Mountpoint directory (default: ~/OpenSpaceFS/<space>)" type:"path"`
+
+	// For the new format. Hidden until the daemon can mount it.
+	NoWayBack bool   `name:"no-way-back" hidden:"" help:"Use a drive that was moved to the new format. After that nobody can go back to the old one"`
+	Accept    string `name:"accept" hidden:"" help:"ID of the problems of the move that you accept"`
+	UseFolder string `name:"use-folder" hidden:"" xor:"folder" help:"The bucket has a new name: go on with this folder"`
+	NewFolder bool   `name:"new-folder" hidden:"" xor:"folder" help:"The bucket is a copy: begin a new folder"`
 }
 
 func (c *MountCmd) Run(ctx *Context) error {
@@ -44,15 +50,26 @@ func (c *MountCmd) Run(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	state, err := daemonctl.StateDir()
+	if err != nil {
+		return err
+	}
+	runCtx, stop := interruptible()
 	defer stop()
+	used := localstate.Used(localstate.Dir(state, address(cfg, c.Space)))
+	progress := ctx.progress(c.Space)
 	e, err := daemonctl.SpawnAndWait(runCtx, daemonctl.MountOpts{
 		Space:      c.Space,
 		MountPoint: mp,
 		ConfigPath: cfgPath,
+		Args:       c.daemonArgs(),
+		Careful:    daemonctl.Occupied(mp) && c.careful(runCtx, cfg, state, used),
 		OnEvent: func(ev control.StartEvent) {
-			if ev.Progress != nil && ev.Progress.Phase == control.PhaseStop && !ctx.JSON {
-				fmt.Fprintf(ctx.Stderr, "%s: waiting for ospacefsd to stop\n", c.Space)
+			if ev.Progress != nil {
+				progress(*ev.Progress)
+			}
+			if ev.Warning != nil {
+				fmt.Fprintf(ctx.Stderr, "%s\n", ev.Warning)
 			}
 		},
 	})
@@ -61,12 +78,18 @@ func (c *MountCmd) Run(ctx *Context) error {
 		if strings.Contains(err.Error(), "already mounted") || errors.As(err, &said) && said.Code == "not-ready" {
 			return exitf(ExitAlreadyMounted, "%v", err)
 		}
-		return exitf(ExitDaemonFailed, "%v", err)
+		if errors.Is(err, context.Canceled) { // and the daemon has stopped
+			err = explained(runCtx.Err(), messages.About{Drive: c.Space, NeverUsed: used == maybe.No})
+		}
+		return &ExitError{ExitDaemonFailed, err}
 	}
 	if ctx.JSON {
 		return ctx.printJSON(e)
 	}
 	ctx.println("mounted %s at %s (pid %d)", e.Space, e.MountPoint, e.PID)
+	if e.Format == daemonctl.FormatNew && used == maybe.No {
+		ctx.println("\n%s", messages.Databases(e.Space))
+	}
 	return nil
 }
 
@@ -85,12 +108,17 @@ func ensureDaemonConfig(ctx *Context, cfg *config.Config) (string, error) {
 // UnmountCmd stops a supervised daemon.
 type UnmountCmd struct {
 	Target string `arg:"" help:"Space name or mountpoint directory"`
+
+	Wait time.Duration `name:"wait" default:"5m" hidden:"" help:"New format: how long the upload may take. What is left stays on this computer"`
 }
 
 func (c *UnmountCmd) Run(ctx *Context) error {
 	e, err := daemonctl.FindByMountOrSpace(c.Target)
 	if err != nil {
 		return notFound(err)
+	}
+	if e.Socket != "" {
+		return c.unmountNew(ctx, e)
 	}
 	if err := daemonctl.Unmount(e); err != nil {
 		return err

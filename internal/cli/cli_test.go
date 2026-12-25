@@ -151,6 +151,7 @@ func TestDamagedEntry(t *testing.T) {
 		{"--json cache clear --space photos", ExitRuntime},
 		{"unmount photos", ExitRuntime},
 		{"logs", ExitRuntime},
+		{"sync photos", ExitRuntime},
 		{"status photos", ExitRuntime},
 		{"cache stats --space photos", ExitRuntime},
 		{"status", ExitOK},
