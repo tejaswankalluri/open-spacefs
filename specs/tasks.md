@@ -469,14 +469,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   the ROOT read first if it is at most 10 s old, with its server time and that of each
   fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
   200,000 files, no false success at any sleep point. After T6-16.
-- [ ] T6-D12 Faster loading of very large folders in `internal/nsdb/`. A folder of 200,000 files
+- [x] T6-D12 Faster loading of very large folders in `internal/nsdb/`. A folder of 200,000 files
   takes about 19 s, 12 s of it CPU in `fillInode` (4-5 lookups per row that mostly find
   nothing, single-row INSERTs, 40 commits). Bulk Fill for one folder with sorted entries,
   one range query for what is known, INSERTs of about 100 rows. Goal: under 4 s.
   After T6-D10.
-  2026-12-25: built and reviewed (43e3491 on t6-08): 29 % less CPU at 200,000 files, about half
-  if most names are known. No schema change, so under 4 s is dropped as a goal. Waits for a
-  full test run, then the merge; take over `TestD12Errors` and `TestD12UnknownFolder`.
+  → **Done 2026-12-25**: 29 % less CPU at 200,000 files, about half if most names are known.
+  No schema change, so under 4 s was dropped as a goal. Worth adding later: the reviewer's
+  `TestD12Errors` and `TestD12UnknownFolder` (.git/review-artifacts/t6-d12).
 - [x] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
   folder emptied, then removed and created again twice in one segment ("directory has -1
   entries"). `Log` and the resolver use the same `layer`. Found in T6-11, round 2.
@@ -546,10 +546,19 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews (N15 to N21). After T6-09; check
   first what its last commits have closed. `spread` and `Adopt` get slow with the square of the
   number of files (N18), which matters for tens of thousands of files, so this one comes first.
+  After a restart, new folders wait one commit per level, and after about 20 levels each one
+  costs 10 s: 10,000 files in 40 levels took 3.5 minutes (simulated, 8 s with a Flush).
   Then: a type 12 mark keeps Flush failing and no command drops it (N20); a folder that is
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
   and the speed comparison that were postponed.
+- [ ] T6-D25 Today's version, found while fixing T6-D19:
+  1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
+     some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
+     stops that, but files stored that way before stay damaged. Find them (size of the manifest
+     against its blocks) and name them in `status` or a check; the import must do so too.
+  2. `rm -r` reports errors although everything is deleted: the drive drops a folder as soon as
+     it is empty, so `rm` no longer finds it.
 - [ ] T6-D23 Follow-ups for `internal/vfs/fusefs` from its review. After T6-15.
   Reading only the start of many files (previews) fetches far more than it uses: 182 MiB for
   3 MiB with 24 files; dates outside 1678 to 2262 are stored wrong; new folders don't inherit

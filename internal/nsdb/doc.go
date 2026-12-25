@@ -82,6 +82,11 @@
 // and Check does not notice one of entries in which only attributes are older. Check
 // runs by itself after an unclean stop, and once a day.
 //
+// Nor can it see all damage to ns.db-shm, in which SQLite looks up where the WAL has a
+// page. A flipped bit there can make it use an older version of a page, which is valid
+// too. The file is only in use while the database is open, and is made anew after a
+// kill.
+//
 // The checksums are in bytes that SQLite leaves free for such a use, so its shell can
 // read the database. If that writes to it, the pages it wrote count as damaged.
 //
