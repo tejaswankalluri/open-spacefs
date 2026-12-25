@@ -40,6 +40,9 @@ type Deps struct {
 	BlockSize  int64
 	CommitIdle time.Duration // idle delay before a dirty session commits; 0 = default
 	SweepEvery time.Duration // registry sweep cadence; 0 = default (tests shrink it)
+	// AppendAge is how long a file may be written without a pause before it is stored
+	// anyway, if it was only appended to; 0 = default.
+	AppendAge time.Duration
 	// Chunking, when non-zero, opens sessions in CDC mode (v2 manifests via
 	// CommitCDC; T5-04+). Zero value keeps v1 fixed-block sessions. The
 	// committer must be EnableCDC'd with matching geometry; commitEntry
@@ -50,6 +53,7 @@ type Deps struct {
 const (
 	defaultCommitIdle = 3 * time.Second
 	defaultSweepEvery = 500 * time.Millisecond
+	defaultAppendAge  = 60 * time.Second
 	maxRenameRetries  = 3
 )
 
@@ -97,6 +101,11 @@ type Entry struct {
 	subMu     sync.Mutex
 	submitted map[int64]uint32 // block idx -> gen already handed to the flusher
 
+	// appended is set while the stored version has bytes and everything since then
+	// was added after them. So each state is a good older one, also in the middle of
+	// writing. Guarded by subMu.
+	appended bool
+
 	// removed is set by the unlink flows before anything is released or
 	// deleted. In-flight commits check it after Commit returns and roll back
 	// any manifest they published, so a sweeper tick racing an unlink can
@@ -111,6 +120,9 @@ func New(space string, host Host, d Deps) *Registry {
 	}
 	if d.SweepEvery <= 0 {
 		d.SweepEvery = defaultSweepEvery
+	}
+	if d.AppendAge <= 0 {
+		d.AppendAge = defaultAppendAge
 	}
 	w := &Registry{
 		space:  space,
@@ -140,7 +152,8 @@ func (w *Registry) sweepLoop() {
 
 // sweep submits newly-complete blocks to the flusher and commits sessions that are
 // idle. Before that the file may be half copied, and half a file must not take the
-// place of the former version. Errors log and retry next tick — nothing here may
+// place of the former version. A log that is written all day has to get there too, so
+// what is only appended to waits for AppendAge at most. Errors log and retry next tick — nothing here may
 // wedge the mount.
 func (w *Registry) sweep() {
 	ctx := context.Background()
@@ -151,11 +164,12 @@ func (w *Registry) sweep() {
 		}
 		w.submitComplete(ent)
 
-		if ent.dirtySince.Load() == 0 {
+		since := ent.dirtySince.Load()
+		if since == 0 {
 			continue
 		}
 		idle := now.UnixNano() - ent.lastWrite.Load()
-		if idle >= int64(w.d.CommitIdle) {
+		if idle >= int64(w.d.CommitIdle) || now.UnixNano()-since >= int64(w.d.AppendAge) && ent.onlyAppended() {
 			if _, err := w.commitEntry(ctx, ent); err != nil &&
 				!errors.Is(err, ErrRemoved) {
 				slog.Warn("ospacefs-writes: idle commit failed; will retry",
@@ -219,7 +233,9 @@ func (w *Registry) getOrAdd(p string, sess *pipeline.Session) *Entry {
 		submitted:  map[int64]uint32{},
 		committing: make(chan struct{}, 1),
 	}
-	ent.cr.Store(w.readerFor(p))
+	if node, err := w.host.Tree().Resolve(p); err == nil && node.File != nil {
+		ent.appended = node.File.Version > 0 && node.File.Size > 0
+	}
 	sess.SetBackfill(func(idx int64, dst []byte) error {
 		cr := w.committed(ent)
 		if cr == nil {
@@ -267,13 +283,44 @@ func (e *Entry) Size() int64 { return e.sess.Size() }
 
 // WriteAt stages bytes and marks the entry dirty.
 func (w *Registry) WriteAt(ent *Entry, p []byte, off int64) (int64, error) {
+	if ent.onlyAppended() && !w.appends(ent, p, off) {
+		ent.setAppended(false)
+	}
 	n, err := ent.sess.WriteAt(p, off)
 	w.mutate(ent)
 	return n, err
 }
 
+func (e *Entry) onlyAppended() bool {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	return e.appended
+}
+
+func (e *Entry) setAppended(v bool) {
+	e.subMu.Lock()
+	defer e.subMu.Unlock()
+	e.appended = v
+}
+
+// appends reports whether a write leaves all bytes of the file as they are. The kernel
+// writes whole pages, so the last bytes of the file often come once more.
+func (w *Registry) appends(ent *Entry, p []byte, off int64) bool {
+	again := ent.sess.Size() - off
+	if again <= 0 {
+		return again == 0
+	}
+	if again > int64(len(p)) {
+		return false
+	}
+	old := make([]byte, again)
+	n, err := w.ReadAt(ent, old, off)
+	return err == nil && int64(n) == again && bytes.Equal(old, p[:n])
+}
+
 // Truncate resizes the session and marks dirty.
 func (w *Registry) Truncate(ent *Entry, size int64) error {
+	ent.setAppended(false)
 	err := ent.sess.Truncate(size)
 	w.mutate(ent)
 	return err
@@ -408,11 +455,10 @@ func (w *Registry) OpenWrite(p string, flag int) (*Entry, error) {
 		if flag&os.O_TRUNC != 0 && node.File.Size > 0 {
 			// Truncate is destructive: publish the emptied state
 			// synchronously so no later open can serve pre-truncate bytes.
-			if terr := sess.Truncate(0); terr != nil {
+			ent0 := w.getOrAdd(clean, sess)
+			if terr := w.Truncate(ent0, 0); terr != nil { // tried again if the commit fails
 				return nil, terr
 			}
-			ent0 := w.getOrAdd(clean, sess)
-			w.mutate(ent0) // so that it is tried again if this fails
 			if _, cerr := w.commitEntry(context.Background(), ent0); cerr != nil {
 				slog.Warn("ospacefs-writes: truncate commit",
 					"path", clean, "err", cerr)
@@ -776,6 +822,17 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	started := time.Now().UnixNano()
+	ent.subMu.Lock()
+	appended := ent.appended
+	ent.appended = true // until a write that comes from now on says otherwise
+	ent.subMu.Unlock()
+	published := false
+	defer func() {
+		if !published && !appended {
+			ent.setAppended(false)
+		}
+	}()
 	seq := ent.sess.Seq()
 	if ent.removed.Load() {
 		// The entry was unlinked before this commit started (possibly via a
@@ -826,7 +883,11 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 	ent.subMu.Lock()
 	if ent.sess.Seq() == seq { // what came in the meantime needs another commit
 		ent.dirtySince.Store(0)
+	} else {
+		ent.dirtySince.Store(started)
 	}
+	ent.appended = ent.appended && man.Size > 0
+	published = true
 	ent.submitted = make(map[int64]uint32)
 	ent.subMu.Unlock()
 	return res, nil

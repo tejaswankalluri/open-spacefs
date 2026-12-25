@@ -105,13 +105,12 @@ func TestWriteDuringUploadIsUploaded(t *testing.T) {
 // The copy of a large file takes longer than the sweeper waits. What is there so far
 // must not take the place of the former version.
 func TestHalfAFileIsNotStored(t *testing.T) {
-	t.Parallel() // it takes 6 s
 	fx, st := seedFaulty(t, map[string][]byte{"a": []byte("former")})
 	fh, err := fx.b.OpenFile("/a", os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for start := time.Now(); time.Since(start) < 6*time.Second; time.Sleep(20 * time.Millisecond) {
+	for start := time.Now(); time.Since(start) < time.Second; time.Sleep(20 * time.Millisecond) {
 		if _, err := fh.Write([]byte("newer")); err != nil {
 			t.Fatal(err)
 		}
@@ -119,6 +118,40 @@ func TestHalfAFileIsNotStored(t *testing.T) {
 	if got, _ := stored(t, st, "a"); string(got) != "former" {
 		t.Errorf("%d bytes were stored during the copy", len(got))
 	}
+}
+
+// A log is written all day. What is in the bucket is an older state of it.
+func TestAppendedIsStoredWhileWritten(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"log": []byte("0123456789")})
+	st.SetLatency(scaletest.OpPut, 20*time.Millisecond) // so that writes come during an upload
+	want := "0123456789"
+	states := map[string]bool{want: true}
+	seen := map[string]bool{}
+	for start := time.Now(); time.Since(start) < time.Second; time.Sleep(20 * time.Millisecond) {
+		// The kernel sends whole pages, so the last bytes come again.
+		rpcRound(t, fx, "/log", os.O_RDWR, int64(len(want)-3), io.SeekStart, []byte(want[len(want)-3:]+"more"))
+		want += "more"
+		states[want] = true
+		got, _ := stored(t, st, "log")
+		if !states[string(got)] {
+			t.Fatalf("stored: %q", got)
+		}
+		seen[string(got)] = true
+	}
+	if len(seen) < 3 || len(seen) > 8 {
+		t.Errorf("%d states were stored in a second, with one every 150 ms", len(seen))
+	}
+	// One change of what is there already, and it is no log any more.
+	rpcRound(t, fx, "/log", os.O_RDWR, int64(len(want)-3), io.SeekStart, []byte("xyz more"))
+	changed := want[:len(want)-3] + "xyz more"
+	for start := time.Now(); time.Since(start) < 500*time.Millisecond; time.Sleep(20 * time.Millisecond) {
+		rpcRound(t, fx, "/log", os.O_RDWR, int64(len(changed)), io.SeekStart, []byte("y"))
+		changed += "y"
+		if got, _ := stored(t, st, "log"); strings.Contains(string(got), "xyz") {
+			t.Fatal("stored in the middle of other changes")
+		}
+	}
+	wantStored(t, st, "log", changed)
 }
 
 // slowFirst holds up the first manifest that matches.

@@ -140,6 +140,7 @@ func seedWithStore(t *testing.T, files map[string][]byte, be store.Backend) *fix
 		BlockSize:  testBS,
 		CommitIdle: 80 * time.Millisecond,
 		SweepEvery: 15 * time.Millisecond,
+		AppendAge:  150 * time.Millisecond,
 	})
 
 	// Mirror daemon behavior: rows must exist in meta for rename/chtimes.
