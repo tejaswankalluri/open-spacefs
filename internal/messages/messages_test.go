@@ -77,6 +77,14 @@ var silent = map[string]string{
 
 	"localstate.ErrUnsent": "forget says it with the number of changes, see Unsent",
 
+	"drive.ErrStale":       "an answer for programs that use files",
+	"drive.ErrNotWritable": "an answer for programs that use files",
+	"drive.ErrClosed":      "only at the end",
+	"drive.ErrRepairing":   "an answer for programs that use files",
+	"drive.ErrHalted":      "goes around the reason, which has a text",
+	"drive.ErrNotAdmitted": "goes around the reason, which has a text",
+	"drive.ErrNotUploaded": "unmount and sync say it with the number of changes",
+
 	"wal.ErrClosed":   "only at the end",
 	"wal.ErrReleased": "a mistake in the program",
 

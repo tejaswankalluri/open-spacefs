@@ -33,6 +33,11 @@ const (
 	// that is fast enough to fill longer ones.
 	aheadGets = 4
 	minAhead  = 500 * time.Millisecond
+
+	// A cached chunk of at least minLoad is loaded into memory before the reader gets
+	// there, maxLoads at a time. Smaller ones are quick enough without.
+	minLoad  = 64 << 10
+	maxLoads = 4
 )
 
 // run is a sequential pass over a file and its readahead window.
@@ -47,7 +52,8 @@ const (
 // so over less it goes up and down.
 //
 // Chunks in the window, and the one being read, are held in memory until the
-// reader has passed them. Nothing can evict them, however small the cache is.
+// reader has passed them. Nothing can evict them, however small the cache is. That
+// includes those from the cache, unless they are small.
 type run struct {
 	// Guarded by File.mu.
 	start, head int64 // first and last offset read, start moved along by jumps
@@ -240,17 +246,55 @@ func (r *Fetcher) extend(rn *run, ahead []aheadChunk, get func(pack.Ref, bool) *
 	}
 	for _, a := range ahead {
 		if r.table[a.ref] == nil && r.cached(a.ref) {
+			if a.ref.Len >= minLoad && r.makeRoom(rn, a.ref.Len) {
+				r.hold(rn, a, r.load(a.ref))
+			}
 			continue
 		}
 		if !r.makeRoom(rn, a.ref.Len) {
 			rn.redoAt = min(rn.redoAt, a.start)
 			return
 		}
-		rn.held = append(rn.held, heldChunk{a.end, get(a.ref, true)})
-		rn.bytes += a.ref.Len
-		r.aheadBy += a.ref.Len
-		r.runs[rn] = struct{}{}
+		r.hold(rn, a, get(a.ref, true))
 	}
+}
+
+func (r *Fetcher) hold(rn *run, a aheadChunk, c *chunk) {
+	rn.held = append(rn.held, heldChunk{a.end, c})
+	rn.bytes += a.ref.Len
+	r.aheadBy += a.ref.Len
+	r.runs[rn] = struct{}{}
+}
+
+// load puts a cached chunk into the table. The first read of a chunk since the
+// start makes the cache read and hash all of it, and a kernel asks for 128 KiB at a
+// time and waits. So without this one CPU does all the work for a reader. If the
+// cache has lost the chunk, it is fetched. The caller holds mu and gets the hold.
+func (r *Fetcher) load(ref pack.Ref) *chunk {
+	c := &chunk{ref: ref, loc: ref, done: make(chan struct{}), holds: 1}
+	r.table[ref] = c
+	f := r.newFetch([]*chunk{c})
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		select {
+		case r.loading <- struct{}{}:
+		case <-f.ctx.Done(): // nobody wants it any more
+			return
+		}
+		data := make([]byte, ref.Len)
+		ok := f.ctx.Err() == nil && r.readCache(ref, data, 0)
+		<-r.loading
+		if !ok {
+			r.place(f, f.chunks)
+			return
+		}
+		r.mu.Lock()
+		c.cached, c.inserted, c.marked = true, true, true
+		r.mu.Unlock()
+		r.finish(c, data, nil)
+	}()
+	return c
 }
 
 // makeRoom reports whether n more bytes may be read ahead. If need be it empties
