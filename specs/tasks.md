@@ -424,10 +424,12 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   Merged 2026-12-26: what it needs from the CLI (`setup --stdin`, sizes in `spaces list --json`, errors
   as JSON). WebKitGTK 6 needs its sandbox, which Ubuntu 24.04 only allows with an AppArmor profile:
   so the app comes as a .deb.
-  First version 2026-12-26 on t6-desktop (a48b62a), review next: list with sizes, setup, new space,
+  First version merged 2026-12-26 (e406679), reviewed: list with sizes, setup, new space,
   settings, menu in the top bar, light and dark, .deb with the AppArmor profile, sandbox always on.
   Open: the first start with the sandbox (needs the installed package), a switch for the cleanup,
-  how it is released, the build with cgo instead of the experimental one.
+  how it is released, the build with cgo instead of the experimental one; about twenty rare messages
+  that still name a command; a screen for changes that cannot be uploaded; after a change of the
+  bucket the old names stay for a moment; one hanging daemon slows actions on other spaces.
   Users read "space" instead of "drive" everywhere since 2026-12-26; in the code it stays a drive.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → Done 2026-12-25 and removed again the same day (T6-17): the owner decided that old drives
@@ -591,11 +593,20 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   times while offline is uploaded once per save: 200 saves of 1 MiB through a temporary
   file and rename took 200 MiB and 31 minutes, 2 MiB and 25 s when saved in place. Drop
   versions in between that were never sent. After T6-09. Found in its second review (N9).
-- [ ] T6-D17 Ingest and packs that the collector has refused or deleted (`internal/ingest/`).
+- [x] T6-D17 Ingest and packs that the collector has refused or deleted (`internal/ingest/`).
   **Before deletion of packs is switched on (T6-13).** After a refusal keep the packs that
   were accepted, or a slow upload starts over again and again (repro in the T6-13 design
   review); an event after several refusals; a complete later save replaces a parked change
   of the same file; list, save elsewhere and discard parked changes.
+  → **Done 2026-12-26** (249cb28, commands in 30aff50: `ospacefs changes list|save|discard`), reviewed
+  with crashes, full disk, damaged records and v0.1.0 on the same write log. A change is parked if
+  the log has a pack that it needs as deleted. Not done, all small: Waiting and Delayed events only
+  reach the log, not `status`; Discard holds up renames for as long as it waits for the disk;
+  `tied` is quadratic with very many parked files; ForgetPack, if it is ever built, must not make
+  a change park whose content is still there; an upper limit for the debt in TestCreditStuck;
+  missing tests for the planted mistakes in `.git/review-artifacts/t6-d17`; a rename of a file with
+  a parked change that is deleted later waits until Discard. T6-D28 is still open. While an
+  unmounted space finishes its uploads, `changes save` is nearly always refused.
 - [x] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
   (`internal/daemonctl/`): the registry knows a daemon only by its process number, which can
   belong to another program after a restart of the computer; SIGTERM, then SIGKILL after
@@ -875,12 +886,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D43 `TestFolderOfSmallFiles` (`internal/readpath`) wants exactly 10 GETs and sees 11 or 12 in about
   one run of four on a busy machine. Not from a change of the code (the same program byte for
   byte). Is it only the test, or do readers get more requests than needed if they are slow?
-- [ ] T6-D44 A file that is written once and then stays open is not uploaded after 30 s, only when it is
-  closed or something else changes in the space. Also in v0.1.0. Nothing is lost, and `ospacefs sync`
-  uploads it. Fixed on t6-d17 (4a38232).
-- [ ] T6-D45 `TestUnseenModel/3` (`internal/drive`) once ended with "settled: 1 dirty" after its 20 s, in a
-  full run on a busy machine. Not seen again in over 150 repeats, with v0.1.0 or later. Is it the test,
-  or can a change stay behind although Flush was called? It is being repeated with more output.
+- [x] T6-D44 A file that is written once and then stays open was not uploaded after 30 s, only when it was
+  closed or something else changed in the space. Also in v0.1.0; there `ospacefs sync` helps.
+  **Done 2026-12-26** (4a38232). A program that writes less often than every 30 s can cost up to twice
+  as many requests now, at most about 260,000 a month and space.
+- [ ] T6-D45 `keeper` (`internal/drive/poll.go`) sleeps for 20 times as long as its last check took. If one
+  was slow (busy machine, bad network), that is up to 10 minutes, in which an uploaded file still
+  counts as changed. Also in v0.1.0. Found through `TestUnseenModel/3`. Being fixed on t6-d45, with
+  the question whether it can make needless conflict copies.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
