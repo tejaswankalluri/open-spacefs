@@ -933,7 +933,27 @@ func (d *Drive) Flush(ctx context.Context) error {
 	if err := d.halted(); held(err) {
 		return fmt.Errorf("%w: %w", ErrNotUploaded, err)
 	}
-	return d.do(ctx, func(ctx context.Context, e *engine) error { return e.ing.Flush(ctx) })
+	return d.do(ctx, func(ctx context.Context, e *engine) error { return d.flush(ctx, e) })
+}
+
+// flush is Flush for one engine. If the upload has stopped for a reason that Drive.halt
+// does not have, or not any more, it is asked to try again first, as ask does: that
+// clears the halt before the upload hears of it.
+func (d *Drive) flush(ctx context.Context, e *engine) error {
+	err := e.ing.Flush(ctx)
+	if !errors.Is(err, ingest.ErrStopped) || Classify(err) != Stop || held(d.halted()) {
+		return err
+	}
+	was := e.ing.Stats().Stopped
+	e.ing.Resume()
+	for end := time.Now().Add(time.Second); was != nil && e.ing.Stats().Stopped == was && time.Now().Before(end); {
+		select {
+		case <-time.After(time.Millisecond):
+		case <-ctx.Done():
+			return err
+		}
+	}
+	return e.ing.Flush(ctx)
 }
 
 // Close closes the Drive. It waits for the upload of what is pending until ctx
@@ -1001,7 +1021,7 @@ func (d *Drive) finish(ctx context.Context, e *engine) error {
 		case <-time.After(min(d.cfg.Poll, time.Second)):
 		}
 	}
-	return e.ing.Flush(ctx)
+	return d.flush(ctx, e)
 }
 
 // Status says how the drive is, for people.
