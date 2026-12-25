@@ -103,7 +103,7 @@ func (d *Drive) maintain() {
 	// after a stop that was not clean.
 	u := &upkeep{advanced: now, checked: now, trunc: checkpoint.Truncator{
 		Store: checkpoint.Store{Backend: d.cfg.Backend, Space: d.cfg.Space},
-		// Delete stays off until the soak test of T6-16 has passed.
+		// It only plans. Package collector has the one that deletes.
 	}}
 	t := time.NewTicker(d.cfg.Upkeep)
 	defer t.Stop()

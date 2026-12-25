@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +23,7 @@ const (
 	rootTrust   = time.Minute
 	// fruitless is how often ROOT may be too old already when it arrives.
 	fruitless = 3
+	listPage  = 1000
 )
 
 // TruncatePlan says what may be done about the log at one moment, by the rules of
@@ -33,6 +36,10 @@ type TruncatePlan struct {
 	// Wait is about how long it takes until more can be done, 0 if that depends on
 	// the next checkpoint.
 	Wait time.Duration
+
+	// Deleted and Bytes are how many segments Run has deleted, also before an error.
+	Deleted int
+	Bytes   int64
 }
 
 // Truncator deletes the segments of a log that a checkpoint has replaced. Keep one
@@ -44,8 +51,17 @@ type Truncator struct {
 	Store Store
 	// Delete allows Run to do anything at all.
 	Delete bool
+	// Keep is for how long a segment stays after it was stored. Less than TruncateGrace
+	// changes nothing, as each one stays for that long below the floor. Nobody needs the
+	// segments. But should a checkpoint be wrong in a way that Verify can't see, they are
+	// what is left to put it right.
+	Keep time.Duration
+	// Check is asked about each ROOT by which something is going to be done. An error ends
+	// Run. May be nil.
+	Check func(*metalog.StoredRoot) error
+	// Clock is that of this machine. Nil is time.Now, anything else is for tests.
+	Clock func() time.Time
 
-	clock  func() time.Time // of this machine, for tests
 	mu     sync.Mutex
 	oldest *metalog.StoredRoot
 }
@@ -63,9 +79,17 @@ func (t *Truncator) Saw(root *metalog.StoredRoot) {
 	t.oldest = root
 }
 
+// Oldest returns what Saw has kept, or nil. LogID, LogFloor and Written of it are enough
+// for Saw in the next process.
+func (t *Truncator) Oldest() *metalog.StoredRoot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.oldest
+}
+
 func (t *Truncator) now() time.Time {
-	if t.clock != nil {
-		return t.clock()
+	if t.Clock != nil {
+		return t.Clock()
 	}
 	return time.Now()
 }
@@ -108,15 +132,53 @@ func (t *Truncator) Plan(ctx context.Context) (*metalog.StoredRoot, TruncatePlan
 		return nil, TruncatePlan{}, fmt.Errorf("checkpoint: list segments: %w", err)
 	}
 	stale := len(objs) > 0 && objs[0].Key < metalog.SegmentKey(t.Store.Space, root.LogFloor)
-	t.mu.Lock()
-	earlier := t.oldest
-	t.mu.Unlock()
-	plan, err := planTruncate(root, earlier, stale, local)
+	plan, err := planTruncate(root, t.Oldest(), stale, local)
+	if err == nil && plan.RaiseTo > 0 && t.Keep > metalog.TruncateGrace {
+		plan.RaiseTo, err = t.oldEnough(ctx, root)
+	}
 	return root, plan, err
 }
 
-// Run does what Plan says: it raises the log floor to the checkpoint, or, two days
-// later, deletes the segments below the floor. Before it raises the floor it reads
+// oldEnough returns the highest floor below which all segments were stored long enough
+// ago, 0 if that is not above the present one. The time that they stay below the floor
+// counts. If the listing lacks some, they go a bit earlier, but the checkpoint covers all
+// that are below it.
+func (t *Truncator) oldEnough(ctx context.Context, root *metalog.StoredRoot) (uint64, error) {
+	prefix, end := metalog.LogPrefix(t.Store.Space), metalog.SegmentKey(t.Store.Space, root.Checkpoint.Seq)
+	for after := ""; ; {
+		objs, err := t.Store.Backend.ListAfter(ctx, prefix, after, listPage)
+		if err != nil {
+			return 0, fmt.Errorf("checkpoint: list segments: %w", err)
+		}
+		for _, x := range objs {
+			if x.Key < end && !x.ModTime.IsZero() && root.At.Sub(x.ModTime) >= t.Keep-metalog.TruncateGrace {
+				continue
+			}
+			seq, err := strconv.ParseUint(strings.TrimPrefix(x.Key, prefix), 16, 64)
+			if err != nil {
+				return 0, fmt.Errorf("checkpoint: %s is no segment", x.Key)
+			}
+			if seq = min(seq, root.Checkpoint.Seq); seq > root.LogFloor {
+				return seq, nil
+			}
+			return 0, nil
+		}
+		if len(objs) == 0 {
+			return 0, nil // that of the checkpoint is always there, so the listing is wrong
+		}
+		after = objs[len(objs)-1].Key
+	}
+}
+
+func (t *Truncator) check(root *metalog.StoredRoot) error {
+	if t.Check == nil {
+		return nil
+	}
+	return t.Check(root)
+}
+
+// Run does what Plan says: it raises the log floor, at most to the checkpoint, or, two
+// days later, deletes the segments below the floor. Before it raises the floor it reads
 // the whole checkpoint, because from then on nothing else holds what the old
 // segments said. After metalog.ErrRootChanged call it again.
 func (t *Truncator) Run(ctx context.Context) (TruncatePlan, error) {
@@ -130,7 +192,8 @@ func (t *Truncator) Run(ctx context.Context) (TruncatePlan, error) {
 	case plan.RaiseTo > 0:
 		return plan, t.raise(ctx, root, plan.RaiseTo)
 	case plan.DeleteBelow > 0:
-		return plan, t.deleteBelow(ctx, root, plan.DeleteBelow)
+		err = t.deleteBelow(ctx, root, plan.DeleteBelow, &plan)
+		return plan, err
 	}
 	return plan, nil
 }
@@ -138,6 +201,9 @@ func (t *Truncator) Run(ctx context.Context) (TruncatePlan, error) {
 func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor uint64) error {
 	if _, err := root.ServerTime(t.now()); err != nil {
 		return err // before all the work
+	}
+	if err := t.check(root); err != nil {
+		return err
 	}
 	r, err := OpenReader(ctx, t.Store, root, 0)
 	if err != nil {
@@ -153,6 +219,9 @@ func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor u
 	}
 	if now.LogFloor != root.LogFloor || !sameCheckpoint(now, root) {
 		return fmt.Errorf("%w while the checkpoint was read", metalog.ErrRootChanged)
+	}
+	if err := t.check(now); err != nil {
+		return err
 	}
 	at, err := now.ServerTime(t.now())
 	if err != nil {
@@ -173,8 +242,8 @@ func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor u
 // must stay. So no DELETE is sent with a ROOT that is older than rootTrust by one of
 // the local clocks. These may stand still while the machine sleeps, or it may sleep
 // while a DELETE is on its way; the server's time in the answer shows that. Then
-// this one may have hit the new log, but no other does.
-func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, floor uint64) error {
+// this one may have hit the new log, but no other does. It counts in did.
+func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, floor uint64, did *TruncatePlan) error {
 	b, prefix, end := t.Store.Backend, metalog.LogPrefix(t.Store.Space), metalog.SegmentKey(t.Store.Space, floor)
 	for tries := 0; ; tries++ {
 		if tries == fruitless {
@@ -198,6 +267,9 @@ func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, f
 		if now.LogID != root.LogID || now.LogFloor < floor {
 			return fmt.Errorf("%w: the space now has log %s", metalog.ErrForked, now.LogID)
 		}
+		if err := t.check(now); err != nil {
+			return err
+		}
 		for _, x := range objs {
 			if x.Key >= end {
 				return nil
@@ -210,6 +282,8 @@ func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, f
 				return fmt.Errorf("checkpoint: delete %s: %w", x.Key, err)
 			}
 			tries = -1
+			did.Deleted++
+			did.Bytes += x.Size
 			if at.Time().IsZero() || at.Time().Sub(now.At).Abs() > rootTrust {
 				break
 			}

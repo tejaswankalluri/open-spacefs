@@ -42,6 +42,7 @@ type history struct {
 	remaps []*metalog.RemapRecord
 	past   []replaced
 	pages  map[pack.Hash][]metalog.Chunk // of the chunk lists that were stored
+	old    map[uint64][]byte             // segments that were deleted, for one that begins anew
 }
 
 // replaced is content that was in a file until some time.
@@ -51,7 +52,7 @@ type replaced struct {
 }
 
 func newHistory() *history {
-	return &history{files: map[uint64]metalog.Content{}, states: map[pack.ID]metalog.PackState{}, pages: map[pack.Hash][]metalog.Chunk{}}
+	return &history{files: map[uint64]metalog.Content{}, states: map[pack.ID]metalog.PackState{}, pages: map[pack.Hash][]metalog.Chunk{}, old: map[uint64][]byte{}}
 }
 
 // catchUp reads the segments that are new.
@@ -59,12 +60,15 @@ func (h *history) catchUp(t testing.TB, b *store.Memory, now time.Time) {
 	t.Helper()
 	for {
 		seq := uint64(len(h.segs)) + 1
-		rc, err := b.Get(ctx, metalog.SegmentKey(testSpace, seq), 0, 0)
-		if store.IsNotFound(err) {
-			return
+		data := h.old[seq]
+		if data == nil {
+			rc, err := b.Get(ctx, metalog.SegmentKey(testSpace, seq), 0, 0)
+			if store.IsNotFound(err) {
+				return
+			}
+			check(t, err)
+			data = must[[]byte](t)(io.ReadAll(rc))
 		}
-		check(t, err)
-		data := must[[]byte](t)(io.ReadAll(rc))
 		s := must[*metalog.Segment](t)(metalog.DecodeSegment(data, seq))
 		h.segs = append(h.segs, s)
 		eachRecord(s, func(r metalog.Record) {

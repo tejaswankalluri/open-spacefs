@@ -275,6 +275,9 @@
 // does not send its time, or the local clock is more than 15 minutes off, nothing is
 // deleted.
 //
+// With Truncator.Keep the floor stays lower, so that a segment is that old when it goes.
+// Package collector runs it, under its lease.
+//
 // # A space that is deleted and made again
 //
 // The new one has another log id, but the same keys for its segments and ROOT. The

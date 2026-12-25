@@ -68,9 +68,7 @@ func (w *world) config() Config {
 }
 
 func (m *machine) upToDate(ctx context.Context) (metalog.Position, error) {
-	if err := m.log.CatchUp(ctx); err != nil {
-		return metalog.Position{}, err
-	}
+	m.catchUp()
 	return m.log.Position(ctx)
 }
 

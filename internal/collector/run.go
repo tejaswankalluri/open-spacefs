@@ -51,8 +51,6 @@ type Options struct {
 	Rules      Rules
 	// Checkpoint makes a checkpoint now if there is anything new.
 	Checkpoint func(context.Context) error
-	// Saw is told of each ROOT, see checkpoint.Truncator.Saw. May be nil.
-	Saw func(*metalog.StoredRoot)
 	// News is told what a person has to know. It is in Status too. May be nil.
 	News   func(News)
 	Logger *slog.Logger
@@ -81,11 +79,13 @@ type Order struct {
 type Report struct {
 	Plan *Plan // the last one, nil if there was none
 
-	Retired int   // packs that begin to wait at the next sweep
-	GivenUp int   // packs whose wait is over
-	Barred  int   // packs that nobody has named and nobody can name any more
-	Deleted int   // objects
-	Freed   int64 // their bytes
+	Retired int // packs that begin to wait at the next sweep
+	GivenUp int // packs whose wait is over
+	Barred  int // packs that nobody has named and nobody can name any more
+	Deleted int // packs
+	// Segments of the log that a checkpoint has replaced.
+	Segments int
+	Freed    int64 // bytes of both
 
 	more bool // the next sweep can go on with something at once
 }
@@ -130,6 +130,7 @@ type Collector struct {
 
 	stream metalog.ID // of the transactions, for Run
 	n      uint64
+	trunc  *checkpoint.Truncator
 
 	write sync.Mutex // held while the file is written
 	mu    sync.Mutex // for f; what its pointers and maps lead to never changes
@@ -166,6 +167,10 @@ func Open(o Options) (*Collector, error) {
 		f.Generation, f.Memory = o.Generation, f.Memory.rebuilt()
 	}
 	c.f = *f
+	c.trunc = &checkpoint.Truncator{Store: o.Store, Delete: true, Clock: o.Clock}
+	if x := f.Floor; x != nil {
+		c.trunc.Saw(&metalog.StoredRoot{Root: metalog.Root{LogID: x.LogID, LogFloor: x.Seq}, Written: time.UnixMilli(x.Seen)})
+	}
 	return c, nil
 }
 
@@ -274,6 +279,9 @@ func (c *Collector) finish(ctx context.Context, rep *Report, err error) error {
 			f.Fails++
 		}
 		f.Next = c.o.Clock().Add(wait).UnixMilli()
+		if r := c.trunc.Oldest(); r != nil {
+			f.Floor = &floor{r.LogID, r.LogFloor, r.Written.UnixMilli()}
+		}
 	}
 	serr := c.update(note)
 	if serr != nil { // a full disk must not lead to one sweep after the other
@@ -336,7 +344,7 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 	if _, err := c.hold(ctx, plan.LogID, o.TakeLease, false); err != nil {
 		return err
 	}
-	return c.act(ctx, plan, rep)
+	return c.act(ctx, plan, rules, rep)
 }
 
 // sweep calls Sweep, and again if something came in between.

@@ -77,8 +77,8 @@ func epoch(l *metalog.Lease) uint64 {
 // root reads ROOT.
 func (c *Collector) root(ctx context.Context) (*metalog.StoredRoot, error) {
 	r, err := metalog.LoadRoot(ctx, c.o.Store.Backend, c.o.Store.Space)
-	if err == nil && c.o.Saw != nil {
-		c.o.Saw(r)
+	if err == nil {
+		c.trunc.Saw(r)
 	}
 	return r, err
 }

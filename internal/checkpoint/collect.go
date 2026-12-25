@@ -106,7 +106,6 @@ func (s Store) Follow(ctx context.Context, from metalog.Position, fn func(*metal
 // logEnd returns the last segment after seq, or seq if there is none. If the
 // listing has a gap, that is the end only if the segment does not exist.
 func (c *client) logEnd(ctx context.Context, seq uint64) (uint64, error) {
-	const listPage = 1000
 	exists := func(seq uint64) (ok bool, err error) {
 		err = retry(ctx, func(ctx context.Context, _ func(int64)) error {
 			_, err := c.b.Stat(ctx, metalog.SegmentKey(c.space, seq))

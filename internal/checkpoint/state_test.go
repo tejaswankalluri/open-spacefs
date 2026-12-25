@@ -46,7 +46,7 @@ func serverClock(t testing.TB, b *store.Memory) func() time.Time {
 // four days.
 func truncate(t testing.TB, b *store.Memory) {
 	t.Helper()
-	tr := &Truncator{Store: Store{b, testSpace}, Delete: true, clock: serverClock(t, b)}
+	tr := &Truncator{Store: Store{b, testSpace}, Delete: true, Clock: serverClock(t, b)}
 	for range 4 {
 		pass(t, b, metalog.TruncateGrace+time.Minute)
 		must[TruncatePlan](t)(tr.Run(ctx))
@@ -496,7 +496,7 @@ func TestTruncate(t *testing.T) {
 	if _, err := (&Truncator{Store: st}).Run(ctx); !errors.Is(err, ErrDeletionOff) {
 		t.Fatal(err)
 	}
-	tr := &Truncator{Store: st, Delete: true, clock: serverClock(t, w.b)}
+	tr := &Truncator{Store: st, Delete: true, Clock: serverClock(t, w.b)}
 	refused := func(want error) {
 		t.Helper()
 		old := rootBytes(t, w.b)
@@ -521,9 +521,9 @@ func TestTruncate(t *testing.T) {
 	refused(ErrCorrupt)
 	check(t, w.b.Put(ctx, key, bytes.NewReader(body), int64(len(body))))
 	// Nor does one without a clock that can be trusted.
-	tr.clock = func() time.Time { return loadRoot(t, w.b).At.Add(time.Hour) }
+	tr.Clock = func() time.Time { return loadRoot(t, w.b).At.Add(time.Hour) }
 	refused(metalog.ErrClock)
-	tr.clock = serverClock(t, w.b)
+	tr.Clock = serverClock(t, w.b)
 	// Or if there is another one after the check.
 	f := &flaky{Backend: w.b}
 	var other atomic.Bool
@@ -563,7 +563,7 @@ func TestTruncate(t *testing.T) {
 	}
 	// ROOT changes every hour, as with a busy lease. Another machine takes a look
 	// once, long before it could do something.
-	second := &Truncator{Store: st, clock: tr.clock}
+	second := &Truncator{Store: st, Clock: tr.Clock}
 	_, _, err = second.Plan(ctx)
 	check(t, err)
 	for range 47 {
@@ -573,7 +573,7 @@ func TestTruncate(t *testing.T) {
 	step(TruncatePlan{Wait: 1}, before)
 	pass(t, w.b, time.Hour+time.Minute)
 	// One that starts now cannot know how old the floor is. This one does.
-	if _, plan, err := (&Truncator{Store: st, clock: tr.clock}).Plan(ctx); err != nil || plan.Wait == 0 {
+	if _, plan, err := (&Truncator{Store: st, Clock: tr.Clock}).Plan(ctx); err != nil || plan.Wait == 0 {
 		t.Errorf("%+v, %v", plan, err)
 	}
 	if _, plan, err := second.Plan(ctx); err != nil || plan.DeleteBelow != ck {
@@ -593,12 +593,51 @@ func TestTruncate(t *testing.T) {
 	check(t, openReader(t, w.b).Verify(ctx))
 }
 
+// TestKeep: the floor is only raised to where the segments are old enough, and never
+// above the checkpoint.
+func TestKeep(t *testing.T) {
+	w := memWorld(t, 32)
+	const day = 24 * time.Hour
+	old := loadRoot(t, w.b).Checkpoint.Seq
+	tr := &Truncator{Store: Store{w.b, testSpace}, Delete: true, Clock: serverClock(t, w.b), Keep: 14 * day}
+	plan := func() uint64 {
+		t.Helper()
+		_, p, err := tr.Plan(ctx)
+		check(t, err)
+		return p.RaiseTo
+	}
+	pass(t, w.b, 12*day-time.Hour)
+	if to := plan(); to != 0 {
+		t.Errorf("raise to %d, but nothing is old", to)
+	}
+	next := loadEnd(t, w.b) + 1
+	w.run(20)
+	pass(t, w.b, 2*time.Hour)
+	if to := plan(); to != old {
+		t.Errorf("raise to %d, the checkpoint is %d", to, old)
+	}
+	writeCheckpoint(t, w)
+	if to := plan(); to != next {
+		t.Errorf("raise to %d, but %d is the first that is new", to, next)
+	}
+	tr.Store.Backend = &noList{Backend: w.b}
+	if to := plan(); to != 0 {
+		t.Errorf("raise to %d by a listing that is empty", to)
+	}
+}
+
+type noList struct{ store.Backend }
+
+func (*noList) ListAfter(context.Context, string, string, int) ([]store.ObjectInfo, error) {
+	return nil, nil
+}
+
 // TestTruncateNewSpace: the space is deleted and made again while the segments of
 // the old one are being deleted.
 func TestTruncateNewSpace(t *testing.T) {
 	w := memWorld(t, 30)
 	f := &flaky{Backend: w.b}
-	tr := &Truncator{Store: Store{f, testSpace}, Delete: true, clock: serverClock(t, w.b)}
+	tr := &Truncator{Store: Store{f, testSpace}, Delete: true, Clock: serverClock(t, w.b)}
 	must[TruncatePlan](t)(tr.Run(ctx))
 	pass(t, w.b, metalog.TruncateGrace+time.Minute)
 	other := newWorld(t, 31, metalog.NewMemState())
@@ -631,7 +670,7 @@ func TestNewSpaceBetweenDeletes(t *testing.T) {
 	for _, onItsWay := range []bool{false, true} {
 		w := memWorld(t, 30)
 		f := &flaky{Backend: w.b}
-		tr := &Truncator{Store: Store{f, testSpace}, Delete: true, clock: serverClock(t, w.b)}
+		tr := &Truncator{Store: Store{f, testSpace}, Delete: true, Clock: serverClock(t, w.b)}
 		must[TruncatePlan](t)(tr.Run(ctx))
 		pass(t, w.b, metalog.TruncateGrace+time.Minute)
 		renew := func() {
@@ -641,7 +680,7 @@ func TestNewSpaceBetweenDeletes(t *testing.T) {
 		deletes, want := 0, n
 		if onItsWay {
 			still := loadRoot(t, w.b).At
-			tr.clock = func() time.Time { return still }
+			tr.Clock = func() time.Time { return still }
 			want--
 		}
 		f.before = func(_ int64, op, _ string) error {
@@ -657,9 +696,9 @@ func TestNewSpaceBetweenDeletes(t *testing.T) {
 			if op == "delete" && !onItsWay && !slept {
 				slept = true
 				// The answer arrives, and then the machine sleeps.
-				clock := tr.clock
-				tr.clock = func() time.Time {
-					if tr.clock = clock; true {
+				clock := tr.Clock
+				tr.Clock = func() time.Time {
+					if tr.Clock = clock; true {
 						renew()
 					}
 					return clock()
@@ -679,16 +718,16 @@ func TestNewSpaceBetweenDeletes(t *testing.T) {
 // on for ever. If the server stops telling its time, ROOT is read for each DELETE.
 func TestDeleteWithOldRoot(t *testing.T) {
 	w := memWorld(t, 30)
-	tr := &Truncator{Store: Store{w.b, testSpace}, Delete: true, clock: serverClock(t, w.b)}
+	tr := &Truncator{Store: Store{w.b, testSpace}, Delete: true, Clock: serverClock(t, w.b)}
 	must[TruncatePlan](t)(tr.Run(ctx))
 	root, before := loadRoot(t, w.b), loadEnd(t, w.b)
 	now := time.Now()
-	tr.clock = func() time.Time { now = now.Add(2 * time.Minute); return now }
-	if err := tr.deleteBelow(ctx, root, root.LogFloor); err == nil || loadEnd(t, w.b) != before {
+	tr.Clock = func() time.Time { now = now.Add(2 * time.Minute); return now }
+	if err := tr.deleteBelow(ctx, root, root.LogFloor, &TruncatePlan{}); err == nil || loadEnd(t, w.b) != before {
 		t.Errorf("%v, %d of %d segments left", err, loadEnd(t, w.b), before)
 	}
 	roots, deletes := 0, 0
-	tr.clock = nil
+	tr.Clock = nil
 	tr.Store.Backend = &noTime{&flaky{Backend: w.b, before: func(_ int64, op, key string) error {
 		if op == "delete" {
 			deletes++
@@ -697,7 +736,7 @@ func TestDeleteWithOldRoot(t *testing.T) {
 		}
 		return nil
 	}}}
-	check(t, tr.deleteBelow(ctx, root, root.LogFloor))
+	check(t, tr.deleteBelow(ctx, root, root.LogFloor, &TruncatePlan{}))
 	if deletes != int(root.LogFloor-1) || roots < deletes {
 		t.Errorf("%d DELETEs, ROOT read %d times", deletes, roots)
 	}
