@@ -183,6 +183,7 @@ func (d *diskTier) load() error {
 	}
 	d.segs.Store(&table) // from here on close() closes the files
 	newest := [numKinds]*loaded{}
+	recs := map[*segment]*loaded{}
 	for _, l := range found {
 		s, cost := l.seg, sealedCost(l.size)
 		switch {
@@ -208,7 +209,7 @@ func (d *diskTier) load() error {
 		s.charge = cost
 		d.charge(cost)
 		d.sealed[s.kind] = append(d.sealed[s.kind], s)
-		newest[s.kind] = l
+		newest[s.kind], recs[s] = l, l
 	}
 
 	// The budget may have been lowered since the last run.
@@ -217,6 +218,15 @@ func (d *diskTier) load() error {
 	for kind, l := range newest {
 		if l != nil {
 			d.resume(segKind(kind), l)
+		}
+	}
+	// The segments for unread chunks were left short as well. They are in probation now;
+	// unless they are used again, each start would leave two more.
+	for _, kind := range []segKind{kindAhead, kindSaved} {
+		for _, s := range slices.Backward(d.sealed[kindProbation]) {
+			if d.resume(kind, recs[s]); d.active[kind] != nil {
+				break
+			}
 		}
 	}
 	// Give segments left open by a crash a footer, so they are walked only once.
@@ -278,11 +288,12 @@ func (d *diskTier) loadSegment(l *loaded) (err error) {
 	return nil
 }
 
-// resume reopens the newest segment of a queue for appending, so that restarts
-// do not leave a trail of part-filled files.
+// resume reopens a segment for appending as one of the given kind, so that restarts do
+// not leave a trail of part-filled files.
 func (d *diskTier) resume(kind segKind, l *loaded) {
-	s, list := l.seg, d.sealed[kind]
-	if len(list) == 0 || list[len(list)-1] != s { // evicted meanwhile
+	s, from := l.seg, l.seg.kind
+	i := slices.Index(d.sealed[from], s)
+	if i < 0 { // evicted meanwhile
 		return
 	}
 	s.records = l.recs
@@ -293,8 +304,8 @@ func (d *diskTier) resume(kind segKind, l *loaded) {
 		}
 		return
 	}
-	d.sealed[kind] = list[:len(list)-1]
-	d.active[kind] = s
+	d.sealed[from] = slices.Delete(d.sealed[from], i, i+1)
+	d.active[kind], s.kind = s, kind
 	d.charge(d.segCost() - s.charge)
 	s.charge = d.segCost()
 }
