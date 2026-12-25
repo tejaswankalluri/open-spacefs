@@ -100,6 +100,7 @@ func (g *Ingest) planLoop() {
 		start := time.Now()
 		g.mu.Lock()
 		g.steps = slices.DeleteFunc(g.steps, func(s *step) bool { return s.state == stepSettled })
+		g.replaceParked(start)
 		for _, s := range g.steps {
 			if g.building >= g.cfg.Builders {
 				break
@@ -189,6 +190,8 @@ func (g *Ingest) runBuild(s *step, base *metalog.Content) {
 		s.w.prep = p
 		if p.isRaw {
 			g.rawBytes += int64(len(p.raw))
+		} else {
+			g.releaseKept(s)
 		}
 		g.data.want(p.packs)
 		g.meta.want(p.meta)
@@ -227,6 +230,10 @@ func (g *Ingest) park(s *step, err error) {
 		return
 	}
 	g.parkLocked(s, err)
+	if g.replaceParkedStep(s, time.Now()) {
+		g.mu.Unlock()
+		return
+	}
 	e := g.event(Parked, s, err)
 	g.progress()
 	g.mu.Unlock()
@@ -245,6 +252,7 @@ func (g *Ingest) parkLocked(s *step, err error) {
 		s.state = stepParked
 		g.parked++
 		g.lastErr = err
+		g.releaseKept(s)
 	}
 }
 
@@ -309,6 +317,7 @@ func (g *Ingest) commitLoop() {
 		if !g.prepareSmall() || !g.checkNumbers() {
 			continue
 		}
+		g.checkPacks()
 		start := time.Now()
 		if g.formGroup(); g.isOpen() {
 			last = start
@@ -422,8 +431,11 @@ func (g *Ingest) report() {
 	for _, n := range notices {
 		e := n.Event
 		text := "ingest: a change cannot be uploaded and stays in the write log"
-		if e.Kind == Refused {
+		switch e.Kind {
+		case Refused:
 			text = "ingest: a change is not carried out"
+		case Delayed:
+			text = "ingest: a change is not uploaded yet"
 		}
 		g.cfg.Logger.Error(text, "ino", e.Ino, "name", e.Name, "op", e.Op, "err", e.Err)
 		g.cfg.OnEvent(e)
@@ -519,6 +531,7 @@ func (g *Ingest) prepareSmall() bool {
 				p.content = metalog.NewContent(metalog.InlineChunk(p.raw))
 			}
 			g.cooked(p)
+			g.releaseKept(s)
 		}
 		g.mu.Unlock()
 		return true
@@ -573,6 +586,7 @@ func (g *Ingest) packSmall(small []*step, preps []*prep, raws [][]byte) bool {
 			p.content, p.packs, p.certain = metalog.NewContent(c...), uses, len(c) == 0
 			g.cooked(p)
 			g.data.share(uses, all)
+			g.releaseKept(s)
 		}
 		g.mu.Unlock()
 	}
@@ -621,12 +635,223 @@ func (g *Ingest) ready(s *step, now time.Time) bool {
 	return true
 }
 
-// rebuild throws away the content of s, so that it is made again.
+// rebuild throws away the content of s, so that it is made again. Those of its packs
+// that are fine are kept until then, so that only the rest is uploaded again. If all of a
+// large file were, some pack of it could be too old each time on a slow line.
 func (g *Ingest) rebuild(s *step) {
-	if s.w != nil && s.w.prep != nil {
-		g.discard(s)
-		kick(g.plan)
+	if s.w == nil || s.w.prep == nil {
+		return
 	}
+	kept := s.w.kept
+	if kept == nil {
+		kept = &prep{packs: packSet{}, meta: packSet{}}
+	}
+	g.data.keep(s.w.prep.packs, kept.packs)
+	g.meta.keep(s.w.prep.meta, kept.meta)
+	s.w.kept = nil
+	g.discard(s)
+	s.w.kept = kept
+	kick(g.plan)
+}
+
+// refusedAfter is how many contents of a write have to be made in vain until there is a
+// Delayed event.
+const refusedAfter = 5
+
+// packsRefused is rebuild for a content that cannot land because of its packs. g.mu is
+// held.
+func (g *Ingest) packsRefused(s *step, err error) {
+	if s.w == nil || s.w.prep == nil {
+		return
+	}
+	g.rebuild(s)
+	s.w.refused++
+	if n := s.w.refused - 3; n >= 0 { // usually the second one lands
+		s.w.retry = time.Now().Add(min(backoffMin<<min(n, 6), backoffMax)).UnixNano()
+	}
+	if s.w.refused >= refusedAfter {
+		g.lastErr = fmt.Errorf("%w, %d times: %v", ErrPacksLost, s.w.refused, err)
+		g.repeated = g.lastErr
+	}
+	if s.w.refused == refusedAfter {
+		g.tell(g.event(Delayed, s, g.lastErr))
+	}
+}
+
+// checkPacks looks for contents that the log would refuse, as far as this machine
+// knows, because a pack that they use is not live any more. They are made again. If they
+// were sent, their other packs would be in the log without a use, and the collector gives
+// such packs up much sooner than those that nobody has announced.
+func (g *Ingest) checkPacks() {
+	now := time.Now()
+	type content struct {
+		s *step
+		p *prep
+	}
+	var all []content
+	own := map[pack.ID]*outPack{}
+	g.mu.Lock()
+	for _, s := range g.steps {
+		if s.w == nil || !g.ready(s, now) || s.w.prep.certain {
+			continue
+		}
+		all = append(all, content{s, s.w.prep})
+		for _, packs := range []packSet{s.w.prep.packs, s.w.prep.meta} {
+			for o := range packs {
+				own[o.id] = o
+			}
+		}
+	}
+	g.mu.Unlock()
+	if len(all) == 0 {
+		return
+	}
+
+	bad := map[pack.ID]bool{}
+	var refused []content
+	err := g.cfg.State.View(g.ctx, func(v metalog.View) error {
+		isBad := func(id pack.ID) (bool, error) {
+			b, ok := bad[id]
+			if ok {
+				return b, nil
+			}
+			p, err := v.Pack(id)
+			if err != nil {
+				return false, err
+			}
+			if p == nil {
+				b = own[id] == nil // ours are announced with the content
+			} else {
+				b = p.State != metalog.PackLive
+			}
+			bad[id] = b
+			return b, nil
+		}
+		for _, c := range all {
+			b, err := usesAny(&c.p.content, isBad)
+			if err != nil {
+				return err
+			}
+			if b {
+				refused = append(refused, c)
+			}
+		}
+		return nil
+	})
+	if err != nil { // the log finds out
+		g.failed("look up packs", err)
+	}
+	if len(refused) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for id, b := range bad {
+		if o := own[id]; b && o != nil {
+			o.from.kill(o)
+		}
+	}
+	for _, c := range refused {
+		if c.s.state == stepPending && c.s.w.prep == c.p {
+			g.packsRefused(c.s, metalog.ErrPackNotLive)
+		}
+	}
+}
+
+// usesAny reports whether is holds for a pack that c uses. It asks for each of them.
+func usesAny(c *metalog.Content, is func(pack.ID) (bool, error)) (any bool, err error) {
+	var last pack.ID // neighbours are often in the same one
+	ask := func(id pack.ID) {
+		if err == nil && id != last {
+			var b bool
+			b, err = is(id)
+			any, last = any || b, id
+		}
+	}
+	for i := range c.Chunks {
+		if ref, ok := c.Chunks[i].Ref(); ok {
+			ask(ref.Pack)
+		}
+	}
+	for _, p := range c.Pages {
+		ask(p.Ref.Pack)
+	}
+	for _, id := range c.PagePacks {
+		ask(id)
+	}
+	return any, err
+}
+
+// replaceParked lets the writes go on that are parked but do not matter any more, as a
+// later save of the file has all of it. g.mu is held.
+func (g *Ingest) replaceParked(now time.Time) {
+	if g.parked == 0 {
+		return
+	}
+	for _, s := range g.steps {
+		if s.state == stepParked {
+			g.replaceParkedStep(s, now)
+		}
+	}
+}
+
+func (g *Ingest) replaceParkedStep(s *step, now time.Time) bool {
+	n := s.node
+	if s.held != nil || !g.replaceWrites(n, slices.Index(n.steps, s), func(by *step) bool { return g.eligible(by, now) }) {
+		return false
+	}
+	g.cfg.Logger.Info("ingest: a change that could not be uploaded is replaced by a later save", "ino", g.callerIno(n.base.logIno), "name", n.view.name)
+	return true
+}
+
+// replaceWrites gives the writes of n from the given step on the content of the last one
+// that has all of the file and for which ok holds. They are sent with it. So each still has
+// its place among the changes of the file, and covers only its own records, as before. These
+// are released once what replaces them is in the log. If the process ends before that, the
+// next one tries again what they were. It returns false if that changes nothing.
+func (g *Ingest) replaceWrites(n *node, from int, ok func(*step) bool) bool {
+	to := len(n.steps) - 1
+	for ; to > from; to-- {
+		if x := n.steps[to]; x.kind == stepWrite && x.state == stepPending && x.held == nil && x.w.isWhole() && ok(x) {
+			break
+		}
+	}
+	if to <= from {
+		return false
+	}
+	by := n.steps[to]
+	last := by.seqs[len(by.seqs)-1]
+	all := n.steps[from:to]
+	if slices.ContainsFunc(all, func(x *step) bool {
+		return x.state != stepPending && x.state != stepParked || x.held != nil || x.w != nil && x.w.building
+	}) || !slices.ContainsFunc(all, func(x *step) bool { return x.w != nil && x.w.by < last }) { // or it was tried with this one
+		return false
+	}
+	for _, x := range all {
+		if x.w != nil {
+			g.discard(x)
+			if x.w.own == nil {
+				own := x.w.layer
+				x.w.own = &own
+			}
+			x.w.layer = layer{ext: slices.Clone(by.w.ext), size: by.w.size}
+			x.w.by, x.w.frozen = last, true
+			x.w.retry, x.w.fails = 0, 0
+		}
+		if x.state == stepParked {
+			x.state = stepPending
+			g.parked--
+		}
+	}
+	n.refresh()
+	return true
+}
+
+// isWhole reports whether nothing of the content below shows.
+func (l *layer) isWhole() bool {
+	whole := true
+	l.pieces(0, l.size, func(p piece) { whole = whole && p.kind != pieceBelow })
+	return whole
 }
 
 // seen is the version of a file that the next operation of a group builds on.

@@ -255,11 +255,26 @@
 // retired before the commit lands, the commit is refused and the content made
 // again. The data is in the WAL until then.
 //
+// The packs of a file are announced together with its content, once the last one is
+// stored. The collector gives up what nobody has announced for 14 days, and what is
+// announced and has no use much sooner. So right before the commit the packs are looked
+// up in the State (Ingest.checkPacks). If one is not live, or the log refuses it, only what
+// was in that one is uploaded again: the content is made again, and the chunks of the
+// others are found there (Ingest.rebuild). A file whose upload takes longer than the
+// collector waits cannot land. After some attempts there is an event (ErrPacksLost). The
+// process forgets its packs when it ends, so an unfinished file is then uploaded from the
+// beginning.
+//
 // If the content of a file cannot be made, for example because a committed chunk
 // cannot be read, others go on. It is tried again after 1 s to 1 min, and the user
 // is told once (Delayed). Damaged data in the WAL parks the change. So does a record
 // that is intact but not data of this file, which would be a mistake here: each is
 // read with the header that is on the disk, before its bytes go into a pack.
+//
+// If a later save has all of the file, a parked change does not matter any more. It is
+// sent with the content of that save (Ingest.replaceWrites), and keeps its place and its
+// records. So a commit covers what it always did, and the parked data is only released
+// once the newer is in the log.
 //
 // # Requests
 //

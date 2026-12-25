@@ -37,6 +37,10 @@ var (
 	ErrRemoved = errors.New("ingest: file was removed")
 	// ErrStopped wraps the error that stopped the upload, see Ingest.Resume.
 	ErrStopped = errors.New("ingest: upload stopped")
+	// ErrPacksLost is in a Delayed event: the upload of a file takes so long that the
+	// collector gives up its first packs before the last one is stored. It goes on, with
+	// those packs only.
+	ErrPacksLost = errors.New("ingest: parts of a file were given up before all of it was uploaded")
 	// ErrSmallWAL means that the caps in wal.Options are below what the WAL holds, or
 	// so little above that the upload could not store what it needs to make room.
 	// Open the WAL with larger ones; Config.MaxBytes can be as small as you like.
@@ -309,7 +313,8 @@ const (
 	Refused
 	// Parked: a change with content failed for a reason that should not exist, such
 	// as damage in the WAL. It stays in the WAL and is tried again after a restart;
-	// later changes of the file wait for it.
+	// later changes of the file wait for it. If one of them has all of the file, such as
+	// a save by most programs, it takes the place of the parked one, and all go on.
 	//
 	// Open uses it too, with "unreadable" as Op, for each inode that it set aside
 	// because of a record that this build cannot read: the inode is as the log has
@@ -317,8 +322,8 @@ const (
 	// that the changes of a transaction are sent again, at worst as second copies.
 	Parked
 	// Delayed: the content of a file could not be made ready several times in a
-	// row, for example because a committed part of it cannot be read. Attempts go
-	// on, about once a minute.
+	// row, for example because a committed part of it cannot be read, or was refused
+	// several times, see ErrPacksLost. Attempts go on, about once a minute.
 	Delayed
 )
 

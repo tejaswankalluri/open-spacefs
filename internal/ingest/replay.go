@@ -623,7 +623,7 @@ func (r *replayer) open() {
 		g.open = append(g.open, t)
 		for i, s := range t.steps {
 			if s.w != nil {
-				s.w.frozen = true
+				s.w.frozen, s.node.resent = true, true
 			}
 			if s.kind == stepCreate {
 				i := t.ops[i].(*metalog.Create).Inode

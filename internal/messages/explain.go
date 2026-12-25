@@ -194,6 +194,10 @@ var table = []entry{
 		text: `Too many changes of "{drive}" wait on this computer, so it takes no new ones. The last change was not saved.`, pending: true,
 		next: "Check the internet connection, and keep the drive mounted until files are uploaded. Then save the file again. If nothing is uploaded, look for the reason in: ospacefs logs {drive}",
 	}, {
+		code: "upload-too-slow", errs: []error{ingest.ErrPacksLost},
+		text: `The upload of a large file to "{drive}" takes so long that its first parts are deleted from the bucket before the last one is there. They are uploaded again.`, pending: true,
+		next: "Keep the drive mounted, with a faster internet connection if you can. See which file: ospacefs logs {drive}",
+	}, {
 		// It wraps the reason, which nearly always has an entry above.
 		code: "upload-stopped", errs: []error{ingest.ErrStopped},
 		text: `The upload of "{drive}" has stopped because of an error.`, pending: true,

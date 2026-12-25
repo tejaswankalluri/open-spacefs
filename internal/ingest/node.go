@@ -82,6 +82,15 @@ type write struct {
 	// After a failure the next attempt is at retry.
 	retry int64
 	fails int
+	// kept are packs of a content that was refused. They are fine themselves, so what
+	// is made in its place finds its chunks there. refused counts the refusals.
+	kept    *prep
+	refused int
+	// If the write was parked, and a later save has all of the file, it is sent with
+	// the content of that save, see replaceWrites. own is what it wrote itself, and by
+	// is the last record of that save.
+	own *layer
+	by  uint64
 }
 
 // nameEdit says what a pending change put under a name; nil removes the entry.
@@ -154,6 +163,10 @@ type node struct {
 	// hidden is set if the user sees a newer node of the same file, without the
 	// content that is pending here. So it must go beside the file.
 	hidden bool
+	// resent is set until the outcome of a write that an earlier process has sent. It can
+	// have the content of a later save, see replaceWrites, and those between them do not
+	// fit on that.
+	resent bool
 	// landing is set, only until load returns to its caller, if n is a copy that a
 	// change from here has just become, see Ingest.copyLanding.
 	landing *LandingError
@@ -791,6 +804,16 @@ func (g *Ingest) discard(s *step) {
 	if s.w != nil && s.w.prep != nil {
 		g.releasePrep(s.w.prep)
 		s.w.prep = nil
+	}
+	g.releaseKept(s)
+}
+
+// releaseKept ends the use of what rebuild has kept, now that the content is made or is
+// not needed any more.
+func (g *Ingest) releaseKept(s *step) {
+	if s.w != nil && s.w.kept != nil {
+		g.releasePrep(s.w.kept)
+		s.w.kept = nil
 	}
 }
 
