@@ -169,6 +169,7 @@ func TestCreditStuck(t *testing.T) {
 	// trickle saves a small file every second, for 10 minutes.
 	trickle := func(t *testing.T, b *netStore, m *machine) {
 		t.Helper()
+		b.latency = 450 * time.Millisecond // without, the log may take a commit in two parts
 		before := b.commits.Load() + b.packs.Load()
 		for i := range 600 {
 			m.save(root, fmt.Sprint(i), []byte("x"))
@@ -344,7 +345,7 @@ func TestFullVariants(t *testing.T) {
 				heavy(t)
 				b := newStore(t)
 				o := wal.Options{SegmentSize: 128 << 10, MaxBytes: 1 << 20}
-				m := diskMachine(t, b, t.TempDir(), o, &gate{}, func(c *Config) { c.FullWait = -1 })
+				m := diskMachine(t, b, t.TempDir(), o, &gate{}, func(c *Config) { c.FullWait = time.Second })
 				defer m.stop()
 				w := &world{m: m}
 				m.mkdir(root, "dir")
