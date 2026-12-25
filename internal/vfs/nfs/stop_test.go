@@ -3,6 +3,7 @@ package nfs
 // What happens with changes that are not uploaded when the daemon ends.
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"io/fs"
@@ -120,6 +121,70 @@ func TestStopCompletesTheCopies(t *testing.T) {
 	dir := t.TempDir()
 	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 100 * time.Millisecond}), 20*time.Second)
 	wantKept(t, dir, map[string]string{"long": long[:testBS+1] + "x" + long[testBS+2:]})
+}
+
+// The parts that are missing in a file that a program was not done with are filled in, but
+// it stays incomplete.
+func TestHalfStaysIncomplete(t *testing.T) {
+	old := strings.Repeat("o", int(testBS)*2)
+	fx, st := seedFaulty(t, map[string][]byte{"a": []byte(old)})
+	fx.b.w.InUse = func(*writes.Entry) bool { return true }
+	st.Inject(&scaletest.Fault{Op: scaletest.OpPut})
+	change(t, fx, "/a", testBS, "x")
+	dir := t.TempDir()
+	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 100 * time.Millisecond}), 20*time.Second)
+	wantKept(t, dir, map[string]string{"a.incomplete": old[:testBS] + "x" + old[testBS+1:]})
+}
+
+// One file that cannot be completed does not keep the others from it.
+func TestStopWithADamagedFile(t *testing.T) {
+	files, want := map[string][]byte{}, map[string]string{}
+	for _, name := range []string{"bad", "a", "b", "c", "d", "e"} {
+		data := bytes.Repeat([]byte(name), int(testBS)+10)[:testBS+10]
+		files[name] = data
+		want[name] = string(data[:testBS]) + "x" + string(data[testBS+1:])
+	}
+	fx, st := seedFaulty(t, files)
+	bad := payloadKey(files["bad"][:testBS])
+	st.Inject(&scaletest.Fault{Op: scaletest.OpPut})
+	st.Inject(&scaletest.Fault{Op: scaletest.OpGet, Match: func(key string) bool { return strings.HasSuffix(key, bad) }})
+	for name := range files {
+		change(t, fx, "/"+name, testBS, "x")
+	}
+	want["bad.incomplete"] = strings.Repeat("\x00", int(testBS)) + want["bad"][testBS:]
+	delete(want, "bad")
+	dir := t.TempDir()
+	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 100 * time.Millisecond}), 20*time.Second)
+	if got := kept(t, dir); !maps.Equal(got, want) {
+		t.Errorf("kept %q", slices.Sorted(maps.Keys(got)))
+	}
+}
+
+// Only the owner may read what is kept, and a hole at the end is part of the file.
+func TestKeptFile(t *testing.T) {
+	fx, st := seedFaulty(t, nil)
+	st.Inject(&scaletest.Fault{Op: scaletest.OpPut})
+	create(t, fx, "/d/a")
+	ent := write(t, fx, "/d/a", "data")
+	if err := fx.b.w.Truncate(ent, testBS+100); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "unsaved")
+	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 100 * time.Millisecond}), 20*time.Second)
+	wantKept(t, dir, map[string]string{"d/a": "data" + strings.Repeat("\x00", int(testBS)+96)})
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err == nil && info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s: %v", p, info.Mode())
+		}
+		return err
+	})
+	if err != nil {
+		t.Error(err)
+	}
 }
 
 // The copy is there before anything is uploaded, and gone when that has worked. Uploads
@@ -293,7 +358,8 @@ func TestStopWithoutProgress(t *testing.T) {
 	if n := st.Snapshot().Of(scaletest.OpPut) - before; n > 20 { // 100 sweeps
 		t.Errorf("%d uploads in a second", n)
 	}
+	// Stop tries it again more often than its patience lasts, as in the daemon.
 	dir := t.TempDir()
-	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 500 * time.Millisecond}), 5*time.Second)
+	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 600 * time.Millisecond, MaxWait: 100 * time.Millisecond}), 5*time.Second)
 	wantKept(t, dir, map[string]string{"a": "data"})
 }

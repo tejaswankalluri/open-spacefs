@@ -87,6 +87,7 @@ type StopOptions struct {
 	Dir      string          // gets a folder with them, see pipeline.UnsavedDir
 	Patience time.Duration   // how long the uploads may make no progress
 	GiveUp   <-chan struct{} // closed if there is no time to upload anything more
+	MaxWait  time.Duration   // the longest pause between two tries; 0 = default
 }
 
 // saved is the copy of a file in the folder.
@@ -124,7 +125,10 @@ func (w *Registry) Stop(o StopOptions) {
 	}()
 
 	s := &stop{w: w, dir: o.Dir, copies: map[*Entry]saved{}}
-	for wait := 200 * time.Millisecond; ; wait = min(wait*2, 5*time.Second) {
+	if o.MaxWait <= 0 {
+		o.MaxWait = 5 * time.Second
+	}
+	for wait := min(200*time.Millisecond, o.MaxWait); ; wait = min(wait*2, o.MaxWait) {
 		ok := s.saveAll()
 		if ok {
 			s.upload(ctx)
@@ -316,7 +320,7 @@ func (s *stop) complete() {
 		case err := <-done:
 			if err != nil {
 				slog.Warn("ospacefs-writes: parts of a kept file are missing", "file", c.name, "err", err)
-				return
+				continue // the others may be all right
 			}
 			if c.half {
 				continue
