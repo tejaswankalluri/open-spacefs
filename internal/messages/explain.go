@@ -138,15 +138,15 @@ var table = []entry{
 		next: "Do not delete anything, and keep this computer as it is. Look for the details in: ospacefs logs {drive}",
 	}, {
 		code: "cleanup-stopped", is: func(err error) bool { return errors.As(err, new(*collector.AlarmError)) },
-		text: `Nothing is deleted from "{drive}" at the moment, because something was wrong. Nothing was deleted because of it.`,
+		text: `The cleanup of "{drive}" is stopped on all computers, because something was wrong.`,
 		next: "See what it was: ospacefs status {drive}",
 	}, {
 		code: "cleanup-elsewhere", is: func(err error) bool { return errors.As(err, new(*collector.LeaseError)) },
-		text: `Another computer cleans up "{drive}". Nothing was deleted here.`,
+		text: `Another computer cleans up "{drive}", so this one does not.`,
 		next: "To do it on this computer from now on: ospacefs cleanup {drive} --take",
 	}, {
 		code: "cleanup-not-now", errs: []error{drive.ErrNoCollector},
-		text: `"{drive}" is not ready for this yet. Nothing was deleted.`,
+		text: `"{drive}" is not ready to be cleaned up yet.`,
 		next: "Try again in a few minutes. If it stays like this, look at: ospacefs status {drive}",
 	}, {
 		code: "wrong-list", errs: []error{collector.ErrWrongList},

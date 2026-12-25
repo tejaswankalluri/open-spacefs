@@ -164,7 +164,7 @@ func (d *daemon) cleanup() (*control.Cleanup, []messages.Message) {
 		On: on, Running: running, Known: true, Last: s.Last.Time, Error: s.Err,
 		Waiting: s.Last.Waiting, AtOnce: s.Last.AtOnce, Next: s.Last.Next, NextBytes: s.Last.NextBytes, Freed: s.Freed,
 	}
-	if !s.Lease.Mine {
+	if !s.Lease.Mine && s.Lease.Until.After(time.Now()) {
 		c.Elsewhere = s.Lease.Until
 	}
 	var needs []messages.Message

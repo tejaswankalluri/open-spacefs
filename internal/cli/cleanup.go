@@ -24,11 +24,17 @@ import (
 // checkpoint first, as until then all that was deleted counts as used.
 type CleanupCmd struct {
 	Drive string `arg:"" help:"Drive name"`
+
+	On         bool   `name:"on" xor:"do" help:"From now on, delete what is left over after about 16 days, while the drive is mounted here"`
+	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each drive begins"`
+	Take       bool   `name:"take" xor:"do" help:"Do it on this computer from now on, and not on another one"`
+	Seen       bool   `name:"seen" xor:"do" help:"Do not show the messages of the cleanup in status any more"`
+	ClearAlarm string `name:"clear-alarm" xor:"do" placeholder:"ID" help:"Allow the cleanup again that was stopped because something was wrong"`
 }
 
 // Help is what "ospacefs cleanup --help" shows below the summary.
 func (c *CleanupCmd) Help() string {
-	return `It only looks, and deletes nothing. This version cannot delete what is left over yet.
+	return `Without an option it only looks, and deletes nothing.
 
 If the drive is mounted and there were changes, the drive first writes its new list of files
 into the bucket. Without that, files that you have just deleted would still count as used.
@@ -61,11 +67,12 @@ type room struct {
 
 	// Late: there are changes after the last checkpoint. What they have replaced or deleted
 	// counts as used until the next one. Since is when the last one was made.
-	Late    bool      `json:"recent_deletions_count_as_used"`
-	Since   time.Time `json:"counted_as_used_since,omitzero"`
-	Foreign int       `json:"foreign_objects"` // among the packs, but not from ospacefs
-	Deletes bool      `json:"deletes"`         // whether this version would delete anything
-	R2Free  int64     `json:"r2_free_bytes"`
+	Late    bool             `json:"recent_deletions_count_as_used"`
+	Since   time.Time        `json:"counted_as_used_since,omitzero"`
+	Foreign int              `json:"foreign_objects"` // among the packs, but not from ospacefs
+	Deletes bool             `json:"deletes"`         // whether this computer deletes what is left over
+	Cleanup *control.Cleanup `json:"cleanup"`
+	R2Free  int64            `json:"r2_free_bytes"`
 
 	hint string // what helps if it is Late
 }
@@ -73,6 +80,9 @@ type room struct {
 func (c *CleanupCmd) Run(ctx *Context) (err error) {
 	if err := sanitizeSpace(c.Drive); err != nil {
 		return exitf(ExitUsage, "%v", err)
+	}
+	if c.On || c.Off || c.Take || c.Seen || c.ClearAlarm != "" {
+		return c.change(ctx)
 	}
 	cfg, err := loadEffective(ctx)
 	if err != nil {
@@ -100,7 +110,8 @@ func (c *CleanupCmd) Run(ctx *Context) (err error) {
 	if err != nil {
 		return err
 	}
-	hint, err := c.refresh(run, address(cfg, c.Drive))
+	where := address(cfg, c.Drive)
+	hint, err := c.refresh(run, where)
 	if err != nil {
 		return explained(err, about)
 	}
@@ -113,7 +124,10 @@ func (c *CleanupCmd) Run(ctx *Context) (err error) {
 		return &messages.Error{Message: messages.DataMissing(damage, about)}
 	case err != nil:
 		return explained(err, about)
-	case ctx.JSON:
+	}
+	r.Cleanup = c.state(run, where)
+	r.Deletes = r.Cleanup.On
+	if ctx.JSON {
 		return ctx.printJSON(r)
 	}
 	r.hint = hint
@@ -157,10 +171,7 @@ func (c *CleanupCmd) refresh(ctx context.Context, where localstate.Address) (hin
 	if err != nil {
 		return again, nil
 	}
-	for _, e := range ents {
-		if e.Space != c.Drive || e.Format != daemonctl.FormatNew || e.Folder != where.ID() || !e.Running() {
-			continue
-		}
+	if e := mounted(ents, where); e != nil {
 		var made control.Checkpoint
 		var said *messages.Error
 		err := e.Call(ctx, control.Request{Call: control.CallCheckpoint}, nil, &made)
@@ -303,7 +314,11 @@ func (r *room) print(ctx *Context) {
 	if r.Foreign > 0 {
 		ctx.println("%s in the folder of the drive are not from ospacefs. They are not counted.", count(int64(r.Foreign), "object"))
 	}
-	ctx.println("This version of ospacefs only shows this. It does not delete anything from the bucket yet.")
+	if r.Cleanup.On {
+		ctx.println("Cleanup of the bucket: %s", cleanupText(r.Cleanup))
+	} else {
+		ctx.println("Nothing of this is deleted from the bucket, as the cleanup is off. To switch it on: ospacefs cleanup %s --on", r.Drive)
+	}
 	ctx.println("\n%s", r.free())
 }
 

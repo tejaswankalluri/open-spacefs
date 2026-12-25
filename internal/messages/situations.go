@@ -121,6 +121,24 @@ func OtherAlarm(drive string) *Error {
 	}}
 }
 
+// CleanupUnmounted is for a command that only the daemon can do.
+func CleanupUnmounted(drive string) *Error {
+	return &Error{Message{
+		Code: "cleanup-unmounted",
+		Text: fmt.Sprintf("%q is not mounted on this computer. Only while it is mounted here, this computer deletes anything of it from the bucket.", drive),
+		Next: fmt.Sprintf("Mount it: ospacefs mount %s. Then run the same command again.", drive),
+	}}
+}
+
+// NotNow is for a drive that was mounted or unmounted in the middle of a command.
+func NotNow(drive string) *Error {
+	return &Error{Message{
+		Code: "not-now",
+		Text: fmt.Sprintf("%q is just being mounted or unmounted. Nothing was changed.", drive),
+		Next: "Try again in a moment.",
+	}}
+}
+
 // CleanupOff is for a command that deletes something while that is switched off.
 func CleanupOff(drive string) *Error {
 	return &Error{Message{

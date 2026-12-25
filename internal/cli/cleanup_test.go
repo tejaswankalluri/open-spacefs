@@ -6,15 +6,18 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
+	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -103,7 +106,7 @@ func TestCleanup(t *testing.T) {
 		t.Errorf("%+v", r)
 	}
 	text := w.run(ExitOK, []string{"cleanup", "photos"}, "photos takes ", " in the bucket:", "1.5 MB  used by files", "2.3 MB  left over from deleted",
-		" MB  left over too", "does not delete anything from the bucket yet", "less than 1 % of that")
+		" MB  left over too", "as the cleanup is off", "ospacefs cleanup photos --on", "less than 1 % of that")
 	for _, no := range []string{"still counts as used", "interrupted", "not from ospacefs"} {
 		if strings.Contains(text, no) {
 			t.Errorf("%q in: %s", no, text)
@@ -233,4 +236,82 @@ func TestCleanupSmallFile(t *testing.T) {
 		t.Errorf("after a checkpoint: %+v", r)
 	}
 	w.run(ExitOK, []string{"cleanup", "photos"}, "left over from the log of changes, which has earlier versions of small files")
+}
+
+func TestCleanupSwitch(t *testing.T) {
+	w := newWorld(t)
+	w.filled()
+	// This computer has never had it.
+	for _, do := range []string{"--on", "--off", "--take", "--seen", "--clear-alarm=x"} {
+		w.run(ExitRuntime, []string{"cleanup", "photos", do}, "is not mounted on this computer")
+	}
+	w.run(ExitUsage, []string{"cleanup", "photos", "--on", "--off"})
+
+	// It has, but it is not mounted.
+	dir := w.put(localstate.DriveFile, `{"format": 1, "bucket": "b", "space": "photos"}`)
+	saved := func() string {
+		data, _ := os.ReadFile(filepath.Join(dir, localstate.CleanupFile))
+		return string(data)
+	}
+	w.run(ExitOK, []string{"cleanup", "photos", "--on"}, "The cleanup of photos is on", "after about 16 days", "ospacefs cleanup photos --off")
+	if !strings.Contains(saved(), "true") {
+		t.Errorf("saved: %s", saved())
+	}
+	w.run(ExitOK, []string{"cleanup", "photos"}, "Cleanup of the bucket: on, while the drive is mounted")
+	w.run(ExitRuntime, []string{"cleanup", "photos", "--take"}, "is not mounted on this computer")
+	w.run(ExitOK, []string{"--json", "cleanup", "photos", "--off"}, `"on": false`)
+	if !strings.Contains(saved(), "false") {
+		t.Errorf("saved: %s", saved())
+	}
+
+	// It is mounted: only the daemon is asked.
+	now := control.Status{Space: "photos", Cleanup: &control.Cleanup{
+		On: true, Known: true, Last: time.Now(), Waiting: 3e9, NextBytes: 2e9, Next: time.Now().Add(48 * time.Hour), Freed: 1e9,
+	}}
+	data, err := json.Marshal(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := map[string][]control.Reply{control.CallCheckpoint: {{Result: []byte(`{}`), End: true}}}
+	for _, call := range []string{control.CallStatus, control.CallCleanupOn, control.CallCleanupOff, control.CallCleanupTake, control.CallCleanupSeen, control.CallClearAlarm} {
+		replies[call] = []control.Reply{{}, {Result: data, End: true}}
+	}
+	w.daemon(scenario{Replies: replies})
+	w.mount()
+	for _, x := range [][3]string{
+		{"--on", control.CallCleanupOn, "The cleanup of photos is on"},
+		{"--off", control.CallCleanupOff, "is off"},
+		{"--take", control.CallCleanupTake, "This computer cleans up photos"},
+		{"--seen", control.CallCleanupSeen, "does not show"},
+		{"--clear-alarm=abc", control.CallClearAlarm, "is allowed again"},
+	} {
+		w.run(ExitOK, []string{"cleanup", "photos", x[0]}, x[2])
+		if n := w.noted(); !slices.Contains(n, "call "+x[1]+" 0s") {
+			t.Errorf("%s: the daemon got %q", x[0], n)
+		}
+	}
+	if !strings.Contains(saved(), "false") {
+		t.Error("a command has changed the file of a mounted drive")
+	}
+	const line = "3.0 GB were left over; 2.0 GB of it go from about "
+	w.run(ExitOK, []string{"cleanup", "photos"}, line, "Freed so far: 1.0 GB")
+	w.run(ExitOK, []string{"status", "photos"}, line)
+}
+
+func TestCleanupText(t *testing.T) {
+	at := time.Date(2026, 12, 26, 12, 0, 0, 0, time.Local)
+	for want, c := range map[string]control.Cleanup{
+		"off":                            {Known: true, Last: at, Waiting: 1},
+		"on, while the drive is mounted": {On: true},
+		"on, has not looked yet":         {On: true, Known: true},
+		"on, looking right now":          {On: true, Known: true, Running: true},
+		"stopped, as something was wrong. See: ospacefs status":                                           {On: true, Known: true, Alarm: "x", Last: at},
+		"on, but another computer does it, at least until 26 Dec":                                         {On: true, Known: true, Elsewhere: at},
+		"on. On 26 Dec 12:00, 0 B were left over":                                                         {On: true, Known: true, Last: at},
+		"on. On 26 Dec 12:00, 5.0 kB were left over. The last time it did not get to the end: no network": {On: true, Known: true, Last: at, Waiting: 5000, Error: "no network"},
+	} {
+		if got := cleanupText(&c); got != want {
+			t.Errorf("%+v: %q, want %q", c, got, want)
+		}
+	}
 }
