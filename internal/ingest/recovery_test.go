@@ -715,7 +715,7 @@ func TestReadReleased(t *testing.T) {
 		m.save(root, "f", []byte("text"))
 		f := m.open(root, "f")
 		seq := lastOf(t, m, recData).Seq
-		m.mem.set(func() { delete(m.mem.recs, seq) })
+		m.mem.set(func() { delete(m.mem.recs, seq); m.mem.holed = true })
 		n, _, _, err := f.ReadAt(make([]byte, 4), 0)
 		wantErr(t, err, wal.ErrReleased)
 		if n != 0 || !strings.Contains(err.Error(), `"f"`) {

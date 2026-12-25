@@ -91,6 +91,11 @@ func checkReplay(g *Ingest) {
 		return
 	}
 	mem.mu.Lock()
+	if mem.holed {
+		mem.mu.Unlock()
+		replaySkipped.Add(1)
+		return
+	}
 	if most := 200; !*modelCheck && len(mem.recs) > most || len(mem.recs) > 10*most {
 		mem.mu.Unlock()
 		return
