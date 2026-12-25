@@ -421,7 +421,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   from several machines before the switch.*
 - [ ] T6-D7 Repair of a poisoned log, in two parts. Design reviewed 2026-12-25; it replaces
   the void record (type 14) of ADR-023 by a healed checkpoint.
-  **Part A, before T6-16:** tests that today's build stops cleanly at a ROOT of a newer
+  **Part A, done 2026-12-25 (metalog; the drive rules come with T6-15):** tests that today's build stops cleanly at a ROOT of a newer
   format, keeps its write log and reports nothing as saved that isn't; ROOT is read every
   10 minutes; in `internal/drive` no rebuild and a clear message then. No new format.
   **Part B, after T6-16:** `ospacefs repair`: a dry run that names every affected file, then

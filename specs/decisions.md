@@ -731,7 +731,7 @@ A new version number. Readers of v1 refuse it cleanly as unsupported.
 
 1. The segment and ROOT formats are frozen as specified in the `internal/metalog` package
    doc and pinned by a fixture from an independent encoder. Readers stop at a record type
-   they don't know. Type 14 is reserved for voiding a transaction (T6-D7).
+   they don't know. Type 14 is reserved and stays unused.
 2. **Ambiguous PUT:** the writer repeats the same key and bytes until the result is known.
    It never moves on while an earlier attempt could still land.
 3. **ROOT** also holds the log id, a revision, the nonces of recent updates, the log floor
@@ -748,6 +748,23 @@ A new version number. Readers of v1 refuse it cleanly as unsupported.
    its page.
 9. **A segment that doesn't fit stops the reader.** It is never skipped: partly loaded
    machines can't see every misfit and would silently diverge.
+10. **Newer formats of ROOT** (added with T6-D7 part A). The outer fields `magic`, `format`,
+    `sha256` and `body`, their order, and what the checksum covers are frozen for every
+    future format. So is the spelling: the whole file is what Go's `json.Marshal` writes. A
+    build that meets a higher format stops: it adds no segment, replaces no ROOT, deletes
+    nothing, and keeps its write log. This is how a repair closes a drive to older builds.
+11. **ROOT is read again every 10 minutes**, by the local clocks and by the server's time. A
+    commit stored later than that after ROOT was raised is never reported as done. So after
+    twice that time a listing has everything that was ever reported as done, unless the store
+    lost it. Later builds may shorten the interval, never lengthen it, and a repair waits for
+    the oldest build in use. Builds from before this rule trust a ROOT for an hour; while one
+    may be in use, the wait is 2 hours. Without the server's time no repair may begin.
+12. **The log is listed once an hour** to notice lost segments, independently of item 11,
+    because LIST is the scarce request. Reading ROOT costs up to 4,320 class B requests a
+    month for a machine that is always on, 0.04 % of the free amount.
+13. **Waits before something is deleted** (truncation, removing a drive) are constants of
+    2 hours. They are at least twice the longest time that any build in use trusts a ROOT,
+    and do not shrink with the interval.
 
 ### Consequences
 
