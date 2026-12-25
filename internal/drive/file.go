@@ -48,10 +48,6 @@ type file struct {
 	theirs atomic.Uint64
 	at     uint64
 	lost   bool // removed while there was no handle
-
-	// mappers is how many handles can read and write. Only these can be mapped so that
-	// a write to the memory changes the file.
-	mappers atomic.Int32
 }
 
 type version struct {
@@ -333,9 +329,6 @@ func sameContent(a, b *metalog.Content) bool {
 	return true
 }
 
-// pageSize is the smallest page there is. What the kernel writes back begins at one.
-const pageSize = 4096
-
 // errKept says that a file was removed, so that its changes stay here.
 var errKept = errors.New("drive: file was removed")
 
@@ -554,6 +547,11 @@ func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 			return err
 		})
 	})
+	if err == nil {
+		f.d.mu.Lock()
+		f.n.told, f.n.olds = size, nil
+		f.d.mu.Unlock()
+	}
 	if !errors.Is(err, errKept) {
 		return err
 	}
@@ -581,9 +579,6 @@ type Flags struct {
 	Excl      bool // Create fails if the name exists
 	Trunc     bool // Create empties a file that exists
 }
-
-// canMap reports whether a program can write to the file through memory.
-func (f *Flags) canMap() bool { return f.Write && !f.WriteOnly }
 
 // Handle is an open file. It is safe for concurrent use.
 type Handle struct {
@@ -647,9 +642,6 @@ func (d *Drive) OpenFile(ctx context.Context, id uint64, flags Flags) (*Handle, 
 		d.unhold(f, flags.Write)
 		return nil, err
 	}
-	if flags.canMap() {
-		f.mappers.Add(1)
-	}
 	return &Handle{f: f, flags: flags}, nil
 }
 
@@ -683,9 +675,6 @@ func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32
 		a = d.attr(n, &info{ino: ino, mode: mode, mtime: now})
 		// Somebody else can only have looked it up just now, and has no ingest.File.
 		f := d.holdLocked(n, true)
-		if flags.canMap() {
-			f.mappers.Add(1)
-		}
 		h = &Handle{f: f, flags: flags}
 		if f.refs == 1 {
 			f.ing = x
@@ -695,7 +684,7 @@ func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32
 		return nil
 	})
 	kick(d.keep)
-	if err == nil && flags.canMap() {
+	if err == nil && !flags.WriteOnly {
 		h.f.mu.RLock()
 		h.f.saw() // the program knows what it writes
 		h.f.mu.RUnlock()
@@ -736,9 +725,6 @@ func (h *Handle) Close() error {
 		h.rd = nil
 	}
 	h.mu.Unlock()
-	if h.flags.canMap() {
-		h.f.mappers.Add(-1)
-	}
 	h.f.d.unhold(h.f, h.flags.Write)
 	return nil
 }
@@ -764,8 +750,20 @@ func (h *Handle) Truncate(ctx context.Context, size int64) error {
 
 // WriteAt writes p at off. For a Handle that appends, off is where the caller
 // believes the end to be; if somebody else has changed the length, p goes to the real
-// end. After an error nothing of p counts as written.
+// end. Any other off counts as it is, as a program can end appending without opening
+// the file again. After an error nothing of p counts as written.
 func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
+	return h.write(ctx, p, off, false)
+}
+
+// WriteBack is WriteAt for a page of a mapped file, or if that is what it may be. Such
+// a page can come through any Handle that can write, not only through the one by which
+// the program has mapped the file. It stays where it is, and is based on what was read.
+func (h *Handle) WriteBack(ctx context.Context, p []byte, off int64) (int, error) {
+	return h.write(ctx, p, off, true)
+}
+
+func (h *Handle) write(ctx context.Context, p []byte, off int64, page bool) (int, error) {
 	if !h.flags.Write {
 		return 0, ErrNotWritable
 	}
@@ -773,14 +771,11 @@ func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) 
 	now := time.Now().UnixNano()
 	atEnd, placed := false, false
 	if h.flags.Append {
-		// Only a write to where the caller was told the end is. A page of a mapped file
-		// that is written back also comes through such a Handle.
 		d.mu.Lock()
-		atEnd = off == f.n.told
+		atEnd = off == f.n.told || !page && f.n.maybeEnd(off)
 		d.mu.Unlock()
 	}
-	// The kernel writes a page of a mapped file back through any handle that can write.
-	reader := !atEnd && (!h.flags.WriteOnly || off%pageSize == 0 && f.mappers.Load() > 0)
+	reader := !atEnd && (page || !h.flags.WriteOnly)
 	asked := off
 	err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
 		return f.modify(ctx, e, atEnd, reader, func(x *ingest.File) error {
@@ -800,7 +795,7 @@ func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) 
 		return 0, err
 	}
 	d.mu.Lock()
-	f.n.told = max(f.n.told, asked+int64(len(p)))
+	f.n.wrote(asked+int64(len(p)), atEnd)
 	ino := f.n.ino
 	d.mu.Unlock()
 	if off != asked {

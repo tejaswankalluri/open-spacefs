@@ -438,7 +438,11 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 	case *fuseops.WriteFileOp:
 		h, err := fs.file(op.Handle)
 		if err == nil {
-			_, err = h.WriteAt(ctx, op.Data, op.Offset)
+			if op.OpContext.Pid == 0 || !writesHavePid {
+				_, err = h.WriteBack(ctx, op.Data, op.Offset)
+			} else {
+				_, err = h.WriteAt(ctx, op.Data, op.Offset)
+			}
 		}
 		return err
 

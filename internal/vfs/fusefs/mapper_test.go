@@ -20,10 +20,11 @@ import (
 // such memory, nor start a process while a file of the mount is open, see "Programs
 // that use their own mount" in the package doc. So start it before all that.
 type mapper struct {
-	t    testing.TB
-	in   io.Writer
-	out  *bufio.Reader
-	size int // 0: nothing is mapped
+	t      testing.TB
+	in     io.Writer
+	out    *bufio.Reader
+	size   int  // 0: nothing is mapped
+	append bool // open files for appending
 }
 
 const mapperEnv = "FUSEFS_TEST_MAP"
@@ -62,7 +63,11 @@ func sum(p []byte) string { return fmt.Sprintf("%x", sha256.Sum256(p)) }
 
 func (m *mapper) open(path string, size int) {
 	m.t.Helper()
-	m.ask("map %d %s", size, path)
+	if m.append {
+		m.ask("mapappend %d %s", size, path)
+	} else {
+		m.ask("map %d %s", size, path)
+	}
 	m.size = size
 }
 func (m *mapper) write(at, n int, c byte) { m.t.Helper(); m.ask("write %d %d %d", at, n, c) }
@@ -90,9 +95,13 @@ func runMapper() {
 		var at, n, c int
 		switch {
 		case strings.HasPrefix(line, "map"):
-			var path string
-			fmt.Sscanf(line, "map %d %s", &n, &path)
-			if f, err = os.OpenFile(path, os.O_RDWR, 0); err != nil {
+			var how, path string
+			fmt.Sscanf(line, "%s %d %s", &how, &n, &path)
+			flags := os.O_RDWR
+			if how == "mapappend" {
+				flags |= os.O_APPEND
+			}
+			if f, err = os.OpenFile(path, flags, 0); err != nil {
 				break
 			}
 			mem, err = syscall.Mmap(int(f.Fd()), 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)

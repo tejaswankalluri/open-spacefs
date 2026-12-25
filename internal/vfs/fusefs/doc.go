@@ -31,8 +31,17 @@
 // ESTALE, after which the kernel looks the name up instead (FS.sendBack). And before
 // Linux 6.15, attributes in a listing are taken if the inode was dropped from memory
 // meanwhile, as the counter is gone with it. There listings come without
-// (checksLateListings). TestLateAnswer holds answers back to check all this with the
+// (checksLateListings). An inode that is looked up again has the same gap there, for
+// which nothing can be done here. TestLateAnswer holds answers back to check all this with the
 // kernel it runs on.
+//
+// # Writes
+//
+// The kernel sends the pages of a mapped file through any handle that can write, also
+// one for appending. A page belongs where it was, an append at the end, wherever that
+// is by now. The process number tells them apart (writesHavePid). Where there is none,
+// as for a program in a PID namespace that is not below ours, a write counts as a page:
+// an append then goes to the end only if the kernel knows the newest size.
 //
 // # How it is told about changes
 //

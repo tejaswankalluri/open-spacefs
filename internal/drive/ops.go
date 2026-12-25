@@ -131,7 +131,7 @@ func (d *Drive) attr(n *node, i *info) Attr {
 	if t, ok := d.times[i.ino]; ok && n.typ == metalog.TypeDir {
 		a.Mtime = t
 	}
-	n.told = a.Size
+	n.tell(a.Size)
 	return a
 }
 
@@ -294,10 +294,10 @@ func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int
 			continue
 		}
 		n := d.know(x.ino, x.typ, x.place)
-		told := n.told
+		told, olds := n.told, slices.Clone(n.olds)
 		en.Ino, en.Attr = n.id, d.attr(n, x)
 		if !emit(&en) {
-			n.told = told
+			n.told, n.olds = told, olds
 			d.drop(n)
 			break
 		}

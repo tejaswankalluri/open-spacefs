@@ -182,10 +182,9 @@
 //     change and what is there now.
 //
 // Not based on what was read are writes at the end by handles that append, those by
-// handles that cannot read, and a truncate by name. They mean the file as it is. But
-// the kernel writes the pages of a mapped file back through any handle that can write.
-// So a write at the start of a page counts as one by a reader if there is a handle
-// that can read and write.
+// handles that cannot read, and a truncate by name. They mean the file as it is. A page
+// of a mapped file is always based on it, also if it comes through a handle that cannot
+// read (Handle.WriteBack).
 //
 // To open a file counts as reading it, also if there is no network to read it with.
 //
@@ -197,7 +196,11 @@
 // fails with ErrStale, because it would be lost without anybody noticing.
 //
 // A handle for appending writes at the end of the file as it is now, even if the
-// kernel had not heard of the last change (Handle.WriteAt).
+// kernel had not heard of the last change. The kernel says where it believes the end to
+// be, not that it is an append, and a program can switch appending off for an open
+// file. So a write only goes to the end if it is for a place where the file may end for
+// all the kernel knows: the sizes that it was told since the last write here
+// (node.maybeEnd). As long as nobody else changes the file that is one place, the end.
 //
 // # What the front end has to forget
 //
@@ -275,6 +278,10 @@
 //     though nobody else has changed it.
 //   - A program that writes over what it has read gets ErrStale while an append or
 //     truncate here to a newer version of the file is not in the log yet.
+//   - A program that opens a file for appending, switches that off (F_SETFL), and
+//     writes exactly where the file ended before another machine made it longer,
+//     writes at the end instead. One that opens a file without, and switches it on,
+//     appends where the kernel believes the end to be.
 //   - Two machines that use one database file at the same time, as with SQLite, get
 //     conflict copies. There are no locks between machines.
 //   - A folder without a log-id, of a build before this one, whose database is lost

@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"slices"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -29,8 +30,47 @@ type node struct {
 	twin bool
 	// seq grows when somebody else changes the content or the names in it.
 	seq uint64
-	// told is the size that the caller believes the file to have.
+	// told is the size that the caller was told last. It may not have taken that, or
+	// not yet: olds are others that it was told since the last write.
 	told int64
+	olds []int64
+}
+
+// maxOlds bounds node.olds. The caller does not ignore as many answers in a row.
+const maxOlds = 64
+
+// tell notes that the caller is told a size. d.mu is held.
+func (n *node) tell(size int64) {
+	if size == n.told {
+		return
+	}
+	if n.told >= 0 && !slices.Contains(n.olds, n.told) {
+		if len(n.olds) == maxOlds {
+			n.olds = slices.Delete(n.olds, 0, 1)
+		}
+		n.olds = append(n.olds, n.told)
+	}
+	n.told = size
+}
+
+// maybeEnd reports whether the caller may believe that the file ends at off. If nobody
+// else changes the file, there is only one such place. d.mu is held.
+func (n *node) maybeEnd(off int64) bool { return off == n.told || slices.Contains(n.olds, off) }
+
+// wrote notes that the caller has written up to end. From then on it believes the
+// file to be that long at least. If the write was an append, the next part of it is at
+// end, whatever the caller is told meanwhile. d.mu is held.
+func (n *node) wrote(end int64, appended bool) {
+	was := n.olds
+	n.told, n.olds = max(n.told, end), nil
+	for _, o := range was {
+		if o = max(o, end); o != n.told && !slices.Contains(n.olds, o) {
+			n.olds = append(n.olds, o)
+		}
+	}
+	if appended && !n.maybeEnd(end) {
+		n.olds = append(n.olds, end)
+	}
 }
 
 // touch is a place that ingest may know more about than the namespace.
@@ -47,7 +87,7 @@ func (d *Drive) know(ino uint64, typ metalog.FileType, at metalog.Place) *node {
 		n = nil
 	}
 	if n == nil {
-		n = &node{id: ino, ino: ino, typ: typ}
+		n = &node{id: ino, ino: ino, typ: typ, told: -1}
 		for d.ids[n.id] != nil {
 			n.id = metalog.NewIno()
 		}

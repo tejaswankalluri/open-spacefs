@@ -34,6 +34,11 @@ func refusePoll(dir, name string) error {
 	return err
 }
 
+// writesHavePid says that a write by a program has the number of its process. A page of
+// a mapped file that is written back has 0, as nobody in particular does that. So does a
+// program that our PID namespace does not see; its writes are taken for pages.
+const writesHavePid = true
+
 // checksLateListings reports whether this kernel ignores the attributes in a listing
 // if they are older than what it knows, also about an inode that it has dropped from
 // memory since it asked. It learned that ("fuse: check attributes staleness on

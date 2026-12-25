@@ -136,7 +136,9 @@ func TestNothingLost(t *testing.T) {
 						}
 						if err == nil {
 							m.Drive.mu.Lock()
-							end := h.f.n.told // as the kernel does it
+							// As the kernel does it, which may have ignored an answer.
+							ends := append([]int64{h.f.n.told}, h.f.n.olds...)
+							end := ends[r.IntN(len(ends))]
 							m.Drive.mu.Unlock()
 							if _, err = h.WriteAt(bg, []byte(word), end); err == nil {
 								mu.Lock()
@@ -279,10 +281,11 @@ func TestWriteOverUnseen(t *testing.T) {
 			write(t, b, " more", 9)
 		}, theirs + " more", ""},
 		{"write only", Flags{Write: true, WriteOnly: true}, func(t *testing.T, m *machine, a, b *Handle) {
-			write(t, b, "X", 1)
-		}, "644 VXRSION 2", ""},
-		{"write only, or a page of the first", Flags{Write: true, WriteOnly: true}, func(t *testing.T, m *machine, a, b *Handle) {
 			write(t, b, "X", 0)
+		}, "644 XERSION 2", ""},
+		{"a page through write only", Flags{Write: true, WriteOnly: true}, func(t *testing.T, m *machine, a, b *Handle) {
+			_, err := b.WriteBack(bg, []byte("X"), 0)
+			ok(t, err)
 			sees(t, a, "Xersion 1")
 		}, theirs, "644 Xersion 1"},
 		{"append, then write", app, func(t *testing.T, m *machine, a, b *Handle) {
