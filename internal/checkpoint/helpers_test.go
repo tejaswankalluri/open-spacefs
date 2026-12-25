@@ -159,15 +159,15 @@ func readerDigest(t testing.TB, r *Reader) [sha256.Size]byte {
 	return d.Sum()
 }
 
-// damageRows changes rows of an open database as an error in our own code would: past
-// the checksums of the rows, while the pages stay valid. So it goes through the file
-// system functions of nsdb, which has registered them. With SQLite's own ones, or on a
-// closed database, nsdb would notice the pages before anybody looks at a row. The next
-// Close leaves an intact file with these rows. It returns how many it changed.
+// damageRows changes rows of an open database as an error in our own code would: the
+// pages stay valid. For that it must be open: the change goes into the WAL, from where
+// nsdb copies it into the file with the checksums of the pages. This connection must
+// not do that itself, as SQLite alone does not write them. It returns how many rows it
+// changed.
 func damageRows(t testing.TB, dir, query string, args ...any) int64 {
 	t.Helper()
 	q := must[*sql.DB](t)(sql.Open("sqlite", "file:"+filepath.Join(dir, "live", "ns.db")+
-		"?vfs=nsdb-sum&_pragma=busy_timeout(5000)&_pragma=wal_autocheckpoint(0)"))
+		"?_pragma=busy_timeout(5000)&_pragma=wal_autocheckpoint(0)"))
 	defer q.Close()
 	return must[int64](t)(must[sql.Result](t)(q.Exec(query, args...)).RowsAffected())
 }
