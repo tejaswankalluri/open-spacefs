@@ -244,7 +244,7 @@ func TestLeftoverIsKept(t *testing.T) {
 	for _, p := range rep.Problems {
 		kinds = append(kinds, p.Kind)
 	}
-	if !slices.Equal(kinds, []Kind{Damaged, Damaged, InTheWay, Leftover}) {
+	if !slices.Equal(kinds, []Kind{Damaged, InTheWay, Leftover, Damaged}) {
 		t.Errorf("problems %v", rep.Problems)
 	}
 	if n, _ := replicaOf(t, mem).lookup("d/precious"); n == nil {

@@ -46,7 +46,7 @@ type comparison struct {
 
 // compare finds what has to change in s to make it equal to t. Nothing has to
 // change if and only if s is complete and right. With keep, things that are only
-// in s are reported and stay.
+// in s are reported as problems and stay.
 //
 // This one function decides what an import writes, whether it is finished, and
 // what Verify says.
@@ -69,11 +69,18 @@ func (s *state) compare(t *tree, keep bool) (*comparison, error) {
 	// find returns the inode at a place of the tree, or nil if there is none of
 	// this type.
 	blocked := map[int32]bool{} // folders that cannot be made
-	find := func(dir int32, name, path string, typ metalog.FileType) (uint64, *node, bool) {
+	find := func(dir int32, name, path string, typ metalog.FileType, f *oldFile) (uint64, *node, bool) {
+		inTheWay := func(detail string) {
+			p := Problem{Kind: InTheWay, Path: path, Detail: detail}
+			if f != nil {
+				p.Key, p.etag = f.key, f.etag
+			}
+			c.problems = append(c.problems, p)
+		}
 		parent := uint64(metalog.RootIno)
 		if dir >= 0 {
 			if blocked[dir] {
-				c.problems = append(c.problems, Problem{Kind: InTheWay, Path: path, Detail: "its folder could not be made"})
+				inTheWay("its folder could not be made")
 				return 0, nil, false
 			}
 			if parent = c.dirs[dir]; parent == 0 {
@@ -87,7 +94,7 @@ func (s *state) compare(t *tree, keep bool) (*comparison, error) {
 		}
 		if n.typ != typ {
 			if keep {
-				c.problems = append(c.problems, Problem{Kind: InTheWay, Path: path})
+				inTheWay("")
 				return 0, nil, false
 			}
 			return 0, nil, true
@@ -109,7 +116,7 @@ func (s *state) compare(t *tree, keep bool) (*comparison, error) {
 		attr(metalog.RootIno, root, folderMode, t.mtime)
 	}
 	for i, d := range t.folders {
-		ino, n, ok := find(d.parent, d.name, d.path, metalog.TypeDir)
+		ino, n, ok := find(d.parent, d.name, d.path, metalog.TypeDir, nil)
 		switch {
 		case !ok:
 			blocked[int32(i)] = true
@@ -121,7 +128,7 @@ func (s *state) compare(t *tree, keep bool) (*comparison, error) {
 		}
 	}
 	for i, f := range t.files {
-		ino, n, ok := find(t.in[i], baseName(f.path), f.path, metalog.TypeFile)
+		ino, n, ok := find(t.in[i], baseName(f.path), f.path, metalog.TypeFile, f)
 		switch {
 		case !ok:
 		case n == nil:
@@ -153,7 +160,7 @@ func (s *state) compare(t *tree, keep bool) (*comparison, error) {
 		if !keep {
 			c.changes = append(c.changes, change{act: actRemove, ino: ino, ver: n.ver, reason: "only in the new drive"})
 		} else if empty {
-			c.problems = append(c.problems, Problem{Kind: Leftover, Path: s.path(ino)})
+			c.problems = append(c.problems, Problem{Kind: Leftover, Path: s.path(ino), etag: fmt.Sprint(n.ver)})
 		}
 	}
 	var extra []uint64

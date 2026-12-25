@@ -60,36 +60,96 @@
 //     announces it leaves a pack that no log mentions. Garbage collection removes
 //     such packs.
 //
-// An import refuses a drive that something else has written to (ErrForeign),
-// because it could not tell such files from outdated ones of its own.
+// # Starting over
+//
+// An import refuses a drive that something else has written to (ErrForeign). It
+// looks for that before each transaction and before the finish, and it never
+// removes an inode that no import has made. Ready keeps everybody from
+// mounting an unfinished drive, so this needs a broken program. The way out, which
+// is also the way to a second import after going back to the old client:
+//
+//  1. Stop every program that uses the space, old and new, and wait five minutes
+//     for requests that may still be under way.
+//  2. Verify lists what is only in the new drive. If any of it is of value, copy it
+//     elsewhere, from a read-only mount.
+//  3. Delete all objects below metalog.Prefix(space), "spaces/{space}/v3/", and
+//     nothing else. The old drive is outside of it and stays as it is.
+//  4. Import again.
+//
+// Never do this with a finished drive that was in use: the files changed since the
+// import exist only there.
+//
+// If the old drive has become empty after an import had begun, the import keeps
+// what it has and reports Emptied. Accepting that finishes the drive with the files
+// imported so far. If the files were deleted on purpose, start over instead: with
+// nothing left to import, step 3 leaves an empty space.
+//
+// # Several files of one path
+//
+// The old client shows the one whose manifest was written last, and of several
+// written at the same time the one with the last key. That one is imported, and
+// the others are problems. If the newest one is damaged or lacks blocks, the next
+// good one is imported, and the problem of the newest one says that this is an
+// older version and which one (Problem.Imported). ProblemsID covers which version
+// was chosen, so nothing outdated is accepted unseen.
 //
 // # Old clients
 //
 // Changes made by an old client before the last two listings are picked up.
-// Changes made after them are in the old drive only, and no check can rule them
-// out: unmount the drive on every machine before the import and do not mount it
-// with an old version again.
+// Changes made after them are in the old drive only. If more than a minute passes
+// between the last look and the finish, because the machine slept, the import
+// looks again. A sleep during the last write cannot be ruled out but is in the
+// report (WarnLate).
 //
-// The new drive needs the old blocks. These can disappear in three ways:
+// The new drive needs the old blocks. An old client deletes blocks that no
+// manifest mentions, by its own list of manifests, and it does not look again
+// before it deletes. That list is as old as the time it took to list and read all
+// manifests, eight at a time, which is many minutes for a large drive, plus 30
+// seconds. A block that was unused then and is part of an imported file now is
+// lost. The same happens to the blocks of a file that is deleted or overwritten
+// with an old client later. Therefore:
 //
-//   - A running old client deletes or overwrites a file, and collects the blocks
-//     that no manifest mentions any more.
-//   - An old client starts, and its sweep deletes unmentioned blocks. As long as
-//     all manifests are there, the imported blocks are all mentioned.
-//   - Somebody deletes objects by hand. If the manifests go first, the next old
-//     client that starts deletes all blocks.
+//   - Before the import, every old client must have unmounted the drive and its
+//     process must be stopped, on every machine. No check can prove this, since an
+//     old client that only reads or lists leaves no trace in the bucket. The
+//     report says when the old drive was written to within the last hour, and
+//     lists what changed during the import.
+//   - FenceKey is a second line of defence, against old clients that are started
+//     later. It does nothing about one that is running already.
+//   - The way back, deleting the fence and using the old client again, is open only
+//     as long as nobody has used the new drive. Afterwards the old garbage
+//     collection would destroy blocks that the new drive still uses.
+//   - Nobody deletes anything below files/ or blocks/ by hand. If the manifests go
+//     first, the next old client that starts deletes all blocks.
 //
-// Against the first two there is FenceKey, an object that makes old clients
-// refuse the drive and stop deleting blocks. A client that is running may still
-// use a list of manifests that is up to 30 seconds old, so the fence must be at
-// least that old before the import begins, or the clients must be stopped. New
-// garbage collection must not delete old blocks while manifests are left, and must
-// delete the fence last of all.
+// New garbage collection must not delete old blocks while manifests are left, and
+// must delete the fence last of all.
+//
+// Checklist says the same for the owner of the drive.
+//
+// # Old files beside a new drive
+//
+// If a space began with storage v3 and an old client mounted it and saved a file,
+// Ready returns ErrOldFiles, and an import returns ErrForeign. The new drive has
+// everything that was ever in it and none of its data is in blocks/, so it may be
+// mounted after a warning. To rescue the files: delete the fence if there is one,
+// mount the space with the old client on one machine, copy the files to a local
+// folder, delete them from the old drive, stop the old client, write the fence, and
+// copy them into the new drive. Creating new spaces with the fence prevents all
+// this.
+//
+// # What is not checked
+//
+// An import checks that every block is there and has the right size, not what is
+// in it. That would mean to download the drive. Verify with a sample does so for
+// some files, and is recommended after every import. Afterwards the new drive
+// checks the hash of each block it reads.
 //
 // # Requests
 //
 // A drive costs one class B request per manifest, and one class A request per
-// thousand manifests and per thousand blocks, twice, plus one per 4 MiB of log.
+// thousand manifests and per thousand blocks, twice, plus one per 4 MiB of log and
+// about ten others.
 // 100,000 small files take about 410 class A and 100,000 class B requests, or
 // 0.04 % and 1 % of what R2 gives for free each month.
 package importer

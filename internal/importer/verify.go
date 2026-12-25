@@ -36,15 +36,21 @@ type VerifyReport struct {
 
 	SampledFiles int
 	SampledBytes int64
+
+	accept string
 }
 
-// OK reports whether the new drive is finished and equal to the old one. The files
-// in Problems are not in it.
-func (r *VerifyReport) OK() bool { return r.Finished && len(r.Differences) == 0 }
+// OK reports whether the new drive is finished and equal to the old one, and the
+// Problems are none or exactly those of Options.Accept.
+func (r *VerifyReport) OK() bool {
+	id := r.ProblemsID()
+	return r.Finished && len(r.Differences) == 0 && (id == "" || id == r.accept)
+}
 
 // Verify reads both drives anew and compares them. It changes nothing. It is meant
 // for the time between an import and the first use: later changes in either drive
-// are differences, too.
+// are differences, too. If the import was finished with Options.Accept, give Verify
+// the same.
 func Verify(ctx context.Context, o Options, v VerifyOptions) (rep *VerifyReport, err error) {
 	start := time.Now()
 	b, err := o.prepare()
@@ -74,14 +80,12 @@ func Verify(ctx context.Context, o Options, v VerifyOptions) (rep *VerifyReport,
 	if err != nil {
 		return nil, err
 	}
-	rep = &VerifyReport{Report: Report{Space: o.Space, Finished: st.finished, Resumed: st.started, Rounds: 1}}
+	rep = &VerifyReport{accept: o.Accept, Report: Report{Space: o.Space, Finished: st.finished, Resumed: st.started, Rounds: 1}}
 	defer func() { rep.Used, rep.Elapsed = b.used(), time.Since(start) }()
 	t, problems, err := look(ctx, old, list, &rep.Report)
 	if err != nil {
 		return rep, err
 	}
-	rep.Problems = problems
-	sortProblems(rep.Problems)
 	sortProblems(rep.Notices)
 
 	if err := st.loadPages(ctx, b, o.Space, o.Parallel, func(path string, err error) {
@@ -89,14 +93,21 @@ func Verify(ctx context.Context, o Options, v VerifyOptions) (rep *VerifyReport,
 	}); err != nil {
 		return rep, err
 	}
-	c, err := st.compare(t, false)
+	c, err := st.compare(t, unclear(problems))
 	if err != nil {
 		return rep, err
 	}
+	rep.Problems = append(problems, c.problems...)
+	sortProblems(rep.Problems)
 	for _, ch := range c.changes {
 		rep.Differences = append(rep.Differences, st.describe(t, ch))
 	}
-	return rep, rep.sample(ctx, &o, b, st, t, v)
+	err = rep.sample(ctx, &o, b, st, t, v)
+	if rep.SampledFiles > 0 {
+		rep.Warnings[0] = fmt.Sprintf("The data of %d of %d files was read and checked (%d of %d bytes).",
+			rep.SampledFiles, rep.Files, rep.SampledBytes, rep.Bytes)
+	}
+	return rep, err
 }
 
 // loadPages reads the block lists that are stored in packs and replaces their

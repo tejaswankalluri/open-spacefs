@@ -384,7 +384,7 @@ func TestForeignChanges(t *testing.T) {
 		smallDrive(t, mem)
 		must[*metalog.StoredRoot](t)(metalog.CreateRoot(context.Background(), mem, space))
 		write(t, mem)
-		wantErr(t, ready(t, mem), ErrNotImported)
+		wantErr(t, ready(t, mem), ErrOldFiles)
 		before := replicaOf(t, mem).Digest()
 		_, err := Import(context.Background(), serial(t, mem))
 		wantErr(t, err, ErrForeign)

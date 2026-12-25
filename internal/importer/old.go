@@ -2,6 +2,7 @@ package importer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,16 @@ const (
 	// manifestBytes bounds the manifests that are in memory at the same time. A
 	// larger one is read alone.
 	manifestBytes = 64 << 20
+	// entryBytes is less than a block takes in a manifest, for each comma it has,
+	// and freeCommas more than there can be in the rest, which has a path. A
+	// manifest of empty blocks would else take many times its size in memory.
+	entryBytes = 16
+	freeCommas = 8192
+
+	// recently is how long after a write to the old drive the report asks whether
+	// all old clients are stopped.
+	recently = time.Hour
+
 	// maxFailures is how many manifests may fail for other reasons than their
 	// content before the import gives up: then the connection is at fault.
 	maxFailures = 20
@@ -58,8 +69,6 @@ type oldFile struct {
 	size   int64
 	mtime  int64 // Unix nanoseconds
 	blocks []block
-
-	problem *Problem // found while building the tree
 }
 
 func (f *oldFile) sum() [32]byte {
@@ -95,10 +104,12 @@ type oldDrive struct {
 	parallel int
 	progress func(phase string, done, total int)
 	delay    time.Duration // before the first repetition of a request
+	now      func() time.Time
 
 	manifests map[string]*manifest
 	strays    []Problem
 	fenced    bool
+	newest    time.Time // when the last manifest or block was written
 }
 
 // listing is the list of manifests at some moment.
@@ -266,10 +277,13 @@ func (o *oldDrive) read(ctx context.Context, l *listing) error {
 }
 
 func (o *oldDrive) readOne(ctx context.Context, obj store.ObjectInfo) (*manifest, error) {
+	tooLarge := func(info store.ObjectInfo) *manifest {
+		return &manifest{etag: info.ETag, problem: &Problem{
+			Kind: TooLarge, Key: obj.Key, etag: info.ETag, Detail: fmt.Sprintf("the manifest has %d bytes", info.Size),
+		}}
+	}
 	if obj.Size > maxManifest {
-		return &manifest{etag: obj.ETag, problem: &Problem{
-			Kind: TooLarge, Key: obj.Key, etag: obj.ETag, Detail: fmt.Sprintf("the manifest has %d bytes", obj.Size),
-		}}, nil
+		return tooLarge(obj), nil
 	}
 	var data []byte
 	var info store.ObjectInfo
@@ -279,12 +293,12 @@ func (o *oldDrive) readOne(ctx context.Context, obj store.ObjectInfo) (*manifest
 			return err
 		}
 		defer rc.Close()
-		if i.Size > maxManifest {
-			return fmt.Errorf("it has %d bytes", i.Size)
+		if info = i; i.Size > maxManifest {
+			return nil
 		}
 		// The size tells an answer that broke off from a manifest that is stored
 		// incompletely.
-		data, info = make([]byte, i.Size), i
+		data = make([]byte, i.Size)
 		if _, err := io.ReadFull(rc, data); err != nil {
 			return fmt.Errorf("read %s: %w", obj.Key, err)
 		}
@@ -295,6 +309,9 @@ func (o *oldDrive) readOne(ctx context.Context, obj store.ObjectInfo) (*manifest
 	}
 	if err != nil {
 		return nil, err
+	}
+	if info.Size > maxManifest {
+		return tooLarge(info), nil
 	}
 	m := parseManifest(o.space, obj.Key, data)
 	m.etag = info.ETag
@@ -313,11 +330,14 @@ func parseManifest(space, key string, data []byte) *manifest {
 	bad := func(k Kind, path string, format string, args ...any) *manifest {
 		return &manifest{problem: &Problem{Kind: k, Key: key, Path: path, Detail: fmt.Sprintf(format, args...)}}
 	}
+	if n := bytes.Count(data, []byte(",")); n > freeCommas+len(data)/entryBytes {
+		return bad(Damaged, recoverPath(data), "too many entries for its size")
+	}
 	// What the old client makes of it decides, but it accepts some things that
 	// should not pass unnoticed.
 	man, err := proto.Decode(bytes.NewReader(data))
 	if err != nil {
-		return bad(refusal(data), "", "%v", err)
+		return bad(refusal(data), recoverPath(data), "%v", err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -340,7 +360,7 @@ func parseManifest(space, key string, data []byte) *manifest {
 			return bad(BadName, man.Path, "the import needs this name itself")
 		}
 	}
-	if pages := (len(man.Blocks) + metalog.MaxChunks - 1) / metalog.MaxChunks; pages > metalog.MaxPages {
+	if pages := (len(man.Blocks) + pageChunks - 1) / pageChunks; pages > metalog.MaxPages {
 		return bad(TooLarge, man.Path, "%d blocks", len(man.Blocks))
 	}
 
@@ -355,6 +375,9 @@ func parseManifest(space, key string, data []byte) *manifest {
 	if man.Space != space {
 		m.notices = append(m.notices, Problem{Kind: OtherSpace, Key: key, Path: man.Path, Detail: man.Space})
 	}
+	if strings.Contains(man.Path, "\uFFFD") {
+		m.notices = append(m.notices, Problem{Kind: LostName, Key: key, Path: man.Path})
+	}
 	const most = math.MaxInt64 / int64(time.Second)
 	sec := min(max(man.MtimeUnix, -most), most)
 	if sec != man.MtimeUnix {
@@ -362,6 +385,32 @@ func parseManifest(space, key string, data []byte) *manifest {
 	}
 	m.file.mtime = sec * int64(time.Second)
 	return m
+}
+
+// recoverPath returns the path in a manifest that is not valid, perhaps not even
+// JSON after some point. It is "" if there is none. It is only good for telling a
+// person which file it is about.
+func recoverPath(data []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		if key == "path" {
+			t, _ := dec.Token()
+			path, _ := t.(string)
+			return path
+		}
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // refusal says why proto.Decode refused data.
@@ -398,6 +447,12 @@ func (o *oldDrive) blockSizes(ctx context.Context) (map[pack.Hash]int64, error) 
 			}
 		}
 	}
+	o.newest = time.Time{}
+	for _, m := range o.manifests {
+		if m.mod.After(o.newest) {
+			o.newest = m.mod
+		}
+	}
 	err := o.eachBlock(ctx, func(h pack.Hash, size int64) {
 		if _, ok := sizes[h]; ok {
 			sizes[h] = size
@@ -410,11 +465,26 @@ func (o *oldDrive) eachBlock(ctx context.Context, fn func(pack.Hash, int64)) err
 	prefix := blocksPrefix(o.space)
 	return o.pages(ctx, prefix, func(objs []store.ObjectInfo) {
 		for _, obj := range objs {
+			if obj.ModTime.After(o.newest) {
+				o.newest = obj.ModTime
+			}
 			if h, err := pack.ParseHash(strings.TrimPrefix(obj.Key, prefix)); err == nil {
 				fn(h, obj.Size)
 			}
 		}
 	})
+}
+
+// warnings returns what is to be said about the drive as a whole.
+func (o *oldDrive) warnings() []string {
+	out := []string{WarnNotChecked}
+	if !o.fenced {
+		out = append(out, WarnNoFence)
+	}
+	if o.now().Sub(o.newest) < recently {
+		out = append(out, fmt.Sprintf("The old drive was last written to at %s. Make sure that ospacefs is stopped on every computer that had it mounted.", stamp(o.newest)))
+	}
+	return out
 }
 
 // folder is a folder of the old drive. There are no objects for folders; they
@@ -445,39 +515,26 @@ func (o *oldDrive) build(sizes map[pack.Hash]int64) (*tree, []Problem) {
 	var problems []Problem
 	files := make([]*oldFile, 0, len(o.manifests))
 	for _, m := range o.manifests {
-		switch {
-		case m.problem != nil:
-			problems = append(problems, *m.problem)
-		case m.file != nil:
+		if m.file != nil {
 			files = append(files, m.file)
 		}
 	}
-	refuse := func(f *oldFile, k Kind, format string, args ...any) {
-		problems = append(problems, Problem{Kind: k, Key: f.key, Path: f.path, Detail: fmt.Sprintf(format, args...), etag: f.etag})
+	problem := func(f *oldFile, k Kind, format string, args ...any) Problem {
+		return Problem{Kind: k, Key: f.key, Path: f.path, Detail: fmt.Sprintf(format, args...), etag: f.etag}
 	}
 
 	// Of several files with one path the old client shows the one whose manifest
-	// was written last.
+	// was written last, and of those the one with the last key. If that one lacks
+	// blocks, the next is imported.
 	slices.SortFunc(files, func(a, b *oldFile) int {
-		if c := strings.Compare(a.path, b.path); c != 0 {
-			return c
-		}
-		if c := b.mod.Compare(a.mod); c != 0 {
-			return c
-		}
-		return strings.Compare(a.key, b.key)
+		return cmp.Or(strings.Compare(a.path, b.path), b.mod.Compare(a.mod), strings.Compare(b.key, a.key))
 	})
-	kept := files[:0]
-	for _, f := range files {
-		if n := len(kept); n > 0 && kept[n-1].path == f.path {
-			refuse(f, SamePath, "written %s, the other one is %s of %s", stamp(f.mod), kept[n-1].key, stamp(kept[n-1].mod))
-			continue
-		}
-		kept = append(kept, f)
+	type loser struct {
+		Problem
+		mod time.Time
 	}
-	files = kept
-
-	kept = files[:0]
+	var losers []loser
+	kept := files[:0]
 	for _, f := range files {
 		var missing, wrong, firstMissing, firstWrong int
 		for i, b := range f.blocks {
@@ -494,11 +551,14 @@ func (o *oldDrive) build(sizes map[pack.Hash]int64) (*tree, []Problem) {
 		}
 		switch {
 		case missing > 0:
-			refuse(f, MissingBlock, "%d of %d, the first is %s", missing, len(f.blocks), f.blocks[firstMissing].hash)
+			losers = append(losers, loser{problem(f, MissingBlock, "%d of %d, the first is %s",
+				missing, len(f.blocks), f.blocks[firstMissing].hash), f.mod})
 		case wrong > 0:
 			b := f.blocks[firstWrong]
-			refuse(f, WrongBlockSize, "%d of %d, the first is %s with %d bytes in place of %d",
-				wrong, len(f.blocks), b.hash, sizes[b.hash], b.size)
+			losers = append(losers, loser{problem(f, WrongBlockSize, "%d of %d, the first is %s with %d bytes in place of %d",
+				wrong, len(f.blocks), b.hash, sizes[b.hash], b.size), f.mod})
+		case len(kept) > 0 && kept[len(kept)-1].path == f.path:
+			losers = append(losers, loser{problem(f, SamePath, "written %s", stamp(f.mod)), f.mod})
 		default:
 			kept = append(kept, f)
 		}
@@ -527,7 +587,7 @@ func (o *oldDrive) build(sizes map[pack.Hash]int64) (*tree, []Problem) {
 	}
 	for _, f := range files {
 		if _, ok := index[f.path]; ok {
-			refuse(f, FileIsFolder, "the folder is imported")
+			problems = append(problems, problem(f, FileIsFolder, "the folder is imported"))
 			continue
 		}
 		dir := int32(-1)
@@ -542,7 +602,37 @@ func (o *oldDrive) build(sizes map[pack.Hash]int64) (*tree, []Problem) {
 			t.folders[d].mtime = f.mtime
 		}
 	}
+
+	// Say for each of the others what is in its place.
+	for _, m := range o.manifests {
+		if m.problem != nil {
+			losers = append(losers, loser{*m.problem, m.mod})
+		}
+	}
+	for _, l := range losers {
+		p := l.Problem
+		if i, ok := t.find(p.Path); ok {
+			f := t.files[i]
+			p.Imported, p.with = f.key, f.etag
+			switch c := f.mod.Compare(l.mod); {
+			case c == 0:
+				p.Detail += fmt.Sprintf("; imported is %s, written at the same time, please check which one is right", f.key)
+			case c > 0:
+				p.Detail += fmt.Sprintf("; imported is the newer %s of %s", f.key, stamp(f.mod))
+			default:
+				p.Detail += fmt.Sprintf("; imported is an OLDER version, %s of %s, please check it", f.key, stamp(f.mod))
+			}
+		} else if p.Path != "" {
+			p.Detail += "; no file is imported for this path"
+		}
+		problems = append(problems, p)
+	}
 	return t, problems
+}
+
+// find returns the index of the file with this path. The files are sorted by it.
+func (t *tree) find(path string) (int, bool) {
+	return slices.BinarySearchFunc(t.files, path, func(f *oldFile, p string) int { return strings.Compare(f.path, p) })
 }
 
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }

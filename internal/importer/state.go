@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -55,7 +56,9 @@ type state struct {
 	floors map[metalog.ID]uint64
 	txns   map[metalog.ID]map[uint64]uint64
 
-	guard    uint64 // inode of the guard, 0 if there is none
+	guard    uint64              // inode of the guard, 0 if there is none
+	owner    string              // its target, which names the stream of the import that made it
+	made     map[uint64]struct{} // inodes that imports created
 	started  bool
 	finished bool
 	// foreign describes the first change to the tree before the import was
@@ -67,7 +70,7 @@ func newState() *state {
 	return &state{
 		nodes: map[uint64]*node{}, copies: map[copyKey]uint64{}, alias: map[uint64]uint64{},
 		packs: map[pack.ID]*metalog.PackInfo{}, remaps: map[remapKey]*pack.Ref{},
-		floors: map[metalog.ID]uint64{}, txns: map[metalog.ID]map[uint64]uint64{},
+		floors: map[metalog.ID]uint64{}, txns: map[metalog.ID]map[uint64]uint64{}, made: map[uint64]struct{}{},
 	}
 }
 
@@ -118,24 +121,24 @@ func (s *state) update(ctx context.Context, fn func(metalog.Tx) error) error {
 func (s *state) follow(seg *metalog.Segment) {
 	for i := range seg.Txns {
 		t := &seg.Txns[i]
-		ours := t.ID.Stream == Stream
-		changes := false
-		for j, r := range t.Records {
+		ours, changes := s.ours(t), false
+		for _, r := range t.Records {
 			switch r := r.(type) {
 			case *metalog.CreateRecord:
-				if ours && r.Inode.Parent == metalog.RootIno && r.Inode.Name == GuardName {
-					s.guard = r.Inode.Ino
+				if ours {
+					s.made[r.Inode.Ino] = struct{}{}
+					if isGuard(&r.Inode) {
+						s.guard, s.owner = r.Inode.Ino, r.Inode.Target
+					}
 				}
-				changes = true
-			case *metalog.AttrRecord:
-				ours = ours || j == 0 && s.guard != 0 && r.Ino == s.guard
 				changes = true
 			case *metalog.RemoveRecord:
 				if r.Ino == s.guard {
-					s.guard = 0
+					s.guard, s.owner = 0, ""
 				}
+				delete(s.made, r.Ino)
 				changes = true
-			case *metalog.WriteRecord, *metalog.RenameRecord, *metalog.AliasRecord:
+			case *metalog.AttrRecord, *metalog.WriteRecord, *metalog.RenameRecord, *metalog.AliasRecord:
 				changes = true
 			}
 		}
@@ -149,6 +152,33 @@ func (s *state) follow(seg *metalog.Segment) {
 			s.finished = true
 		}
 	}
+}
+
+func isGuard(n *metalog.Inode) bool {
+	return n.Parent == metalog.RootIno && n.Name == GuardName && n.Type == metalog.TypeSymlink
+}
+
+// ours reports whether an import made the transaction. All but the start begin with
+// a change of the guard, by the import that made the guard or by one that makes a
+// new one.
+func (s *state) ours(t *metalog.Txn) bool {
+	if t.ID == startTxn || t.ID == finishTxn {
+		return true
+	}
+	if len(t.Records) == 0 || s.guard == 0 {
+		return false
+	}
+	if r, ok := t.Records[0].(*metalog.AttrRecord); !ok || r.Ino != s.guard {
+		return false
+	}
+	target := guardTarget(t.ID.Stream)
+	if s.owner == target {
+		return true
+	}
+	return slices.ContainsFunc(t.Records, func(r metalog.Record) bool {
+		c, ok := r.(*metalog.CreateRecord)
+		return ok && isGuard(&c.Inode) && c.Inode.Target == target
+	})
 }
 
 // listSum identifies the bytes of a file by the hashes and lengths of its chunks,

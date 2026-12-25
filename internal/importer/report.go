@@ -37,11 +37,15 @@ const (
 	// FileIsFolder: the path is also a folder with files in it. These are
 	// imported, the file is not.
 	FileIsFolder Kind = "file and folder of the same name"
-	// SamePath: another manifest has the same path and is newer. That one is
-	// imported, as it is the one the old client shows.
-	SamePath Kind = "older file of the same path"
-	// Leftover: an earlier run imported the file and it is no longer in the old
-	// drive, or nobody can tell because some manifests cannot be read. It is kept.
+	// SamePath: another manifest has the same path and was imported, see
+	// Problem.Imported. The old client shows the newest one.
+	SamePath Kind = "another file of the same path"
+	// Emptied: an import had begun, and now the old drive has no files. That may be
+	// right, or somebody deleted its objects. What was imported is kept.
+	Emptied Kind = "the old drive is empty now"
+	// Leftover: an earlier run imported the file, and nobody can tell whether it is
+	// still in the old drive, because some manifests cannot be read. It is kept. Its
+	// blocks were not checked again.
 	Leftover Kind = "only in the new drive"
 	// InTheWay: a Leftover has the name of this file or folder.
 	InTheWay Kind = "name taken by a leftover"
@@ -55,6 +59,9 @@ const (
 	OddTime Kind = "modification time out of range"
 	// Stray: an object beside the manifests that the old client ignores, too.
 	Stray Kind = "unknown object"
+	// LostName: the old client could not store the name as it was and put U+FFFD
+	// for some bytes of it.
+	LostName Kind = "name was damaged by the old client"
 	// Changed: the old drive changed while the import was reading it. The import
 	// looked again.
 	Changed Kind = "changed during the import"
@@ -66,8 +73,13 @@ type Problem struct {
 	Key    string // object key, if it is about one
 	Path   string // in the drive, if known
 	Detail string
+	// Imported is the key of the manifest that was imported for Path in place of
+	// this one, if there is one. After a damaged manifest it is an older version of
+	// the file, unless Detail says otherwise.
+	Imported string
 
-	etag string
+	etag string // of the manifest, or the version of a Leftover
+	with string // ETag of Imported
 }
 
 func (p Problem) String() string {
@@ -84,6 +96,19 @@ func (p Problem) String() string {
 	return s
 }
 
+// Warnings that a Report can have. Others name a time.
+const (
+	// WarnNotChecked is in every report of an import or dry run.
+	WarnNotChecked = "Of the data only the presence and the size of the blocks were checked, not their content. " +
+		"Verify the drive with a sample of files after the import."
+	// WarnNoFence is there if Fenced is false.
+	WarnNoFence = "Nothing keeps old versions of ospacefs from mounting this drive. One that does can delete data that the new drive needs."
+	// WarnForeign means that something wrote to the new drive while it was finished.
+	WarnForeign = "Another program wrote to the new drive just before the import was finished. Its changes are in the drive."
+	// WarnLate means that the old drive may have changed after the last look.
+	WarnLate = "The computer paused just before the import was finished. Verify the drive to be sure that the old one did not change meanwhile."
+)
+
 // Requests counts what the bucket is billed for. On R2, class A are writes and
 // listings (1 million a month are free) and class B are reads (10 million).
 type Requests struct{ A, B int64 }
@@ -97,7 +122,7 @@ type Report struct {
 	// Resumed says that an earlier import had begun.
 	Resumed bool
 	// Fenced says that FenceKey is in the old drive, which keeps old clients from
-	// mounting it and from deleting blocks.
+	// mounting it. See there for what it cannot do.
 	Fenced bool
 
 	Manifests int   // in the old drive, broken ones included
@@ -111,6 +136,9 @@ type Report struct {
 
 	Problems []Problem
 	Notices  []Problem
+	// Warnings are sentences about the drive as a whole. A person should read them
+	// even if all went well.
+	Warnings []string
 
 	Rounds   int      // how often the old drive was read
 	Used     Requests // by this call, not counting repeated ones
@@ -126,7 +154,7 @@ func (r *Report) ProblemsID() string {
 	}
 	h := sha256.New()
 	for _, p := range r.Problems {
-		fmt.Fprintf(h, "%q %q %q %q\n", p.Kind, p.Key, p.Path, p.etag)
+		fmt.Fprintf(h, "%q %q %q %q %q %q\n", p.Kind, p.Key, p.Path, p.etag, p.Imported, p.with)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }

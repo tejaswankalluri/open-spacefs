@@ -20,9 +20,13 @@ const (
 	// GuardName is a symlink in the top folder of a drive whose import is not
 	// finished.
 	GuardName = ".ospacefs-import-unfinished"
-
-	guardTarget = "The import of the old drive is not finished. Run it again."
 )
+
+// guardTarget is the target of the guard that an import makes. It is a message for
+// people, and names the import.
+func guardTarget(stream metalog.ID) string {
+	return fmt.Sprintf("The import of the old drive is not finished. Run it again. (%s)", stream)
+}
 
 // Stream is the stream of the two transactions that every import of a space has
 // in common. Never call Settled for it and never drop it: they are the record that
@@ -44,12 +48,16 @@ var (
 	ErrUnfinished = errors.New("importer: the import is not finished")
 	// ErrNotImported means the space has an old drive that was not imported.
 	ErrNotImported = errors.New("importer: the old drive was not imported")
+	// ErrOldFiles means that an old client saved files in a space whose new drive is
+	// in use and never had an old one, see Ready.
+	ErrOldFiles = errors.New("importer: an old version of ospacefs saved files beside the new drive, which does not show them")
 	// ErrNothing means the space has no old drive.
 	ErrNothing = errors.New("importer: there are no files of an old drive")
 	// ErrSuperseded means another import of the space has taken over.
 	ErrSuperseded = errors.New("importer: another import has taken over")
-	// ErrForeign means that the new drive was changed by something else than an
-	// import before it was finished.
+	// ErrForeign means that something else than an import wrote to the new drive
+	// before it was finished. The import changes nothing then. See "Starting over"
+	// in the package comment for the way out.
 	ErrForeign = errors.New("importer: the new drive has changes that no import made")
 	// ErrChanging means the old drive changed each time it was read.
 	ErrChanging = errors.New("importer: the old drive keeps changing, unmount it everywhere")
@@ -80,6 +88,7 @@ type Options struct {
 	// Test hooks.
 	retryDelay time.Duration
 	step       func(string)
+	now        func() time.Time
 	txnOps     int
 	queueBytes int
 }
@@ -107,6 +116,10 @@ func (o *Options) prepare() (*counted, error) {
 	if o.txnOps <= 0 {
 		o.txnOps, o.queueBytes = txnOps, queueBytes
 	}
+	if o.now == nil {
+		// Without the monotonic reading, which stands still while a machine sleeps.
+		o.now = func() time.Time { return time.Now().Round(0) }
+	}
 	if o.step == nil {
 		o.step = func(string) {}
 	}
@@ -115,7 +128,7 @@ func (o *Options) prepare() (*counted, error) {
 
 func (o *Options) old(b store.Backend) *oldDrive {
 	return &oldDrive{
-		b: b, space: o.Space, parallel: o.Parallel, delay: o.retryDelay,
+		b: b, space: o.Space, parallel: o.Parallel, delay: o.retryDelay, now: o.now,
 		progress: func(phase string, done, total int) { o.Progress(Progress{phase, done, total}) },
 	}
 }
@@ -171,11 +184,8 @@ func (im *importer) run(ctx context.Context, dry bool) (rep *Report, err error) 
 	if err != nil {
 		return nil, err
 	}
-	if len(list.objs) == 0 {
-		return nil, fmt.Errorf("%w in space %q", ErrNothing, im.o.Space)
-	}
 	// The log comes first, to find out early that there is nothing to do.
-	if err := im.open(ctx, dry); err != nil {
+	if err := im.open(ctx, !dry && len(list.objs) > 0); err != nil {
 		return nil, err
 	}
 	if im.log != nil {
@@ -193,16 +203,31 @@ func (im *importer) run(ctx context.Context, dry bool) (rep *Report, err error) 
 	if err != nil {
 		return nil, err
 	}
+	if !resumed && len(list.objs) == 0 {
+		return nil, fmt.Errorf("%w in space %q", ErrNothing, im.o.Space)
+	}
 
 	rep = &Report{Space: im.o.Space, DryRun: dry, Resumed: resumed}
 	logged := 0
 	for rep.Rounds = 1; ; rep.Rounds++ {
-		t, problems, err := im.look(ctx, list, rep)
-		if err != nil {
+		var t *tree
+		var problems []Problem
+		if t, problems, err = look(ctx, im.old, list, rep); err != nil {
 			return rep, err
 		}
-		diff, err := im.state.compare(t, unclear(problems))
-		if err != nil {
+		if !dry {
+			if im.guard == 0 {
+				if err := im.claim(ctx); err != nil {
+					return rep, err
+				}
+			}
+			// Another import may have done some of the work since.
+			if err := im.check(ctx); err != nil {
+				return rep, err
+			}
+		}
+		var diff *comparison
+		if diff, err = im.state.compare(t, unclear(problems)); err != nil {
 			return rep, err
 		}
 		rep.Problems = append(problems, diff.problems...)
@@ -211,18 +236,11 @@ func (im *importer) run(ctx context.Context, dry bool) (rep *Report, err error) 
 			rep.Created, rep.Updated, rep.Removed = 0, 0, 0
 		}
 		logged = im.count(rep, t, diff)
-
 		if !dry {
-			if im.guard == 0 {
-				if err := im.claim(ctx); err != nil {
-					return rep, err
-				}
-				// Another import may have done some of the work since.
-				if diff, err = im.state.compare(t, unclear(problems)); err != nil {
-					return rep, err
-				}
-			}
 			if err := im.write(ctx, t, diff); err != nil {
+				return rep, err
+			}
+			if err := im.mine(); err != nil { // the writes brought the state up to date
 				return rep, err
 			}
 			if diff, err = im.state.compare(t, unclear(problems)); err != nil {
@@ -237,48 +255,103 @@ func (im *importer) run(ctx context.Context, dry bool) (rep *Report, err error) 
 
 		// Is this still the old drive?
 		var changed []Problem
-		if list, changed, err = im.confirm(ctx, t); err != nil {
-			return rep, err
-		}
-		if len(changed) == 0 {
+		if list, changed, err = im.settle(ctx, t, rep); err != nil || len(changed) == 0 {
 			break
 		}
 		rep.Notices = append(rep.Notices, changed...)
 		if rep.Rounds == im.o.Rounds {
-			return rep, fmt.Errorf("%w (%d changes in the last round)", ErrChanging, len(changed))
+			err = fmt.Errorf("%w (%d changes in the last round)", ErrChanging, len(changed))
+			break
 		}
 	}
 	sortProblems(rep.Notices)
 	rep.Notices = slices.Compact(rep.Notices)
-	if dry {
+	if err == nil && dry {
 		im.estimate(rep, logged)
-		return rep, nil
 	}
-	if id := rep.ProblemsID(); id != "" && id != im.o.Accept {
-		return rep, fmt.Errorf("%w: %d, see the report", ErrProblems, len(rep.Problems))
-	}
-	im.o.step("finishing")
-	if err := im.finish(ctx); err != nil {
-		return rep, err
-	}
-	rep.Finished = true
-	return rep, nil
+	return rep, err
 }
 
-// unclear reports whether there are manifests that do not say which file they
-// are about. Then a file that is only in the new drive may be one of them.
+// maxPause is how old the last look at the old drive may be at the finish.
+const maxPause = time.Minute
+
+// settle ends an import, unless the old drive has changed: then it returns the new
+// listing and the changes. For a dry run it only looks.
+func (im *importer) settle(ctx context.Context, t *tree, rep *Report) (*listing, []Problem, error) {
+	for range 5 {
+		list, changed, err := im.confirm(ctx, t)
+		looked := im.o.now()
+		if err != nil || len(changed) > 0 || rep.DryRun {
+			return list, changed, err
+		}
+		if id := rep.ProblemsID(); id != "" && id != im.o.Accept {
+			return nil, nil, fmt.Errorf("%w: %d, see the report", ErrProblems, len(rep.Problems))
+		}
+		im.o.step("finishing")
+		if err := im.check(ctx); err != nil {
+			return nil, nil, err
+		}
+		if im.o.now().Sub(looked).Abs() > maxPause {
+			continue // the machine slept
+		}
+		if err := im.finish(ctx); err != nil {
+			return nil, nil, err
+		}
+		rep.Finished = true
+		if im.o.now().Sub(looked).Abs() > maxPause {
+			rep.Warnings = append(rep.Warnings, WarnLate)
+		}
+		im.state.mu.RLock()
+		defer im.state.mu.RUnlock()
+		if im.state.foreign != "" {
+			rep.Warnings = append(rep.Warnings, WarnForeign)
+		}
+		return nil, nil, nil
+	}
+	return nil, nil, fmt.Errorf("%w: more than %v passed after each look at it", ErrChanging, maxPause)
+}
+
+// check brings the state up to date and returns an error if something else than an
+// import wrote to the drive, or another import took over.
+func (im *importer) check(ctx context.Context) error {
+	if err := im.log.CatchUp(ctx); err != nil {
+		return fmt.Errorf("importer: read the new drive: %w", err)
+	}
+	return im.mine()
+}
+
+// mine is check for what the state knows already.
+func (im *importer) mine() error {
+	if _, err := im.usable(); err != nil {
+		return err
+	}
+	im.state.mu.RLock()
+	defer im.state.mu.RUnlock()
+	if im.state.guard != im.guard {
+		return ErrSuperseded
+	}
+	return nil
+}
+
+// unclear reports whether there are manifests that may be about any file. Then a
+// file that is only in the new drive may be one of them, even if a path could be
+// recovered: the file may have been renamed.
 func unclear(problems []Problem) bool {
 	return slices.ContainsFunc(problems, func(p Problem) bool {
-		return p.Kind == Unreadable || p.Path == ""
+		switch p.Kind {
+		case Unreadable, Damaged, Newer, WrongID, BadPath, TooLarge, Emptied:
+			return true
+		}
+		return false
 	})
 }
 
-// open connects to the log of the space. Only a real import starts one.
-func (im *importer) open(ctx context.Context, dry bool) error {
+// open connects to the log of the space. It starts one only with create.
+func (im *importer) open(ctx context.Context, create bool) error {
 	cfg := metalog.Config{Backend: im.b, Space: im.o.Space, Host: im.o.Host, State: im.state}
 	log, err := metalog.Open(ctx, cfg)
 	if errors.Is(err, metalog.ErrNoLog) {
-		if dry {
+		if !create {
 			return im.state.Init(ctx, metalog.NewID())
 		}
 		if _, err := metalog.CreateRoot(ctx, im.b, im.o.Space); err != nil {
@@ -319,14 +392,7 @@ func (im *importer) usable() (started bool, err error) {
 }
 
 // look reads the old drive and builds the tree it should become.
-func (im *importer) look(ctx context.Context, list *listing, rep *Report) (*tree, []Problem, error) {
-	return look(ctx, im.old, list, rep)
-}
-
 func look(ctx context.Context, old *oldDrive, list *listing, rep *Report) (*tree, []Problem, error) {
-	if len(list.objs) == 0 { // since the first look
-		return nil, nil, ErrNothing
-	}
 	if err := old.read(ctx, list); err != nil {
 		return nil, nil, err
 	}
@@ -336,7 +402,11 @@ func look(ctx context.Context, old *oldDrive, list *listing, rep *Report) (*tree
 		return nil, nil, err
 	}
 	t, problems := old.build(sizes)
+	if len(list.objs) == 0 {
+		problems = append(problems, Problem{Kind: Emptied})
+	}
 	rep.Fenced, rep.Manifests = old.fenced, len(old.manifests)
+	rep.Warnings = old.warnings()
 	rep.Files, rep.Folders, rep.Bytes, rep.Blocks = len(t.files), len(t.folders), t.bytes, len(sizes)
 	rep.Notices = slices.DeleteFunc(rep.Notices, func(p Problem) bool { return p.Kind != Changed })
 	rep.Notices = append(rep.Notices, old.strays...)
@@ -428,8 +498,9 @@ func (im *importer) estimate(rep *Report, bytes int) {
 	const segment = 4 << 20 // the Log closes a batch at this size
 	e := im.b.used()
 	// The first listings, the reads and the last listings are the same. The log
-	// takes the start, the finish and the changes between.
-	e.A += 2 + int64(bytes/segment) + 1
+	// takes the start, the finish and the changes between, and is read once more
+	// before the changes and before the finish.
+	e.A += 4 + int64(bytes/segment) + 1
 	if im.log == nil { // the import makes ROOT, reads it again, and lists the segments
 		e.A += 2
 		e.B++
@@ -454,7 +525,7 @@ func (im *importer) claim(ctx context.Context) error {
 		}
 		guard := &metalog.Create{Inode: metalog.Inode{
 			Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: GuardName, Type: metalog.TypeSymlink,
-			Mode: 0o777, Mtime: time.Now().UnixNano(), Target: guardTarget,
+			Mode: 0o777, Mtime: time.Now().UnixNano(), Target: guardTarget(im.stream),
 		}}
 		req := metalog.Request{ID: startTxn, Ops: []metalog.Op{guard}}
 		if started {
@@ -479,14 +550,16 @@ func (im *importer) claim(ctx context.Context) error {
 		}
 		im.guard = guard.Inode.Ino
 		im.o.step("claimed")
-		_, err = im.usable()
-		return err
+		return nil
 	}
 	return fmt.Errorf("%w several times", ErrSuperseded)
 }
 
 // commitError explains the refusal of a transaction that began with the guard.
-func commitError(err error) error {
+func (im *importer) commitError(err error) error {
+	if _, no := im.usable(); no != nil && !errors.Is(no, ErrFinished) {
+		return no
+	}
 	var refused *metalog.RejectError
 	if errors.As(err, &refused) && refused.Op == 0 && errors.Is(err, metalog.ErrNotFound) {
 		return ErrSuperseded
@@ -534,6 +607,12 @@ func (im *importer) write(ctx context.Context, t *tree, c *comparison) error {
 		var ops []metalog.Op
 		switch ch.act {
 		case actRemove:
+			im.state.mu.RLock()
+			_, made := im.state.made[ch.ino]
+			im.state.mu.RUnlock()
+			if !made { // check should have found this
+				return fmt.Errorf("%w: %q", ErrForeign, im.state.lockedPath(ch.ino))
+			}
 			ops = append(ops, &metalog.Remove{Ino: ch.ino, Seen: ch.ver})
 		case actMkdir:
 			d := t.folders[ch.dir]
@@ -590,6 +669,9 @@ func (w *writer) flush() error {
 	if len(w.ops) == 0 {
 		return nil
 	}
+	if err := w.im.mine(); err != nil {
+		return err
+	}
 	w.queue = append(w.queue, queued{w.im.submit(w.ops), w.bytes, w.done})
 	w.queued += w.bytes
 	w.ops, w.bytes, w.done = nil, 0, 0
@@ -602,7 +684,7 @@ func (w *writer) wait(limit int) error {
 	for len(w.queue) > 0 && (w.queued > limit || limit == 0) {
 		q := w.queue[0]
 		if _, err := q.t.Wait(w.ctx); err != nil {
-			return commitError(err)
+			return w.im.commitError(err)
 		}
 		w.queue = w.queue[1:]
 		w.queued -= q.bytes
@@ -696,9 +778,9 @@ func (im *importer) finish(ctx context.Context) error {
 	im.log.Settled(im.stream, im.n+1)
 	res, err := im.log.Commit(ctx, metalog.Request{ID: finishTxn, Ops: im.release(im.guard)})
 	if err != nil {
-		return commitError(err)
+		return im.commitError(err)
 	}
-	if res.Duplicate { // cannot happen: the finish removes the guard this one needs
+	if res.Duplicate { // another import took over and finished
 		return ErrFinished
 	}
 	return nil

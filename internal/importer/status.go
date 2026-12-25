@@ -10,13 +10,23 @@ import (
 )
 
 // FenceKey is the key of an object that keeps old clients away from a space. It
-// looks like a manifest that cannot be read. An old client then refuses to mount
-// the space, and its garbage collection deletes no block, neither at a mount nor in
-// a client that is still running, because it cannot tell which blocks are in use.
+// looks like a manifest that cannot be read, so an old client that starts after it
+// was written refuses to mount the space and deletes nothing.
+//
+// It is only a second line of defence. It does not stop a client that was started
+// before: that one may go on writing files, and it deletes blocks by a list of
+// manifests that is as old as the time it took to read them all, many minutes in a
+// large drive, plus 30 seconds. So every old client must be stopped, whether there
+// is a fence or not.
 //
 // The import does not write it, as it writes nothing outside the new drive.
-// Whoever switches a drive over should, with PutIfAbsent and FenceBody, before
-// the import. To go back to the old client, delete it.
+// Whoever starts an import should, before it, with PutIfAbsent and FenceBody.
+// Whoever creates a new space in storage v3 should do the same, before its ROOT, so
+// that no old client ever saves files there.
+//
+// Deleting it opens the way back to the old client. That is safe only as long as
+// nobody has used the new drive. Afterwards the garbage collection of the old
+// client destroys blocks that the new drive still needs.
 func FenceKey(space string) string {
 	return filesPrefix(space) + "MOVED-TO-STORAGE-V3-PLEASE-UPDATE-OSPACEFS" + manifestSuffix
 }
@@ -49,18 +59,29 @@ func StatusOf(v metalog.View) (Status, error) {
 	return NotStarted, nil
 }
 
-// Ready must be asked before a new drive is mounted. It returns nil if the import
-// is finished or the space has no old drive, ErrUnfinished, or ErrNotImported. It
-// costs a LIST request if there was no import.
+// Ready must be asked before a new drive is mounted. It costs a LIST request if
+// there was no import. It returns
+//
+//   - nil if the import is finished or the space has no old drive,
+//   - ErrUnfinished or ErrNotImported if the new drive must not be mounted,
+//   - ErrOldFiles if the drive has been in use without an import and an old client
+//     saved files beside it. All that was ever in the new drive is there, so it may
+//     be mounted if its user is told about the other files. See "Old files beside a
+//     new drive" in the package comment.
 func Ready(ctx context.Context, b store.Backend, space string, v metalog.View) error {
 	st, err := StatusOf(v)
-	switch {
-	case err != nil:
+	if err != nil {
 		return fmt.Errorf("importer: %w", err)
-	case st == Finished:
+	}
+	switch st {
+	case Finished:
 		return nil
-	case st == Unfinished:
+	case Unfinished:
 		return ErrUnfinished
+	}
+	pos, err := v.Position()
+	if err != nil {
+		return fmt.Errorf("importer: %w", err)
 	}
 	prefix, after := filesPrefix(space), ""
 	for {
@@ -70,6 +91,9 @@ func Ready(ctx context.Context, b store.Backend, space string, v metalog.View) e
 		}
 		for _, o := range objs {
 			if strings.HasSuffix(o.Key, manifestSuffix) && o.Key != FenceKey(space) {
+				if pos.Seq > 0 { // an import would have been the first to write
+					return ErrOldFiles
+				}
 				return ErrNotImported
 			}
 		}
