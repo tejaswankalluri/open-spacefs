@@ -55,6 +55,7 @@ type world struct {
 		during, changed, behind, lost, ahead, history                                        int
 		gone, off, leased, lateDelete, latePut                                               int
 		segments, below                                                                      int
+		emptied, relocated                                                                   int
 	}
 }
 
@@ -818,6 +819,22 @@ func (a *actor) PutIfMatch(ctx context.Context, key string, data []byte, tag str
 	return tag, err
 }
 
+// Put is for the packs of a compaction.
+func (a *actor) Put(ctx context.Context, key string, r io.Reader, n int64) error {
+	defer a.enter(key)()
+	id, err := pack.ParseID(strings.TrimPrefix(key, pack.KeyPrefix(testSpace)))
+	if err != nil || a.w.exists(id) {
+		return a.no(key)
+	}
+	if err := a.step(); err != nil {
+		return err
+	}
+	if err := a.w.b.Put(ctx, key, r, n); err != nil {
+		return err
+	}
+	return a.step()
+}
+
 func (a *actor) Delete(_ context.Context, key string) error {
 	defer a.enter(key)()
 	do := func() { a.w.deleteSegment(key) }
@@ -930,6 +947,11 @@ func (m *machine) sweep() *Plan {
 	w.n.deleted += rep.Deleted
 	w.n.retired += rep.Retired
 	w.n.givenUp += rep.GivenUp
+	w.n.emptied += rep.Emptied
+	w.n.relocated += rep.Moved
+	if rep.Emptied+rep.Moved > 0 {
+		w.verify()
+	}
 	w.n.barred += rep.Barred
 	var lease *LeaseError
 	switch {
@@ -1090,6 +1112,30 @@ func (w *world) days(n int) {
 	}
 }
 
+// verify reads all files and compares them with what was saved.
+func (w *world) verify() {
+	w.t.Helper()
+	w.h.catchUp(w.t, w.b, w.now())
+	for ino, c := range w.h.files {
+		for _, ref := range w.h.refs(c) {
+			for !w.exists(ref.Pack) {
+				i := slices.IndexFunc(w.h.remaps, func(r *metalog.RemapRecord) bool { return r.From == ref.Pack && r.To.Hash == ref.Hash })
+				if i < 0 {
+					w.t.Fatalf("inode %d needs pack %s, which is gone", ino, ref.Pack)
+				}
+				ref = w.h.remaps[i].To
+			}
+			got, err := pack.ReadChunk(ctx, object{w.b, pack.Key(testSpace, ref.Pack)}, ref)
+			if err != nil {
+				w.t.Fatalf("inode %d: %v", ino, err)
+			}
+			if want, ok := w.data[ref.Hash]; ok && !bytes.Equal(got, want) {
+				w.t.Fatalf("inode %d has other bytes", ino)
+			}
+		}
+	}
+}
+
 func (w *world) background() {
 	w.t.Helper()
 	w.late = slices.DeleteFunc(w.late, func(e event) bool {
@@ -1150,8 +1196,12 @@ func (w *world) settle() {
 			w.t.Fatalf("%s has %d jobs left", m.name, len(m.jobs))
 		}
 	}
+	w.verify()
 	last, _, err := Sweep(ctx, w.config(), nil)
 	check(w.t, err)
+	if n := len(last.sources); n > 0 {
+		w.t.Errorf("%d packs could still be emptied, such as %+v", n, last.sources[0])
+	}
 	for _, x := range last.Packs {
 		if x.Reason != Used && x.Reason != Own && x.Reason != Stuck {
 			w.t.Errorf("pack %s is still there: %+v", x.ID, x)
@@ -1180,6 +1230,7 @@ func TestRandomWorlds(t *testing.T) {
 			if seed%8 == 2 {
 				w.rules = Rules{Wait: 48 * time.Hour}
 			}
+			w.rules.minGain = 1
 			w.days(70)
 			t.Logf("seed %d: %d segments, %+v", seed, len(w.h.segs), w.n)
 			w.settle()
@@ -1188,7 +1239,8 @@ func TestRandomWorlds(t *testing.T) {
 				&sum.slow, w.n.slow, &sum.restarts, w.n.restarts, &sum.refused, w.n.refused, &sum.parked, w.n.parked, &sum.pausedWriter, w.n.pausedWriter,
 				&sum.lateWriter, w.n.lateWriter, &sum.crashed, w.n.crashed, &sum.moved, w.n.moved, &sum.paged, w.n.paged,
 				&sum.during, w.n.during, &sum.changed, w.n.changed, &sum.behind, w.n.behind, &sum.lost, w.n.lost, &sum.ahead, w.n.ahead, &sum.history, w.n.history,
-				&sum.gone, w.n.gone, &sum.off, w.n.off, &sum.leased, w.n.leased, &sum.lateDelete, w.n.lateDelete, &sum.latePut, w.n.latePut, &sum.segments, w.n.segments, &sum.below, w.n.below)
+				&sum.gone, w.n.gone, &sum.off, w.n.off, &sum.leased, w.n.leased, &sum.lateDelete, w.n.lateDelete, &sum.latePut, w.n.latePut, &sum.segments, w.n.segments, &sum.below, w.n.below,
+				&sum.emptied, w.n.emptied, &sum.relocated, w.n.relocated)
 		})
 		if !ok {
 			return
@@ -1202,7 +1254,7 @@ func TestRandomWorlds(t *testing.T) {
 	if sum.refused == 0 || sum.noPlan == 0 || sum.givenUp == 0 || sum.barred == 0 || sum.deleted == 0 || sum.droppedDeleted == 0 || sum.stuck == 0 || sum.unusedLive == 0 ||
 		sum.slow == 0 || sum.restarts == 0 || sum.lateWriter == 0 || sum.crashed == 0 || sum.moved == 0 || sum.paged == 0 ||
 		sum.during == 0 || sum.behind == 0 || sum.ahead == 0 ||
-		sum.gone == 0 || sum.off == 0 || sum.leased == 0 || sum.lateDelete == 0 || sum.latePut == 0 || sum.segments == 0 || sum.below == 0 {
+		sum.gone == 0 || sum.off == 0 || sum.leased == 0 || sum.lateDelete == 0 || sum.latePut == 0 || sum.segments == 0 || sum.below == 0 || sum.emptied == 0 || sum.relocated == 0 {
 		t.Error("the test did not get to all it is for")
 	}
 }

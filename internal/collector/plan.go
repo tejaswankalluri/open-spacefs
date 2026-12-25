@@ -93,8 +93,9 @@ type Plan struct {
 	// AlarmFiles are paths that use those that are new, as far as the checkpoint has them.
 	AlarmFiles []string
 
-	checked bool // there was a Config.Local
-	found   int  // how many of Alarm are new
+	sources []source // to empty by compaction
+	checked bool     // there was a Config.Local
+	found   int      // how many of Alarm are new
 }
 
 // Steps is what may be done now, in the order of the ids. If nobody has compared the
@@ -240,6 +241,7 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 	}
 
 	slices.SortFunc(p.Packs, func(a, b Pack) int { return comparePacks(a.ID, b.ID) })
+	p.sources = choose(p, f.uses, rules)
 	slices.SortFunc(p.Alarm, comparePacks)
 	m.Alarm = p.Alarm
 	if len(p.Alarm) > 0 {

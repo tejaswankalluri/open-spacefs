@@ -84,6 +84,9 @@ type Rules struct {
 	// until it is below that. 8 GB, of the 10 that are free on R2, and 7 days.
 	Full     int64
 	FullWait time.Duration
+
+	// For compaction, see choose. Others than the defaults are for tests.
+	minGain, maxCopy int64
 }
 
 func (r Rules) withDefaults() (Rules, error) {
@@ -97,6 +100,9 @@ func (r Rules) withDefaults() (Rules, error) {
 		r.FullWait = 7 * day
 	}
 	r.FullWait = min(r.FullWait, r.Wait)
+	if r.maxCopy == 0 {
+		r.maxCopy = maxCopy
+	}
 	if r.Full < 0 || r.FullWait < MinWait {
 		return r, fmt.Errorf("collector: rules %+v: nothing may wait less than %v", r, MinWait)
 	}
