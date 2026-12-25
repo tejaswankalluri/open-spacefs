@@ -1,0 +1,597 @@
+package drive
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
+)
+
+// Attr describes a file, folder or symlink.
+type Attr struct {
+	ID    uint64
+	Type  metalog.FileType
+	Mode  uint32 // permissions, as in metalog
+	Mtime int64  // Unix nanoseconds
+	Size  int64
+	// Cache is false if a change of this could not be told, so the caller must ask
+	// each time.
+	Cache bool
+}
+
+// info is what ingest or the namespace says about an inode.
+type info struct {
+	ino     uint64
+	typ     metalog.FileType
+	place   metalog.Place
+	mode    uint32
+	mtime   int64
+	size    int64
+	target  string // only from ingest
+	pending bool
+}
+
+func ofEntry(e *nsdb.Entry) info {
+	return info{ino: e.Ino, typ: e.Type, place: metalog.Place{Parent: e.Parent, Name: e.Name}, mode: e.Mode, mtime: e.Mtime, size: e.Size}
+}
+
+// ofStat takes over an answer of ingest. If the inode is in the log, that is where
+// its number comes from.
+func (d *Drive) ofStat(ctx context.Context, e *engine, s *ingest.Stat) info {
+	i := info{
+		ino: s.Ino, typ: s.Type, place: metalog.Place{Parent: s.Parent, Name: s.Name}, mode: s.Mode, mtime: s.Mtime, size: s.Size,
+		target: s.Target, pending: s.Pending,
+	}
+	if s.Type == metalog.TypeSymlink {
+		i.size = int64(len(s.Target))
+	}
+	if s.Pending {
+		d.mu.Lock()
+		if d.dirty[s.Ino] == 0 { // from before a restart
+			d.gen++
+			d.dirty[s.Ino] = d.gen
+			kick(d.keep)
+		}
+		d.mu.Unlock()
+	} else {
+		i.ino = d.canon(ctx, e, s)
+	}
+	return i
+}
+
+// find looks up a name.
+func (d *Drive) find(ctx context.Context, e *engine, dir uint64, name string) (info, error) {
+	at := metalog.Place{Parent: dir, Name: name}
+	if !d.isDirtyPlace(at) && !d.isDirty(dir) {
+		x, err := e.ns.Lookup(ctx, dir, name)
+		if err != nil {
+			return info{}, err
+		}
+		if !d.isDirty(x.Ino) {
+			return ofEntry(&x), nil
+		}
+	}
+	s, err := e.ing.Lookup(ctx, dir, name)
+	if err != nil {
+		return info{}, err
+	}
+	i := d.ofStat(ctx, e, &s)
+	i.place = at
+	return i, nil
+}
+
+// stat describes an inode.
+func (d *Drive) stat(ctx context.Context, e *engine, ino uint64) (info, error) {
+	if !d.isDirty(ino) {
+		x, err := e.ns.Stat(ctx, ino)
+		if err != nil {
+			return info{}, err
+		}
+		return ofEntry(&x), nil
+	}
+	s, err := e.ing.Stat(ctx, ino)
+	if err != nil {
+		return info{}, err
+	}
+	return d.ofStat(ctx, e, &s), nil
+}
+
+// attr is what the caller gets of i. d.mu is held.
+func (d *Drive) attr(n *node, i *info) Attr {
+	a := Attr{ID: n.id, Type: n.typ, Mode: i.mode, Mtime: i.mtime, Size: i.size, Cache: !n.twin && !n.gone}
+	if t, ok := d.times[i.ino]; ok && n.typ == metalog.TypeDir {
+		a.Mtime = t
+	}
+	n.told = a.Size
+	return a
+}
+
+// give returns i with a new reference.
+func (d *Drive) give(i *info) Attr {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := d.know(i.ino, i.typ, i.place)
+	n.refs++
+	return d.attr(n, i)
+}
+
+// Lookup finds a name in a folder. The caller gets a reference to the ID and has to
+// Forget it.
+func (d *Drive) Lookup(ctx context.Context, dir uint64, name string) (a Attr, err error) {
+	err = d.do(ctx, func(e *engine) error {
+		ino, err := d.folder(dir)
+		if err != nil {
+			return err
+		}
+		i, err := d.find(ctx, e, ino, name)
+		if err == nil {
+			a = d.give(&i)
+		}
+		return err
+	})
+	return a, err
+}
+
+// Stat describes an ID.
+func (d *Drive) Stat(ctx context.Context, id uint64) (a Attr, err error) {
+	n, err := d.node(id)
+	if err != nil {
+		return a, err
+	}
+	d.mu.Lock()
+	f := n.file
+	d.mu.Unlock()
+	if f != nil {
+		f.mu.RLock()
+		k := f.kept
+		if k != nil {
+			a = Attr{ID: id, Type: n.typ, Mode: k.mode, Mtime: k.mtime, Size: k.size}
+		}
+		f.mu.RUnlock()
+		if k != nil {
+			return a, nil
+		}
+	}
+	err = d.do(ctx, func(e *engine) error {
+		i, err := d.stat(ctx, e, d.ino(n))
+		if isGone(err) {
+			if f != nil {
+				f.mu.RLock()
+				defer f.mu.RUnlock()
+				if f.have { // removed elsewhere, but open here
+					a = Attr{ID: id, Type: n.typ, Mode: f.last.mode, Mtime: f.last.mtime, Size: f.content.Size}
+					return nil
+				}
+			}
+			return ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		d.mu.Lock()
+		a = d.attr(n, &i)
+		d.mu.Unlock()
+		return nil
+	})
+	return a, err
+}
+
+// Readlink returns the target of a symlink.
+func (d *Drive) Readlink(ctx context.Context, id uint64) (target string, err error) {
+	n, err := d.node(id)
+	if err != nil {
+		return "", err
+	}
+	if n.typ != metalog.TypeSymlink {
+		return "", ingest.ErrInvalid
+	}
+	err = d.do(ctx, func(e *engine) error {
+		ino := d.ino(n)
+		if d.isDirty(ino) {
+			s, err := e.ing.Stat(ctx, ino)
+			target = s.Target
+			return stale(err)
+		}
+		i, err := e.ns.Inode(ctx, ino)
+		if err != nil {
+			return stale(err)
+		}
+		target = i.Target
+		return nil
+	})
+	return target, err
+}
+
+// stale makes ErrStale of an inode that is gone.
+func stale(err error) error {
+	if isGone(err) {
+		return ErrStale
+	}
+	return err
+}
+
+// Entry is an entry of a folder.
+type Entry struct {
+	Name string
+	Attr // ID is 0 if there is no reference
+	// Ino is a number to show. It is the ID, if the entry has one.
+	Ino uint64
+}
+
+// ReadDir returns up to limit entries of a folder whose names sort after the given
+// one, by their bytes. Start with "" and go on with the last name; an empty result
+// is the end. If give is set, each entry comes with a reference to its ID.
+func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int, give bool) (out []Entry, err error) {
+	var is []info
+	err = d.do(ctx, func(e *engine) error {
+		ino, err := d.folder(dir)
+		if err != nil {
+			return err
+		}
+		is, err = d.list(ctx, e, ino, after, limit)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range is {
+		x := &is[i]
+		n := d.inos[x.ino]
+		if give {
+			n = d.know(x.ino, x.typ, x.place)
+			n.refs++
+		}
+		en := Entry{Name: x.place.Name, Ino: x.ino}
+		if n != nil {
+			en.Ino = n.id
+		}
+		if give {
+			en.Attr = d.attr(n, x)
+		} else {
+			en.Attr = Attr{Type: x.typ, Mode: x.mode, Mtime: x.mtime, Size: x.size}
+		}
+		out = append(out, en)
+	}
+	return out, nil
+}
+
+func (d *Drive) list(ctx context.Context, e *engine, dir uint64, after string, limit int) ([]info, error) {
+	limit = max(limit, 1)
+	for {
+		isNew := false
+		if d.isDirty(dir) {
+			s, err := e.ing.Stat(ctx, dir)
+			if err != nil {
+				return nil, stale(err)
+			}
+			if s.Type != metalog.TypeDir {
+				return nil, ingest.ErrNotDir
+			}
+			i := d.ofStat(ctx, e, &s)
+			dir, isNew = i.ino, i.pending
+		}
+		over := e.ing.Overlay(dir) // before the namespace, see "What is touched"
+		es, err := e.ns.ReadDir(ctx, dir, after, limit)
+		if isGone(err) && isNew {
+			err = nil
+		}
+		if err != nil {
+			return nil, stale(err)
+		}
+		// More may follow after the last entry, so say nothing about names there.
+		last, more := "", len(es) >= limit
+		if more {
+			last = es[len(es)-1].Name
+		}
+		names := make([]string, 0, len(over))
+		for name, ino := range over {
+			if ino != 0 && name > after && (!more || name <= last) {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		out := make([]info, 0, len(es)+len(names))
+		ask := func(name string) error {
+			i, err := d.find(ctx, e, dir, name)
+			if err == nil {
+				out = append(out, i)
+			} else if !isGone(err) {
+				return err
+			}
+			return nil
+		}
+		dirty := d.dirtyOf(dir, es)
+		for i := range es {
+			for len(names) > 0 && names[0] < es[i].Name {
+				if err := ask(names[0]); err != nil {
+					return nil, err
+				}
+				names = names[1:]
+			}
+			if _, ok := over[es[i].Name]; ok || dirty[i] {
+				if len(names) > 0 && names[0] == es[i].Name {
+					names = names[1:]
+				}
+				if err := ask(es[i].Name); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			out = append(out, ofEntry(&es[i]))
+		}
+		for _, name := range names {
+			if err := ask(name); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) == 0 && more { // all of them are gone here
+			after = last
+			continue
+		}
+		return out, nil
+	}
+}
+
+// dirtyOf says for which entries ingest has to be asked.
+func (d *Drive) dirtyOf(dir uint64, es []nsdb.Entry) []bool {
+	out := make([]bool, len(es))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range es {
+		out[i] = d.unsure || d.dirty[es[i].Ino] != 0 || d.places[metalog.Place{Parent: dir, Name: es[i].Name}] != nil
+	}
+	return out
+}
+
+// entered notes that the entries of a folder changed here.
+func (d *Drive) entered(dirs ...uint64) {
+	now := time.Now().UnixNano()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, i := range dirs {
+		d.times[i] = now
+		if n := d.inos[i]; n != nil {
+			n.seq++ // a listing that runs now may miss it
+		}
+	}
+}
+
+// Mkdir makes a folder. The caller gets a reference to its ID.
+func (d *Drive) Mkdir(ctx context.Context, dir uint64, name string, mode uint32) (Attr, error) {
+	return d.make(ctx, dir, name, func(e *engine, dir uint64, now int64) (uint64, info, error) {
+		ino, err := e.ing.Mkdir(ctx, dir, name, mode, now)
+		return ino, info{typ: metalog.TypeDir, mode: mode, mtime: now}, err
+	})
+}
+
+// Symlink makes a symbolic link. The caller gets a reference to its ID.
+func (d *Drive) Symlink(ctx context.Context, dir uint64, name, target string) (Attr, error) {
+	return d.make(ctx, dir, name, func(e *engine, dir uint64, now int64) (uint64, info, error) {
+		ino, err := e.ing.Symlink(ctx, dir, name, target, now)
+		return ino, info{typ: metalog.TypeSymlink, mode: 0o777, mtime: now, size: int64(len(target))}, err
+	})
+}
+
+func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(e *engine, dir uint64, now int64) (uint64, info, error)) (a Attr, err error) {
+	err = d.change(ctx, func(e *engine) error {
+		parent, err := d.folder(dir)
+		if err != nil {
+			return err
+		}
+		at := metalog.Place{Parent: parent, Name: name}
+		d.touchPlace(at)
+		ino, i, err := fn(e, parent, time.Now().UnixNano())
+		if err != nil {
+			return err
+		}
+		d.touchIno(ino)
+		d.touchPlace(at, ino)
+		d.entered(parent)
+		i.ino, i.place = ino, at
+		a = d.give(&i)
+		return nil
+	})
+	kick(d.keep)
+	return a, err
+}
+
+// Remove deletes an entry: an empty folder if rmdir is set, anything else if not.
+// Open files can still be used.
+func (d *Drive) Remove(ctx context.Context, dir uint64, name string, rmdir bool) error {
+	d.names.Lock()
+	defer d.names.Unlock()
+	defer kick(d.keep)
+	return d.change(ctx, func(e *engine) error {
+		parent, err := d.folder(dir)
+		if err != nil {
+			return err
+		}
+		i, err := d.find(ctx, e, parent, name)
+		if err != nil {
+			return err
+		}
+		done := func(bool) {}
+		if !rmdir && i.typ == metalog.TypeFile {
+			if done, err = d.keepOpen(ctx, e, i.ino); err != nil {
+				return err
+			}
+		}
+		d.touchIno(i.ino)
+		d.touchPlace(i.place, i.ino)
+		err = e.ing.Remove(ctx, parent, name, rmdir)
+		done(err == nil)
+		if err == nil {
+			d.entered(parent)
+			d.removed(i.ino)
+		}
+		return err
+	})
+}
+
+// removed notes that a number is dead for the callers that know it.
+func (d *Drive) removed(ino uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if n := d.inos[ino]; n != nil {
+		n.gone = true
+		n.place = metalog.Place{}
+		delete(d.inos, ino)
+	}
+}
+
+// Rename moves an entry, over an existing one if there is one. An open file that
+// is replaced can still be used.
+func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint64, newName string) error {
+	d.names.Lock()
+	defer d.names.Unlock()
+	defer kick(d.keep)
+	return d.change(ctx, func(e *engine) error {
+		from, err := d.folder(dir)
+		if err != nil {
+			return err
+		}
+		to, err := d.folder(newDir)
+		if err != nil {
+			return err
+		}
+		i, err := d.find(ctx, e, from, name)
+		if err != nil {
+			return err
+		}
+		at := metalog.Place{Parent: to, Name: newName}
+		old, err := d.find(ctx, e, to, newName)
+		if err != nil && !isGone(err) {
+			return err
+		}
+		if err == nil && old.ino == i.ino {
+			return nil
+		}
+		done := func(bool) {}
+		if err == nil && old.typ == metalog.TypeFile && i.typ != metalog.TypeDir {
+			if done, err = d.keepOpen(ctx, e, old.ino); err != nil {
+				return err
+			}
+		}
+		inos := []uint64{i.ino}
+		if old.ino != 0 {
+			inos = append(inos, old.ino)
+		}
+		d.touchIno(inos...)
+		d.touchPlace(i.place, i.ino)
+		d.touchPlace(at, inos...)
+		err = e.ing.Rename(ctx, from, name, to, newName)
+		done(err == nil)
+		if err != nil {
+			return err
+		}
+		d.entered(from, to)
+		if old.ino != 0 {
+			d.removed(old.ino)
+		}
+		d.mu.Lock()
+		if n := d.inos[i.ino]; n != nil {
+			n.place = at
+		}
+		d.mu.Unlock()
+		return nil
+	})
+}
+
+// SetAttr is a change of attributes. nil keeps a value.
+type SetAttr struct {
+	Mode  *uint32
+	Mtime *int64
+	Size  *int64
+}
+
+// SetAttr changes attributes, and returns all of them.
+func (d *Drive) SetAttr(ctx context.Context, id uint64, s SetAttr) (Attr, error) {
+	n, err := d.node(id)
+	if err != nil {
+		return Attr{}, err
+	}
+	if s.Size != nil {
+		if n.typ != metalog.TypeFile {
+			return Attr{}, ingest.ErrIsDir
+		}
+		f := d.hold(n, true)
+		err := f.truncate(ctx, *s.Size)
+		d.unhold(f, true)
+		if err != nil {
+			return Attr{}, err
+		}
+	}
+	if s.Mode != nil || s.Mtime != nil {
+		if err := d.setAttr(ctx, n, &s); err != nil {
+			return Attr{}, err
+		}
+	}
+	return d.Stat(ctx, id)
+}
+
+func (d *Drive) setAttr(ctx context.Context, n *node, s *SetAttr) error {
+	f := d.hold(n, false) // so that it is not removed meanwhile
+	defer d.unhold(f, false)
+	f.mu.RLock()
+	kept := f.kept != nil
+	f.mu.RUnlock()
+	if !kept {
+		err := d.change(ctx, func(e *engine) error {
+			ino := d.ino(n)
+			d.touchIno(ino)
+			err := e.ing.SetAttr(ctx, ino, s.Mode, s.Mtime)
+			if err == nil && s.Mtime != nil {
+				d.mu.Lock()
+				delete(d.times, ino)
+				d.mu.Unlock()
+			}
+			return stale(err)
+		})
+		kick(d.keep)
+		if !errors.Is(err, ErrStale) {
+			return err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.kept == nil {
+		return ErrStale
+	}
+	if s.Mode != nil {
+		f.kept.mode = *s.Mode
+	}
+	if s.Mtime != nil {
+		f.kept.mtime = *s.Mtime
+	}
+	return nil
+}
+
+// Resolve returns the entry at a path below the top folder, with a reference. It
+// does not follow symlinks.
+func (d *Drive) Resolve(ctx context.Context, path string) (Attr, error) {
+	a, err := d.Stat(ctx, RootID)
+	if err != nil {
+		return a, err
+	}
+	for _, name := range strings.Split(path, "/") {
+		if name == "" {
+			continue
+		}
+		next, err := d.Lookup(ctx, a.ID, name)
+		if a.ID != RootID {
+			d.Forget(a.ID, 1)
+		}
+		if err != nil {
+			return Attr{}, err
+		}
+		a = next
+	}
+	return a, nil
+}

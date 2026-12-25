@@ -1,0 +1,246 @@
+package drive
+
+import (
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+)
+
+// RootID is the ID of the top folder.
+const RootID = metalog.RootIno
+
+// node is an inode that the caller knows, because it holds a reference or a Handle.
+// All fields are guarded by Drive.mu, except those that never change.
+type node struct {
+	id  uint64
+	typ metalog.FileType // never changes
+	// ino is the number in the log. If the inode is not there yet it is the one
+	// ingest gave out, which can still change, see Drive.settle.
+	ino uint64
+	// refs is how often the ID was given out.
+	refs uint64
+	// place is where it was seen last, by numbers in the log. The caller may have
+	// that name cached.
+	place metalog.Place
+	file  *file // while there are handles
+	// gone: the number no longer leads here, as the file was removed here.
+	gone bool
+	// twin: there is another node for the same inode.
+	twin bool
+	// seq grows when somebody else changes the content or the names in it.
+	seq uint64
+	// told is the size that the caller believes the file to have.
+	told int64
+}
+
+// touch is a place that ingest may know more about than the namespace.
+type touch struct {
+	gen  uint64 // of the last change
+	inos []uint64
+}
+
+// know returns the node of an inode and makes one if needed. d.mu is held.
+func (d *Drive) know(ino uint64, typ metalog.FileType, at metalog.Place) *node {
+	n := d.inos[ino]
+	if n != nil && n.typ != typ { // cannot be: a number is used once
+		n.twin = true
+		n = nil
+	}
+	if n == nil {
+		n = &node{id: ino, ino: ino, typ: typ}
+		for d.ids[n.id] != nil {
+			n.id = metalog.NewIno()
+		}
+		d.ids[n.id], d.inos[ino] = n, n
+	}
+	n.place = at
+	return n
+}
+
+// drop forgets n if nobody knows it any more. d.mu is held.
+func (d *Drive) drop(n *node) {
+	if n.refs > 0 || n.file != nil || n.id == RootID {
+		return
+	}
+	if d.ids[n.id] == n {
+		delete(d.ids, n.id)
+	}
+	if d.inos[n.ino] == n {
+		delete(d.inos, n.ino)
+	}
+}
+
+// Forget takes back count references to an ID.
+func (d *Drive) Forget(id, count uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if n := d.ids[id]; n != nil {
+		n.refs -= min(count, n.refs)
+		d.drop(n)
+	}
+}
+
+func (d *Drive) node(id uint64) (*node, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if n := d.ids[id]; n != nil {
+		return n, nil
+	}
+	return nil, ErrStale
+}
+
+// ino returns the number of n in the log.
+func (d *Drive) ino(n *node) uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return n.ino
+}
+
+// folder returns the number in the log of the folder id.
+func (d *Drive) folder(id uint64) (uint64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := d.ids[id]
+	if n == nil || n.gone {
+		return 0, ErrStale
+	}
+	return n.ino, nil
+}
+
+// touchIno notes that a change of these inodes begins.
+func (d *Drive) touchIno(inos ...uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.gen++
+	for _, i := range inos {
+		d.dirty[i] = d.gen
+	}
+}
+
+// touchPlace notes that a change of a place begins, which involves these inodes.
+func (d *Drive) touchPlace(p metalog.Place, inos ...uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.gen++
+	t := d.places[p]
+	if t == nil {
+		t = &touch{}
+		d.places[p] = t
+	}
+	t.gen = d.gen
+	t.inos = append(t.inos, inos...)
+}
+
+func (d *Drive) isDirty(ino uint64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dirty[ino] != 0 || d.unsure
+}
+
+func (d *Drive) isDirtyPlace(p metalog.Place) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.places[p] != nil || d.unsure
+}
+
+// move notes that n has another number in the log. d.mu is held.
+func (d *Drive) move(n *node, to uint64) {
+	if n.ino == to {
+		return
+	}
+	if d.inos[n.ino] == n {
+		delete(d.inos, n.ino)
+	}
+	n.ino = to
+	if o := d.inos[to]; o != nil {
+		o.twin, n.twin = true, true
+		return
+	}
+	d.inos[to] = n
+}
+
+// Change is something the caller may have cached and has to forget.
+type Change struct {
+	ID uint64
+	// Name is set if it is about this entry of the folder ID, whether it is there or
+	// not. Otherwise it is about the attributes of ID, and if Data is set also about
+	// its content, or for a folder the list of its entries.
+	Name string
+	Data bool
+	// All is set alone, after a repair: nothing cached can be trusted.
+	All bool
+}
+
+// changed makes c known to all open files and the caller. The namespace has it
+// already.
+func (d *Drive) changed(c *changes) {
+	if len(c.places)+len(c.inos)+len(c.moved) == 0 {
+		return
+	}
+	var out []Change
+	now := time.Now().UnixNano()
+	d.mu.Lock()
+	for _, ino := range c.moved {
+		if n := d.inos[ino]; n != nil && n.file != nil {
+			n.file.stale.Store(true)
+		}
+	}
+	for _, p := range c.places {
+		d.times[p.Parent] = now
+		if n := d.inos[p.Parent]; n != nil {
+			n.seq++
+			out = append(out, Change{ID: n.id, Name: p.Name}, Change{ID: n.id, Data: true})
+		}
+	}
+	for _, i := range c.inos {
+		n := d.inos[i.ino]
+		if n == nil {
+			continue
+		}
+		if i.data {
+			n.seq++
+			if n.file != nil {
+				n.file.stale.Store(true)
+			}
+		}
+		out = append(out, Change{ID: n.id, Data: i.data})
+	}
+	d.version.Add(1)
+	d.mu.Unlock()
+	d.tell(out)
+}
+
+func (d *Drive) tell(c []Change) {
+	if len(c) > 0 && d.cfg.OnChange != nil {
+		d.cfg.OnChange(c)
+	}
+}
+
+// Version grows before each call of Config.OnChange.
+func (d *Drive) Version() uint64 { return d.version.Load() }
+
+// Seq grows whenever somebody else changes the content of a file, or the names in
+// a folder. If it is the same as when a cached copy was begun, that is still right.
+func (d *Drive) Seq(id uint64) uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if n := d.ids[id]; n != nil {
+		return n.seq
+	}
+	return 0
+}
+
+// Known returns a Change for everything the caller may have cached, for when it
+// cannot be said what has changed.
+func (d *Drive) Known() []Change {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]Change, 0, 2*len(d.ids))
+	for _, n := range d.ids {
+		if p := d.inos[n.place.Parent]; p != nil && n.place.Name != "" {
+			out = append(out, Change{ID: p.id, Name: n.place.Name})
+		}
+		out = append(out, Change{ID: n.id, Data: true})
+	}
+	return out
+}

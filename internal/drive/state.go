@@ -1,0 +1,179 @@
+package drive
+
+import (
+	"context"
+	"sync"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
+)
+
+// Namespace is the local copy of the committed namespace, such as an *nsdb.DB. If
+// it holds only a part, it implements metalog.Loader too. Its own methods may load
+// what they need; only a View answers with ErrNotLoaded.
+type Namespace interface {
+	metalog.State
+	Lookup(ctx context.Context, dir uint64, name string) (nsdb.Entry, error)
+	Stat(ctx context.Context, ino uint64) (nsdb.Entry, error)
+	Inode(ctx context.Context, ino uint64) (*metalog.Inode, error)
+	ReadDir(ctx context.Context, dir uint64, after string, limit int) ([]nsdb.Entry, error)
+	FindChunks(ctx context.Context, hashes []pack.Hash) (map[pack.Hash]pack.Ref, error)
+	AddChunks(ctx context.Context, refs []pack.Ref) error
+	Position(ctx context.Context) (metalog.Position, error)
+	Condemn(reason error) error
+	Close() error
+}
+
+// Reloader is what a Namespace implements if it can load a checkpoint in the place
+// of all it holds, for metalog.ErrNeedCheckpoint.
+type Reloader interface {
+	Reload(ctx context.Context) error
+}
+
+// watched is the State the log gets. It tells the Drive about each segment.
+type watched struct {
+	Namespace
+	d *Drive
+}
+
+func (w *watched) Apply(ctx context.Context, s *metalog.Segment) error {
+	err := w.Namespace.Apply(ctx, s)
+	if err == nil {
+		w.d.applied(s)
+	}
+	return err
+}
+
+type watchedLoader struct {
+	*watched
+	metalog.Loader
+}
+
+func (d *Drive) watch(ns Namespace) metalog.State {
+	w := &watched{Namespace: ns, d: d}
+	if l, ok := ns.(metalog.Loader); ok {
+		return &watchedLoader{w, l}
+	}
+	return w
+}
+
+// applied notes what a segment changed that did not come from here. The outcome of
+// our own changes is what we show already; if not, there is an event.
+func (d *Drive) applied(s *metalog.Segment) {
+	var c changes
+	for _, t := range s.Txns {
+		d.mu.Lock()
+		own := d.streams[t.ID.Stream]
+		d.mu.Unlock()
+		if own {
+			continue
+		}
+		for _, r := range t.Records {
+			switch r := r.(type) {
+			case *metalog.CreateRecord:
+				c.place(metalog.Place{Parent: r.Inode.Parent, Name: r.Inode.Name})
+			case *metalog.WriteRecord:
+				c.inode(r.Ino, true)
+				c.inode(r.At.Parent, true) // a cached listing has attributes
+			case *metalog.AttrRecord:
+				c.inode(r.Ino, false)
+				c.inode(r.At.Parent, true)
+			case *metalog.RenameRecord:
+				c.place(r.At)
+				c.place(metalog.Place{Parent: r.Parent, Name: r.Name})
+				c.inode(r.Ino, false)
+				if r.Replaced != 0 {
+					c.inode(r.Replaced, true)
+				}
+			case *metalog.RemoveRecord:
+				c.place(r.At)
+				c.inode(r.Ino, true)
+			case *metalog.RelocateRecord:
+				c.moved = append(c.moved, r.Ino)
+			}
+		}
+	}
+	d.changed(&c)
+}
+
+// changes are inodes and places by their numbers in the log.
+type changes struct {
+	places []metalog.Place
+	inos   []inoChange
+	moved  []uint64 // the same content is elsewhere
+}
+
+type inoChange struct {
+	ino  uint64
+	data bool // also the content, or for a folder the list of names
+}
+
+func (c *changes) place(p metalog.Place)       { c.places = append(c.places, p) }
+func (c *changes) inode(ino uint64, data bool) { c.inos = append(c.inos, inoChange{ino, data}) }
+
+// ownLog is the log that ingest gets. While there is none, because the network was
+// down at the start, Submit waits.
+type ownLog struct {
+	d     *Drive
+	mu    sync.Mutex
+	log   submitter
+	ready chan struct{}
+	owed  map[metalog.ID]uint64 // for Settled, until there is a log
+}
+
+type submitter interface {
+	Submit(metalog.Request) *metalog.Ticket
+	Settled(stream metalog.ID, n uint64)
+}
+
+func newOwnLog(d *Drive) *ownLog {
+	return &ownLog{d: d, ready: make(chan struct{}), owed: map[metalog.ID]uint64{}}
+}
+
+// set gives it the log. Only the first one counts.
+func (o *ownLog) set(l submitter) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.log != nil {
+		return
+	}
+	for s, n := range o.owed {
+		l.Settled(s, n)
+	}
+	o.log = l
+	close(o.ready)
+}
+
+func (o *ownLog) Submit(r metalog.Request) *metalog.Ticket {
+	<-o.ready
+	o.d.mu.Lock()
+	o.d.streams[r.ID.Stream] = true
+	o.d.mu.Unlock()
+	return o.log.Submit(r)
+}
+
+func (o *ownLog) Settled(stream metalog.ID, n uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.log == nil {
+		o.owed[stream] = max(n, o.owed[stream])
+		return
+	}
+	o.log.Settled(stream, n)
+}
+
+// closedLog returns a log that answers every Submit with metalog.ErrClosed, which
+// is no outcome. Only a real one can make tickets.
+var closedLog = sync.OnceValues(func() (*metalog.Log, error) {
+	ctx, b := context.Background(), store.NewMemory()
+	if _, err := metalog.CreateRoot(ctx, b, "none"); err != nil {
+		return nil, err
+	}
+	l, err := metalog.Open(ctx, metalog.Config{Backend: b, Space: "none", State: metalog.NewMemState()})
+	if err != nil {
+		return nil, err
+	}
+	return l, l.Close(ctx)
+})

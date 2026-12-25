@@ -1,0 +1,353 @@
+package drive
+
+import (
+	"context"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/readpath"
+)
+
+const (
+	// useWindow is how long after a call the drive counts as used, longUse after
+	// which time of that it is polled less often.
+	useWindow = time.Minute
+	longUse   = 3 * time.Hour
+	// maxPollWait is the longest pause after errors.
+	maxPollWait = 3 * time.Minute
+)
+
+// poll follows the rule in the package doc of metalog.
+func (d *Drive) poll() {
+	last, since := time.Now(), time.Now()
+	fails := 0
+	for {
+		used := time.Since(time.Unix(0, d.lastUse.Load())) < useWindow
+		every := d.cfg.Poll
+		if !used {
+			every, since = d.cfg.PollIdle, time.Now()
+		} else if time.Since(since) > longUse {
+			every = 5 * d.cfg.Poll / 2
+		}
+		every = max(every, min(every<<min(fails, 10), maxPollWait))
+		// Timers stand still while the machine sleeps, so do not trust a long one.
+		// Round removes the clock that does the same.
+		wait := every - time.Now().Round(0).Sub(last.Round(0))
+		woken := false
+		if wait > 0 {
+			t := time.NewTimer(min(wait, 5*time.Second))
+			select {
+			case <-t.C:
+			case <-d.wake:
+				woken = true
+			case <-d.ctx.Done():
+				t.Stop()
+				return
+			}
+			t.Stop()
+			if !woken {
+				continue
+			}
+		}
+		if woken && time.Since(last) < d.cfg.Poll/2 {
+			continue
+		}
+		last = time.Now()
+		if d.ask() == nil {
+			fails = 0
+		} else {
+			fails++
+		}
+		if d.ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// ask looks for new segments and whether the engine is all right.
+func (d *Drive) ask() error {
+	d.mu.Lock()
+	e := d.eng
+	if e == nil {
+		d.mu.Unlock()
+		return nil
+	}
+	e.refs++
+	d.mu.Unlock()
+	defer d.release(e)
+
+	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Minute)
+	defer cancel()
+	err := d.connect(ctx, e)
+	if err == nil {
+		if err = e.ing.Stats().Stopped; err != nil && Classify(err) != Reopen && Classify(err) != Rebuild {
+			d.setHalt(err)
+			e.ing.Resume() // the reason may have gone
+			return err
+		}
+	}
+	act := Classify(err)
+	if _, ok := e.ns.(Reloader); ok && act == Reload {
+		act = Reopen // which loads the checkpoint
+	}
+	switch act {
+	case Answer:
+		d.setHalt(nil)
+	case Reopen, Rebuild:
+		d.repair(e, err)
+	case Stop, Reload:
+		d.setHalt(err)
+	default:
+		d.cfg.Logger.Debug("drive: ask for changes", "err", err)
+	}
+	return err
+}
+
+// locator lets the read path find chunks that were moved.
+type locator struct{ d *Drive }
+
+func (l locator) Resolve(ctx context.Context, refs []pack.Ref) error {
+	e, err := l.d.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer l.d.release(e)
+	return readpath.LogLocator(e.ns, nil).Resolve(ctx, refs)
+}
+
+func (l locator) CatchUp(ctx context.Context) error {
+	e, err := l.d.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer l.d.release(e)
+	return l.d.connect(ctx, e)
+}
+
+// chunkReader reads committed chunks for ingest.
+type chunkReader struct{ f *readpath.Fetcher }
+
+func (r chunkReader) ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, error) {
+	f, err := r.f.Open(metalog.NewContent(c))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b := make([]byte, c.Len)
+	if n, err := f.ReadAt(ctx, b, 0); n < len(b) {
+		return nil, err
+	}
+	return b, nil
+}
+
+// event is ingest.Config.OnEvent. It runs in the upload and holds no locks there.
+func (d *Drive) event(ev ingest.Event) {
+	if ev.Kind == ingest.Conflict || ev.Kind == ingest.Refused {
+		d.touchIno(ev.Ino, ev.NewIno)
+		d.touchPlace(metalog.Place{Parent: ev.Parent, Name: ev.Name}, ev.NewIno)
+		d.changed(d.around(ev.Ino, ev.NewIno))
+	}
+	kick(d.keep)
+	if d.cfg.OnEvent != nil {
+		d.cfg.OnEvent(ev)
+	}
+}
+
+// around returns these inodes and all places that touched changes had put them.
+func (d *Drive) around(inos ...uint64) *changes {
+	var c changes
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, i := range inos {
+		c.inode(i, true)
+		if n := d.inos[i]; n != nil && n.place.Name != "" {
+			c.place(n.place)
+		}
+	}
+	for p, t := range d.places {
+		for _, i := range t.inos {
+			for _, j := range inos {
+				if i == j {
+					c.place(p)
+				}
+			}
+		}
+	}
+	return &c
+}
+
+// keeper follows what became of changes.
+func (d *Drive) keeper() {
+	const least = 250 * time.Millisecond
+	for {
+		d.mu.Lock()
+		busy := len(d.dirty) > 0 || len(d.places) > 0 || d.unsure
+		d.mu.Unlock()
+		if !busy {
+			select {
+			case <-d.keep:
+			case <-d.ctx.Done():
+				return
+			}
+		}
+		start := time.Now()
+		d.mu.Lock()
+		e := d.eng
+		if e != nil {
+			e.refs++
+		}
+		d.mu.Unlock()
+		if e != nil {
+			d.settle(e)
+			d.release(e)
+		}
+		// So that looking through many changes takes little of the time.
+		t := time.NewTimer(max(least, 20*time.Since(start)))
+		select {
+		case <-t.C:
+		case <-d.ctx.Done():
+			t.Stop()
+			return
+		}
+	}
+}
+
+// settle looks which touched inodes and places are in the log now.
+func (d *Drive) settle(e *engine) {
+	ctx := context.Background()
+	if e.ing.Stats().Pending == 0 {
+		d.mu.Lock()
+		d.unsure = false
+		d.mu.Unlock()
+	}
+	type item struct{ ino, gen uint64 }
+	var inos []item
+	d.mu.Lock()
+	for i, g := range d.dirty {
+		inos = append(inos, item{i, g})
+	}
+	d.mu.Unlock()
+	for _, i := range inos {
+		if !d.settled(ctx, e, i.ino) {
+			continue
+		}
+		d.mu.Lock()
+		if d.dirty[i.ino] == i.gen {
+			delete(d.dirty, i.ino)
+		}
+		d.mu.Unlock()
+	}
+
+	type spot struct {
+		name string
+		gen  uint64
+	}
+	dirs := map[uint64][]spot{}
+	d.mu.Lock()
+next:
+	for p, t := range d.places {
+		for _, i := range t.inos {
+			if d.dirty[i] != 0 {
+				continue next
+			}
+		}
+		dirs[p.Parent] = append(dirs[p.Parent], spot{p.Name, t.gen})
+	}
+	d.mu.Unlock()
+	for dir, spots := range dirs {
+		over := e.ing.Overlay(dir)
+		d.mu.Lock()
+		for _, s := range spots {
+			p := metalog.Place{Parent: dir, Name: s.name}
+			if _, ok := over[s.name]; !ok && d.places[p] != nil && d.places[p].gen == s.gen {
+				delete(d.places, p)
+			}
+		}
+		d.mu.Unlock()
+	}
+}
+
+// settled reports whether the namespace says the same about ino as ingest does. It
+// takes over a new number.
+func (d *Drive) settled(ctx context.Context, e *engine, ino uint64) bool {
+	d.mu.Lock()
+	n := d.inos[ino]
+	var f *file
+	if n != nil {
+		f = n.file
+	}
+	d.mu.Unlock()
+	if f != nil && !d.letGo(ctx, e, f) {
+		return false
+	}
+	s, err := e.ing.Stat(ctx, ino)
+	switch {
+	case isGone(err):
+		_, err := e.ns.Stat(ctx, ino)
+		return isGone(err) // else the removal is pending
+	case err != nil || s.Pending:
+		return false
+	}
+	if to := d.canon(ctx, e, &s); n != nil && to != ino {
+		d.renumber(n, to)
+	}
+	return true
+}
+
+// canon returns the number in the log of something that ingest has nothing pending
+// for. Ingest goes on using the number it gave out first.
+func (d *Drive) canon(ctx context.Context, e *engine, s *ingest.Stat) uint64 {
+	for depth := 0; depth < 100; depth++ {
+		if _, err := e.ns.Stat(ctx, s.Ino); !isGone(err) {
+			return s.Ino
+		}
+		if x, err := e.ns.Lookup(ctx, s.Parent, s.Name); err == nil {
+			if o, err := e.ing.Stat(ctx, x.Ino); err == nil && o.Ino == s.Ino {
+				return x.Ino
+			}
+			return s.Ino
+		}
+		// Is it the folder that has another number?
+		p, err := e.ing.Stat(ctx, s.Parent)
+		if err != nil {
+			return s.Ino
+		}
+		to := d.canon(ctx, e, &p)
+		if to == s.Parent {
+			return s.Ino
+		}
+		s = &ingest.Stat{Ino: s.Ino, Parent: to, Name: s.Name}
+	}
+	return s.Ino
+}
+
+// renumber moves n to another number in the log, and tells the caller.
+func (d *Drive) renumber(n *node, to uint64) {
+	d.mu.Lock()
+	from := n.ino
+	d.mu.Unlock()
+	if from == to {
+		return
+	}
+	c := d.around(from)
+	d.mu.Lock()
+	d.move(n, to)
+	if n.typ == metalog.TypeDir {
+		for p, t := range d.places {
+			if p.Parent == from {
+				delete(d.places, p)
+				d.places[metalog.Place{Parent: to, Name: p.Name}] = t
+			}
+		}
+		for _, x := range d.ids {
+			if x.place.Parent == from {
+				x.place.Parent = to
+			}
+		}
+	}
+	d.mu.Unlock()
+	c.inode(to, true)
+	d.changed(c)
+}
