@@ -424,6 +424,15 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+- [ ] T6-D12 Faster loading of very large folders in `internal/nsdb/`. A folder of 200,000 files
+  takes about 19 s, 12 s of it CPU in `fillInode` (4-5 lookups per row that mostly find
+  nothing, single-row INSERTs, 40 commits). Bulk Fill for one folder with sorted entries,
+  one range query for what is known, INSERTs of about 100 rows. Goal: under 4 s.
+  After T6-D10.
+- [ ] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
+  folder emptied, then removed and created again twice in one segment ("directory has -1
+  entries"). `Log` and the resolver use the same `layer`. Found in T6-11, round 2.
+  *States that disagree make machines diverge, so before T6-16.*
 - [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
   be minutes old and deletes without checking again (`pipeline/recover.go`,
   `deleteOrphans`), so mounting on one machine while another saves can delete the new
