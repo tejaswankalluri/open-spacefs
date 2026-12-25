@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -58,8 +59,17 @@ func each(t *testing.T, all bool, do func(t *testing.T, kill func(pid func() int
 					if n.Add(1) != k {
 						return dead.Load() != 0 // nothing after its death counts
 					}
+					// The request can be faster than the note about who sends it.
+					err := errors.New("the process is not known")
+					for end := time.Now().Add(10 * time.Second); err != nil && time.Now().Before(end); time.Sleep(time.Millisecond) {
+						if p := pid(); p > 1 { // 0 would be this test and all around it
+							err = syscall.Kill(p, syscall.SIGKILL)
+						}
+					}
+					if err != nil {
+						t.Errorf("nobody was killed at request %d: %v", k, err)
+					}
 					dead.Store(1)
-					_ = syscall.Kill(pid(), syscall.SIGKILL)
 					s3test.Drop(w)
 					return true
 				}
@@ -93,7 +103,7 @@ func (c *computer) daemonPID() int {
 	if e := c.entry(); e != nil {
 		return e.PID
 	}
-	return 1 << 30 // nobody
+	return 0 // not yet
 }
 
 func TestV3CrashCreate(t *testing.T) {
