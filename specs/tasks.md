@@ -467,6 +467,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   (killed 3,750 times, a complete log was always in place). The command comes in T6-16;
   its steps are in the `Salvage` doc comment. Small follow-up: `Rewrite` should check that
   the directory is still the one examined, or it can report losses that aren't real.
+- [ ] T6-D15 Compare chunking algorithms before v3 holds real files (T6-16); a change later
+  means that edited files find fewer of their old chunks again. `jc-v1.1.0` of the library
+  we use (go-cdc-chunkers) against `fastcdc-v1.0.0`, at 256 KiB / 1 MiB / 4 MiB. First
+  measurement on a busy laptop, 256 MiB of random data, one core: fastcdc-v1.0.0 325-380
+  MB/s, jc (legacy) 1,270-1,630 MB/s, SHA-256 460 MB/s. Not a bottleneck for uploads, so
+  switch only if reuse after edits is as good and the chunk sizes stay close to 1 MiB.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
