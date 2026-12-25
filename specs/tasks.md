@@ -407,9 +407,17 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   the same switch, about two weeks after they were stored. **That frees small files only in part**
   (measured with the whole bucket searched for 45 days): what was moved into a pack stays while
   anything in the pack is used, and the first checkpoint keeps the content of small files in its
-  pages, hidden by a marker. Next: pages that are written without that content and rewritten when
-  much in them is hidden (t6-13-pages; the first checkpoint of 10,000 small files 1.2 instead of
-  41.7 MB), and compaction of half-empty packs (t6-13-compact, e549d89, in review).
+  pages, hidden by a marker.
+  Step 4, done 2026-12-26 (97f9652, texts 143dd8f), reviewed, 390 random histories, in turns with the
+  real v0.1.0 code and on R2: small files are not kept in the pages of a checkpoint any more, and
+  pages in which much is hidden are written again. **For every space, without a switch.** The first
+  checkpoint of 10,000 small files takes 1.2 instead of 41.7 MB; deleted small files are gone from
+  the whole bucket after about 16 days, if nothing else in their pack is used. Up to 1 MiB of
+  hidden content and about 8 MiB in half-used packs can stay.
+  Later (P1 of the review): with dozens of files of 10 GB and more the rule writes more than needed
+  (71 MiB in 100 checkpoints, 481 at 70 GB each); a tested patch is in `.git/review-artifacts/t6-13`.
+  Next: compaction of packs that are at most half in use (t6-13-compact, approved), also for the old
+  parts of a large file that was changed in part.
   Known limit: two computers that take turns every two to three weeks may wait for months. Remaps
   of moved chunks stay for ever; from about 1 million on that matters (90 MB for a new machine),
   then ForgetPack has to be built.
