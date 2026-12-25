@@ -441,8 +441,7 @@ func unclear(problems []Problem) bool {
 	})
 }
 
-// openError explains why a new drive cannot be opened or read. Among others that is
-// ErrNeedCheckpoint: the drive has been in use for long.
+// openError explains why a new drive cannot be opened or read.
 func openError(ctx context.Context, b store.Backend, space string, err error) error {
 	if errors.Is(err, metalog.ErrUnsupported) || errors.Is(err, metalog.ErrGap) {
 		if back := Removed(ctx, b, space); errors.Is(back, ErrGoingBack) || errors.Is(back, ErrReopened) {
@@ -451,6 +450,9 @@ func openError(ctx context.Context, b store.Backend, space string, err error) er
 	}
 	if errors.Is(err, metalog.ErrGap) || errors.Is(err, metalog.ErrForked) {
 		return fmt.Errorf("%w: %w", ErrStray, err)
+	}
+	if errors.Is(err, metalog.ErrNeedCheckpoint) { // only a drive in use loses the start of its log
+		return fmt.Errorf("%w: %w", ErrInUse, err)
 	}
 	return fmt.Errorf("importer: read the new drive: %w", err)
 }
@@ -693,7 +695,7 @@ func (im *importer) commitError(ctx context.Context, err error) error {
 		return ErrSuperseded
 	}
 	err = openError(ctx, im.b, im.o.Space, err)
-	if errors.Is(err, ErrGoingBack) || errors.Is(err, ErrReopened) || errors.Is(err, ErrStray) {
+	if errors.Is(err, ErrGoingBack) || errors.Is(err, ErrReopened) || errors.Is(err, ErrStray) || errors.Is(err, ErrInUse) {
 		return err
 	}
 	return fmt.Errorf("importer: write the new drive: %w", errors.Unwrap(err))
