@@ -20,8 +20,11 @@ const appName = "open-spacefs"
 
 // Entry is one mounted space in the local registry.
 type Entry struct {
-	Space      string    `json:"space"`
-	PID        int       `json:"pid"`
+	Space string `json:"space"`
+	PID   int    `json:"pid"`
+	// ProcStart tells the daemon from a later process with the same number. It is
+	// empty in entries of older builds.
+	ProcStart  string    `json:"proc_start,omitempty"`
 	MountPoint string    `json:"mountpoint"`
 	AdminAddr  string    `json:"admin_addr"`
 	LogPath    string    `json:"log_path"`
@@ -148,7 +151,8 @@ func ListEntries() ([]Entry, error) {
 	return out, nil
 }
 
-// Alive reports whether pid is a live process.
+// Alive reports whether there is a process with this number, whichever it is. Use
+// Entry.Running for a daemon.
 func Alive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -161,14 +165,14 @@ func Alive(pid int) bool {
 	return err == nil
 }
 
-// ScrubStale deletes registry entries whose PID is dead.
+// ScrubStale deletes registry entries whose daemon is not running any more.
 func ScrubStale() error {
 	ents, err := ListEntries()
 	if err != nil {
 		return err
 	}
 	for _, e := range ents {
-		if !Alive(e.PID) {
+		if !e.Running() {
 			_ = DeleteEntry(e.Space)
 		}
 	}
@@ -243,7 +247,7 @@ func SpawnAndWait(opts MountOpts) (*Entry, error) {
 	if err := ScrubStale(); err != nil {
 		return nil, err
 	}
-	if existing, _ := LoadEntry(opts.Space); existing != nil && Alive(existing.PID) {
+	if existing, _ := LoadEntry(opts.Space); existing != nil && existing.Running() {
 		return nil, fmt.Errorf("already mounted: space %q (pid %d at %s)",
 			opts.Space, existing.PID, existing.MountPoint)
 	}
@@ -289,6 +293,8 @@ func SpawnAndWait(opts MountOpts) (*Entry, error) {
 		return nil, fmt.Errorf("spawn ospacefsd: %w", err)
 	}
 	pid := cmd.Process.Pid
+	// Nobody has waited for it, so the number is still its own.
+	started, _ := procStart(pid) // without it, Entry.running looks at the command line
 	_ = cmd.Process.Release()
 	_ = logFile.Close()
 
@@ -304,6 +310,7 @@ func SpawnAndWait(opts MountOpts) (*Entry, error) {
 	e := &Entry{
 		Space:      opts.Space,
 		PID:        pid,
+		ProcStart:  started,
 		MountPoint: opts.MountPoint,
 		AdminAddr:  adminAddr,
 		LogPath:    logPath,
@@ -351,21 +358,14 @@ func FetchStatus(adminAddr string, dest any) error {
 	return json.NewDecoder(resp.Body).Decode(dest)
 }
 
-// Unmount stops the daemon for an entry and cleans up.
+// Unmount stops the daemon for an entry and cleans up. If it cannot tell whether
+// the process is the daemon, it does nothing.
 func Unmount(e *Entry) error {
 	if e == nil {
 		return fmt.Errorf("nil entry")
 	}
-	if Alive(e.PID) {
-		_ = SignalStop(e.PID)
-		deadline := time.Now().Add(15 * time.Second)
-		for Alive(e.PID) && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-		}
-		if Alive(e.PID) {
-			_ = SignalKill(e.PID)
-			time.Sleep(200 * time.Millisecond)
-		}
+	if err := e.stop(); err != nil {
+		return err
 	}
 	if IsMountPoint(e.MountPoint) {
 		_ = ForceUnmount(e.MountPoint)
@@ -373,22 +373,13 @@ func Unmount(e *Entry) error {
 	return DeleteEntry(e.Space)
 }
 
-// SignalStop sends SIGTERM.
+// SignalStop sends SIGTERM. Only for a process that this one has started.
 func SignalStop(pid int) error {
 	p, err := os.FindProcess(pid)
 	if err != nil {
 		return err
 	}
 	return p.Signal(syscall.SIGTERM)
-}
-
-// SignalKill sends SIGKILL.
-func SignalKill(pid int) error {
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return err
-	}
-	return p.Signal(syscall.SIGKILL)
 }
 
 // PrepareMountPoint creates the directory and recovers poisoned NFS mountpoints.
