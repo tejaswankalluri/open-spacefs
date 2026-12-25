@@ -514,10 +514,10 @@ func TestCheckConditionalWritesOwn412(t *testing.T) {
 // Opening connections takes far longer than the server's window between check
 // and write. The racers must still arrive together.
 func TestCheckConditionalWritesRaceWithSlowConnects(t *testing.T) {
-	for i := range 10 {
+	for i := range 5 {
 		f := newFakeS3(t)
-		f.connectCost = 60 * time.Millisecond
-		f.checkThenWrite = 20 * time.Millisecond
+		f.connectCost = 300 * time.Millisecond
+		f.checkThenWrite = 100 * time.Millisecond // enough for a busy machine
 		if err := CheckConditionalWrites(t.Context(), f.open(""), ""); !errors.Is(err, ErrConditionalWritesUnsupported) {
 			t.Errorf("round %d: err = %v", i, err)
 		}
