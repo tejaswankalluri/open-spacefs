@@ -857,3 +857,111 @@ func TestCopyOfCopy(t *testing.T) {
 		t.Errorf("the first copy has %q", tree[first])
 	}
 }
+
+// TestBlindThenSeen has a handle that cannot read write into a file, which becomes a
+// conflict copy after a repair. Nobody has seen that content, so the file stays with the
+// version of the other machine. Then a program reads that and changes it, twice.
+func TestBlindThenSeen(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &noCommit{Backend: b}
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
+	ok(t, o.put("x", "version 0"))
+	o.flush()
+	ok(t, m.ask())
+	h, err := m.open("x", Flags{Write: true, WriteOnly: true})
+	ok(t, err)
+	defer h.Close()
+	f.down.Store(true)
+	_, err = h.WriteAt(bg, []byte("blind"), 0)
+	ok(t, err)
+	ok(t, o.ask())
+	ok(t, o.put("x", "THEIRS IN X"))
+	o.flush()
+	m.reopen()
+	f.down.Store(false)
+	m.flush()
+	m.settled()
+
+	h2, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h2.Close()
+	s, err := readAll(h2)
+	ok(t, err)
+	eq(t, "x", s, "THEIRS IN X")
+	f.down.Store(true)
+	_, err = h2.WriteAt(bg, []byte("one"), 0)
+	ok(t, err)
+	m.reopen()
+	f.down.Store(false)
+	m.flush()
+	m.settled()
+	_, err = h2.WriteAt(bg, []byte("TWO"), 0)
+	ok(t, err)
+	s, err = readAll(h2)
+	ok(t, err)
+	if s != "TWOIRS IN X" {
+		t.Errorf("the program sees %q", s)
+	}
+	m.flush()
+	tree := m.tree()
+	t.Logf("%q", tree)
+	for p, s := range tree {
+		if p == "x" && !strings.HasSuffix(s, "TWOIRS IN X") || p != "x" && !strings.HasSuffix(s, "blindon 0") {
+			t.Errorf("%s has %q", p, s)
+		}
+	}
+}
+
+// TestGoesOn has a file become a copy while its node is still at the old number. What lands
+// there now is not its own. Only a file that nobody has read stays there, and only if
+// nothing has landed since that was looked up.
+func TestGoesOn(t *testing.T) {
+	m := boot(t, testConfig(newStore(), t.TempDir()))
+	ok(t, m.put("x", "x"))
+	m.flush()
+	m.settled()
+	h, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h.Close()
+	d, f := m.Drive, h.f
+	x := m.ino(f.n)
+	const first, second = 1 << 40, 1 << 41
+	land := func(ver, now uint64) {
+		d.onLanded(ingest.Landing{Ino: x, Now: now, Ver: ver})
+	}
+	goes := func() uint64 {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if n := len(d.copies); n > 1 || (n == 1) != (f.goes != 0) || f.goes != 0 && !slices.Contains(d.copies[f.goes], f) {
+			t.Errorf("goes to %d, table %v", f.goes, d.copies)
+		}
+		return f.goes
+	}
+	take := func(s *seen, own *landing) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		was, saw, src, have := f.base, f.seen.Load(), f.ing, f.have
+		f.seen.Store(s)
+		f.take(&view{own: own})
+		f.base, f.ing, f.have = was, src, have
+		f.seen.Store(saw)
+	}
+	land(1, first)
+	eq(t, "goes", goes(), first)
+	land(2, x) // of another ID
+	eq(t, "own", f.own.Load().ino, first)
+	old := f.own.Load()
+	take(&seen{local: true}, old)
+	eq(t, "goes, as it was read", goes(), first)
+	d.mu.Lock()
+	d.goOn(f, 0)
+	d.mu.Unlock()
+	land(3, second)
+	take(nil, old)
+	eq(t, "goes, as that is newer", goes(), second)
+	take(nil, f.own.Load())
+	eq(t, "goes, if it stays", goes(), 0)
+	land(4, x)
+	eq(t, "own", f.own.Load().ino, x)
+}

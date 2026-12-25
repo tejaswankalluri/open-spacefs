@@ -502,7 +502,14 @@ func (d *Drive) sameNumber(f *file, st *ingest.Stat) {
 // take makes what look has opened the source. f.mu is held for writing.
 func (f *file) take(v *view) {
 	f.ing, f.have, f.base = v.x, false, v.own
-	kick(f.d.keep)
+	d, s := f.d, f.seen.Load()
+	stays := s == nil || !s.local // nobody has seen a copy that ours became
+	d.mu.Lock()
+	if own := f.own.Load(); stays && own == v.own { // else another one landed since look
+		d.goOn(f, 0)
+	}
+	d.mu.Unlock()
+	kick(d.keep)
 }
 
 // openBase opens a file for a change. If base is set, that is based on v, or if v is
