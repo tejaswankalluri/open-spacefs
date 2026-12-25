@@ -2,14 +2,19 @@ package cli
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
 // MountCmd mounts a space by supervising ospacefsd.
@@ -38,14 +43,16 @@ func (c *MountCmd) Run(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	e, err := daemonctl.SpawnAndWait(daemonctl.MountOpts{
+	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	e, err := daemonctl.SpawnAndWait(runCtx, daemonctl.MountOpts{
 		Space:      c.Space,
 		MountPoint: mp,
 		ConfigPath: cfgPath,
-		Timeout:    60 * time.Second,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "already mounted") {
+		var said *messages.Error
+		if strings.Contains(err.Error(), "already mounted") || errors.As(err, &said) && said.Code == "not-ready" {
 			return exitf(ExitAlreadyMounted, "%v", err)
 		}
 		return exitf(ExitDaemonFailed, "%v", err)
@@ -77,7 +84,7 @@ type UnmountCmd struct {
 func (c *UnmountCmd) Run(ctx *Context) error {
 	e, err := daemonctl.FindByMountOrSpace(c.Target)
 	if err != nil {
-		return exitf(ExitNotMounted, "%v", err)
+		return notFound(err)
 	}
 	if err := daemonctl.Unmount(e); err != nil {
 		return err
@@ -89,6 +96,15 @@ func (c *UnmountCmd) Run(ctx *Context) error {
 	return nil
 }
 
+// notFound is for an error of FindByMountOrSpace.
+func notFound(err error) error {
+	var said *messages.Error // that nobody can tell is not the same as "not mounted"
+	if errors.As(err, &said) {
+		return err
+	}
+	return exitf(ExitNotMounted, "%v", err)
+}
+
 // LogsCmd tails a daemon log.
 type LogsCmd struct {
 	Space  string `arg:"" optional:"" help:"Space name (default: sole mounted space)"`
@@ -98,8 +114,11 @@ type LogsCmd struct {
 func (c *LogsCmd) Run(ctx *Context) error {
 	space := c.Space
 	if space == "" {
-		ents, err := daemonctl.ListEntries()
+		ents, damaged, err := daemonctl.ListEntries()
 		if err != nil {
+			return err
+		}
+		for _, err := range damaged { // it may be the one that is meant
 			return err
 		}
 		live := make([]daemonctl.Entry, 0)
@@ -116,14 +135,24 @@ func (c *LogsCmd) Run(ctx *Context) error {
 		}
 		space = live[0].Space
 	}
+	if err := sanitizeSpace(space); err != nil {
+		return exitf(ExitUsage, "%v", err)
+	}
 	e, err := daemonctl.LoadEntry(space)
 	if err != nil {
 		return err
 	}
-	if e == nil {
-		return exitf(ExitNotMounted, "not mounted: %s", space)
+	path, err := daemonctl.LogPath(space)
+	if err != nil {
+		return err
 	}
-	f, err := os.Open(e.LogPath)
+	if e != nil {
+		path = e.LogPath
+	}
+	f, err := os.Open(path) // also of a daemon that has ended, which is when people need it
+	if e == nil && errors.Is(err, os.ErrNotExist) {
+		return exitf(ExitNotMounted, "not mounted, and there is no log: %s", space)
+	}
 	if err != nil {
 		return err
 	}

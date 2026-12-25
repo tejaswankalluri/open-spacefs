@@ -1976,3 +1976,23 @@ func (e *emptyList) ListAfter(ctx context.Context, p, a string, n int) (objs []s
 	}
 	return e.Backend.ListAfter(ctx, p, a, n)
 }
+
+// Only a drive in use has a log without its start. A move into it has to say that, and
+// not only what the log says.
+func TestLogWithoutStart(t *testing.T) {
+	ctx, mem := context.Background(), store.NewMemory()
+	smallDrive(t, mem)
+	must[*Report](t)(Import(ctx, options(t, mem)))
+	second := must[metalog.Header](t)(metalog.DecodeHeader(get(t, mem, metalog.SegmentKey(space, 2))))
+	root := must[*metalog.StoredRoot](t)(metalog.LoadRoot(ctx, mem, space))
+	must[*metalog.StoredRoot](t)(metalog.UpdateRoot(ctx, mem, space, root, func(r *metalog.Root) error {
+		page := pack.Ref{Hash: pack.Sum([]byte("page")), Pack: pack.NewID(), Off: pack.HeaderSize, StoredLen: 100, Len: 100}
+		r.Checkpoint = &metalog.Checkpoint{Seq: 2, Nonce: second.Nonce, Root: page}
+		r.LogFloor, r.LogFloorAt = 2, root.At.UnixMilli()
+		return nil
+	}))
+	check(t, mem.Delete(ctx, metalog.SegmentKey(space, 1)))
+	_, err := Import(ctx, options(t, mem))
+	wantErr(t, err, ErrInUse)
+	wantErr(t, err, metalog.ErrNeedCheckpoint)
+}

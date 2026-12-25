@@ -24,7 +24,7 @@ func forEachBackend(t *testing.T, fn func(t *testing.T, b Backend)) {
 		f := newFakeS3(t)
 		// Neighbours of the prefix must never be visible.
 		for _, k := range []string{"roo", "root", "root-2/a", "root0/a", "rootz"} {
-			f.store(k, []byte("neighbour"))
+			f.Put(k, []byte("neighbour"))
 		}
 		fn(t, f.open("root"))
 	})

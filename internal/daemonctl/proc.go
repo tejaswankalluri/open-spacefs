@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
 // A process number says little by itself: after a restart of the computer, or just
@@ -64,7 +66,10 @@ func (e *Entry) Running() bool {
 	return ok || err != nil
 }
 
-// stopWait is how long a daemon may take to end before it is killed.
+// wasReady reports whether the daemon has ever said that the drive is mounted.
+func (e *Entry) wasReady() bool { return e.Format == FormatOld || e.Socket != "" }
+
+// stopWait is how long a daemon may take to end. That of an old drive is killed then.
 var stopWait = 15 * time.Second
 
 // stop ends the daemon of e if it is running, and no other process.
@@ -98,6 +103,9 @@ func (e *Entry) stop() error {
 		}
 		if err != nil { // a second signal could hit something else on a Mac
 			return err
+		}
+		if e.Format != FormatOld {
+			return messages.StillRunning(e.Space, e.PID, e.wasReady())
 		}
 		_ = p.Signal(syscall.SIGKILL)
 		time.Sleep(200 * time.Millisecond)
