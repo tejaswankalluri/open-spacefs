@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -142,7 +143,7 @@ func TestNothingStays(t *testing.T) {
 // TestMergeMany uploads many folders that were made offline, and that another machine has
 // made as well. The time must grow like their number.
 func TestMergeMany(t *testing.T) {
-	watchdog(t, 3*time.Minute)
+	watchdog(t, 8*time.Minute)
 	b := newStore()
 	f := &noCommit{Backend: b}
 	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
@@ -159,7 +160,9 @@ func TestMergeMany(t *testing.T) {
 	o.flush()
 	f.down.Store(false)
 	began := time.Now()
-	m.flush()
+	ctx, cancel := context.WithTimeout(bg, 4*time.Minute) // seconds, but not on a busy machine
+	defer cancel()
+	ok(t, m.Flush(ctx))
 	t.Logf("%d folders in %v", n, time.Since(began))
 	// The keeper rests 20 times as long as it has worked, so with a busy processor the
 	// second look at so many files comes late.

@@ -14,6 +14,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
@@ -188,6 +189,15 @@ var table = []entry{
 		},
 		text: `A change does not fit "{drive}" and cannot be uploaded.`, pending: true,
 		next: "See which one: ospacefs status {drive}",
+	}, {
+		code: "too-many-changes", errs: []error{ingest.ErrFull, ingest.ErrSmallWAL},
+		text: `Too many changes of "{drive}" wait on this computer, so it takes no new ones. The last change was not saved.`, pending: true,
+		next: "Check the internet connection, and keep the drive mounted until files are uploaded. Then save the file again. If nothing is uploaded, look for the reason in: ospacefs logs {drive}",
+	}, {
+		// It wraps the reason, which nearly always has an entry above.
+		code: "upload-stopped", errs: []error{ingest.ErrStopped},
+		text: `The upload of "{drive}" has stopped because of an error.`, pending: true,
+		next: "Look for the reason in: ospacefs logs {drive}",
 	},
 }
 

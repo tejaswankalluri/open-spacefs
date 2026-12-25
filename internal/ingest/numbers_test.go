@@ -537,6 +537,7 @@ func TestRepeated(t *testing.T) {
 		}
 		refuse = false
 		m.flush()
+		synctest.Wait() // the committer clears it a moment after Flush returns
 		if err := m.in.Stats().LastErr; err != nil {
 			t.Error(err)
 		}
@@ -651,7 +652,8 @@ func TestNumbers(t *testing.T) {
 }
 
 // TestNumbersWait: a call waits for room, and meanwhile the number it has goes to
-// somebody else.
+// somebody else. A call that gets room before the caller hears of that may be carried out,
+// as the number still leads to our folder. It must never reach theirs.
 func TestNumbersWait(t *testing.T) {
 	bubble(t, func(c *Config) { c.MaxPending = 20 }, func(t *testing.T, b *netStore, m *machine) {
 		o := newOther(t, b)
@@ -667,19 +669,30 @@ func TestNumbersWait(t *testing.T) {
 			t.Fatalf("%+v", st)
 		}
 		n := m.in.Numbers()
-		done := make(chan error)
-		go func() { done <- m.in.Rename(WithNumbers(bg, n), root, "d", root, "e") }()
+		renamed, done := make(chan error, 1), make(chan error, 1)
+		go func() { renamed <- m.in.Rename(WithNumbers(bg, n), root, "d", root, "e") }()
 		go func() {
 			_, err := m.in.Mkdir(WithNumbers(bg, n), d, "in d", 0o755, 1)
 			done <- err
 		}()
 		synctest.Wait()
 		b.down.Store(false)
-		wantErr(t, <-done, ErrNumbers)
-		wantErr(t, <-done, ErrNumbers)
+		name, entries := "d", 21
+		if err := <-renamed; err == nil {
+			name = "e"
+		} else {
+			wantErr(t, err, ErrNumbers)
+		}
+		err := <-done
+		made := err == nil
+		if made {
+			entries++
+		} else {
+			wantErr(t, err, ErrNumbers)
+		}
 		m.flush()
-		if have := logTree(t, b); have["d"] == "" || have["e"] != "" || len(have) != 21 {
-			t.Errorf("%v", have)
+		if have := logTree(t, b); have[name] == "" || (have[name+"/in d"] != "") != made || len(have) != entries {
+			t.Errorf("renamed %v, made %v: %v", name == "e", made, have)
 		}
 	})
 }

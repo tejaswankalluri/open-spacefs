@@ -560,8 +560,16 @@ func newStore(t testing.TB) *netStore {
 	return s
 }
 
+func (s *netStore) setLatency(d time.Duration) {
+	s.lineMu.Lock()
+	defer s.lineMu.Unlock()
+	s.latency = d
+}
+
 func (s *netStore) travel(ctx context.Context, n int64) error {
+	s.lineMu.Lock()
 	d := s.latency
+	s.lineMu.Unlock()
 	if s.rate > 0 && n > 0 {
 		s.lineMu.Lock()
 		now := time.Now()
@@ -1245,9 +1253,10 @@ func describe(typ metalog.FileType, mode uint32, data []byte, target string) str
 func (m *machine) seen() tree {
 	m.t.Helper()
 	for {
-		// The numbers must not change on the way.
-		n := len(m.told())
-		same := func() bool { return len(m.told()) == n }
+		// The numbers must not change on the way. Numbers does when the old ones end, a
+		// moment after OnNumber.
+		n, told := m.in.Numbers(), len(m.told())
+		same := func() bool { return m.in.Numbers() == n && len(m.told()) == told }
 		if out := m.walk(same); same() {
 			return out
 		}

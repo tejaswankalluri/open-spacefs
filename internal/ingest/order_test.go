@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
 // TestMovesInOrder: two moves of folders, the second of which is only possible after the first. The first
@@ -67,7 +68,7 @@ func TestHeldFolder(t *testing.T) {
 					defer o.log.Close(bg)
 					m.mkdir(root, "other")
 					m.flush()
-					b.latency = 30 * time.Millisecond
+					b.setLatency(30 * time.Millisecond)
 					b.down.Store(true)
 					x := m.mkdir(root, "x")
 					mode := uint32(0o700)
@@ -221,7 +222,7 @@ func TestFolderMoves(t *testing.T) {
 					did.add("down %v", b.down.Load())
 				}
 			}
-			b.latency = time.Duration(r.IntN(500)) * time.Millisecond
+			b.setLatency(time.Duration(r.IntN(500)) * time.Millisecond)
 			b.down.Store(false)
 			want := m.seen()
 			m.flush()
@@ -237,4 +238,213 @@ func TestFolderMoves(t *testing.T) {
 			did.add("all is in the log; down %v", b.down.Load())
 		}
 	})
+}
+
+// TestNeedlessWait: a new file that was called tmp for a moment waits for another tmp,
+// which could not be read when it was made. Then something replaces or removes it. That
+// waits for the other tmp only after a restart, see checkReplay. It must not matter in
+// which order the two get into the log, and what comes in between.
+func TestNeedlessWait(t *testing.T) {
+	for _, then := range []string{"replace", "replace, write", "replace, remove", "replace, make tmp anew"} {
+		for _, first := range []string{"none", "the rename"} {
+			for _, how := range []string{"", "lost", "dies", "dies often", "tmp is taken", "refused"} {
+				t.Run(fmt.Sprintf("%s, %s first, %s", then, first, how), func(t *testing.T) {
+					bubble(t, func(c *Config) { c.InlineBytes = 1 << 10; c.MaxAge = time.Second }, func(t *testing.T, b *netStore, m *machine) {
+						o := newOther(t, b)
+						defer o.log.Close(bg)
+						m.save(root, "a", []byte("old"))
+						m.save(root, "b", []byte("theirs"))
+						m.flush()
+						b.down.Store(true)
+						late := []byte("LATE")
+						if first == "the rename" {
+							late = noise(3, 5<<10) // its upload takes time
+						}
+						m.save(root, "tmp", late)
+						m.crash()
+						undo := spoil(t, m, ofType(recCreate))
+						check(t, m.start(&gate{}))
+						m.save(root, "tmp", []byte("replaced"))
+						check(t, m.in.Rename(bg, root, "tmp", root, "d"))
+						m.crash()
+						undo()
+						m.takeEvents()
+						check(t, m.start(&gate{}))
+						check(t, m.in.Rename(bg, root, "b", root, "d"))
+						want := "theirs"
+						switch then {
+						case "replace, write":
+							f := m.open(root, "d")
+							m.write(f, 0, []byte("OURS"))
+							check(t, f.Close())
+							want = "OURSrs"
+						case "replace, remove":
+							check(t, m.in.Remove(bg, root, "d", false))
+							want = ""
+						case "replace, make tmp anew":
+							if _, err := m.in.Lookup(bg, root, "tmp"); err == nil {
+								check(t, m.in.Rename(bg, root, "tmp", root, "e"))
+							}
+							m.save(root, "tmp", []byte("anew"))
+						}
+						// All of this is set before the lock is taken, and read after the committer has
+						// had it.
+						refused := false
+						if first == "the rename" {
+							b.onPut = func(key string) {
+								i := strings.Index(key, "/packs/")
+								if refused || i < 0 {
+									return
+								}
+								refused = true // tmp is refused, but not the rename in the same commit
+								id, err := pack.ParseID(key[len(key)-32:])
+								check(t, err)
+								o.do(&metalog.AddPack{Pack: id, Size: 100, Kind: pack.KindData}, &metalog.SetPackState{Pack: id, State: metalog.PackRetiring},
+									&metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
+							}
+						}
+						tries, after := 0, false // of the late one, and whether the last came after the rename
+						in := m.in
+						var tmp *step
+						m.onSubmit = func(q *metalog.Request) {
+							in.mu.Lock()
+							ino := tmp.node.base.logIno
+							in.mu.Unlock()
+							for _, op := range q.Ops {
+								if c, ok := op.(*metalog.Create); ok && c.Inode.Ino == ino {
+									tries, after = tries+1, logTree(t, b)["b"] == ""
+								}
+							}
+						}
+						if how == "lost" {
+							b.lostAfter = 1
+						}
+						// A process that did all this without a restart may not have the wait.
+						m.in.mu.Lock()
+						waits := 0
+						tmp = m.in.steps[0]
+						if tmp.kind != stepCreate || len(tmp.seqs) == 0 {
+							t.Fatal("the late file is not the first")
+						}
+						for _, s := range m.in.steps {
+							if s.held == nil && s.node != tmp.node {
+								n := len(s.deps)
+								s.deps = slices.DeleteFunc(s.deps, func(d *step) bool { return d == tmp })
+								waits += n - len(s.deps)
+							}
+						}
+						m.in.mu.Unlock()
+						if waits == 0 {
+							t.Fatal("the test does not reach what it is about")
+						}
+						switch how {
+						case "tmp is taken":
+							m.in.mu.Lock()
+							i := slices.IndexFunc(m.in.steps, func(s *step) bool { return s.kind == stepCreate && s.held == nil })
+							ino := m.in.steps[i].node.base.logIno
+							m.in.mu.Unlock()
+							o.take(ino)
+						case "refused":
+							n := o.at("b")
+							o.do(&metalog.Remove{Ino: n.Ino, Seen: n.Ver})
+						}
+						b.setLatency(200 * time.Millisecond)
+						b.down.Store(false)
+						switch how {
+						case "lost":
+							time.Sleep(3 * time.Second)
+						case "dies", "dies often":
+							for i := range 40 {
+								time.Sleep(time.Duration(100+37*i) * time.Millisecond)
+								m.crash()
+								check(t, m.start(&gate{}))
+								if how == "dies" {
+									break
+								}
+							}
+						}
+						m.flush()
+						check(t, m.log.CatchUp(bg))
+						all := logTree(t, b)
+						if s := diff(m.seen(), all); s != "" {
+							t.Errorf("the user sees something else: %s", s)
+						}
+						if how != "refused" {
+							if have := all["d"]; want != "" && have != describe(metalog.TypeFile, 0o644, []byte(want), "") || want == "" && have != "" {
+								t.Errorf("d is %q", have)
+							}
+						}
+						if first == "the rename" && !refused {
+							t.Error("no pack of tmp was refused")
+						}
+						if first == "the rename" && how == "" && (tries != 2 || !after) {
+							t.Errorf("the late one was sent %d times, after the rename %v: %v", tries, after, all)
+						}
+						n := 0
+						for path, x := range all {
+							if strings.HasSuffix(x, fmt.Sprintf("%x", pack.Sum(late))) {
+								n++
+							}
+							if how != "refused" && strings.HasSuffix(x, fmt.Sprintf("%x", pack.Sum([]byte("replaced")))) {
+								t.Errorf("what was replaced is back as %s", path)
+							}
+						}
+						if n != 1 {
+							t.Errorf("there are %d of the late file: %v", n, all)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestLateFolderReplaces: two new folders cannot be read for a while, and the second one
+// was to replace the first. Meanwhile the user makes a folder with the same name, moves it
+// and goes on there. In the log the first one becomes that folder, and the second one is
+// still to replace it. It must not.
+func TestLateFolderReplaces(t *testing.T) {
+	for _, work := range []bool{false, true} {
+		t.Run(fmt.Sprintf("work %v", work), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "keep", nil)
+				m.flush()
+				b.down.Store(true)
+				m.mkdir(root, "dir")
+				check(t, m.in.Rename(bg, root, "dir", root, "dir2"))
+				m.mkdir(root, "dir")
+				check(t, m.in.Rename(bg, root, "dir", root, "dir2"))
+				m.crash()
+				undo := spoil(t, m, ofType(recCreate))
+				check(t, m.start(&gate{}))
+				m.mkdir(root, "dir")
+				b.down.Store(false)
+				time.Sleep(time.Minute) // it is in the log
+				b.down.Store(true)
+				check(t, m.in.Rename(bg, root, "dir", root, "dir2"))
+				dir := m.lookup(root, "dir2").Ino
+				if work {
+					m.save(dir, "work", []byte("work"))
+				}
+				m.crash()
+				undo()
+				check(t, m.start(&gate{}))
+				b.down.Store(false)
+				m.flush()
+				m.save(m.lookup(root, "dir2").Ino, "more", []byte("more"))
+				m.flush()
+				check(t, m.log.CatchUp(bg))
+				if now := m.lookup(root, "dir2"); now.LogIno != dir {
+					t.Errorf("dir2 is %d, was %d", now.LogIno, dir)
+				}
+				all := logTree(t, b)
+				if all["dir2/more"] == "" || (all["dir2/work"] != "") != work || all["dir2 (conflict set aside 2000-01-01)"] == "" {
+					t.Errorf("the log has %v", all)
+				}
+				if s := diff(m.seen(), all); s != "" {
+					t.Error(s)
+				}
+			})
+		})
+	}
 }

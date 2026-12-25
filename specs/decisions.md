@@ -665,6 +665,9 @@ outlive their commit. Target: ≤10 machines, ~1M files and ~10 TB per space.
 v1/v2 objects are imported, not rewritten, and kept until the owner approves removal.
 Before that point rollback loses only changes made after migration.
 
+**Update 2026-12-25:** the owner decided against a migration. A v3 drive starts empty; files of
+an old drive are copied by hand with both mounted. The old drive stays as it is.
+
 ---
 
 ## ADR-021: Pack format v1 and the full chunk reference

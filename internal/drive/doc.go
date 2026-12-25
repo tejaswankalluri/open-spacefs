@@ -23,7 +23,7 @@
 // write log has what was saved, and ingest goes on with it.
 //
 // Open does not make a space (metalog.CreateRoot). Whoever does has to write the
-// fence against old clients first (package fence).
+// fence against old programs first (fence.Write).
 //
 // If the store cannot be reached and the namespace has caught up once, the drive
 // opens all the same, with what is known here. If not even the checkpoint of the
@@ -290,6 +290,9 @@
 //   - A program that has mapped a file (mmap) which becomes a conflict copy, and whose ID
 //     is retired then, see "Numbers", loses what it writes to the mapping after that.
 //     msync says so, but not a program that never calls it and has closed the file.
+//   - If two programs write to a new conflict copy in the moment before ingest knows that
+//     it is one, the first can go on in the wrong one of two copies: after a repair, or if
+//     it closes one Handle and keeps another. Nothing is lost (T6-D35).
 //   - Two machines that use one database file at the same time, as with SQLite, get
 //     conflict copies. There are no locks between machines.
 //   - A folder without a log-id, of a build before this one, whose database is lost
