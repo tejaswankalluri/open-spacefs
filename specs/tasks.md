@@ -425,8 +425,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   `deleteOrphans`), so mounting on one machine while another saves can delete the new
   file's blocks. Found in the T6-14 review; the same is possible in the GC of a running
   client (`refs.go`). *Fix before the next release if v1/v2 stays in use.*
-- [ ] T6-D5 Write log salvage tool. **Before T6-16 makes v3 the default.** One damaged old
-  record stops Open; give the owner a way to save every readable record and carry on.
+- [x] T6-D5 Write log salvage tool (`internal/wal/`, `OpenSalvage`).
+  → **Done 2026-12-25**: four review rounds. Reads a damaged log without changing it, writes
+  the readable records to a new log, and swaps it in with one atomic exchange or not at all
+  (killed 3,750 times, a complete log was always in place). The command comes in T6-16;
+  its steps are in the `Salvage` doc comment. Small follow-up: `Rewrite` should check that
+  the directory is still the one examined, or it can report losses that aren't real.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
