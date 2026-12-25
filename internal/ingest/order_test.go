@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 )
 
 // TestMovesInOrder: two moves of folders, the second of which is only possible after the first. The first
@@ -47,6 +49,61 @@ func TestMovesInOrder(t *testing.T) {
 					}
 					if s := diff(want, logTree(t, b)); s != "" {
 						t.Errorf("the log is not what the user did: %s\n%v", s, slices.Sorted(maps.Keys(logTree(t, b))))
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestHeldFolder: the mode of a new folder is changed, and another folder replaces it. The process ends
+// at any time, and the replacement can be refused, as somebody has put a file into it.
+func TestHeldFolder(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		for crash := range 30 {
+			t.Run(fmt.Sprintf("refused %v, crash after %d", refused, crash), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					o := newOther(t, b)
+					defer o.log.Close(bg)
+					m.mkdir(root, "other")
+					m.flush()
+					b.latency = 30 * time.Millisecond
+					b.down.Store(true)
+					x := m.mkdir(root, "x")
+					mode := uint32(0o700)
+					check(t, m.in.SetAttr(bg, x, &mode, nil))
+					check(t, m.in.Rename(bg, root, "other", root, "x"))
+					check(t, m.in.Sync(bg))
+					put := false
+					m.onSubmit = func(r *metalog.Request) {
+						if _, ok := r.Ops[0].(*metalog.Create); !ok && refused && !put {
+							put = true
+							o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: x, Name: "in it", Type: metalog.TypeDir, Mode: 0o755}})
+						}
+					}
+					b.down.Store(false)
+					time.Sleep(time.Duration(crash*10) * time.Millisecond)
+					m.crash()
+					check(t, m.start(&gate{}))
+					m.flush()
+					check(t, m.log.CatchUp(bg))
+					all := logTree(t, b)
+					n := 0
+					for _, e := range m.takeEvents() {
+						n++
+						t.Logf("event %v %v %q %v", e.Kind, e.Op, e.Name, e.Err)
+					}
+					if !refused && (len(all) != 1 || all["x"] != "dir 755") {
+						t.Errorf("%v", all)
+					}
+					if refused && put {
+						t.Logf("%v", all)
+						if all["x/in it"] == "" || all["x"] != "dir 700" && all["other"] != "" {
+							t.Errorf("%v", all)
+						}
+					}
+					if s := diff(m.seen(), all); s != "" {
+						t.Error(s)
 					}
 				})
 			})
@@ -108,7 +165,7 @@ func TestFolderMoves(t *testing.T) {
 				fresh := func() string {
 					return strings.TrimPrefix(any(dirs)+"/"+string(rune('a'+r.IntN(4))), "/")
 				}
-				switch k := r.IntN(20); {
+				switch k := r.IntN(23); {
 				case k < 6 || len(paths) == 0:
 					p := fresh()
 					dir, name := split(p)
@@ -116,7 +173,12 @@ func TestFolderMoves(t *testing.T) {
 					do("mkdir "+p, err)
 				case k < 13:
 					move(any(paths), fresh())
-				case k < 14: // two change places
+				case k < 14: // a change of the mode is held by what replaces or removes the folder
+					p := any(paths)
+					dir, name := split(p)
+					mode := uint32(0o700 + r.IntN(8))
+					do("chmod "+p, m.in.SetAttr(bg, m.lookup(dir, name).Ino, &mode, nil))
+				case k < 15: // two change places
 					x, y := any(paths), any(paths)
 					if x+"/" > y+"/" {
 						x, y = y, x
@@ -130,11 +192,11 @@ func TestFolderMoves(t *testing.T) {
 					move(x, "tmp")
 					move(y, x)
 					move("tmp", y)
-				case k < 17:
+				case k < 18:
 					p := any(paths)
 					dir, name := split(p)
 					do("remove "+p, m.in.Remove(bg, dir, name, strings.HasPrefix(all[p], "dir")))
-				case k < 18:
+				case k < 19:
 					p := fresh()
 					dir, name := split(p)
 					f, err := m.in.Create(bg, dir, name, 0o644, 1)
@@ -143,7 +205,7 @@ func TestFolderMoves(t *testing.T) {
 						m.write(f, 0, []byte(p))
 						check(t, f.Close())
 					}
-				case k < 19:
+				case k < 21:
 					d := time.Duration(r.IntN(3000)) * time.Millisecond
 					did.add("wait %v", d)
 					time.Sleep(d)

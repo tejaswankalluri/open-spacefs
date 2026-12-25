@@ -636,7 +636,7 @@ func (g *Ingest) hold(n *node, s *step) {
 		}
 		from--
 	}
-	if from == 1 && n.created() && n.steps[0].state == stepPending {
+	if from == 1 && n.created() && n.steps[0].state == stepPending && n.base.typ != metalog.TypeDir {
 		return // the create takes its content along
 	}
 	for _, w := range n.steps[from:] {
