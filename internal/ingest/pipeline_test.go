@@ -66,8 +66,8 @@ func TestRequests(t *testing.T) {
 				packs, commits, reads := b.packs.Load(), b.commits.Load(), b.reads.Load()
 				t.Logf("%d packs, %d commits, %d reads, %.2f times the payload, %v", packs, commits, reads,
 					float64(b.packBytes.Load()+b.logBytes.Load())/float64(c.files*c.size), d)
-				if packs > c.packs || commits > c.commits || reads > 1 {
-					t.Errorf("want at most %d packs and %d commits", c.packs, c.commits)
+				if packs > c.packs || commits > c.commits || reads > commits+1 { // a commit may look at the segment after its own
+					t.Errorf("want at most %d packs, %d commits and a read for each and one more", c.packs, c.commits)
 				}
 				m.noEvents()
 			})
