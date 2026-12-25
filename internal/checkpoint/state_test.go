@@ -3,13 +3,11 @@ package checkpoint
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"math/rand/v2"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -794,8 +792,6 @@ func TestDamagedDB(t *testing.T) {
 	s := openState(t, w.b, dir)
 	catchUp(t, s, w.b)
 	loadSome(t, w.r, s, -1)
-	q := must[*sql.DB](t)(sql.Open("sqlite", "file:"+filepath.Join(dir, "live", "ns.db")))
-	check(t, s.Close())
 	var still uint64 // an inode that did not change
 	was, now := replayTo(t, w.b, loadRoot(t, w.b).Checkpoint.Seq), w.actors[0].st.(*metalog.MemState)
 	for _, ino := range w.inos[1:] {
@@ -806,14 +802,15 @@ func TestDamagedDB(t *testing.T) {
 			still = ino
 		}
 	}
-	if n := must[int64](t)(must[sql.Result](t)(q.Exec("UPDATE entries SET v = zeroblob(length(v)) WHERE ino = ?", int64(still))).RowsAffected()); n != 1 {
+	if n := damageRows(t, dir, "UPDATE entries SET v = zeroblob(length(v)) WHERE ino = ?", int64(still)); n != 1 {
 		t.Fatalf("%d rows changed", n)
 	}
-	check(t, q.Close())
+	check(t, s.Close())
 	old := rootBytes(t, w.b)
 	s = openState(t, w.b, dir)
 	_, err := s.Checkpoint(ctx, nil)
 	wantErr(t, err, nsdb.ErrDamaged)
+	rowDamage(t, err)
 	if rootBytes(t, w.b) != old {
 		t.Error("ROOT was changed")
 	}

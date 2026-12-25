@@ -3,14 +3,12 @@ package checkpoint
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -774,7 +772,7 @@ func TestCycleUnloaded(t *testing.T) {
 }
 
 // TestDamagedRows: Write does not run the full Check. Whatever rows of the local
-// database are damaged, it publishes what the log says or nothing.
+// database are wrong in intact pages, it publishes what the log says or nothing.
 func TestDamagedRows(t *testing.T) {
 	tiny(t)
 	w := memWorld(t, 1)
@@ -788,19 +786,21 @@ func TestDamagedRows(t *testing.T) {
 	for i := range size(15, 5) * *worlds {
 		dir := t.TempDir()
 		check(t, os.CopyFS(dir, os.DirFS(good)))
-		q := must[*sql.DB](t)(sql.Open("sqlite", "file:"+filepath.Join(dir, "live", "ns.db")))
-		_, err := q.Exec([]string{
+		s := openState(t, w.b, dir)
+		if damageRows(t, dir, []string{
 			"DELETE FROM entries WHERE ino IN (SELECT ino FROM entries WHERE ino > 1 ORDER BY random() LIMIT 3)",
 			"UPDATE entries SET v = zeroblob(length(v)) WHERE ino IN (SELECT ino FROM entries WHERE ino > 1 ORDER BY random() LIMIT 2)",
 			"DELETE FROM packs WHERE n IN (SELECT n FROM packs ORDER BY random() LIMIT 1)",
 			"UPDATE dirs SET state = 1 - state WHERE ino IN (SELECT ino FROM dirs ORDER BY random() LIMIT 1)",
 			"DELETE FROM contents WHERE ino IN (SELECT ino FROM contents ORDER BY random() LIMIT 1)",
-		}[i%5])
-		check(t, err)
-		check(t, q.Close())
-		s := openState(t, w.b, dir)
+		}[i%5]) == 0 {
+			t.Fatalf("damage %d changed nothing", i%5)
+		}
+		check(t, s.Close())
+		s = openState(t, w.b, dir)
 		if _, _, err := Write(ctx, Store{w.b, testSpace}, WriteOptions{DB: s.DB}); err != nil {
 			refused++
+			rowDamage(t, err)
 			if Recovery(err) != Rebuild || rootBytes(t, w.b) != old {
 				t.Errorf("damage %d: %v", i%5, err)
 			}
