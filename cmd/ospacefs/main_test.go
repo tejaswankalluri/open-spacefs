@@ -531,9 +531,9 @@ func TestCleanup(t *testing.T) {
 	same("JSON", []string{"--json", "cleanup", "photos"}, `"deletes": false`, `"on": false`)
 }
 
-// replaceAndDelete is another computer that puts a new file in place of one, and cleans up
-// the bucket much later.
-func (c *computer) replaceAndDelete(name string) {
+// overwriteAndDelete is another computer that writes a file anew, and cleans up the bucket
+// much later.
+func (c *computer) overwriteAndDelete(name string) {
 	t := c.t
 	ctx := t.Context()
 	b, err := store.OpenS3(c.b.Storage(""))
@@ -542,12 +542,11 @@ func (c *computer) replaceAndDelete(name string) {
 	packs := c.b.Keys("spaces/photos/v3/packs/")
 	d, err := drive.Open(ctx, drive.Config{Backend: b, Space: "photos", Dir: t.TempDir(), CacheDir: t.TempDir()})
 	must(t, err)
-	_, h, err := d.Create(ctx, drive.RootID, "other", 0o600, drive.Flags{})
+	_, h, err := d.Create(ctx, drive.RootID, name, 0o600, drive.Flags{Write: true, Trunc: true})
 	must(t, err)
 	_, err = h.WriteAt(ctx, []byte("theirs"), 0)
 	must(t, err)
 	must(t, h.Close())
-	must(t, d.Rename(ctx, drive.RootID, "other", drive.RootID, name))
 	must(t, d.Flush(ctx))
 	must(t, d.Close(ctx))
 	log, err := metalog.Open(ctx, metalog.Config{Backend: b, Space: "photos", Host: "collector", State: metalog.NewMemState()})
@@ -567,7 +566,7 @@ func (c *computer) replaceAndDelete(name string) {
 }
 
 // Without a network a part of a large file is changed. Meanwhile another computer has
-// replaced the file, and the rest of the old one is gone. The change is listed, also while
+// written the file anew, and the rest of the old one is gone. The change is listed, also while
 // the space is not mounted, saved elsewhere and given up.
 func TestChanges(t *testing.T) {
 	needFUSE(t)
@@ -603,7 +602,7 @@ func TestChanges(t *testing.T) {
 	_, err = f.WriteAt([]byte("changed"), 5000)
 	must(t, err)
 	must(t, f.Close())
-	c.replaceAndDelete("large")
+	c.overwriteAndDelete("large")
 	offline.Store(false)
 
 	var l struct {
@@ -660,6 +659,7 @@ func TestChanges(t *testing.T) {
 			t.Fatal("it has ended")
 		}
 	}
+	c.run(2, []string{"changes", "save", "photos", c.mnt}, "is in the space photos itself")
 	if out := c.run(1, []string{"changes", "save", "photos", to}); !strings.Contains(out, "NOT COMPLETE") && !strings.Contains(out, "is unmounted") {
 		t.Errorf("save while it uploads: %s", out)
 	}
@@ -675,11 +675,27 @@ func TestChanges(t *testing.T) {
 		t.Errorf("another ID after a mount: %s, before %s", l.Changes[0].ID, id)
 	}
 	for _, answer := range []string{"n\n", "\n", "y\n"} {
+		known := "NO COMPLETE COPY"
+		if answer == "y\n" { // the parts that are missing are written after all, so there can be a complete copy
+			f, err := os.OpenFile(filepath.Join(c.mnt, "large"), os.O_WRONLY, 0)
+			must(t, err)
+			_, err = f.WriteAt(random[:5000], 0)
+			must(t, err)
+			_, err = f.WriteAt(random[5007:], 5007)
+			must(t, err)
+			must(t, f.Close())
+			c.run(0, []string{"changes", "save", "photos", to})
+			list()
+			if len(l.Changes) != 1 || l.Changes[0].ID == id {
+				t.Fatalf("after another change: %+v", l)
+			}
+			id, known = l.Changes[0].ID, "A complete copy was saved as"
+		}
 		x := c.terminal("changes", "discard", "photos", id)
 		x.expect("it cannot be undone")
 		x.expect(`"large", changed, 3.1 MB`)
 		x.expect("Afterwards it is as in the bucket, without this change.")
-		x.expect("NO COMPLETE COPY")
+		x.expect(known)
 		x.expect("Give up 1 change of photos? [y/N] ")
 		x.send(answer)
 		if answer == "y\n" {

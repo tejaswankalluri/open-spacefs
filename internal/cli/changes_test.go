@@ -59,10 +59,7 @@ func TestChanges(t *testing.T) {
 
 // A script that saves and then gives up must not go on if a copy is missing or not complete.
 func TestSaveIncomplete(t *testing.T) {
-	const elsewhere = "/dev/shm" // another file system than the "mount"; nothing is written there
-	if _, err := os.Stat(elsewhere); err != nil {
-		t.Skip(err)
-	}
+	elsewhere := t.TempDir()
 	change := func(id string) control.Change {
 		return control.Change{ID: id, Path: id, Type: "file", HasContent: true}
 	}
@@ -77,6 +74,7 @@ func TestSaveIncomplete(t *testing.T) {
 		{"complete", saved(control.Saved{File: "/x/a", Size: 5, Complete: true, Missing: maybe.Exactly(0)}), ExitOK, "are still in the list", `"complete": true`},
 		{"a part", saved(control.Saved{File: "/x/a", Size: 5, List: "/x/l", Missing: maybe.Exactly(3)}), ExitRuntime, "only 2 B of 5 B could be read", `"complete": false`},
 		{"nobody knows", saved(control.Saved{File: "/x/a", Size: 5, List: "/x/l"}), ExitRuntime, "not known how much is missing", `"missing": null`},
+		{"no answer", control.Reply{End: true}, ExitRuntime, "", `"saved": []`},
 		{"not at all", control.Reply{Error: &messages.Message{Code: "cannot-save", Text: "No room."}, End: true}, ExitRuntime, "NOT SAVED: \"b\"", `"code": "cannot-save"`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -86,9 +84,10 @@ func TestSaveIncomplete(t *testing.T) {
 			}})
 			w.mount()
 			w.run(c.code, []string{"changes", "save", "photos", elsewhere}, c.want)
+			w.run(ExitUsage, []string{"changes", "save", "photos", w.at}, "is in the space photos itself")
 			text := w.run(c.code, []string{"--json", "changes", "save", "photos", elsewhere}, c.json)
 			var out struct{ Saved, Failed []struct{ ID string } }
-			if err := json.Unmarshal([]byte(text), &out); err != nil || len(out.Saved)+len(out.Failed) != 2 {
+			if err := json.Unmarshal([]byte(text), &out); err != nil || len(out.Saved)+len(out.Failed) != map[bool]int{false: 2, true: 1}[c.name == "no answer"] {
 				t.Errorf("%v: %s", err, text)
 			}
 		})

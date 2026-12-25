@@ -209,7 +209,6 @@ type failedChange struct {
 
 // Run saves all it can. It ends with an error if a copy is missing or not complete, so that
 // a script does not go on and give the change up.
-
 func (c *ChangesSaveCmd) Run(ctx *Context) error {
 	e, all, err := mountedChanges(c.Space)
 	if err != nil {
@@ -238,7 +237,12 @@ func (c *ChangesSaveCmd) Run(ctx *Context) error {
 		if err := e.Call(run, control.Request{Call: control.CallSave, ID: ch.ID, Folder: folder}, nil, &s.Saved); err != nil {
 			var said *messages.Error
 			if !errors.As(err, &said) { // interrupted, or the daemon is gone
-				return failed(run, e.Space, err)
+				err = failed(run, e.Space, err)
+				if ctx.JSON && errors.As(err, &said) { // what was saved before is of interest too
+					lost = append(lost, failedChange{ch.ID, ch.Path, said.Message})
+					break
+				}
+				return err
 			}
 			lost = append(lost, failedChange{ch.ID, ch.Path, said.Message})
 			if !ctx.JSON {
@@ -333,17 +337,34 @@ func outside(folder string, e *daemonctl.Entry) (string, error) {
 	case !at.IsDir():
 		return "", exitf(ExitUsage, "%s is not a folder", folder)
 	}
-	if e.Finishing() { // the mountpoint is a folder like any other by now
-		return folder, nil
-	}
-	top, err := os.Stat(e.MountPoint)
+	inside := exitf(ExitUsage, "%s is in the space %s itself. Take a folder outside of it", folder, e.Space)
+	real, err := filepath.EvalSymlinks(folder)
 	if err != nil {
 		return "", err
 	}
-	a, ok := at.Sys().(*syscall.Stat_t)
-	b, ok2 := top.Sys().(*syscall.Stat_t)
-	if !ok || !ok2 || a.Dev == b.Dev {
-		return "", exitf(ExitUsage, "%s is in the space %s itself. Take a folder outside of it", folder, e.Space)
+	top, err := filepath.EvalSymlinks(e.MountPoint)
+	if err != nil {
+		return "", err
+	}
+	// Also if it is unmounted already: with a file in it the next mount would fail.
+	if rel, err := filepath.Rel(top, real); err != nil || rel == "." || filepath.IsLocal(rel) {
+		return "", inside
+	}
+	// It can also be mounted at a second place.
+	var dev [3]uint64
+	for i, path := range []string{real, top, filepath.Dir(top)} {
+		st, err := os.Stat(path)
+		if err != nil {
+			return "", err
+		}
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		if !ok {
+			return "", inside
+		}
+		dev[i] = uint64(sys.Dev)
+	}
+	if mounted := dev[1] != dev[2]; mounted && dev[0] == dev[1] {
+		return "", inside
 	}
 	return folder, nil
 }
