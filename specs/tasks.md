@@ -550,6 +550,13 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
   and the speed comparison that were postponed.
+- [ ] T6-D25 Today's version, found while fixing T6-D19:
+  1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
+     some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
+     stops that, but files stored that way before stay damaged. Find them (size of the manifest
+     against its blocks) and name them in `status` or a check; the import must do so too.
+  2. `rm -r` reports errors although everything is deleted: the drive drops a folder as soon as
+     it is empty, so `rm` no longer finds it.
 - [ ] T6-D23 Follow-ups for `internal/vfs/fusefs` from its review. After T6-15.
   Reading only the start of many files (previews) fetches far more than it uses: 182 MiB for
   3 MiB with 24 files; dates outside 1678 to 2262 are stored wrong; new folders don't inherit
