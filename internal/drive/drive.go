@@ -15,6 +15,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
+	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
@@ -66,6 +67,8 @@ type Config struct {
 	Read  readpath.Options // only the limits
 	// Ingest can change the settings of ingest.
 	Ingest func(*ingest.Config)
+	// Collector does the same for the collector.
+	Collector func(*collector.Options)
 	// Namespace opens the local copy of the namespace in a directory. If it is not
 	// set that is a checkpoint.State.
 	Namespace func(ctx context.Context, dir string) (Namespace, error)
@@ -222,9 +225,11 @@ type engine struct {
 	st  metalog.State // ns, watched
 	// bare is why the namespace was opened without its checkpoint. It then shows
 	// what it has, and is opened again once the store answers.
-	bare error
-	own  *ownLog
-	ing  *ingest.Ingest
+	bare    error
+	own     *ownLog
+	ing     *ingest.Ingest
+	coll    *collector.Collector // nil if there is none, collErr says why
+	collErr error
 
 	lock   chan struct{}              // held while connecting for the first time
 	log    *metalog.Log               // does not change once caught is set
@@ -451,6 +456,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 		e.ing = nil
 		return nil, err
 	}
+	d.openCollector(e)
 	return e, nil
 }
 

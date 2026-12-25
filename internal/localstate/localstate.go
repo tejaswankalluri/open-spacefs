@@ -29,6 +29,7 @@ const (
 	EventsFile   = "events.json"      // the last []control.Event
 
 	CollectorFile = "collector.json" // memory of the collector
+	CleanupFile   = "cleanup.json"   // Cleanup
 	SavedDir      = "saved"          // what a repair has put aside
 	WALDir        = "wal"            // the write log, which belongs to package drive
 	NewWALPrefix  = "wal.new-"       // a write log that a repair is making
@@ -98,6 +99,12 @@ type Drive struct {
 type Admitted struct {
 	LogID LogID     `json:"log_id"`
 	At    time.Time `json:"at"`
+}
+
+// Cleanup is the content of CleanupFile: what the user wants. Without the file, or if it
+// cannot be read, nothing is deleted.
+type Cleanup struct {
+	On bool `json:"on"`
 }
 
 // For reports whether it is about the drive with this log. A zero ID is none: that of a

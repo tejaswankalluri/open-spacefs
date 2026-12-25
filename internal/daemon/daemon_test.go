@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -23,8 +24,12 @@ import (
 
 // newDaemon returns one with a drive but without a mount.
 func newDaemon(t *testing.T) *daemon {
+	return newDaemonOf(t, s3test.New(t, ""), func(*drive.Config) {})
+}
+
+func newDaemonOf(t *testing.T, bucket *s3test.Server, change func(*drive.Config)) *daemon {
 	t.Helper()
-	b, err := store.OpenS3(s3test.New(t, "").Storage(""))
+	b, err := store.OpenS3(bucket.Storage(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +51,9 @@ func newDaemon(t *testing.T) *daemon {
 	if _, err := d.held.MarkUnsent(); err != nil {
 		t.Fatal(err)
 	}
-	if d.drive, err = drive.Open(t.Context(), drive.Config{Backend: b, Space: "photos", Dir: d.held.Dir, CacheDir: t.TempDir()}); err != nil {
+	cfg := drive.Config{Backend: b, Space: "photos", Dir: d.held.Dir, CacheDir: t.TempDir()}
+	change(&cfg)
+	if d.drive, err = drive.Open(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.drive.Close(context.Background()) })
@@ -204,5 +211,80 @@ func TestCheckpointForCommand(t *testing.T) {
 	change("b")
 	if c := ask(); c.Wait <= 0 || c.Wait > checkpointEvery || at() != first {
 		t.Errorf("too soon: %+v, checkpoint %d", c, at())
+	}
+}
+
+// Nothing runs while the cleanup is off, and nothing goes on after it was switched off.
+func TestCleaner(t *testing.T) {
+	var c cleaner
+	fn := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	if err := c.run(t.Context(), fn); !errors.Is(err, errCleanupOff) {
+		t.Errorf("at first: %v", err)
+	}
+	c.on = true
+	begun, ended := make(chan struct{}), make(chan error, 2)
+	go func() {
+		ended <- c.run(context.Background(), func(ctx context.Context) error { close(begun); return fn(ctx) })
+	}()
+	<-begun
+	go func() { ended <- c.run(context.Background(), fn) }() // waits for the first
+	c.halt(false)
+	if on, running := c.isOn(); on || running {
+		t.Errorf("on %v, running %v", on, running)
+	}
+	one, two := <-ended, <-ended
+	if errors.Is(one, errCleanupOff) {
+		one, two = two, one
+	}
+	if !errors.Is(one, context.Canceled) || !errors.Is(two, errCleanupOff) {
+		t.Errorf("%v, %v", one, two)
+	}
+	c.halt(true)
+	c.on = true
+	if err := c.run(context.Background(), fn); !errors.Is(err, errCleanupOff) {
+		t.Errorf("after the end: %v", err)
+	}
+}
+
+// The switch outlives the daemon, and a file that cannot be read means off.
+func TestSwitchCleanup(t *testing.T) {
+	d := newDaemon(t)
+	d.clean.kick = make(chan struct{}, 1)
+	saved := func() bool {
+		var c localstate.Cleanup
+		if err := localstate.Read(d.held.Dir, localstate.CleanupFile, &c); err != nil {
+			t.Fatal(err)
+		}
+		return c.On
+	}
+	if st := d.status(); st.Cleanup == nil || st.Cleanup.On {
+		t.Fatalf("at first: %+v", st.Cleanup)
+	}
+	for _, on := range []bool{true, false, true} {
+		if err := d.switchCleanup(on); err != nil {
+			t.Fatal(err)
+		}
+		if st := d.status(); st.Cleanup.On != on || saved() != on {
+			t.Errorf("on %v: %+v, saved %v", on, st.Cleanup, saved())
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	ended := make(chan struct{})
+	go func() { d.cleanUp(ctx); close(ended) }()
+	deadline := time.Now().Add(20 * time.Second)
+	for d.status().Cleanup.Last.IsZero() { // it does not wait for the next day
+		if time.Now().After(deadline) {
+			t.Fatal("it has not looked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-ended
+	if st := d.status(); st.Stored == nil || st.Cleanup.Error != "" {
+		t.Errorf("%+v", st)
+	}
+	d.finish(time.Minute)
+	if on, _ := d.clean.isOn(); !on || !d.final.Cleanup.On {
+		t.Error("the end of the daemon has switched it off")
 	}
 }

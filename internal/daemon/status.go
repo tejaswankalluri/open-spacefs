@@ -57,6 +57,12 @@ func (d *daemon) status() control.Status {
 	st.Events = slices.Clone(d.events[max(0, len(d.events)-20):])
 	d.mu.Unlock()
 	st.NeedsYou = append(st.NeedsYou, needs(s, messages.About{Drive: d.Space, Pending: st.Pending})...)
+	var more []messages.Message
+	st.Cleanup, more = d.cleanup()
+	st.NeedsYou = append(st.NeedsYou, more...)
+	if s, _, err := d.drive.CollectorStatus(); err == nil && !s.Last.Time.IsZero() {
+		st.Stored = &control.Stored{Bytes: maybe.Exactly(s.Last.Total), At: s.Last.Time}
+	}
 	st.Details = details(s, sent)
 	return st
 }

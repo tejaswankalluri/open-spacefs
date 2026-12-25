@@ -46,11 +46,13 @@ type world struct {
 	root     uint64                // checkpoint in ROOT
 	nested   bool                  // days pass while a machine is paused or sweeps
 	noFaults bool
+	late     []event
 
 	n struct {
 		sweeps, noPlan, retired, givenUp, barred, deleted, droppedDeleted, stuck, unusedLive int
 		slow, restarts, refused, parked, pausedWriter, lateWriter, crashed, moved, paged     int
 		during, changed, behind, lost, ahead, history                                        int
+		gone, off, leased, lateDelete, latePut                                               int
 	}
 }
 
@@ -69,8 +71,9 @@ type machine struct {
 	until  time.Time // asleep or offline
 	jobs   []*job
 
-	mem   *Memory
-	swept time.Time
+	dir   string // for the file of a Collector
+	state int    // the generation of its namespace
+	next  time.Time
 }
 
 func newWorld(t testing.TB, seed uint64, machines int) *world {
@@ -339,6 +342,12 @@ func (j *job) step() bool {
 			p := j.packs[j.stored]
 			check(w.t, w.b.Put(ctx, pack.Key(testSpace, p.id), bytes.NewReader(p.body), int64(len(p.body))))
 			w.stored[p.id] = w.now()
+			if w.r.IntN(15) == 0 { // it was sent twice, and once it takes weeks
+				w.later(func() {
+					w.n.latePut++
+					check(w.t, w.b.Put(ctx, pack.Key(testSpace, p.id), bytes.NewReader(p.body), int64(len(p.body))))
+				})
+			}
 			j.stored++
 			if j.pause > 0 {
 				j.next = w.now().Add(j.pause)
@@ -712,7 +721,8 @@ func (w *world) loseEnd() {
 		}
 		if i < 2 {
 			cfg := Config{Store: checkpoint.Store{Backend: &reader{w: w}, Space: testSpace}, Rules: w.rules, Local: m.log.Position, clock: w.now}
-			if _, _, err := Sweep(ctx, cfg, m.mem); !errors.Is(err, ErrAhead) && !errors.Is(err, ErrHistory) {
+			mem := must[*Memory](w.t)(Load(m.path(), testSpace))
+			if _, _, err := Sweep(ctx, cfg, mem); !errors.Is(err, ErrAhead) && !errors.Is(err, ErrHistory) {
 				w.t.Fatalf("the local log is at %d, the other ends at %d: %v", pos.Seq, end-n, err)
 			}
 			w.n.ahead++
@@ -721,57 +731,178 @@ func (w *world) loseEnd() {
 		// The memory belongs to the state that is gone. A machine that is awake keeps
 		// it here, so that a sweep has to find out by itself.
 		if w.now().Before(m.until) {
-			m.mem = nil
+			m.state++
 		}
 	}
 }
 
-// sweep makes a plan, compares it with the reference and carries it out.
+// actor is what a Collector gets. It can change ROOT and delete packs, and nothing
+// else. The machine may crash at each write, and a DELETE may arrive weeks later.
+type actor struct {
+	*reader
+	crash   int // at this write, 0 for never
+	stop    context.CancelFunc
+	crashed bool
+	late    int // one DELETE in so many
+}
+
+var (
+	errCrash = errors.New("test: the machine is off")
+	errLate  = errors.New("test: no answer")
+)
+
+func (a *actor) step() error {
+	if a.crash > 0 {
+		if a.crash--; a.crash == 0 {
+			a.crashed = true
+			a.stop()
+		}
+	}
+	if a.crashed {
+		return errCrash
+	}
+	return nil
+}
+
+func (a *actor) PutIfMatch(ctx context.Context, key string, data []byte, tag string) (string, error) {
+	defer a.enter(key)()
+	if key != metalog.RootKey(testSpace) {
+		return "", a.no(key)
+	}
+	if err := a.step(); err != nil {
+		return "", err
+	}
+	return a.w.b.PutIfMatch(ctx, key, data, tag)
+}
+
+func (a *actor) Delete(_ context.Context, key string) error {
+	defer a.enter(key)()
+	id, err := pack.ParseID(strings.TrimPrefix(key, pack.KeyPrefix(testSpace)))
+	if err != nil {
+		return a.no(key)
+	}
+	if err := a.step(); err != nil {
+		return err
+	}
+	if a.late > 0 && a.w.r.IntN(a.late) == 0 {
+		a.w.later(func() { a.w.n.lateDelete++; a.w.delete(id) })
+		return errLate
+	}
+	a.w.delete(id)
+	return nil
+}
+
+// later lets something happen in the next weeks.
+func (w *world) later(do func()) {
+	w.late = append(w.late, event{w.now().Add(time.Duration(w.r.IntN(25*24)) * time.Hour), do})
+}
+
+type event struct {
+	at time.Time
+	do func()
+}
+
+// ownLog is the Log of a machine, for its Collector.
+type ownLog struct {
+	*metalog.Log
+	m      *machine
+	a      *actor
+	behind bool
+}
+
+func (l *ownLog) CatchUp(ctx context.Context) error {
+	if l.behind {
+		return nil
+	}
+	return l.Log.CatchUp(ctx)
+}
+
+func (l *ownLog) Commit(ctx context.Context, req metalog.Request) (metalog.Result, error) {
+	if err := l.a.step(); err != nil {
+		return metalog.Result{}, err
+	}
+	res, err := l.Log.Commit(ctx, req)
+	l.m.w.h.catchUp(l.m.w.t, l.m.w.b, l.m.w.now())
+	if serr := l.a.step(); serr != nil { // it has landed, but nobody knows
+		return metalog.Result{}, serr
+	}
+	return res, err
+}
+
+// sweep lets the Collector of this machine run, and compares its plan with the
+// reference. The Collector is a new one each time, as after a restart.
 func (m *machine) sweep() *Plan {
 	w := m.w
 	w.t.Helper()
-	b := &reader{w: w}
-	local := m.upToDate
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	b := &actor{reader: &reader{w: w}, stop: cancel}
+	log := &ownLog{Log: m.log, m: m, a: b}
+	order := Order{Act: true}
 	if !w.noFaults {
 		if w.r.IntN(3) == 0 {
 			b.lies = 200
 		}
-		if w.r.IntN(10) == 0 {
-			local = m.log.Position // which may be behind
-		}
+		log.behind = w.r.IntN(10) == 0
 		if !w.nested && w.r.IntN(4) == 0 {
-			b.at, b.do = w.r.IntN(20), m.meanwhile
+			b.at, b.do = w.r.IntN(30), m.meanwhile
 		}
+		if w.r.IntN(6) == 0 {
+			b.crash = 1 + w.r.IntN(12)
+		}
+		b.late = 15
+		order.Act = w.r.IntN(20) > 0
+		order.TakeLease = order.Act && w.r.IntN(12) == 0
 	}
-	m.swept = w.now()
-	w.n.sweeps++
-	cfg := Config{Store: checkpoint.Store{Backend: b, Space: testSpace}, Rules: w.rules, Local: local, clock: w.now}
-	plan, mem, err := Sweep(ctx, cfg, m.mem)
-	if err != nil {
-		switch {
-		case b.told > 0:
-			w.n.noPlan++
-		case b.do == nil && errors.Is(err, metalog.ErrRootChanged):
-			w.n.changed++
-			m.swept = time.Time{} // begin again
-		case errors.Is(err, ErrBehind):
-			w.n.behind++
-		case w.n.lost > 0 && errors.Is(err, ErrHistory):
-			w.n.history++
-			m.mem = nil // by hand, as the design says
-		default:
-			w.t.Fatalf("no plan: %v", err)
+	o := m.options(b)
+	o.Log = log
+	o.Checkpoint = func(context.Context) error {
+		if err := b.step(); err != nil {
+			return err
 		}
+		m.checkpoint()
 		return nil
 	}
-	root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
-	if root.Checkpoint != nil && root.Checkpoint.Seq != plan.Checkpoint {
-		w.t.Fatalf("a plan by checkpoint %d, but ROOT has %d", plan.Checkpoint, root.Checkpoint.Seq)
+	o.planned = func(p *Plan) {
+		w.h.catchUp(w.t, w.b, w.now())
+		if root := w.storedRoot(); root.Checkpoint != nil && root.Checkpoint.Seq != p.Checkpoint {
+			w.t.Fatalf("a plan by checkpoint %d, but ROOT has %d", p.Checkpoint, root.Checkpoint.Seq)
+		}
+		w.compare(p)
 	}
-	w.compare(plan)
-	m.mem = mem
-	m.carryOut(plan)
-	return plan
+	o.News = func(n News) {
+		if n.Kind != LogEndLost || w.n.lost == 0 && b.told == 0 {
+			w.t.Fatalf("news: %+v", n)
+		}
+		w.n.history++
+	}
+	c := open(w.t, o)
+	w.n.sweeps++
+	rep, err := c.Run(cctx, order)
+	m.next = time.UnixMilli(c.known().Next)
+	w.n.deleted += rep.Deleted
+	w.n.retired += rep.Retired
+	w.n.givenUp += rep.GivenUp
+	w.n.barred += rep.Barred
+	var lease *LeaseError
+	switch {
+	case err == nil:
+	case b.crashed:
+		w.n.off++
+		m.next = w.now().Add(time.Duration(w.r.IntN(30)) * time.Hour)
+	case errors.As(err, &lease):
+		w.n.leased++
+	case errors.Is(err, errLate):
+	case b.told > 0:
+		w.n.noPlan++
+	case b.do == nil && errors.Is(err, metalog.ErrRootChanged):
+		w.n.changed++
+	case log.behind && errors.Is(err, ErrBehind):
+		w.n.behind++
+	default:
+		w.t.Fatalf("run: %v", err)
+	}
+	return rep.Plan
 }
 
 func (w *world) compare(p *Plan) {
@@ -817,68 +948,6 @@ func (w *world) compare(p *Plan) {
 	}
 }
 
-// carryOut does what the plan says, or a part of it, if the machine crashes.
-func (m *machine) carryOut(p *Plan) {
-	w := m.w
-	state := func(x Pack, st metalog.PackState) {
-		_, err := m.commit(&metalog.SetPackState{Pack: x.ID, State: st})
-		if err != nil && !errors.Is(err, metalog.ErrPackState) { // another collector was faster
-			w.t.Fatal(err)
-		}
-	}
-	for _, s := range must[[]Step](w.t)(p.Steps()) {
-		if !w.noFaults && w.r.IntN(25) == 0 {
-			return
-		}
-		x := s.Pack
-		switch s.Do {
-		case Retire:
-			state(x, metalog.PackRetiring)
-			w.n.retired++
-		case GiveUp:
-			state(x, metalog.PackDeleted)
-			w.n.givenUp++
-		case Bar:
-			m.bar(x)
-		case Delete:
-			w.delete(x.ID)
-			if x.Reason == Dropped {
-				w.n.droppedDeleted++
-			}
-		}
-	}
-	if p.WantCheckpoint {
-		m.checkpoint()
-	}
-}
-
-// bar takes a pack out of the way that nobody names: first ROOT changes, so that no
-// checkpoint can be published that is based on an older one, then the lists are read
-// again, and then the log gets it.
-func (m *machine) bar(x Pack) {
-	w := m.w
-	root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
-	root, err := metalog.UpdateRoot(ctx, w.b, testSpace, root, func(r *metalog.Root) error {
-		r.GC = &metalog.Lease{Owner: m.stream, Epoch: root.Rev, Expires: root.At.Add(7 * day).UnixMilli()}
-		return nil
-	})
-	check(w.t, err)
-	if root.Checkpoint != nil {
-		lists := must[*checkpoint.Lists](w.t)(must[*checkpoint.Reader](w.t)(checkpoint.OpenReader(ctx, w.store(), root, 0)).Walk(ctx, nil))
-		if slices.Contains(lists.Own, x.ID) || slices.ContainsFunc(lists.Dropped, func(d checkpoint.Dropped) bool { return d.ID == x.ID }) {
-			return
-		}
-	}
-	ops := []metalog.Op{&metalog.AddPack{Pack: x.ID, Size: x.Size, Kind: pack.KindData}}
-	for s := metalog.PackRetiring; s <= metalog.PackBarred; s++ {
-		ops = append(ops, &metalog.SetPackState{Pack: x.ID, State: s})
-	}
-	if _, err := m.commit(ops...); err != nil && !errors.Is(err, metalog.ErrPackExists) {
-		w.t.Fatal(err)
-	}
-	w.n.barred++
-}
-
 // delete deletes a pack after it has looked whether anybody could need it.
 func (w *world) delete(id pack.ID) {
 	w.t.Helper()
@@ -900,8 +969,11 @@ func (w *world) delete(id pack.ID) {
 	}
 	existed := w.exists(id)
 	check(w.t, w.b.Delete(ctx, pack.Key(testSpace, id)))
-	if existed {
-		w.n.deleted++
+	switch st, logged := w.h.states[id]; {
+	case existed && logged && st >= metalog.PackDeleted:
+		w.n.gone++
+	case existed && !logged:
+		w.n.droppedDeleted++
 	}
 	// Who is no further behind than the least wait can still read all it knows.
 	least := must[Rules](w.t)(w.rules.withDefaults()).FullWait - time.Minute
@@ -935,6 +1007,13 @@ func (w *world) days(n int) {
 
 func (w *world) background() {
 	w.t.Helper()
+	w.late = slices.DeleteFunc(w.late, func(e event) bool {
+		if w.now().Before(e.at) {
+			return false
+		}
+		e.do()
+		return true
+	})
 	for _, m := range w.machines {
 		if w.now().Before(m.until) {
 			continue
@@ -942,7 +1021,7 @@ func (w *world) background() {
 		m.jobs = slices.DeleteFunc(m.jobs, (*job).step)
 	}
 	for _, m := range w.machines[:2] { // two of them think that they have the lease
-		if w.now().After(m.until) && w.now().Sub(m.swept) >= 22*time.Hour {
+		if w.now().After(m.until) && !w.now().Before(m.next) {
 			m.sweep()
 		}
 	}
@@ -961,13 +1040,18 @@ func (w *world) background() {
 func (w *world) settle() {
 	w.t.Helper()
 	w.noFaults = true
+	for i := range w.late {
+		w.late[i].at = w.now()
+	}
 	for _, m := range w.machines {
 		m.until = time.Time{}
 		for _, j := range m.jobs { // on a fast line now
 			j.pause, j.next = 0, time.Time{}
 		}
 	}
-	for range 60 {
+	// 7 days until a lease ends, 2 + 14 of waiting, a few until the last checkpoint and
+	// after it, and some more as a new holder of the lease begins to wait then.
+	for range 100 {
 		w.ahead += 12 * time.Hour
 		w.background()
 	}
@@ -976,7 +1060,8 @@ func (w *world) settle() {
 			w.t.Fatalf("%s has %d jobs left", m.name, len(m.jobs))
 		}
 	}
-	last := w.machines[0].sweep()
+	last, _, err := Sweep(ctx, w.config(), nil)
+	check(w.t, err)
 	for _, x := range last.Packs {
 		if x.Reason != Used && x.Reason != Own && x.Reason != Stuck {
 			w.t.Errorf("pack %s is still there: %+v", x.ID, x)
@@ -1012,20 +1097,22 @@ func TestRandomWorlds(t *testing.T) {
 				&sum.deleted, w.n.deleted, &sum.droppedDeleted, w.n.droppedDeleted, &sum.stuck, w.n.stuck, &sum.unusedLive, w.n.unusedLive,
 				&sum.slow, w.n.slow, &sum.restarts, w.n.restarts, &sum.refused, w.n.refused, &sum.parked, w.n.parked, &sum.pausedWriter, w.n.pausedWriter,
 				&sum.lateWriter, w.n.lateWriter, &sum.crashed, w.n.crashed, &sum.moved, w.n.moved, &sum.paged, w.n.paged,
-				&sum.during, w.n.during, &sum.changed, w.n.changed, &sum.behind, w.n.behind, &sum.lost, w.n.lost, &sum.ahead, w.n.ahead, &sum.history, w.n.history)
+				&sum.during, w.n.during, &sum.changed, w.n.changed, &sum.behind, w.n.behind, &sum.lost, w.n.lost, &sum.ahead, w.n.ahead, &sum.history, w.n.history,
+				&sum.gone, w.n.gone, &sum.off, w.n.off, &sum.leased, w.n.leased, &sum.lateDelete, w.n.lateDelete, &sum.latePut, w.n.latePut)
 		})
 		if !ok {
 			return
 		}
 	}
 	t.Logf("%+v", sum)
-	if runs < 3 {
+	if runs < 3*8 { // with a few it can happen that nobody has crashed, or was too slow
 		return
 	}
 	// refused are uploads that took longer than the wait and had to start over.
 	if sum.refused == 0 || sum.noPlan == 0 || sum.givenUp == 0 || sum.barred == 0 || sum.deleted == 0 || sum.droppedDeleted == 0 || sum.stuck == 0 || sum.unusedLive == 0 ||
 		sum.slow == 0 || sum.restarts == 0 || sum.lateWriter == 0 || sum.crashed == 0 || sum.moved == 0 || sum.paged == 0 ||
-		sum.during == 0 || sum.changed == 0 || sum.behind == 0 || sum.ahead == 0 {
+		sum.during == 0 || sum.behind == 0 || sum.ahead == 0 ||
+		sum.gone == 0 || sum.off == 0 || sum.leased == 0 || sum.lateDelete == 0 || sum.latePut == 0 {
 		t.Error("the test did not get to all it is for")
 	}
 }

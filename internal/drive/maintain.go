@@ -249,7 +249,10 @@ func (d *Drive) demanded(e *engine, u *upkeep) error {
 		return errNoCheckpointer
 	}
 	d.mu.Lock()
-	no := errors.Join(d.halt, d.noCheckpoints)
+	no := d.halt // the greater trouble
+	if no == nil {
+		no = d.noCheckpoints
+	}
 	d.mu.Unlock()
 	if no != nil {
 		return no

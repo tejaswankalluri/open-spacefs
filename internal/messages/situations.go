@@ -3,6 +3,8 @@ package messages
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/fence"
@@ -90,6 +92,68 @@ func NoDrive(drive, bucket string) *Error {
 		Code: "no-drive",
 		Text: fmt.Sprintf("There is no drive with the name %q in the bucket %q.", drive, bucket),
 		Next: fmt.Sprintf("To make it, run: ospacefs create %s. To see which names there are: ospacefs spaces list", drive),
+	}}
+}
+
+// CleanupStopped is for an alarm of the collector.
+func CleanupStopped(drive string, since time.Time, id string) Message {
+	return Message{
+		Code: "cleanup-stopped",
+		Text: fmt.Sprintf("Since %s nothing is deleted from the bucket any more, on any computer. Data that nobody needed was suddenly in use again. That is a mistake in ospacefs or in the drive. Nothing was deleted because of it.", since.Local().Format("2 Jan 15:04")),
+		Next: fmt.Sprintf("Please report it, with the log: ospacefs logs %s. Only when it is clear what has happened, allow it again: ospacefs cleanup %s --clear-alarm %s", drive, drive, id),
+	}
+}
+
+// News is for what the collector has to tell once.
+func News(drive, kind, text, id string) Message {
+	return Message{
+		Code: strings.ReplaceAll(kind, " ", "-"), Text: text,
+		Next: fmt.Sprintf("When you have read this: ospacefs cleanup %s --seen %s", drive, id),
+	}
+}
+
+// OtherNews is for an ID that is none.
+func OtherNews(drive string) *Error {
+	return &Error{Message{
+		Code: "other-news",
+		Text: "There is no such message. Nothing was done.",
+		Next: "Look at: ospacefs status " + drive,
+	}}
+}
+
+// OtherAlarm is for an alarm that is not there, or not any more.
+func OtherAlarm(drive string) *Error {
+	return &Error{Message{
+		Code: "other-alarm",
+		Text: "There is no such alarm. Nothing was done.",
+		Next: "Look at: ospacefs status " + drive,
+	}}
+}
+
+// CleanupUnmounted is for a command that only the daemon can do.
+func CleanupUnmounted(drive string) *Error {
+	return &Error{Message{
+		Code: "cleanup-unmounted",
+		Text: fmt.Sprintf("%q is not mounted on this computer. Only while it is mounted here, this computer deletes anything of it from the bucket.", drive),
+		Next: fmt.Sprintf("Mount it: ospacefs mount %s. Then run the same command again.", drive),
+	}}
+}
+
+// NotNow is for a drive that was mounted or unmounted in the middle of a command.
+func NotNow(drive string) *Error {
+	return &Error{Message{
+		Code: "not-now",
+		Text: fmt.Sprintf("%q is just being mounted or unmounted. Nothing was changed.", drive),
+		Next: "Try again in a moment.",
+	}}
+}
+
+// CleanupOff is for a command that deletes something while that is switched off.
+func CleanupOff(drive string) *Error {
+	return &Error{Message{
+		Code: "cleanup-off",
+		Text: fmt.Sprintf("The cleanup of %q is switched off. Nothing was deleted.", drive),
+		Next: fmt.Sprintf("To switch it on: ospacefs cleanup %s --on", drive),
 	}}
 }
 

@@ -485,7 +485,7 @@ func TestCleanup(t *testing.T) {
 	must(t, os.Remove(filepath.Join(c.mnt, "goes")))
 	c.run(0, []string{"sync", "photos"})
 	const left = "MB  left over from deleted"
-	c.run(0, []string{"cleanup", "photos"}, "photos takes ", "used by files", left, "does not delete anything from the bucket yet")
+	c.run(0, []string{"cleanup", "photos"}, "photos takes ", "used by files", left, "as the cleanup is off")
 
 	// Once more, with nothing new, and with something so soon after.
 	same := func(what string, args []string, wants ...string) {
@@ -502,5 +502,26 @@ func TestCleanup(t *testing.T) {
 	same("too soon", []string{"cleanup", "photos"}, "still counts as used here. Run this again in ", " s to see it")
 	c.run(0, []string{"unmount", "photos"})
 	same("not mounted", []string{"cleanup", "photos"}, "or by files that were deleted or changed since ", "still counts as used here. To see it, mount the drive")
-	same("JSON", []string{"--json", "cleanup", "photos"}, `"deletes": false`, `"recent_deletions_count_as_used": true`)
+	c.run(0, []string{"cleanup", "photos", "--on"}, "The cleanup of photos is on")
+	same("switched on", []string{"cleanup", "photos"}, "Cleanup of the bucket: on, while the drive is mounted")
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on, ")
+	c.run(0, []string{"cleanup", "photos", "--take"}, "This computer cleans up photos")
+	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on. On ", " could be deleted later", "Storage: ")
+	c.run(1, []string{"cleanup", "photos", "--clear-alarm", "x"}, "There is no such alarm")
+	c.run(0, []string{"cleanup", "photos", "--seen", "1"})
+	c.run(2, []string{"cleanup", "photos", "--now"}, "nobody can be asked here")
+	for answer, code := range map[string]int{"n\n": 1, "\n": 1} {
+		x := c.terminal("cleanup", "photos", "--now")
+		x.expect("It cannot be undone.")
+		x.expect("Delete it from photos now? [y/N] ")
+		x.send(answer)
+		x.expect("Nothing was deleted.")
+		x.end(code)
+	}
+	c.run(0, []string{"cleanup", "photos", "--now", "--yes"}, "Nothing was freed.")
+	c.run(0, []string{"cleanup", "photos", "--off"}, "is off")
+	c.run(1, []string{"cleanup", "photos", "--take"}, "is switched off")
+	c.run(0, []string{"unmount", "photos"})
+	same("JSON", []string{"--json", "cleanup", "photos"}, `"deletes": false`, `"on": false`)
 }

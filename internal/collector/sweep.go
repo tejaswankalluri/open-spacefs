@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -31,6 +32,8 @@ const (
 	// droppedWait is how long the packs of a replaced checkpoint stay, see "Old packs"
 	// in the doc of package checkpoint.
 	droppedWait = 48 * time.Hour
+	// maxSegment is more than any segment has.
+	maxSegment = 64 << 20
 	// apart is the least time between two sweeps that both have to find a live pack
 	// unused. A new pack may be in the log before the content that uses it.
 	apart = 20 * time.Hour
@@ -143,7 +146,10 @@ func Sweep(ctx context.Context, cfg Config, old *Memory) (*Plan, *Memory, error)
 			return nil, nil, fmt.Errorf("collector: the local log has stopped: %w", err)
 		}
 	}
-	readErr := f.read(ctx, st, old)
+	old, readErr := sameLog(ctx, st, root, old)
+	if readErr == nil {
+		readErr = f.read(ctx, st, old)
+	}
 	if readErr == nil {
 		readErr = f.check(ctx, st, old)
 	}
@@ -188,6 +194,15 @@ func Sweep(ctx context.Context, cfg Config, old *Memory) (*Plan, *Memory, error)
 	plan, mem := decide(f, rules, old)
 	plan.checked = cfg.Local != nil
 	mem.show = cfg.Local == nil
+	if plan.found = len(plan.Alarm) - len(old.Alarm); plan.found > 0 { // for a person to look at, so an error does not matter
+		lost := map[pack.ID]bool{}
+		for _, id := range plan.Alarm {
+			lost[id] = true
+		}
+		if e := (*DamageError)(nil); errors.As(f.damage(ctx, st, lost), &e) {
+			plan.AlarmFiles = e.Files
+		}
+	}
 	return plan, mem, nil
 }
 
@@ -207,6 +222,37 @@ type facts struct {
 	uses    *uses
 	objects map[pack.ID]int64 // sizes
 	foreign []string          // keys among the packs that are none
+}
+
+// sameLog checks that the log has the end that the last sweep has seen. If the
+// checkpoint is after it, f.read does not get to see that segment. If the end was lost
+// before that checkpoint, a pack that was dead may have been in use since, and nothing
+// else would tell. If the segment is truncated, nobody can say, so all waits begin
+// again.
+func sameLog(ctx context.Context, st checkpoint.Store, root *metalog.StoredRoot, old *Memory) (*Memory, error) {
+	if old.End == 0 || root.Checkpoint == nil || root.Checkpoint.Seq <= old.End {
+		return old, nil
+	}
+	rc, err := st.Backend.Get(ctx, metalog.SegmentKey(st.Space, old.End), 0, 0)
+	if store.IsNotFound(err) {
+		return old.restart(), nil
+	}
+	if err != nil {
+		return old, fmt.Errorf("collector: read segment %d: %w", old.End, err)
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(io.LimitReader(rc, maxSegment))
+	if err != nil {
+		return old, fmt.Errorf("collector: read segment %d: %w", old.End, err)
+	}
+	seg, err := metalog.DecodeSegment(b, old.End)
+	if err != nil {
+		return old, err
+	}
+	if seg.Nonce != old.EndNonce {
+		return old, fmt.Errorf("%w: segment %d is another one", ErrHistory, old.End)
+	}
+	return old, nil
 }
 
 func (f *facts) read(ctx context.Context, st checkpoint.Store, old *Memory) error {

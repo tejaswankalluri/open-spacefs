@@ -191,7 +191,7 @@ var known = map[string]string{
 }
 
 // Every command that a text may name.
-var command = regexp.MustCompile(`^ospacefs (?:(?:mount|unmount|logs|status|forget|create|sync) photos|spaces list|config verify)`)
+var command = regexp.MustCompile(`^ospacefs (?:(?:mount|unmount|logs|status|forget|create|sync|cleanup) photos|spaces list|config verify)`)
 
 func TestTexts(t *testing.T) {
 	for i, e := range table {

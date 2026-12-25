@@ -136,6 +136,9 @@ func (c *StatusCmd) printNew(ctx *Context, r statusRow, left *waitingRow) {
 	if bytes, known := storedBytes(st); known {
 		ctx.println("  Storage: %.1f GB, seen %s", float64(bytes)/1e9, st.Stored.At.Local().Format("2 Jan 15:04"))
 	}
+	if st.Cleanup != nil {
+		ctx.println("  Cleanup of the bucket: %s", cleanupText(st.Cleanup))
+	}
 	if c.Details {
 		for _, k := range slices.Sorted(maps.Keys(st.Details)) {
 			ctx.println("    %s: %s", k, value(st.Details[k]))
