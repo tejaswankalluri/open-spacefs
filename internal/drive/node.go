@@ -298,6 +298,12 @@ func (d *Drive) move(n *node, to uint64) (out []Change) {
 	if n.ino == to || n.retired { // a call with it may be under way still
 		return nil
 	}
+	if d.ids[n.id] != n {
+		// It was dropped just now, but somebody still has its file, as settled and detach.
+		// No name may lead to it, or it would give out an ID that nobody knows.
+		n.ino = to
+		return nil
+	}
 	d.unlink(n)
 	n.ino = to
 	if n.file != nil && n.file.goes == to {
