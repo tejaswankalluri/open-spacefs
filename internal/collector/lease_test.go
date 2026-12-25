@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -424,7 +425,7 @@ func TestOtherDrive(t *testing.T) {
 	check(t, w.b.Put(ctx, metalog.RootKey(testSpace), bytes.NewReader(data), int64(len(data))))
 	c := open(t, o)
 	log := c.known().Memory.LogID
-	if err := c.raise(ctx, log, []pack.ID{{1}}); !errors.Is(err, metalog.ErrRootChanged) {
+	if err := c.raise(ctx, log, []pack.ID{{1}}, true); !errors.Is(err, metalog.ErrRootChanged) {
 		t.Errorf("raise: %v", err)
 	}
 	if _, err := c.hold(ctx, log, false, false); !errors.Is(err, metalog.ErrRootChanged) {
@@ -434,5 +435,24 @@ func TestOtherDrive(t *testing.T) {
 	check(t, c.checkAlarm(ctx, w.storedRoot())) // that alarm is of the old one
 	if l := w.storedRoot().GC; l.Epoch != 5 {
 		t.Errorf("lease %+v", l)
+	}
+}
+
+// TestAlarmNotSaved: the disk is full when the alarm is found, and has room again when
+// ROOT is changed. The next run tells it.
+func TestAlarmNotSaved(t *testing.T) {
+	w, o, _ := alarmed(t, 49)
+	c := open(t, o)
+	good := c.o.File
+	c.o.planned = func(*Plan) { c.o.File = filepath.Join(good, "x") }
+	c.o.Store.Backend = &hooked{Backend: w.b, before: func(string) error { c.o.File = good; return nil }}
+	_, err := c.Run(ctx, Order{Act: true})
+	if wantAlarm(t, err, 1); len(c.Status().News) != 0 {
+		t.Fatal("this test needs news that were not saved")
+	}
+	c = open(t, o)
+	_, _ = c.Run(ctx, Order{Act: true})
+	if n := c.Status().News; len(n) != 1 || n[0].Kind != AlarmRaised {
+		t.Errorf("news %v", n)
 	}
 }

@@ -1147,7 +1147,7 @@ func TestRandomWorlds(t *testing.T) {
 		}
 	}
 	t.Logf("%+v", sum)
-	if runs < 3 {
+	if runs < 3*8 { // with a few it can happen that nobody has crashed, or was too slow
 		return
 	}
 	// refused are uploads that took longer than the wait and had to start over.

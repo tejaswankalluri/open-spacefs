@@ -106,7 +106,9 @@ type Lease struct {
 
 // Status is what a Collector knows without asking the store.
 type Status struct {
-	Last  Summary // of the last complete sweep; Time is zero if there was none
+	// Last is the last complete sweep, without what was deleted after it. Time is zero if
+	// there was none.
+	Last  Summary
 	Lease Lease
 	Alarm *Alarm // nil if there is none
 	News  []News // that nobody has acknowledged
@@ -310,7 +312,8 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 		err = c.update(save)
 	}
 	if len(plan.Alarm) > 0 && alarm == nil {
-		return errors.Join(err, c.raise(ctx, plan.LogID, plan.Alarm))
+		// If that was not saved, ROOT has the alarm, and the next run tells it.
+		return errors.Join(err, c.raise(ctx, plan.LogID, plan.Alarm, err == nil))
 	}
 	if err != nil || alarm != nil {
 		return errors.Join(err, alarm)

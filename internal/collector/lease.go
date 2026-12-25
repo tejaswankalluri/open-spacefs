@@ -107,7 +107,7 @@ func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error
 				err = c.update(mark)
 			} else {
 				err = c.tell(AlarmRaised, "Another computer has stopped the deletion on this drive for all computers. "+
-					"There you find why. No space is freed until somebody allows it again.", mark)
+					"If you can still use that one, it says why. No space is freed until somebody allows it again, on any computer.", mark)
 			}
 			if err != nil {
 				return err
@@ -128,7 +128,7 @@ func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error
 		}
 	}
 	if len(packs) > 0 {
-		return c.raise(ctx, r.LogID, packs)
+		return c.raise(ctx, r.LogID, packs, true)
 	}
 	return nil
 }
@@ -144,10 +144,10 @@ func alarmText(packs int, files []string) string {
 }
 
 // raise stops all machines. It returns an *AlarmError, or another error if ROOT could not
-// be changed. Then the memory has the alarm, and the next Run tries again. If the answer
+// be changed. told says that the news about it are saved. Then the memory has the alarm, and the next Run tries again. If the answer
 // of a change that has worked is lost and a person clears the alarm before that, it comes
 // back once.
-func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID) error {
+func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, told bool) error {
 	for n := 1; ; n++ {
 		r, err := c.root(ctx)
 		if err != nil {
@@ -174,8 +174,10 @@ func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID) 
 				return fmt.Errorf("%w: the alarm is gone again", metalog.ErrRootChanged)
 			}
 		}
-		if err := c.update(func(f *file) { f.Mark, f.AlarmSince, f.Marked = r.GC.Epoch, since, packs }); err != nil {
-			return err
+		if told {
+			if err := c.update(func(f *file) { f.Mark, f.AlarmSince, f.Marked = r.GC.Epoch, since, packs }); err != nil {
+				return err
+			}
 		}
 		return &AlarmError{since, packs}
 	}
