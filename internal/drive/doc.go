@@ -290,6 +290,9 @@
 //   - A program that has mapped a file (mmap) which becomes a conflict copy, and whose ID
 //     is retired then, see "Numbers", loses what it writes to the mapping after that.
 //     msync says so, but not a program that never calls it and has closed the file.
+//   - If two programs write to a new conflict copy in the moment before ingest knows that
+//     it is one, and the engine is replaced before that is uploaded, the first goes on
+//     in the wrong one of two copies. Nothing is lost (T6-D35).
 //   - Two machines that use one database file at the same time, as with SQLite, get
 //     conflict copies. There are no locks between machines.
 //   - A folder without a log-id, of a build before this one, whose database is lost
