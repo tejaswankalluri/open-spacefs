@@ -20,6 +20,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/fence"
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
@@ -62,6 +63,17 @@ var silent = map[string]string{
 
 	"collector.ErrBehind":  "the next sweep comes by itself",
 	"collector.ErrForShow": "a mistake in the program",
+
+	"ingest.ErrClosed":    "only at the end",
+	"ingest.ErrRemoved":   "an answer for programs that use files",
+	"ingest.ErrNotExist":  "an answer for programs that use files",
+	"ingest.ErrExist":     "an answer for programs that use files",
+	"ingest.ErrNotDir":    "an answer for programs that use files",
+	"ingest.ErrIsDir":     "an answer for programs that use files",
+	"ingest.ErrNotEmpty":  "an answer for programs that use files",
+	"ingest.ErrInvalid":   "an answer for programs that use files",
+	"ingest.ErrNumbers":   "the drive looks the file up again",
+	"ingest.ErrNoNumbers": "a mistake in the program",
 
 	"localstate.ErrUnsent": "forget says it with the number of changes, see Unsent",
 
@@ -247,6 +259,9 @@ func TestExplain(t *testing.T) {
 		{"connection and damage", errors.Join(metalog.ErrCorrupt, context.DeadlineExceeded), true, "offline"},
 		{"stopped", fmt.Errorf("x: %w", context.Canceled), true, "stopped"},
 		{"stopped during a write", fmt.Errorf("%w: %w", store.ErrAmbiguousWrite, context.Canceled), true, "stopped"},
+		{"write log is full", ingest.ErrFull, true, "too-many-changes"},
+		{"upload stopped", fmt.Errorf("%w: %w", ingest.ErrStopped, errors.New("x")), true, "upload-stopped"},
+		{"upload stopped by damage", fmt.Errorf("%w: %w", ingest.ErrStopped, metalog.ErrGap), true, "history-damaged"},
 		{"unknown", errors.New("x"), true, "internal"},
 	} {
 		if m := Explain(c.err, About{Drive: "photos", NeverUsed: !c.used}); m.Code != c.code {

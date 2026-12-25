@@ -93,9 +93,13 @@
 // transaction that had landed returns Result.Duplicate. One that is below the
 // mark returns ErrTxnSettled, which does not say whether it landed.
 //
-// A stream must not be used by two processes. Copying a disk is safe, because
-// both copies resubmit the same requests and then start new streams. The slower
-// copy may get ErrTxnSettled and finds the result in the state.
+// A stream must not be used by two processes. The write log of a process can be
+// copied all the same, with the whole disk or by a backup. Then both resubmit the
+// same requests, and the slower one may get ErrTxnSettled and finds the result in the
+// state. A new process starts a new stream and settles those that it finds. If the
+// original still runs, that ends the stream which it is using: whoever gets
+// ErrTxnSettled in its own current stream has to look up the result and go on in a
+// new stream. The copy does not know that one.
 //
 // The inode numbers of a transaction's Creates belong to its TxnID for good. They
 // must never be submitted under a second TxnID, also not after ErrTxnSettled or
