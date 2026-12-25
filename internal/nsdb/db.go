@@ -58,8 +58,11 @@ var (
 	readerPragmas = []string{"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "query_only = ON", "cache_size = -4096"}
 	// Checkpoints are up to DB.checkpoint. The WAL file shrinks again after a
 	// large segment.
+	// With cache_spill, a large transaction would write pages to the WAL before it
+	// ends, and could write one twice. SQLite then corrects the checksums of the
+	// frames at the end only, but reads such a page again before.
 	writerPragmas = []string{
-		"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "cache_size = -65536",
+		"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "cache_size = -65536", "cache_spill = OFF",
 		"synchronous = NORMAL", "checkpoint_fullfsync = ON", "wal_autocheckpoint = 0", "journal_size_limit = 67108864",
 	}
 )
@@ -90,7 +93,10 @@ type DB struct {
 	checking chan struct{} // full while one runs
 	checked  atomic.Int64  // how many found nothing wrong
 	awaited  atomic.Int32  // how many callers want one
-	due      atomic.Bool   // a Check is, as the database was not closed; see closedMark
+	// Open all the time, so that neither can fail for want of a file handle.
+	markFile, walFile *os.File
+
+	due atomic.Bool // a Check is, as the database was not closed; see closedMark
 
 	stop    context.CancelFunc // ends watch
 	watched chan struct{}      // watch has ended
@@ -183,13 +189,22 @@ func (d *DB) openLive() (c *conn, err error) {
 		return nil, err
 	}
 	d.due.Store(!clean) // before anything can write another mark
+	if d.markFile, err = os.OpenFile(filepath.Join(d.live(), markFile), os.O_WRONLY, 0); err != nil {
+		return nil, fmt.Errorf("nsdb: %w", err)
+	}
+	d.walFile = nil
 	if c, err = openConn(d.path(), writerPragmas...); err != nil {
+		d.markFile.Close()
 		return nil, err
 	}
 	err = c.checkSchema()
 	if errors.Is(err, ErrDamaged) {
 		c.close()
+		d.markFile.Close()
 		return nil, err
+	}
+	if err == nil {
+		d.walFile, err = os.Open(d.path() + "-wal")
 	}
 	if err == nil {
 		d.anchor, err = d.openWriter()
@@ -226,7 +241,10 @@ func (d *DB) create() error {
 	if err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
-	f.Close()
+	_, err = f.Write(firstPage())
+	if err := errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("nsdb: %w", err)
+	}
 	c, err := openConn(filepath.Join(tmp, dbFile), "synchronous = FULL", "fullfsync = ON")
 	if err != nil {
 		return err
@@ -248,7 +266,7 @@ func (d *DB) create() error {
 		err = wrap(cerr)
 	}
 	if err == nil {
-		err = d.writeMark(tmp, walMark{})
+		err = createMark(tmp)
 	}
 	if err != nil {
 		return err
@@ -351,7 +369,7 @@ func checkHeader(path string) error {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	defer f.Close()
-	b := make([]byte, 100)
+	b := make([]byte, headerSize)
 	if _, err := io.ReadFull(f, b); err == io.EOF || err == io.ErrUnexpectedEOF {
 		return damaged("%s is cut off", dbFile)
 	} else if err != nil {
@@ -572,7 +590,7 @@ func (d *DB) read(ctx context.Context, fn func(*view) error) (err error) {
 		}
 		d.putReader(c)
 	}()
-	return fn(&view{conn: c, confirm: true})
+	return fn(&view{conn: c})
 }
 
 // point calls fn, which may run only one statement: there is no snapshot.

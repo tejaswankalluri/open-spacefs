@@ -1,0 +1,320 @@
+package nsdb
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+)
+
+// treePages returns the b-tree pages of a table or index, or of all with "".
+func treePages(t *testing.T, d *DB, tree string) (pages []int) {
+	t.Helper()
+	for _, r := range query(t, must[*conn](t)(d.reader(ctx)), `SELECT pageno, name FROM dbstat WHERE pagetype != 'overflow' AND pageno > 1`) {
+		if tree == "" || tree == r[1] {
+			pages = append(pages, int(r[0].(int64)))
+		}
+	}
+	return pages
+}
+
+// sealPages gives all pages valid checksums again, so that a test gets at what is
+// behind them: bits can flip in memory, too, before a page is written.
+func sealPages(b []byte) {
+	for at := 0; at+pageSize <= len(b); at += pageSize {
+		sealPage(b[at:at+pageSize], int64(at))
+	}
+}
+
+// longFile returns a file whose content takes many overflow pages.
+func longFile(p pack.ID, ino uint64) metalog.Record {
+	var chunks []metalog.Chunk
+	for i := range 1000 {
+		chunks = append(chunks, metalog.PackedChunk(testRef(p, fmt.Sprint("long ", i), int64(10*i))))
+	}
+	return mkfile(ino, 1, "long", chunks...)
+}
+
+// TestPageSums damages every page of a database. SQLite itself must notice, whatever
+// it reads the page for: this fails if an update of the driver goes past sumVFS.
+func TestPageSums(t *testing.T) {
+	t.Parallel()
+	d, m := newMadeDB(t, t.TempDir())
+	p := pack.NewID()
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{{addPack(p, pack.KindData), longFile(p, 9)}})))
+	check(t, d.Apply(ctx, m.segmentOf(200, 100)))
+	kinds := map[string][]int{}
+	for _, r := range query(t, must[*conn](t)(d.reader(ctx)), `SELECT pageno, pagetype FROM dbstat`) {
+		kinds[r[1].(string)] = append(kinds[r[1].(string)], int(r[0].(int64)))
+	}
+	check(t, d.Close())
+	good := must[[]byte](t)(os.ReadFile(d.path()))
+	n := len(good) / pageSize
+	if good[20] != reserved {
+		t.Fatalf("SQLite leaves %d bytes for the checksums", good[20])
+	}
+	for kind, pages := range kinds {
+		if len(pages) < 2 {
+			t.Errorf("%d pages of the kind %s", len(pages), kind)
+		}
+		for i, page := range pages {
+			bad := slices.Clone(good)
+			b := bad[(page-1)*pageSize:][:pageSize]
+			what := []string{"bit", "bit of the checksum", "another page", "zeros"}[i%4]
+			switch what {
+			case "bit":
+				b[rand.IntN(pageSize-reserved)] ^= 1 << rand.IntN(8)
+			case "bit of the checksum":
+				b[pageSize-1-rand.IntN(reserved)] ^= 1 << rand.IntN(8)
+			case "another page":
+				copy(b, good[(page+rand.IntN(n-1))%n*pageSize:][:pageSize])
+			case "zeros":
+				clear(b)
+			}
+			path := filepath.Join(t.TempDir(), dbFile)
+			check(t, os.WriteFile(path, bad, 0o600))
+			// Only what SQLite says counts here, and not the checksums of rows.
+			c, err := openConn(path)
+			if err == nil {
+				err = (&view{conn: c}).integrity("1")
+				c.close()
+			}
+			if !errors.Is(err, ErrDamaged) {
+				t.Errorf("page %d (%s), %s: %v", page, kind, what, err)
+			}
+		}
+	}
+	// A size of pages that SQLite believes, until it reads one.
+	for _, size := range []byte{2, 32} {
+		bad := slices.Clone(good)
+		bad[16] = size
+		if openDB(t, putDB(t, bad)).MovedAside() == nil {
+			t.Errorf("pages of %d bytes", int(size)<<8)
+		}
+	}
+	bad := good[:len(good)-pageSize]
+	x := openDB(t, putDB(t, bad))
+	if x.MovedAside() == nil {
+		wantErr(t, x.Check(ctx), ErrDamaged)
+	}
+}
+
+// TestOverflowReads: SQLite would read a part of a page of a long value, without the
+// checksum, and so without noticing anything.
+func TestOverflowReads(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	p := pack.NewID()
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{{addPack(p, pack.KindData), longFile(p, 9)}})))
+	var pages []int
+	for _, r := range query(t, must[*conn](t)(d.reader(ctx)), `SELECT pageno FROM dbstat WHERE pagetype = 'overflow'`) {
+		pages = append(pages, int(r[0].(int64)))
+	}
+	check(t, d.Close())
+	good := must[[]byte](t)(os.ReadFile(d.path()))
+	for i, page := range append(pages, 0) { // the last time without damage
+		bad, want := slices.Clone(good), error(nil)
+		if i < len(pages) {
+			bad[(page-1)*pageSize+100+rand.IntN(1000)] ^= 1
+			want = ErrDamaged
+		}
+		c := must[*conn](t)(openConn(filepath.Join(putDB(t, bad), "live", dbFile)))
+		if _, err := c.row(sContent, 1, int64(9)); !errors.Is(err, want) {
+			t.Errorf("page %d: %v", page, err)
+		}
+		c.close()
+	}
+	if len(pages) < 5 {
+		t.Errorf("only %d pages", len(pages))
+	}
+}
+
+// TestWALReads damages the WAL while it is in use. A frame that has been replaced by a
+// later one does not matter. Any other must be noticed by readers and by a checkpoint,
+// which would give the page a valid checksum.
+func TestWALReads(t *testing.T) {
+	t.Parallel()
+	for i := range size(60, 8) {
+		d, m := newMadeDB(t, t.TempDir())
+		setWAL(d, 1<<40, 1<<40)
+		check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+		check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+		want := digest(t, d)
+		path := d.path() + "-wal"
+		wal := must[[]byte](t)(os.ReadFile(path))
+		pageOf := func(frame int) uint32 { return binary.BigEndian.Uint32(wal[walHeaderSize+frame*walFrameSize:]) }
+		frames := int(must[os.FileInfo](t)(os.Stat(path)).Size()-walHeaderSize) / walFrameSize
+		frame := rand.IntN(frames)
+		if i == 0 {
+			frame = 0
+		}
+		last := true
+		for f := frame + 1; f < frames; f++ {
+			last = last && pageOf(f) != pageOf(frame)
+		}
+		at := walHeaderSize + frame*walFrameSize + 24 + rand.IntN(pageSize)
+		f := must[*os.File](t)(os.OpenFile(path, os.O_RDWR, 0))
+		must[int](t)(f.WriteAt([]byte{wal[at] ^ 1<<rand.IntN(8)}, int64(at)))
+		check(t, f.Close())
+		if i%2 == 0 {
+			c := must[*conn](t)(openConn(d.path()))
+			_, _, _, err := c.wal(sWalCopyAll)
+			check(t, c.close())
+			if last != errors.Is(err, ErrDamaged) {
+				t.Errorf("frame %d, the last of its page %v: the checkpoint says %v", frame, last, err)
+			}
+			if last {
+				continue
+			}
+		}
+		// A new connection, as others may have the page in memory.
+		c := must[*conn](t)(openConn(d.path()))
+		err := (&view{conn: c}).integrity("1")
+		check(t, c.close())
+		if last != errors.Is(err, ErrDamaged) {
+			t.Errorf("frame %d, the last of its page %v: a reader says %v", frame, last, err)
+		} else if err == nil && digest(t, d) != want {
+			t.Error("another state")
+		}
+	}
+}
+
+// TestTornPages: a power loss during a checkpoint leaves half a page, but the WAL still
+// has it.
+func TestTornPages(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(200, 100)))
+	check(t, d.Close())
+	d = openDB(t, d.dir)
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.Apply(ctx, m.segmentOf(200, 100)))
+	want := digest(t, d)
+	wal := must[[]byte](t)(os.ReadFile(d.path() + "-wal"))
+	frames := (len(wal) - walHeaderSize) / walFrameSize
+	check(t, d.mark(int64(frames)))
+	dir := t.TempDir()
+	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+	f := must[*os.File](t)(os.OpenFile(filepath.Join(dir, "live", dbFile), os.O_RDWR, 0))
+	for i := range frames {
+		b := wal[walHeaderSize+i*walFrameSize:][:walFrameSize]
+		if i%3 != 0 {
+			must[int](t)(f.WriteAt(b[24:][:512*(1+i%7)], int64(binary.BigEndian.Uint32(b)-1)*pageSize))
+		}
+	}
+	check(t, f.Close())
+	d = openDB(t, dir)
+	setWAL(d, 1, 1)
+	if d.MovedAside() != nil || digest(t, d) != want {
+		t.Fatal(d.MovedAside())
+	}
+	check(t, d.Apply(ctx, m.segmentOf(5, 5)))
+	check(t, d.Check(ctx))
+	check(t, d.Close())
+	check(t, openDB(t, dir).Check(ctx))
+}
+
+// TestLargeTransaction changes more pages than fit into the cache, several times. They
+// must stay in memory until the end, see writerPragmas.
+func TestLargeTransaction(t *testing.T) {
+	d, _ := newMadeDB(t, t.TempDir())
+	before := walSize(t, d)
+	err := d.update(ctx, func(x *tx) error {
+		if err := x.conn.run("PRAGMA cache_size = 50"); err != nil {
+			return err
+		}
+		for range 5 {
+			if err := x.conn.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+				INSERT INTO remaps SELECT randomblob(16), randomblob(32), i FROM n`); err != nil {
+				return err
+			}
+		}
+		if walSize(t, d) != before {
+			return errors.New("SQLite writes before the end")
+		}
+		return context.Canceled
+	})
+	wantErr(t, err, context.Canceled)
+	check(t, d.Check(ctx))
+}
+
+// TestHiddenCells: a flipped bit that hides rows must not make a taken name look
+// free, nor anything else look absent, in any tree where a View searches.
+func TestHiddenCells(t *testing.T) {
+	t.Parallel()
+	const n = 400
+	d, m := newMadeDB(t, t.TempDir())
+	old, live := pack.NewID(), pack.NewID()
+	recs := []metalog.Record{addPack(old, pack.KindData), addPack(live, pack.KindData), setState(old, metalog.PackRetiring)}
+	packs, streams := []pack.ID{}, []metalog.ID{}
+	chunk := func(i int) pack.Ref { return testRef(live, fmt.Sprint(i), 0) }
+	for i := range n {
+		packs, streams = append(packs, pack.NewID()), append(streams, metalog.NewID())
+		recs = append(recs, addPack(packs[i], pack.KindData), &metalog.RemapRecord{From: old, To: chunk(i)},
+			&metalog.AliasRecord{Ino: uint64(100_000 + 7*i), To: 1},
+			&metalog.CreateRecord{Inode: metalog.Inode{Ino: uint64(100 + 7*i), Parent: 1, Name: fmt.Sprintf("file-%04d", i), Type: metalog.TypeFile, Ver: 1, Origin: uint64(9000 + i)}})
+	}
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{recs})))
+	s := m.wrap(nil)
+	for _, id := range streams {
+		s.Txns = append(s.Txns, metalog.Txn{ID: metalog.TxnID{Stream: id, N: 3}})
+	}
+	check(t, d.Apply(ctx, s))
+	is := func(n uint64, err error) (bool, error) { return n != 0, err }
+	trees := map[string]func(v metalog.View, i int) (bool, error){
+		"entries":     func(v metalog.View, i int) (bool, error) { return is(v.Child(1, fmt.Sprintf("file-%04d", i))) },
+		"entries_ino": func(v metalog.View, i int) (bool, error) { n, err := v.Inode(uint64(100 + 7*i)); return n != nil, err },
+		"copies":      func(v metalog.View, i int) (bool, error) { return is(v.CopyOf(uint64(9000+i), 1)) },
+		"aliases":     func(v metalog.View, i int) (bool, error) { return is(v.Alias(uint64(100_000 + 7*i))) },
+		"remaps": func(v metalog.View, i int) (bool, error) {
+			to, err := v.Remap(old, chunk(i).Hash)
+			return to != nil, err
+		},
+		"sqlite_autoindex_packs_1":   func(v metalog.View, i int) (bool, error) { p, err := v.Pack(packs[i]); return p != nil, err },
+		"sqlite_autoindex_streams_1": func(v metalog.View, i int) (bool, error) { return v.HasTxn(streams[i], 3) },
+		"txns": func(v metalog.View, i int) (bool, error) {
+			return is(v.TxnSeq(metalog.TxnID{Stream: streams[i], N: 3}))
+		},
+	}
+	pages := map[string][]int{}
+	for tree := range trees {
+		pages[tree] = treePages(t, d, tree)
+	}
+	check(t, d.Close())
+	good := must[[]byte](t)(os.ReadFile(d.path()))
+	for tree, ask := range trees {
+		if len(pages[tree]) < 3 || good[(slices.Min(pages[tree])-1)*pageSize] != 2 {
+			t.Fatalf("%s has only %d pages, or some are not of an index", tree, len(pages[tree]))
+		}
+		noticed := 0
+		// The first is the root, whose cells lead to whole pages.
+		countFlips(good, slices.Sorted(slices.Values(pages[tree]))[:3], func(page int, bad []byte) {
+			x := openDB(t, putDB(t, bad))
+			defer x.Close()
+			if x.MovedAside() != nil {
+				return
+			}
+			for i := range n {
+				var found bool
+				err := x.View(ctx, func(v metalog.View) (err error) { found, err = ask(v, i); return err })
+				if errors.Is(err, ErrDamaged) {
+					noticed++
+					return
+				}
+				if err != nil || !found {
+					t.Errorf("%s, page %d: %d is said not to exist, %v", tree, page, i, err)
+				}
+			}
+			t.Errorf("%s, page %d: nothing was noticed", tree, page)
+		})
+		if noticed == 0 {
+			t.Errorf("%s: nothing was tested", tree)
+		}
+	}
+}

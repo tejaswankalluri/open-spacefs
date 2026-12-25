@@ -550,6 +550,78 @@ func TestLastCheck(t *testing.T) {
 	wantErr(t, second(d.LastCheck(ctx)), ErrDamaged)
 }
 
+// TestCheckTime: LastCheck gives the time of what the Check has seen, and Fill does not
+// believe a Check that began before it.
+func TestCheckTime(t *testing.T) {
+	full, m := newMadeDB(t, t.TempDir())
+	check(t, full.Apply(ctx, m.segment([][]metalog.Record{{mkdir(10, 1, "cold"), mkfile(20, 10, "a")}})))
+	d := newPartly(t, openDB(t, t.TempDir()), dump(t, full), noFolder)
+	check(t, d.loadDir(ctx, 1))
+	began := time.Now()
+	check(t, d.check(ctx, anew, func() { time.Sleep(1100 * time.Millisecond) }))
+	if at := must[time.Time](t)(d.LastCheck(ctx)); at.After(began) {
+		t.Errorf("a Check that began at %v is of %v", began, at)
+	}
+
+	d.checking <- struct{}{} // one runs
+	done := make(chan error)
+	go func() {
+		done <- second(d.Fill(ctx, 1, Part{Inodes: []*metalog.Inode{{Ino: 30, Parent: 1, Name: "x", Type: metalog.TypeFile, Ver: 1}}}))
+	}()
+	for d.awaited.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	raw(t, d.DB, `INSERT INTO aliases VALUES (9, 2, 5)`)
+	d.checked.Add(1)
+	<-d.checking
+	wantErr(t, <-done, ErrDamaged)
+}
+
+// TestCloseWithoutMark: if the mark cannot be written, the WAL stays, or else the next
+// Open would take it for lost, or forget that a Check is due.
+func TestCloseWithoutMark(t *testing.T) {
+	delay := checkDelay
+	defer func() { checkDelay = delay }()
+	checkDelay = time.Hour
+	for _, killed := range []bool{true, false} {
+		for _, every := range []int64{1 << 40, 1} {
+			dir := t.TempDir()
+			if killed {
+				dir = copyOf(t, every)
+			}
+			d := openDB(t, dir)
+			setWAL(d, every, 1<<40)
+			if !killed {
+				check(t, d.Init(ctx, metalog.NewID()))
+				m := newMaker(must[metalog.Position](t)(d.Position(ctx)))
+				check(t, d.Apply(ctx, m.segmentOf(10, 5)))
+			}
+			want := digest(t, d)
+			check(t, d.markFile.Close()) // so that no write works
+			if d.Close() == nil {
+				t.Error("Close says nothing")
+			}
+			if walSize(t, d) == 0 {
+				t.Error("the WAL is gone")
+			}
+			d = openDB(t, dir)
+			if d.MovedAside() != nil {
+				t.Fatalf("killed %v, every %d: %v", killed, every, d.MovedAside().Reason)
+			}
+			if !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || digest(t, d) != want {
+				t.Errorf("killed %v, every %d: no Check is due, or another state", killed, every)
+			}
+			check(t, d.Check(ctx))
+			check(t, d.Close())
+			d = openDB(t, dir)
+			if must[time.Time](t)(d.LastCheck(ctx)).IsZero() {
+				t.Errorf("killed %v, every %d: a Check is still due", killed, every)
+			}
+			check(t, d.Close())
+		}
+	}
+}
+
 // copyLive returns the directory of a new healthy database as a killed process
 // leaves it.
 func copyLive(t *testing.T) string { return copyOf(t, 1000) }

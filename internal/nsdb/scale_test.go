@@ -325,21 +325,18 @@ func killed(t *testing.T, d *DB, m *maker, flatMax int) {
 	check(t, x.Close())
 }
 
-// scaleMisses measures what a create asks before it is published, with and
-// without the look at the neighbours and their pages.
+// scaleMisses measures what a create asks before it is published.
 func scaleMisses(t *testing.T, d *DB, m *maker, state string) {
 	check(t, d.read(ctx, func(v *view) error {
-		for _, v.confirm = range []bool{false, true, false, true} {
-			before, count := cpuTime(), 20_000
-			measure(t, fmt.Sprintf("%s, name and inode are free, confirm %v", state, v.confirm), count, func(int) {
-				name, err := v.Child(m.dirs[m.r.IntN(len(m.dirs))], fmt.Sprint(m.r.Uint64()))
-				n, ierr := v.Inode(m.r.Uint64() >> 1)
-				if name != 0 || n != nil || err != nil || ierr != nil {
-					t.Fatal(name, n, err, ierr)
-				}
-			})
-			t.Logf("    CPU %v each", (cpuTime()-before)/time.Duration(count))
-		}
+		before, count := cpuTime(), 20_000
+		measure(t, state+", name and inode are free", count, func(int) {
+			name, err := v.Child(m.dirs[m.r.IntN(len(m.dirs))], fmt.Sprint(m.r.Uint64()))
+			n, ierr := v.Inode(m.r.Uint64() >> 1)
+			if name != 0 || n != nil || err != nil || ierr != nil {
+				t.Fatal(name, n, err, ierr)
+			}
+		})
+		t.Logf("    CPU %v each", (cpuTime()-before)/time.Duration(count))
 		return nil
 	}))
 }

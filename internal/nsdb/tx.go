@@ -1,7 +1,6 @@
 package nsdb
 
 import (
-	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
 	"maps"
@@ -14,10 +13,6 @@ import (
 // tx implements metalog.Tx in one write transaction. Changes go to SQLite at
 // once, so reads see them. Only what nearly every record asks for again is kept
 // in memory: directories, packs and streams.
-//
-// Unlike a view it does not confirm that something is missing: whoever wrote the
-// segment has done so. So a row that is missing and should not be makes the segment
-// not fit, which is noticed, but for what sure is used for.
 type tx struct {
 	view
 	dirs    map[uint64]*metalog.Inode
@@ -206,19 +201,8 @@ func (t *tx) put(n *metalog.Inode, old *row, what touch) error {
 }
 
 // putRow stores r in place of old and moves the entry if needed.
-//
-// A new row can come between a damaged one and the place where that is looked for, and
-// then nothing tells any more that it is there. While something is not loaded, that
-// would make a known inode look unknown, and Fill would add it a second time. So the
-// neighbours are checked first, which Fill does by itself.
 func (t *tx) putRow(r, old *row, what touch) error {
-	partial, err := t.isPartial()
-	if err == nil && partial && old == nil && what != loading {
-		err = t.sure(func() error { return t.noRow(r.Ino) })
-	}
-	if err != nil {
-		return err
-	}
+	var err error
 	if old != nil && old.place() == r.place() {
 		err = t.exec(sEntrySet, r.encode(), int64(r.Parent), []byte(r.Name))
 	} else {
@@ -243,7 +227,7 @@ func (t *tx) putRow(r, old *row, what touch) error {
 // putCopy adds a conflict copy. That two have the same origin and version is an
 // error of the segment, or of the checkpoint, and not of the database.
 func (t *tx) putCopy(origin, ver, ino uint64) error {
-	if other, err := t.copyOf(origin, ver); err != nil {
+	if other, err := t.CopyOf(origin, ver); err != nil {
 		return err
 	} else if other != 0 {
 		return diverged("inode %d already holds version %d of %d", other, ver, origin)
@@ -370,21 +354,7 @@ func (t *tx) drop(old *row) error {
 // have to see that, so it does not wait for flush, which adds the segment.
 func (t *tx) markGone(ino uint64) error {
 	t.touch(ino, removed)
-	return t.changeDir(ino, dirRemoved, 0)
-}
-
-// changeDir is putDir for a segment. While something is not loaded, it first checks
-// the page: SQLite leaves out rows that it does not see when it splits or joins
-// pages, and after that nothing would tell that a removed inode was forgotten.
-func (t *tx) changeDir(ino, state, seq uint64) error {
-	if partial, err := t.isPartial(); err != nil {
-		return err
-	} else if partial {
-		if err := t.sure(func() error { return t.aroundDir(ino) }); err != nil {
-			return err
-		}
-	}
-	return t.putDir(ino, state, seq)
+	return t.putDir(ino, dirRemoved, 0)
 }
 
 // noEntries refuses to remove a folder of which an entry is known, although it is
@@ -438,7 +408,7 @@ func (t *tx) flush() error {
 				state = dirUnloaded
 			}
 		}
-		if err := t.changeDir(ino, state, pos.Seq); err != nil {
+		if err := t.putDir(ino, state, pos.Seq); err != nil {
 			return err
 		}
 	}
@@ -447,7 +417,7 @@ func (t *tx) flush() error {
 }
 
 // completed notes when nothing is missing any more. After that, what is not found
-// does not exist, so it reads all of dirs once.
+// does not exist, so it does not leave that to the index alone.
 func (t *tx) completed() error {
 	if partial, err := t.isPartial(); err != nil || !partial {
 		return err
@@ -455,32 +425,12 @@ func (t *tx) completed() error {
 	if r, err := t.row(sUnloaded, 1); err != nil || r != nil {
 		return err
 	}
-	unloaded, err := t.checkDirs()
-	if err != nil {
+	if r, err := t.row(sUnloadedScan, 1); err != nil {
 		return err
-	}
-	if unloaded {
+	} else if r != nil {
 		return damaged("an unloaded directory is not in the index of them")
 	}
 	return t.setNumber(metaPartial, 0)
-}
-
-// checkDirs checks the pages and all rows of dirs, and reports whether a folder is
-// not loaded.
-func (t *tx) checkDirs() (unloaded bool, err error) {
-	if err := t.integrity("dirs"); err != nil {
-		return false, err
-	}
-	err = t.each(sAllDirs, 4, func(r []driver.Value) error {
-		ino, err := num(r[0])
-		if err != nil {
-			return err
-		}
-		state, _, err := dirRow(ino, r[1:])
-		unloaded = unloaded || state == dirUnloaded
-		return err
-	})
-	return unloaded, err
 }
 
 func (t *tx) putDir(ino, state, seq uint64) error {

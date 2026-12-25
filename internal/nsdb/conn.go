@@ -18,19 +18,21 @@ import (
 // locks and conversions to every statement, and would hide which connection, and
 // so which snapshot, a statement runs on.
 type conn struct {
-	db      *DB
-	dc      driver.Conn
-	stmts   [numStmts]driver.Stmt
-	ctx     context.Context // of the current call
-	args    [6]driver.NamedValue
-	vals    [6]driver.Value
-	entries uint64 // the root page of entries, which never changes, once it was asked
+	db    *DB
+	dc    driver.Conn
+	stmts [numStmts]driver.Stmt
+	ctx   context.Context // of the current call
+	args  [6]driver.NamedValue
+	vals  [6]driver.Value
 }
 
 // openConn opens the database file, which must exist.
 func openConn(path string, pragmas ...string) (*conn, error) {
 	// A URI, because the driver cuts a plain path at the first question mark.
-	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + "?mode=rw"
+	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + "?mode=rw&vfs=" + sumVFS
+	if err := registerSums(); err != nil {
+		return nil, err
+	}
 	dc, err := new(sqlite.Driver).Open(uri)
 	if err != nil {
 		return nil, wrap(err)

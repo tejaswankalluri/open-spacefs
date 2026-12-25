@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
 // Check reads the whole database and compares everything in it that is stored
@@ -18,20 +19,24 @@ import (
 // closed properly, and once a day.
 //
 // Only one runs at a time. If another one is running, Check waits for it, makes it
-// hurry, and takes over its result. See LastCheck to find out whether one is due.
+// hurry, and takes over its result, although that one does not see the latest changes.
+// See LastCheck to find out whether one is due.
 func (d *DB) Check(ctx context.Context) error {
-	ended := d.checked.Load()
+	return d.awaitCheck(ctx, d.checked.Load())
+}
+
+func (d *DB) awaitCheck(ctx context.Context, ended int64) error {
 	d.awaited.Add(1)
 	defer d.awaited.Add(-1)
 	return d.check(ctx, ended, nil)
 }
 
-// LastCheck tells when the last Check ended, whoever started it, also before the
-// database was opened. That one found nothing wrong: otherwise this returns
-// ErrDamaged, as all calls do then, and the next Open starts from empty. The time is
-// zero if a Check is due because the database was not closed properly. Making a new
-// database counts as a Check. If the clock was wrong, the time is, too, and may be in
-// the future.
+// LastCheck tells when the last Check that has ended began, whoever started it, also
+// before the database was opened. That one found nothing wrong up to that time:
+// otherwise this returns ErrDamaged, as all calls do then, and the next Open starts
+// from empty. The time is zero if a Check is due because the database was not closed
+// properly. Making a new database counts as a Check. If the clock was wrong, the time
+// is, too, and may be in the future.
 func (d *DB) LastCheck(ctx context.Context) (at time.Time, err error) {
 	err = d.read(ctx, func(v *view) error {
 		n, err := v.metaNumber(metaChecked)
@@ -43,7 +48,11 @@ func (d *DB) LastCheck(ctx context.Context) (at time.Time, err error) {
 	return at, err
 }
 
-// check does nothing if another one has ended since checked was ended.
+// anew as the argument of check means that the result of another one will not do.
+const anew = -1
+
+// check does nothing if another one has ended since checked was ended. That one may
+// have begun before the caller asked, and does not see what was written since.
 func (d *DB) check(ctx context.Context, ended int64, rest func()) error {
 	select {
 	case d.checking <- struct{}{}:
@@ -51,16 +60,17 @@ func (d *DB) check(ctx context.Context, ended int64, rest func()) error {
 		return ctx.Err()
 	}
 	defer func() { <-d.checking }()
-	if d.checked.Load() != ended {
+	if ended != anew && d.checked.Load() != ended {
 		_, err := d.LastCheck(ctx) // damaged or closed by now?
 		return err
 	}
+	at := time.Now()
 	if err := d.checkAll(ctx, rest); err != nil {
 		return err
 	}
 	d.checked.Add(1)
 	d.due.Store(false)
-	return d.setChecked(ctx, time.Now())
+	return d.setChecked(ctx, at)
 }
 
 func (d *DB) checkAll(ctx context.Context, rest func()) error {
@@ -69,7 +79,6 @@ func (d *DB) checkAll(ctx context.Context, rest func()) error {
 		if err := v.integrity("5"); err != nil { // the most errors to report
 			return err
 		}
-		v.confirm = false // all rows are read anyway
 		if _, _, err := v.reindex(); err != nil {
 			return err
 		}
@@ -112,7 +121,7 @@ func (d *DB) checkAll(ctx context.Context, rest func()) error {
 			cols int
 			look func([]driver.Value) error
 		}{
-			{sAllRemaps, 2, v.checkRemap}, {sAllCopies, 2, v.checkCopyRow}, {sAllDirs, 4, v.checkDir}, {sAllPacks, 1, v.checkPack},
+			{sAllRemaps, 2, v.checkRemap}, {sAllCopies, 2, v.checkCopy}, {sAllDirs, 4, v.checkDir}, {sAllPacks, 1, v.checkPack},
 			{sAllAliases, 1, v.checkAlias}, {sAllStreams, 1, v.checkStream},
 		} {
 			if err := v.scan(c.id, c.cols, c.look); err != nil {
@@ -201,7 +210,7 @@ func (v *view) checkEntries() error {
 		if err != nil || r.origin == 0 {
 			return err
 		}
-		if ino, err := v.copyOf(r.origin, r.Ver); err != nil {
+		if ino, err := v.CopyOf(r.origin, r.Ver); err != nil {
 			return err
 		} else if ino != r.Ino {
 			return damaged("inode %d is not found as a copy of %d", r.Ino, r.origin)
@@ -229,15 +238,71 @@ func (v *view) checkEntries() error {
 	return nil
 }
 
-// checkCopyRow also checks that the inode agrees.
-func (v *view) checkCopyRow(r []driver.Value) error {
-	if err := v.checkCopy(r); err != nil {
-		return err
+func (v *view) checkRemap(r []driver.Value) error {
+	from, _ := r[0].([]byte)
+	h, _ := r[1].([]byte)
+	if len(from) != len(pack.ID{}) || len(h) != len(pack.Hash{}) {
+		return damaged("key of a remap")
 	}
-	origin, ver := uint64(r[0].(int64)), uint64(r[1].(int64))
-	ino, err := v.copyOf(origin, ver)
+	to, err := v.Remap(pack.ID(from), pack.Hash(h))
+	if err == nil && to == nil {
+		err = damaged("a remap from pack %s is not found", pack.ID(from))
+	}
+	return err
+}
+
+func (v *view) checkPack(r []driver.Value) error {
+	b, _ := r[0].([]byte)
+	if len(b) != len(pack.ID{}) {
+		return damaged("a pack has an id of %d bytes", len(b))
+	}
+	p, err := v.packRow(pack.ID(b))
+	if err == nil && p == nil {
+		err = damaged("pack %s is in the index only", pack.ID(b))
+	}
+	return err
+}
+
+func (v *view) checkAlias(r []driver.Value) error {
+	ino, err := num(r[0])
 	if err != nil {
 		return err
+	}
+	to, err := v.Alias(ino)
+	if err == nil && to == 0 {
+		err = damaged("alias of %d has no target", ino)
+	}
+	return err
+}
+
+func (v *view) checkStream(r []driver.Value) error {
+	b, _ := r[0].([]byte)
+	if len(b) != len(metalog.ID{}) {
+		return damaged("a stream has an id of %d bytes", len(b))
+	}
+	s, err := v.stream(metalog.ID(b))
+	if err == nil && s == nil {
+		err = damaged("stream %s is in the index only", metalog.ID(b))
+	}
+	return err
+}
+
+// checkCopy also checks that the inode agrees.
+func (v *view) checkCopy(r []driver.Value) error {
+	origin, err := num(r[0])
+	if err != nil {
+		return err
+	}
+	ver, err := num(r[1])
+	if err != nil {
+		return err
+	}
+	ino, err := v.CopyOf(origin, ver)
+	if err != nil {
+		return err
+	}
+	if ino == 0 {
+		return damaged("copy of %d has no inode", origin)
 	}
 	e, err := v.entry(ino)
 	if err != nil {

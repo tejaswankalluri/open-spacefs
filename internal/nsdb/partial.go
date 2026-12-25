@@ -204,11 +204,8 @@ func (t *tx) fits(ino uint64, at metalog.Place) error {
 // patchCopy keeps copies right, which always has all conflict copies.
 func (t *tx) patchCopy(ino uint64, c *metalog.Change) error {
 	r, err := t.row(sCopyByIno, 2, int64(ino))
-	if err != nil {
+	if err != nil || r == nil {
 		return err
-	}
-	if r == nil { // no segment says that it is one
-		return t.sure(func() error { return t.noCopy(ino) })
 	}
 	origin, err := num(r[0])
 	if err != nil {
@@ -337,7 +334,6 @@ type Missing struct {
 func (d *DB) Fill(ctx context.Context, seq uint64, part Part) ([]Missing, error) {
 	var missing []Missing
 	err := d.update(ctx, func(t *tx) error {
-		t.confirm = true // nobody else has looked whether what is missing here exists
 		pos, err := t.Position()
 		if err != nil {
 			return err
@@ -373,7 +369,7 @@ func (d *DB) Fill(ctx context.Context, seq uint64, part Part) ([]Missing, error)
 		return t.flush()
 	})
 	if errors.Is(err, metalog.ErrDiverged) && !errors.Is(err, ErrDamaged) {
-		if cerr := d.Check(ctx); cerr != nil {
+		if cerr := d.awaitCheck(ctx, anew); cerr != nil {
 			err = cerr
 		}
 	}
@@ -416,11 +412,6 @@ func (t *tx) isOpen(ino uint64, r *row) (open bool, state uint64, err error) {
 	}
 	if err != nil || !partial {
 		return false, 0, err
-	}
-	if r == nil {
-		if err := t.noRow(ino); err != nil {
-			return false, 0, err
-		}
 	}
 	state, _, err = t.dir(ino)
 	return state != dirRemoved, state, err
@@ -586,10 +577,6 @@ func (d *DB) Rebase(ctx context.Context, seq uint64) error {
 			if err := t.putPatch(ino, &metalog.Patch{}); err != nil {
 				return err
 			}
-		}
-		// The next statement believes what it reads, and may join pages, see changeDir.
-		if _, err := t.checkDirs(); err != nil {
-			return err
 		}
 		if err := t.exec(sDirsForget, int64(seq)); err != nil {
 			return err

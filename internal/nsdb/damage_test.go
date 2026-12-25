@@ -45,7 +45,7 @@ func putDB(t *testing.T, content []byte) string {
 	dir := t.TempDir()
 	check(t, os.Mkdir(filepath.Join(dir, "live"), 0o700))
 	check(t, os.WriteFile(filepath.Join(dir, "live", dbFile), content, 0o600))
-	check(t, (&DB{}).writeMark(filepath.Join(dir, "live"), walMark{}))
+	check(t, createMark(filepath.Join(dir, "live")))
 	return dir
 }
 
@@ -82,7 +82,7 @@ func TestDamagedAtOpen(t *testing.T) {
 		"text":                     file(dbFile, []byte("hello")),
 		"garbage after the header": file(dbFile, append(append([]byte(nil), good[:100]...), garbage...)),
 		"other application":        sql(`PRAGMA application_id = 1`),
-		"newer version":            sql(`PRAGMA user_version = 5`),
+		"newer version":            sql(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion+1)),
 		"older version":            sql(`PRAGMA user_version = 0`),
 		"table missing":            sql(`DROP TABLE copies`),
 		"table added":              sql(`CREATE TABLE more (x)`),
@@ -187,13 +187,16 @@ func TestBitFlips(t *testing.T) {
 		}
 	}
 	atOpen, atRead, byCheck, harmless := 0, 0, 0, 0
-	for range *flips {
+	for i := range *flips {
 		bad := append([]byte(nil), good...)
 		at := rand.IntN(len(bad))
 		for i := range 1 + rand.IntN(3) {
 			if at+i < len(bad) {
 				bad[at+i] ^= byte(1 + rand.IntN(255))
 			}
+		}
+		if i%2 == 0 { // as if it happened in memory
+			sealPages(bad)
 		}
 		dir := putDB(t, bad)
 		d := openDB(t, dir)
@@ -775,6 +778,7 @@ func TestStaleValues(t *testing.T) {
 	t.Run("number of free pages", func(t *testing.T) { // only SQLite knows it
 		b := saveDB(t, newSaved(t, 5))
 		b[39]++
+		sealPages(b)
 		wantErr(t, openDB(t, putDB(t, b)).Check(ctx), ErrDamaged)
 	})
 	t.Run("mark", func(t *testing.T) {

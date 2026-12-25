@@ -12,10 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 const (
 	pageSize      = 4096
+	headerSize    = 100 // of the database
 	walHeaderSize = 32
 	walFrameSize  = 24 + pageSize
 
@@ -62,21 +65,28 @@ func (d *DB) closedMark() walMark {
 	return walMark{}
 }
 
-func (d *DB) writeMark(dir string, m walMark) error {
+// writeMark writes in place: a sector is written whole or not at all, and a bad mark
+// only costs a rebuild.
+func writeMark(f *os.File, m walMark) error {
 	b := append([]byte(markMagic), m.salts[:]...)
 	b = binary.LittleEndian.AppendUint64(b, m.frames)
 	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, castagnoli))
-	// In place: a sector is written whole or not at all, and a bad mark only
-	// costs a rebuild.
-	f, err := os.OpenFile(filepath.Join(dir, markFile), os.O_WRONLY|os.O_CREATE, 0o600)
+	_, err := f.WriteAt(b, 0)
+	if err == nil {
+		err = syncFile(f)
+	}
 	if err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
-	_, err = f.WriteAt(b, 0)
-	if err := errors.Join(err, syncFile(f), f.Close()); err != nil {
+	return nil
+}
+
+func createMark(dir string) error {
+	f, err := os.OpenFile(filepath.Join(dir, markFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
-	return nil
+	return errors.Join(writeMark(f, walMark{}), f.Close())
 }
 
 func readMark(dir string) (m walMark, err error) {
@@ -198,21 +208,19 @@ func (d *DB) mark(frames int64) error {
 	if frames <= 0 {
 		return nil
 	}
-	f, err := os.Open(d.path() + "-wal")
-	if err != nil {
-		return fmt.Errorf("nsdb: %w", err)
+	if d.walFile == nil {
+		return errors.New("nsdb: the WAL is not open")
 	}
-	defer f.Close()
 	// Or else a power loss could leave a mark for frames that are not there, though
 	// nothing was copied yet.
-	if err := syncFile(f); err != nil {
+	if err := syncFile(d.walFile); err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	m := walMark{frames: uint64(frames)}
-	if _, err := f.ReadAt(m.salts[:], 16); err != nil {
+	if _, err := d.walFile.ReadAt(m.salts[:], 16); err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
-	return d.writeMark(d.live(), m)
+	return writeMark(d.markFile, m)
 }
 
 // checkpoint is called with the writing connection after each commit. SQLite could
@@ -256,27 +264,44 @@ func (d *DB) checkpoint(c *conn) error {
 
 // closeWriter closes the last connection, which removes the WAL.
 func (d *DB) closeWriter(c *conn) error {
-	_, frames, _, err := c.wal(sWalState)
-	if err == nil {
-		err = d.mark(frames)
-	}
-	whole := false
-	if err == nil {
-		var busy bool
-		var copied int64
-		busy, frames, copied, err = c.wal(sWalCopyAll)
-		if whole = err == nil && !busy && frames == copied; whole {
-			err = d.writeMark(d.live(), d.closedMark())
-		}
-	}
-	err = errors.Join(err, wrap(c.close()))
+	whole, err := d.copyAll(c)
 	if !whole {
-		// If SQLite could do it after all, the WAL is gone.
-		if _, serr := os.Stat(d.path() + "-wal"); errors.Is(serr, fs.ErrNotExist) {
-			err = errors.Join(err, d.writeMark(d.live(), d.closedMark()))
-		}
+		// SQLite would copy the rest by itself and remove the WAL. But the mark still
+		// says that the WAL is needed, or does not say that a Check is due.
+		err = errors.Join(err, c.keepWAL())
+	}
+	err = errors.Join(err, wrap(c.close()), d.markFile.Close())
+	if d.walFile != nil {
+		err = errors.Join(err, d.walFile.Close())
 	}
 	return err
+}
+
+// copyAll makes the database whole without the WAL, and notes that. It is false if
+// somebody else is reading.
+func (d *DB) copyAll(c *conn) (whole bool, err error) {
+	_, frames, _, err := c.wal(sWalState)
+	if err != nil {
+		return false, err
+	}
+	if err := d.mark(frames); err != nil {
+		return false, err
+	}
+	busy, frames, copied, err := c.wal(sWalCopyAll)
+	if err != nil || busy || frames != copied {
+		return false, err
+	}
+	err = writeMark(d.markFile, d.closedMark())
+	return err == nil, err
+}
+
+// keepWAL lets the WAL stay as it is when the last connection is closed.
+func (c *conn) keepWAL() error {
+	if err := c.run("PRAGMA journal_size_limit = -1"); err != nil {
+		return err
+	}
+	_, err := c.dc.(sqlite.FileControl).FileControlPersistWAL("main", 1)
+	return wrap(err)
 }
 
 // Stats is what someone who looks after a DB wants to know.

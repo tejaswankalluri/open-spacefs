@@ -552,14 +552,10 @@ func TestPartialSteps(t *testing.T) {
 		t.Errorf("missing %+v", missing)
 	}
 
-	// Meta alone must not decide what is there, and neither must dirs.
 	ask := func(name string) error {
 		return d.View(ctx, func(v metalog.View) error { return second(v.Child(10, name)) })
 	}
-	check(t, d.update(ctx, func(t *tx) error { return t.setNumber(metaPartial, 0) }))
 	wantErr(t, ask("none"), metalog.ErrNotLoaded)
-	check(t, d.update(ctx, func(t *tx) error { return t.setNumber(metaPartial, 1) }))
-
 	check(t, p.loadDir(ctx, 10))
 	check(t, ask("none"))
 	// In one segment, the second removal must see the first, while folder 11 is
@@ -578,7 +574,7 @@ func TestPartialSteps(t *testing.T) {
 	check(t, d.Check(ctx))
 
 	raw(t, d, `DELETE FROM dirs WHERE ino = 10`)
-	wantErr(t, ask("none"), ErrDamaged)
+	wantErr(t, d.Check(ctx), ErrDamaged)
 }
 
 // TestMetaLost: without its rows, meta must not look like that of a new database.
@@ -789,7 +785,7 @@ func TestDamagedPartial(t *testing.T) {
 		b := slices.Clone(good)
 		cells := int(b[at+3])<<8 | int(b[at+4])
 		head := 8
-		if b[at] < pageIndexLeaf {
+		if b[at] < 10 { // an inner page
 			head = 12
 		}
 		bit := byte(1) << rand.IntN(8)
@@ -854,8 +850,8 @@ func TestHiddenPartial(t *testing.T) {
 		return func(q *partly) error { return q.Apply(ctx, s) }
 	}
 	for _, c := range []struct {
-		what, tree, sql string
-		do              func(q *partly) error
+		what, tree string
+		do         func(q *partly) error
 	}{
 		{what: "a changed copy", tree: "copies_ino", do: apply(write)},
 		{what: "a loaded file that has moved", tree: "entries_ino", do: func(q *partly) error {
@@ -866,19 +862,14 @@ func TestHiddenPartial(t *testing.T) {
 		}},
 		{what: "a removed file, before another", tree: "dirs", do: apply(remove)},
 		{what: "a removed file, before Rebase", tree: "dirs", do: func(q *partly) error { return q.Rebase(ctx, 2) }},
-		{what: "that a removal is new", sql: `UPDATE dirs SET changed = 1 WHERE ino = 21`, do: func(q *partly) error { return q.Rebase(ctx, 2) }},
-		{what: "that a folder is not loaded", sql: `UPDATE dirs SET state = 1 WHERE ino = 10`, do: apply(write)},
 	} {
 		for _, hide := range []bool{false, true} {
 			bad := slices.Clone(good)
-			if hide && c.tree != "" {
+			if hide {
 				at := (pages[c.tree]-1)*pageSize + 3
 				bad[at], bad[at+1] = 0, 0
 			}
 			q := &partly{DB: openDB(t, putDB(t, bad)), t: t, base: p.base}
-			if hide && c.sql != "" {
-				raw(t, q.DB, c.sql)
-			}
 			if err := c.do(q); hide != errors.Is(err, ErrDamaged) || !hide && err != nil {
 				t.Errorf("%s, hidden %v: %v", c.what, hide, err)
 			}
