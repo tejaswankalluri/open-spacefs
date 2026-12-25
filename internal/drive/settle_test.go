@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -62,5 +63,50 @@ func TestChangeWhileSettling(t *testing.T) {
 	for range 5 {
 		time.Sleep(200 * time.Millisecond)
 		eq(t, "f", m.mustGet("f"), "three")
+	}
+}
+
+// TestSlowCheck: a check of the keeper is slow, as on a busy computer. After it an open file
+// is changed and uploaded. It has to show soon what another machine saves then, and the next
+// write must not become a conflict copy.
+func TestSlowCheck(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	m, o := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(b, t.TempDir()))
+	ok(t, m.put("f", "one"))
+	m.flush()
+	m.settled()
+	h, err := m.open("f", Flags{Write: true})
+	ok(t, err)
+	defer h.Close()
+	slow := make(chan struct{})
+	fn := func() {
+		time.Sleep(1500 * time.Millisecond) // 20 times that is half a minute
+		close(slow)
+	}
+	m.settling.Store(&fn)
+	_, err = h.WriteAt(bg, []byte("two"), 0)
+	ok(t, err)
+	m.flush()
+	<-slow
+	time.Sleep(50 * time.Millisecond) // now the keeper rests
+	_, err = h.WriteAt(bg, []byte("333"), 0)
+	ok(t, err)
+	m.flush()
+	ok(t, o.ask())
+	ok(t, o.put("f", "theirs"))
+	o.flush()
+	within(t, 15*time.Second, "the open file shows it", func() error {
+		if s, err := readAll(h); err != nil || s != "theirs" {
+			return fmt.Errorf("%q, %v", s, err)
+		}
+		return nil
+	})
+	_, err = h.WriteAt(bg, []byte("T"), 0)
+	ok(t, err)
+	m.flush()
+	ok(t, o.ask())
+	if d := diffTrees(o.tree(), map[string]string{"f": "644 Theirs"}); d != "" || m.conflicts() > 0 {
+		t.Errorf("%d conflicts, %s", m.conflicts(), d)
 	}
 }

@@ -164,8 +164,7 @@ func TestMergeMany(t *testing.T) {
 	defer cancel()
 	ok(t, m.Flush(ctx))
 	t.Logf("%d folders in %v", n, time.Since(began))
-	// The keeper rests 20 times as long as it has worked, so with a busy processor the
-	// second look at so many files comes late: after 80 to 120 s with -race.
+	// With a busy processor and -race one look at so many files takes seconds.
 	began = time.Now()
 	m.settledIn(5 * time.Minute)
 	t.Logf("settled after %v", time.Since(began))

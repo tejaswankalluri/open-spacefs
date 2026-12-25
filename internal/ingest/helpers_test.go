@@ -142,6 +142,7 @@ type memWAL struct {
 	maxRecords int
 	maxPayload int64
 	zombies    map[uint64]*memRec // released, but a power loss may bring them back
+	late       map[uint64]bool    // records that were late at some time, for checkTouch
 	syncErr    error
 	done       []savedDone              // the last few
 	intents    map[metalog.TxnID]uint64 // all there ever were
@@ -1352,7 +1353,13 @@ func (m *machine) walk(same func() bool) tree {
 					continue
 				}
 			}
-			if err != nil || s.Name != name || s.Ino != m.in.callerIno(ino) {
+			m.in.mu.Lock()
+			known := m.in.callerIno(ino)
+			m.in.mu.Unlock()
+			if err != nil || s.Name != name || s.Ino != known {
+				if !same() {
+					return
+				}
 				m.t.Fatalf("lookup %q: %+v, %v; listed as %d", name, s, err, ino)
 			}
 			var data []byte

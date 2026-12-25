@@ -150,7 +150,9 @@
 // known to ingest. So the Drive remembers what it has changed: places (folder and
 // name) and inodes. For these it asks ingest first. An entry is made before the
 // change, and goes away when ingest has nothing pending for it any more and the
-// namespace agrees. A change that begins while this is being checked keeps it.
+// namespace agrees. A change that begins while this is being checked keeps it. The
+// keeper checks this every 0.25 to 5 s. For a closed file it makes no difference if that
+// is late: ingest says that it has nothing, and the namespace is asked.
 //
 // After a restart it is not known what is pending in the write log. Until ingest
 // has nothing pending for the first time, everything counts as touched.
@@ -179,9 +181,9 @@
 //	           it is uploaded
 //
 // Once all changes are in the log, the keeper closes the ingest.File and the handles
-// are back at "committed". So a program that keeps a file open for days sees what
-// others write, and its next write builds on that instead of making a copy each
-// time.
+// are back at "committed", a few seconds later. So a program that keeps a file open
+// for days sees what others write, and its next write builds on that instead of making
+// a copy each time.
 //
 // # Writing over what was not seen
 //
