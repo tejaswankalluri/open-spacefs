@@ -233,9 +233,6 @@ func (g *Ingest) park(s *step, err error) {
 // event describes s as the caller knows it. g.mu is held.
 func (g *Ingest) event(kind EventKind, s *step, err error) Event {
 	i := g.callerIno(s.node.base.logIno)
-	if s.node.unknown {
-		i = s.node.base.id
-	}
 	return Event{Kind: kind, Op: s.kind.String(), Ino: i, NewIno: i, Parent: g.callerIno(s.node.base.parent), Name: s.node.base.name, Err: err}
 }
 
@@ -255,8 +252,16 @@ func (g *Ingest) commitLoop() {
 	for first := true; first || g.wait(g.commit); first = false {
 		g.report()
 		g.mu.Lock()
-		halt := g.haltErr
+		halt, unsaved := g.haltErr, g.unsaved
 		g.mu.Unlock()
+		if unsaved {
+			g.doneMu.Lock()
+			ok := g.store()
+			g.doneMu.Unlock()
+			if !ok {
+				return
+			}
+		}
 		if halt != nil && !g.stop(halt) {
 			return
 		}
@@ -366,14 +371,33 @@ func (g *Ingest) hurry(now time.Time) {
 // report tells the user what was noted under the lock.
 func (g *Ingest) report() {
 	g.mu.Lock()
-	events := g.notices
+	notices := g.notices
 	g.notices = nil
 	g.mu.Unlock()
-	for _, e := range events {
-		g.cfg.Logger.Error("ingest: a change cannot be uploaded and stays in the write log", "ino", e.Ino, "name", e.Name, "op", e.Op, "err", e.Err)
+	for _, n := range notices {
+		e := n.Event
+		text := "ingest: a change cannot be uploaded and stays in the write log"
+		if e.Kind == Refused {
+			text = "ingest: a change is not carried out"
+		}
+		g.cfg.Logger.Error(text, "ino", e.Ino, "name", e.Name, "op", e.Op, "err", e.Err)
 		g.cfg.OnEvent(e)
+		if len(n.seqs) > 0 {
+			g.mu.Lock()
+			g.finish(n.seqs...)
+			g.unsaved = true // so that it is not told again
+			g.mu.Unlock()
+		}
 	}
 }
+
+// notice is an event to be sent by commitLoop.
+type notice struct {
+	Event
+	seqs []uint64 // of records that are only needed until then
+}
+
+func (g *Ingest) tell(e Event) { g.notices = append(g.notices, notice{Event: e}) }
 
 func (g *Ingest) isOpen() bool {
 	g.mu.Lock()
@@ -712,7 +736,7 @@ func (g *Ingest) formGroup() {
 				for _, s := range t.steps {
 					g.parkLocked(s, err)
 				}
-				g.notices = append(g.notices, g.event(Parked, t.steps[0], err))
+				g.tell(g.event(Parked, t.steps[0], err))
 			} else {
 				g.noRoom(err)
 			}
@@ -767,7 +791,7 @@ func (g *Ingest) intend(t *txn, outcome *demand) error {
 		}
 		return err
 	}
-	r := intentRec{id: t.id, credit: g.credit.state(), ops: t.ops}
+	r := intentRec{wal: g.cfg.WAL.ID(), id: t.id, credit: g.credit.state(), ops: t.ops}
 	for _, s := range t.steps {
 		r.covers = append(r.covers, s.seqs...)
 	}

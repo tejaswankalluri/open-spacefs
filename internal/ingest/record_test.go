@@ -43,7 +43,7 @@ func samples(t testing.TB) []sample {
 	attr := attrRec{id: 300, mode: &mode, mtime: &mtime}
 	rename := renameRec{id: 300, from: metalog.Place{Parent: 4, Name: "l"}, parent: 2, name: "m", parentName: "docs", replaced: 77}
 	remove := removeRec{id: 300, from: metalog.Place{Parent: 2, Name: "m"}}
-	intent := intentRec{id: metalog.TxnID{Stream: id, N: 12}, credit: 1234567890123, covers: []uint64{3, 9, 200}, ops: []metalog.Op{
+	intent := intentRec{wal: 0xA1B2C3D4E5F60718, id: metalog.TxnID{Stream: id, N: 12}, credit: 1234567890123, covers: []uint64{3, 9, 200}, ops: []metalog.Op{
 		&metalog.Create{Inode: metalog.Inode{Ino: 300, Parent: 1, Name: "f", Type: metalog.TypeFile, Mode: 0o600, Mtime: 4, Ver: 8, Content: c}, ParentName: "top"},
 		&metalog.Write{Ino: 300, Base: 8, Ver: 9, Mtime: 5, Content: c, Parent: 1, Name: "f", ParentName: "top", Mode: 0o600},
 		&metalog.SetAttr{Ino: 300, Seen: 9, Mode: &mode},
@@ -52,7 +52,7 @@ func samples(t testing.TB) []sample {
 		&metalog.Remove{Ino: 300, Seen: 9},
 		&metalog.AddPack{Pack: p, Size: 1000, Kind: pack.KindData},
 	}}
-	done := doneRec{credit: 1234567890123, live: []uint64{1, 2, 500}, moved: []movedIno{{300, 301}}}
+	done := doneRec{wal: 0xA1B2C3D4E5F60718, credit: 1234567890123, sent: 400, live: []uint64{1, 2, 500}, late: []uint64{2}, moved: []movedIno{{300, 301}}}
 	enc := func(b []byte, err error) []byte { check(t, err); return b }
 	return []sample{
 		{"stream", wal.Header{Type: recStream}, encodeStream(id), id, dec(decodeStream)},
@@ -67,6 +67,7 @@ func samples(t testing.TB) []sample {
 		{"intent", wal.Header{Type: recIntent}, enc(intent.encode()), intent, dec(decodeIntent)},
 		{"done", wal.Header{Type: recDone}, done.encode(), done, dec(decodeDone)},
 		{"next", recHeader(recNext, 77, 0), enc(encodeBase(&n)), n, dec(decodeBase)},
+		{"lost", recHeader(recLost, 77, 0), []byte{recVersion}, nil, nil},
 	}
 }
 

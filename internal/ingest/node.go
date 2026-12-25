@@ -18,13 +18,10 @@ const (
 	stepAttr
 	stepRename
 	stepRemove
-	// stepUnread is a record that this build cannot read. It is parked, so that
-	// later changes of the file wait for it, see replay.
-	stepUnread
 )
 
 func (k stepKind) String() string {
-	return [...]string{"?", "create", "write", "setattr", "rename", "remove", "unreadable"}[k]
+	return [...]string{"?", "create", "write", "setattr", "rename", "remove"}[k]
 }
 
 type stepState uint8
@@ -110,8 +107,6 @@ type node struct {
 	// staged is the seq of a record with a newer base. It takes the place of intro
 	// with the next done record.
 	staged uint64
-	// unknown is set if the WAL has changes of an inode that it does not describe.
-	unknown bool
 	// solo keeps transactions of this file to one operation, after one with several
 	// was refused.
 	solo bool
@@ -411,10 +406,16 @@ func (g *Ingest) renameUnsent(n, old *node, r *renameRec, seq uint64) bool {
 			return false
 		}
 	}
+	c := n.steps[0]
+	if slices.ContainsFunc(c.next, func(s *step) bool { return s.state != stepSettled && s.node != n }) {
+		// Another file waits for the name that n has. This happens if one of them was
+		// set aside when the other was made, see replayer. The new name of n may have
+		// to wait for that file in turn.
+		return false
+	}
 	if old != nil {
 		g.dropAll(old)
 	}
-	c := n.steps[0]
 	// The old name stays free until c is in the log, as with any other rename. Or
 	// else a file of another machine, which the user has not seen, could show up
 	// there, and the next save would replace it. After a restart everyone looks
@@ -493,7 +494,7 @@ func (g *Ingest) hold(n *node, s *step) {
 		if w.state != stepPending && w.state != stepParked || w.held != nil {
 			break
 		}
-		if w.kind != stepWrite && w.kind != stepAttr && w.kind != stepUnread && (w.kind != stepCreate || n.base.typ == metalog.TypeDir) {
+		if w.kind != stepWrite && w.kind != stepAttr && (w.kind != stepCreate || n.base.typ == metalog.TypeDir) {
 			break
 		}
 		from--
@@ -657,7 +658,7 @@ func (g *Ingest) forget(n *node) {
 
 // remember makes n known under its number.
 func (g *Ingest) remember(n *node) {
-	if g.nodes[n.base.logIno] == nil && !n.unknown {
+	if g.nodes[n.base.logIno] == nil {
 		g.nodes[n.base.logIno] = n
 	}
 }
@@ -680,7 +681,16 @@ func (g *Ingest) setIno(n *node, to uint64, same bool) {
 	if !same {
 		return
 	}
-	g.moved[from], g.callers[to] = to, from
+	if g.logIno(to) == from { // it has an old number back
+		for ino := to; ino != from; {
+			next := g.moved[ino]
+			delete(g.moved, ino)
+			delete(g.callers, next)
+			ino = next
+		}
+	} else {
+		g.moved[from], g.callers[to] = to, from
+	}
 	if names := g.names[from]; names != nil {
 		delete(g.names, from)
 		if g.names[to] == nil {

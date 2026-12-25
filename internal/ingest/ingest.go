@@ -58,6 +58,14 @@ type Ingest struct {
 	rebased  map[*node]struct{} // whose base is newer than its record
 	lastDone uint64
 	opened   uint64 // the last record of earlier processes
+	// sent and late are those of doneRec. unsaved is set until a done record has
+	// them. Nothing may be changed or sent before that.
+	sent    uint64
+	late    map[uint64]struct{}
+	unsaved bool
+	// aside counts the inodes that were set aside by Open. asideErr says why.
+	aside    int
+	asideErr error
 
 	stream  metalog.ID // zero until its first use
 	nextN   uint64
@@ -66,7 +74,7 @@ type Ingest struct {
 	flushTo uint64 // upload everything up to this record now
 	// flushing counts the calls of Flush that wait.
 	flushing int
-	notices  []Event // to be sent by commitLoop
+	notices  []notice
 
 	building int
 	rawBytes int64 // of small files that wait in memory for a commit
@@ -91,9 +99,6 @@ type createTxn struct {
 type oldStream struct {
 	id  metalog.ID
 	seq uint64 // of its record
-	// next is the first transaction that a later process may submit again, although
-	// this one does not. It is lastN unless there are records it cannot read.
-	next uint64
 	// ended: the log knows that nothing of it is open, so the record can go.
 	ended bool
 }
@@ -115,8 +120,7 @@ func Open(cfg Config) (*Ingest, error) {
 		cfg: cfg, chunker: mustChunker(),
 		credit: credit{size: cfg.Credit, every: cfg.CreditEvery},
 		plan:   make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
-		nodes: map[uint64]*node{}, names: map[uint64]map[string][]nameEdit{}, dirs: map[uint64]*dirUse{},
-		moved: map[uint64]uint64{}, callers: map[uint64]uint64{}, creates: map[uint64]createTxn{}, rebased: map[*node]struct{}{}, left: map[*step][]metalog.Place{}, nextN: 1,
+		moved: map[uint64]uint64{}, callers: map[uint64]uint64{}, late: map[uint64]struct{}{}, nextN: 1,
 	}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	g.data = newPacker(g, pack.KindData, cfg.Uploads+1)
@@ -125,6 +129,12 @@ func Open(cfg Config) (*Ingest, error) {
 		g.cancel()
 		return nil, err
 	}
+	if g.unsaved {
+		// If there is no room now, commitLoop goes on trying, and changes wait.
+		if err := g.saveDone(); err != nil {
+			g.failed("store what was set aside", err)
+		}
+	}
 	if !g.hasRoom(0) {
 		cfg.Logger.Warn("ingest: the write log holds more than it may, so everything is uploaded now and new changes wait", "bytes", st.UsedBytes, "limit", g.most(st))
 	}
@@ -132,6 +142,13 @@ func Open(cfg Config) (*Ingest, error) {
 	g.wg.Go(g.commitLoop)
 	g.kick()
 	return g, nil
+}
+
+// reset empties the pending state.
+func (g *Ingest) reset() {
+	g.nodes, g.steps, g.pending = map[uint64]*node{}, nil, 0
+	g.names, g.dirs, g.lastDirMove, g.left = map[uint64]map[string][]nameEdit{}, map[uint64]*dirUse{}, nil, map[*step][]metalog.Place{}
+	g.creates, g.rebased = map[uint64]createTxn{}, map[*node]struct{}{}
 }
 
 // Close stops the upload at once and waits until it has ended. What is pending
@@ -169,7 +186,7 @@ func (g *Ingest) noteWAL(err error) error {
 
 // Flush uploads everything that was saved before the call, also of open files,
 // and waits until it is committed. It returns ErrStopped if the upload cannot go
-// on, or the reason if a change is parked.
+// on, or the reason if a change is parked or was set aside by Open.
 func (g *Ingest) Flush(ctx context.Context) error {
 	g.mu.Lock()
 	if len(g.live) > 0 {
@@ -197,6 +214,9 @@ func (g *Ingest) Flush(ctx context.Context) error {
 		}
 		if g.closed {
 			err = ErrClosed
+		}
+		if err == nil && left == 0 {
+			err = g.asideErr
 		}
 		room := g.room
 		g.mu.Unlock()
@@ -244,7 +264,9 @@ func (g *Ingest) Resume() {
 
 // Stats is a snapshot.
 type Stats struct {
-	Pending int // changes without an outcome
+	// Pending counts changes without an outcome. An inode that Open has set aside
+	// counts as one.
+	Pending int
 	Parked  int // of these, the ones that need a restart, see Parked
 	// Stopped says why the upload has stopped, see Resume. It wraps ErrStopped.
 	Stopped error
@@ -258,7 +280,7 @@ type Stats struct {
 func (g *Ingest) Stats() Stats {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return Stats{Pending: g.pending, Parked: g.parked, Stopped: g.stopErr, LastErr: g.lastErr, WALErr: g.walErr, WAL: g.cfg.WAL.Stats()}
+	return Stats{Pending: g.pending + g.aside, Parked: g.parked + g.aside, Stopped: g.stopErr, LastErr: g.lastErr, WALErr: g.walErr, WAL: g.cfg.WAL.Stats()}
 }
 
 func kick(c chan struct{}) {
@@ -311,7 +333,7 @@ func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
 			err = ErrClosed
 		case g.walErr != nil:
 			err = g.walErr
-		case g.hasRoom(n):
+		case !g.unsaved && g.hasRoom(n):
 			err = fn()
 		}
 		if !errors.Is(err, errNoRoom) {

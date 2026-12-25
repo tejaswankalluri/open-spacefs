@@ -634,8 +634,10 @@ func TestUnreadable(t *testing.T) {
 				}
 				check(t, m.start(&gate{}))
 				m.flush()
-				switch bad.Type {
-				case recIntent, recDone: // there may be second copies
+				synctest.Wait()
+				refused := slices.ContainsFunc(m.takeEvents(), func(e Event) bool { return e.Kind == Refused })
+				switch {
+				case refused || bad.Type == recIntent || bad.Type == recDone: // there may be second copies
 					have := contents(t, b)
 					for _, c := range []string{"1+first+second", "sent", "new", "inside", "good"} {
 						if !slices.Contains(have, c) {
@@ -1090,7 +1092,7 @@ func TestSpent(t *testing.T) {
 		m.in.mu.Unlock()
 		m.gate.kill()
 	})
-	// Replay gives up on a transaction because it cannot read all that it covers.
+	// Replay gives up on a transaction because it cannot read it.
 	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 		b.down.Store(true)
 		f := m.create(root, "a")
@@ -1101,14 +1103,14 @@ func TestSpent(t *testing.T) {
 		}
 		m.crash()
 		for _, r := range m.mem.Live() {
-			if r.Type == recTruncate {
+			if r.Type == recIntent {
 				m.mem.recs[r.Seq].data[0]++
 			}
 		}
 		check(t, m.start(&gate{}))
 		m.in.mu.Lock()
 		defer m.in.mu.Unlock()
-		if len(m.in.open) != 0 || !m.in.nodes[f.n.base.id].spent {
+		if len(m.in.open) != 0 || m.in.nodes[f.n.base.id] != nil || m.in.steps[0].node.base.logIno == f.n.base.id {
 			t.Error("the number may be used again")
 		}
 		m.gate.kill()

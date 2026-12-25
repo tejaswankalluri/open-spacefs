@@ -118,6 +118,7 @@ func (g *gate) isDead() bool {
 
 // memWAL is a WAL in memory that can lose power.
 type memWAL struct {
+	id         uint64
 	mu         sync.Mutex
 	recs       map[uint64]*memRec
 	last       uint64
@@ -147,8 +148,10 @@ type memRec struct {
 }
 
 func newMemWAL() *memWAL {
-	return &memWAL{recs: map[uint64]*memRec{}, zombies: map[uint64]*memRec{}, intents: map[metalog.TxnID]uint64{}, maxBytes: 256 << 20, maxRecords: 1 << 20, maxPayload: 16 << 20}
+	return &memWAL{id: rand.Uint64(), recs: map[uint64]*memRec{}, zombies: map[uint64]*memRec{}, intents: map[metalog.TxnID]uint64{}, maxBytes: 256 << 20, maxRecords: 1 << 20, maxPayload: 16 << 20}
 }
+
+func (w *memWAL) ID() uint64 { return w.id }
 
 func (w *memWAL) Append(ctx context.Context, h wal.Header, parts ...[]byte) (wal.Location, error) {
 	data := bytes.Join(parts, nil)
