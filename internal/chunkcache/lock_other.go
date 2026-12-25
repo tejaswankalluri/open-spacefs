@@ -4,9 +4,9 @@ package chunkcache
 
 import (
 	"errors"
-	"os"
+	"io"
 )
 
-func lockDir(string) (*os.File, error) {
+func lockDir(string) (io.Closer, error) {
 	return nil, errors.New("chunkcache: disk tier is not supported on this platform")
 }

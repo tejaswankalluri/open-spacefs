@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
@@ -15,7 +17,7 @@ type StatusCmd struct {
 type statusRow struct {
 	Space      string          `json:"space"`
 	PID        int             `json:"pid"`
-	Alive      bool            `json:"alive"`
+	Alive      *bool           `json:"alive"` // null if nobody knows
 	MountPoint string          `json:"mountpoint"`
 	AdminAddr  string          `json:"admin_addr,omitempty"`
 	LogPath    string          `json:"log_path,omitempty"`
@@ -25,24 +27,33 @@ type statusRow struct {
 
 func (c *StatusCmd) Run(ctx *Context) error {
 	_ = daemonctl.ScrubStale()
-	ents, err := daemonctl.ListEntries()
+	ents, damaged, err := daemonctl.ListEntries()
 	if err != nil {
 		return err
 	}
+	if err := damaged[c.Space]; err != nil {
+		return err
+	}
 	var rows []statusRow
+	for _, space := range slices.Sorted(maps.Keys(damaged)) {
+		if c.Space == "" {
+			rows = append(rows, statusRow{Space: space, Error: damaged[space].Error()})
+		}
+	}
 	for _, e := range ents {
 		if c.Space != "" && e.Space != c.Space {
 			continue
 		}
+		alive := e.Running()
 		row := statusRow{
 			Space:      e.Space,
 			PID:        e.PID,
-			Alive:      e.Running(),
+			Alive:      &alive,
 			MountPoint: e.MountPoint,
 			AdminAddr:  e.AdminAddr,
 			LogPath:    e.LogPath,
 		}
-		if row.Alive && e.AdminAddr != "" {
+		if alive && e.AdminAddr != "" {
 			var snap admin.Snapshot
 			if err := daemonctl.FetchStatus(e.AdminAddr, &snap); err != nil {
 				row.Error = err.Error()
@@ -63,8 +74,12 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		return nil
 	}
 	for _, r := range rows {
+		if r.Alive == nil {
+			ctx.println("%s  unknown: %s", r.Space, r.Error)
+			continue
+		}
 		alive := "dead"
-		if r.Alive {
+		if *r.Alive {
 			alive = "alive"
 		}
 		line := fmtStatus(r.Space, r.PID, alive, r.MountPoint)

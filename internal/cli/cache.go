@@ -2,8 +2,10 @@ package cli
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
@@ -22,11 +24,22 @@ type CacheStatsCmd struct {
 
 func (c *CacheStatsCmd) Run(ctx *Context) error {
 	_ = daemonctl.ScrubStale()
-	ents, err := daemonctl.ListEntries()
+	ents, damaged, err := daemonctl.ListEntries()
 	if err != nil {
 		return err
 	}
+	if err := damaged[c.Space]; err != nil {
+		return err
+	}
 	var out []map[string]any
+	for _, space := range slices.Sorted(maps.Keys(damaged)) {
+		if c.Space == "" {
+			out = append(out, map[string]any{"space": space, "error": damaged[space].Error()})
+			if !ctx.JSON {
+				ctx.println("%v", damaged[space])
+			}
+		}
+	}
 	for _, e := range ents {
 		if c.Space != "" && e.Space != c.Space {
 			continue
@@ -63,7 +76,11 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	if err := sanitizeSpace(c.Space); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}
-	if e, _ := daemonctl.LoadEntry(c.Space); e != nil && e.Running() {
+	e, err := daemonctl.LoadEntry(c.Space)
+	if err != nil { // there may be a daemon, with files that are not uploaded
+		return err
+	}
+	if e != nil && e.Running() {
 		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
 	}
 	cfg, err := loadEffective(ctx)

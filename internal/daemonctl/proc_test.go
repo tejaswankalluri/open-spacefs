@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
 const (
@@ -28,6 +30,9 @@ func TestMain(m *testing.M) {
 	}
 	if mode == "stubborn" {
 		signal.Ignore(syscall.SIGTERM)
+	}
+	if act := acts[mode]; act != nil {
+		act()
 	}
 	fs := flag.NewFlagSet("child", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -181,7 +186,7 @@ func TestUnmountStopsDaemon(t *testing.T) {
 				stopWait = 500 * time.Millisecond
 			}
 			p := child(t, c.mode, "/opt/x y/ospacefsd", "-mount", at, "-space", "photos", "-admin-addr", addr, "-config", "/c")
-			e := Entry{Space: "photos", MountPoint: at, AdminAddr: addr, PID: p.pid}
+			e := Entry{Space: "photos", MountPoint: at, AdminAddr: addr, PID: p.pid, Format: FormatOld}
 			if !c.old {
 				e.ProcStart = startOf(t, e.PID)
 			}
@@ -202,6 +207,24 @@ func TestUnmountStopsDaemon(t *testing.T) {
 				t.Error("the entry is still there")
 			}
 		})
+	}
+}
+
+// Only the daemon of an old drive is ever killed. Any other may be uploading.
+func TestUnmountNeverKills(t *testing.T) {
+	defer func(d time.Duration) { stopWait = d }(stopWait)
+	stopWait = 500 * time.Millisecond
+	for _, format := range []string{"", FormatNew, "of the future"} {
+		at := fakeSystem(t)
+		p := child(t, "stubborn", "/opt/ospacefsd")
+		got := saved(t, &Entry{Space: "photos", MountPoint: at, PID: p.pid, ProcStart: startOf(t, p.pid), Format: format})
+		var e *messages.Error
+		if err := Unmount(got); !errors.As(err, &e) || e.Code != "still-running" {
+			t.Errorf("%q: %v", format, err)
+		}
+		if left, _ := LoadEntry("photos"); left == nil || !left.Running() {
+			t.Errorf("%q: killed or forgotten", format)
+		}
 	}
 }
 
@@ -269,9 +292,9 @@ func TestProcStart(t *testing.T) {
 	}
 }
 
-// A mount from the start to its end, with a daemon and a mount table that are not
-// real.
-func TestSpawnAndUnmount(t *testing.T) {
+// fakeSystem lets SpawnAndWait start this test binary, and returns a folder that is
+// always mounted.
+func fakeSystem(t *testing.T) (at string) {
 	bin, at := t.TempDir(), filepath.Join(t.TempDir(), "photos")
 	exe, err := os.Executable()
 	if err != nil {
@@ -287,6 +310,13 @@ func TestSpawnAndUnmount(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	return at
+}
+
+// A mount from the start to its end, with a daemon and a mount table that are not
+// real.
+func TestSpawnAndUnmount(t *testing.T) {
+	at := fakeSystem(t)
 	t.Setenv(childEnv, "serve")
 	opts := MountOpts{Space: "photos", MountPoint: at, Timeout: 30 * time.Second}
 
@@ -294,7 +324,7 @@ func TestSpawnAndUnmount(t *testing.T) {
 	if err := SaveEntry(&Entry{Space: "photos", MountPoint: at, AdminAddr: "127.0.0.1:1", PID: os.Getpid()}); err != nil {
 		t.Fatal(err)
 	}
-	e, err := SpawnAndWait(opts)
+	e, err := SpawnAndWait(t.Context(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +335,7 @@ func TestSpawnAndUnmount(t *testing.T) {
 	if ok, err := (&Entry{Space: e.Space, PID: e.PID, MountPoint: e.MountPoint, AdminAddr: e.AdminAddr}).running(); !ok || err != nil {
 		t.Errorf("as an entry of an older build: %v, %v", ok, err)
 	}
-	if _, err := SpawnAndWait(opts); err == nil || !strings.Contains(err.Error(), "already mounted") {
+	if _, err := SpawnAndWait(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "already mounted") {
 		t.Errorf("a second mount: %v", err)
 	}
 	if err := Unmount(e); err != nil {
@@ -313,5 +343,20 @@ func TestSpawnAndUnmount(t *testing.T) {
 	}
 	if e.Running() {
 		t.Error("the daemon still runs")
+	}
+}
+
+// Entries of builds that knew only the old format do not name it.
+func TestFormatOfOldEntries(t *testing.T) {
+	for data, want := range map[string]string{
+		`{"space":"photos","pid":1}`:            FormatOld,
+		`{"space":"photos","format":"old"}`:     FormatOld,
+		`{"space":"photos","format":"v3"}`:      FormatNew,
+		`{"space":"photos","format":"unknown"}`: "",
+	} {
+		var e Entry
+		if err := e.decode([]byte(data)); err != nil || e.Format != want {
+			t.Errorf("%s: %q, %v", data, e.Format, err)
+		}
 	}
 }
