@@ -110,6 +110,9 @@ func (d *Drive) maintain() {
 	for {
 		select {
 		case <-t.C:
+		case w := <-d.wanted:
+			w.done <- d.demanded(w.e, u)
+			continue
 		case <-d.ctx.Done():
 			return
 		}
@@ -171,6 +174,102 @@ func (d *Drive) tend(e *engine, u *upkeep) {
 		return
 	}
 	made, err := d.checkpoint(e, st, u)
+	d.checkpointed(e, st, u, made, err)
+}
+
+// Checkpoint makes a checkpoint if there were changes since the last one. If that is
+// younger than least, it makes none and returns how long it is until then.
+func (d *Drive) Checkpoint(ctx context.Context, least time.Duration) (wait time.Duration, err error) {
+	e, err := d.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer d.release(e)
+	ctx, done := e.within(ctx)
+	defer done()
+	if err := d.follow(ctx, e); err != nil { // others may have deleted something
+		return 0, err
+	}
+	st, ok := e.ns.(checkpointer)
+	if !ok {
+		return 0, errNoCheckpointer
+	}
+	s := st.Status()
+	if s.Position <= s.Checkpoint {
+		return 0, nil
+	}
+	// One from the future says that a clock is wrong.
+	if age := time.Since(s.CheckpointAt); s.Checkpoint > 0 && age >= 0 && age < least {
+		return least - age, nil
+	}
+	return 0, d.checkpointNow(ctx, e)
+}
+
+// wanted asks maintain for a checkpoint.
+type wanted struct {
+	e    *engine
+	done chan error // has room for the answer
+}
+
+// checkpointNow makes a checkpoint, whatever the policy says, unless there is nothing new.
+// Another machine may do it instead. The caller holds e. It waits for maintain, as nobody
+// else makes checkpoints.
+func (d *Drive) checkpointNow(ctx context.Context, e *engine) error {
+	w := wanted{e, make(chan error, 1)}
+	select {
+	case d.wanted <- w:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-e.ctx.Done():
+		return e.ctx.Err()
+	}
+	select {
+	case err := <-w.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-e.ctx.Done():
+		return e.ctx.Err()
+	}
+}
+
+var errNoCheckpointer = errors.New("drive: this namespace makes no checkpoints")
+
+// demanded is the part of maintain in checkpointNow.
+func (d *Drive) demanded(e *engine, u *upkeep) error {
+	cur := d.current() // who holds e may have let go of it since, so nothing of e before this
+	if cur != nil {
+		defer d.release(cur)
+	}
+	if cur != e || !e.caught.Load() {
+		return ErrRepairing
+	}
+	st, ok := e.ns.(checkpointer)
+	if !ok {
+		return errNoCheckpointer
+	}
+	d.mu.Lock()
+	no := d.halt // the greater trouble
+	if no == nil {
+		no = d.noCheckpoints
+	}
+	d.mu.Unlock()
+	if no != nil {
+		return no
+	}
+	ctx, cancel := context.WithTimeout(e.ctx, checkpointLimit)
+	defer cancel()
+	u.advanced = time.Now()
+	_, err := st.Advance(ctx)
+	if err == nil {
+		err = d.makeCheckpoint(ctx, e, st, u)
+	}
+	d.checkpointed(e, st, u, err == nil, err)
+	return err
+}
+
+// checkpointed notes what came of a checkpoint, and does something about it.
+func (d *Drive) checkpointed(e *engine, st checkpointer, u *upkeep, made bool, err error) {
 	switch {
 	case e.ctx.Err() != nil:
 	case err == nil:
@@ -241,16 +340,22 @@ func (d *Drive) checkpoint(e *engine, st checkpointer, u *upkeep) (bool, error) 
 	if due, _ := d.cfg.Policy.Due(st.Status(), time.Now(), true); !due {
 		return true, nil // somebody else has made one
 	}
+	return true, d.makeCheckpoint(ctx, e, st, u)
+}
+
+// makeCheckpoint makes one if there is anything new. It counts as made if another machine
+// was faster.
+func (d *Drive) makeCheckpoint(ctx context.Context, e *engine, st checkpointer, u *upkeep) error {
 	start := time.Now()
 	stats, err := st.Checkpoint(ctx, e.commit)
 	if errors.Is(err, nsdb.ErrDamaged) {
 		d.noteCheck(err)
 	}
 	if errors.Is(err, checkpoint.ErrSuperseded) || errors.Is(err, checkpoint.ErrNothingNew) {
-		return true, nil
+		return nil
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !e.checked { // the first one of a State begins with a full check
 		e.checked = true
@@ -262,7 +367,7 @@ func (d *Drive) checkpoint(e *engine, st checkpointer, u *upkeep) (bool, error) 
 	} else {
 		d.cfg.Logger.Debug("drive: could be deleted from the log", "below", plan.DeleteBelow, "floor", plan.RaiseTo)
 	}
-	return true, nil
+	return nil
 }
 
 func (d *Drive) noteCheck(err error) {

@@ -64,6 +64,7 @@ type Root struct {
 	Cache   CacheCmd   `cmd:"" help:"Cache clear / stats"`
 	Create  CreateCmd  `cmd:"" help:"Make a drive of the new format"`
 	Sync    SyncCmd    `cmd:"" help:"Wait until everything is uploaded"`
+	Cleanup CleanupCmd `cmd:"" help:"Show what a drive takes in the bucket, and delete what is left over if you want"`
 	Forget  ForgetCmd  `cmd:"" help:"Remove what this computer knows about a drive"`
 
 	Version VersionCmd `cmd:"" help:"Print version"`

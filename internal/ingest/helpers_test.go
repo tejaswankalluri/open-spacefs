@@ -536,7 +536,8 @@ type netStore struct {
 	lineMu  sync.Mutex
 	lineEnd time.Time
 
-	down atomic.Bool
+	down     atomic.Bool
+	noWrites atomic.Bool // everything can be read, but nothing is stored
 	// Chances in percent.
 	failPut, lostBefore, lostAfter, late, conflict int
 
@@ -595,6 +596,17 @@ func (s *netStore) travel(ctx context.Context, n int64) error {
 	return ctx.Err()
 }
 
+// travelPut is travel for a request that stores something.
+func (s *netStore) travelPut(ctx context.Context, n int64) error {
+	if err := s.travel(ctx, n); err != nil {
+		return err
+	}
+	if s.noWrites.Load() {
+		return errDown
+	}
+	return nil
+}
+
 func hit(chance int) bool { return chance > 0 && rand.IntN(100) < chance }
 
 func (s *netStore) Put(ctx context.Context, key string, r io.Reader, size int64) error {
@@ -609,7 +621,7 @@ func (s *netStore) Put(ctx context.Context, key string, r io.Reader, size int64)
 	if s.onPut != nil {
 		s.onPut(key)
 	}
-	if err := s.travel(ctx, size); err != nil {
+	if err := s.travelPut(ctx, size); err != nil {
 		return err
 	}
 	if hit(s.failPut) {
@@ -632,7 +644,7 @@ func (s *netStore) PutIfAbsent(ctx context.Context, key string, body []byte) (st
 		s.onPut(key)
 	}
 	lost := fmt.Errorf("%w: injected", store.ErrAmbiguousWrite)
-	if err := s.travel(ctx, int64(len(body))); err != nil {
+	if err := s.travelPut(ctx, int64(len(body))); err != nil {
 		return "", fmt.Errorf("%w: %w", store.ErrAmbiguousWrite, err)
 	}
 	s.logBytes.Add(int64(len(body)))
@@ -879,6 +891,7 @@ type machine struct {
 	broken  bool // checkNeeded finds nothing
 	// onSubmit may change what the log gets, or let time pass.
 	onSubmit func(*metalog.Request)
+	onNumber func() // called when OnNumber has been told something
 
 	mu      sync.Mutex
 	events  []Event
@@ -984,6 +997,9 @@ func (m *machine) start(g *gate) error {
 					m.t.Errorf("%d leads to %+v while the caller is told of %d: %v", ino, s, now, err)
 				}
 			}
+		}
+		if m.onNumber != nil {
+			m.onNumber()
 		}
 	}
 	cfg.OnLanded = func(l Landing) {

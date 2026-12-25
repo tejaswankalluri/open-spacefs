@@ -32,6 +32,15 @@ type Dropped struct {
 	Seq uint64
 }
 
+// Lists reads the lists alone, without a look at the rest of the checkpoint.
+func (r *Reader) Lists(ctx context.Context) (*Lists, error) {
+	g, err := r.loadGlobals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.lists(g), nil
+}
+
 func (r *Reader) lists(g *globals) *Lists {
 	l := &Lists{Own: r.own(), Packs: g.packs, Remaps: make(map[pack.ID][]pack.Ref, len(g.remaps))}
 	for _, p := range r.top.dropped {

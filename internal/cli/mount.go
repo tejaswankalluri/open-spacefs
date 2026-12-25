@@ -24,8 +24,8 @@ type MountCmd struct {
 	At    string `name:"at" help:"Mountpoint directory (default: ~/OpenSpaceFS/<space>)" type:"path"`
 }
 
-// mounted is what mount says with --json.
-type mounted struct {
+// mountAnswer is what mount says with --json.
+type mountAnswer struct {
 	*daemonctl.Entry
 	Warnings []messages.Message `json:"warnings,omitempty"`
 	About    string             `json:"about,omitempty"` // when this computer uses the drive for the first time
@@ -66,7 +66,7 @@ func (c *MountCmd) Run(ctx *Context) error {
 	defer stop()
 	used := localstate.Used(localstate.Dir(state, address(cfg, c.Space)))
 	progress := ctx.progress(c.Space)
-	out := mounted{}
+	out := mountAnswer{}
 	e, err := daemonctl.SpawnAndWait(runCtx, daemonctl.MountOpts{
 		Space:      c.Space,
 		MountPoint: mp,

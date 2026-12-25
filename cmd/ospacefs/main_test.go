@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -463,4 +464,64 @@ func TestVersion(t *testing.T) {
 			t.Errorf("%s: %q", arg, got)
 		}
 	}
+}
+
+// A look at the bucket, while the drive is mounted and also without that.
+func TestCleanup(t *testing.T) {
+	needFUSE(t)
+	c := newComputer(t)
+	c.configure()
+	c.run(0, []string{"create", "photos"})
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	c.run(0, []string{"cleanup", "photos"}, "photos is empty")
+	random := make([]byte, 4<<20)
+	_, _ = rand.Read(random)
+	for _, name := range []string{"stays", "goes"} {
+		c.write(name, string(random))
+		c.run(0, []string{"sync", "photos"})
+		random[0]++
+		random = random[:3<<20]
+	}
+	must(t, os.Remove(filepath.Join(c.mnt, "goes")))
+	c.run(0, []string{"sync", "photos"})
+	const left = "MB  left over from deleted"
+	c.run(0, []string{"cleanup", "photos"}, "photos takes ", "used by files", left, "as the cleanup is off")
+
+	// Once more, with nothing new, and with something so soon after.
+	same := func(what string, args []string, wants ...string) {
+		t.Helper()
+		before := c.b.Keys("")
+		c.run(0, args, wants...)
+		if after := c.b.Keys(""); !slices.Equal(before, after) {
+			t.Errorf("%s: the bucket has %v, and before %v", what, after, before)
+		}
+	}
+	same("again", []string{"cleanup", "photos"}, left)
+	must(t, os.Remove(filepath.Join(c.mnt, "stays")))
+	c.run(0, []string{"sync", "photos"})
+	same("too soon", []string{"cleanup", "photos"}, "still counts as used here. Run this again in ", " s to see it")
+	c.run(0, []string{"unmount", "photos"})
+	same("not mounted", []string{"cleanup", "photos"}, "or by files that were deleted or changed since ", "still counts as used here. To see it, mount the drive")
+	c.run(0, []string{"cleanup", "photos", "--on"}, "The cleanup of photos is on")
+	same("switched on", []string{"cleanup", "photos"}, "Cleanup of the bucket: on, while the drive is mounted")
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on, ")
+	c.run(0, []string{"cleanup", "photos", "--take"}, "This computer cleans up photos")
+	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on. On ", " could be deleted later", "Storage: ")
+	c.run(1, []string{"cleanup", "photos", "--clear-alarm", "x"}, "There is no such alarm")
+	c.run(0, []string{"cleanup", "photos", "--seen", "1"})
+	c.run(2, []string{"cleanup", "photos", "--now"}, "nobody can be asked here")
+	for answer, code := range map[string]int{"n\n": 1, "\n": 1} {
+		x := c.terminal("cleanup", "photos", "--now")
+		x.expect("It cannot be undone.")
+		x.expect("Delete it from photos now? [y/N] ")
+		x.send(answer)
+		x.expect("Nothing was deleted.")
+		x.end(code)
+	}
+	c.run(0, []string{"cleanup", "photos", "--now", "--yes"}, "Nothing was freed.")
+	c.run(0, []string{"cleanup", "photos", "--off"}, "is off")
+	c.run(1, []string{"cleanup", "photos", "--take"}, "is switched off")
+	c.run(0, []string{"unmount", "photos"})
+	same("JSON", []string{"--json", "cleanup", "photos"}, `"deletes": false`, `"on": false`)
 }

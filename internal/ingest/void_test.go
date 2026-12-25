@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -172,22 +173,22 @@ func TestIntoLostFolder(t *testing.T) {
 }
 
 // twoFolders makes "dir" here, while another machine makes one too, and calls do while
-// the user sees both. When it returns, m can send what do did.
+// the user sees both. When it returns, m can send what do did. Until then nothing can be
+// stored, so ours cannot land while m reads the log, or during do: from then on it would
+// be one folder, and the same calls would mean something else.
 func twoFolders(t *testing.T, b *netStore, m *machine, o *other, do func(ours, theirs uint64)) {
 	t.Helper()
-	b.down.Store(true)
+	b.noWrites.Store(true)
 	ours, theirs := m.mkdir(root, "dir"), metalog.NewIno()
 	time.Sleep(10 * time.Second)
 	o.do(&metalog.Create{Inode: metalog.Inode{Ino: theirs, Parent: root, Name: "dir", Type: metalog.TypeDir, Mode: 0o755}})
 	o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: theirs, Name: "a", Type: metalog.TypeFile, Mode: 0o644, Ver: 7}})
-	b.down.Store(false)
 	check(t, m.log.CatchUp(bg))
-	b.down.Store(true)
+	do(ours, theirs)
 	if n, _ := m.in.Stat(bg, ours); n.LogIno != ours {
 		t.Fatal("the folder has landed too early")
 	}
-	do(ours, theirs)
-	b.down.Store(false)
+	b.noWrites.Store(false)
 }
 
 // checkTexts compares the files in the log with their texts.
@@ -212,6 +213,8 @@ func TestFoldAsSent(t *testing.T) {
 		defer o.log.Close(bg)
 		m.save(root, "x", []byte("text"))
 		m.flush()
+		told := make(chan struct{})
+		m.onNumber = sync.OnceFunc(func() { close(told) })
 		twoFolders(t, b, m, o, func(ours, theirs uint64) {
 			m.save(ours, "tmp", []byte("first"))
 			check(t, m.in.Rename(bg, ours, "tmp", ours, "c"))
@@ -220,9 +223,8 @@ func TestFoldAsSent(t *testing.T) {
 			check(t, m.in.Rename(bg, ours, "c", ours, "b"))
 			check(t, m.in.Remove(bg, root, "x", false))
 		})
-		for len(m.told()) == 0 {
-			time.Sleep(time.Microsecond)
-		}
+		<-told
+		synctest.Wait() // the outcome of the folder is stored, but not those of the files
 		m.mem.noDone.Store(true)
 		time.Sleep(time.Minute)
 		m.crash()

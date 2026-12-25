@@ -17,6 +17,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
@@ -178,6 +179,10 @@ func (d *daemon) answer(c net.Conn) {
 		r.end(d.status())
 	case control.CallSync:
 		d.sync(ctx, r, req.Wait)
+	case control.CallCheckpoint:
+		d.checkpoint(ctx, r)
+	case control.CallCleanupOn, control.CallCleanupOff, control.CallCleanupNow, control.CallCleanupTake, control.CallCleanupSeen, control.CallClearAlarm:
+		d.cleaning(ctx, r, req)
 	case control.CallStop:
 		d.stop(r, req.Wait)
 	default:
@@ -208,6 +213,10 @@ func (r *replies) end(st control.Status) {
 		st.Details = nil
 		data, _ = json.Marshal(st)
 	}
+	r.result(data)
+}
+
+func (r *replies) result(data json.RawMessage) {
 	_ = r.send(control.Reply{Result: data, End: true})
 }
 
@@ -268,6 +277,51 @@ func (d *daemon) sync(ctx context.Context, r *replies, wait time.Duration) {
 			}
 		}
 	}
+}
+
+// checkpointEvery is how old the last checkpoint must be before a command gets another one.
+// Each costs a few writes, and what it replaces takes up space.
+const checkpointEvery = time.Minute
+
+// checkpoint makes one for a command that is about to look at the bucket.
+func (d *daemon) checkpoint(ctx context.Context, r *replies) {
+	type outcome struct {
+		wait time.Duration
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		wait, err := d.drive.Checkpoint(ctx, checkpointEvery)
+		done <- outcome{wait, err}
+	}()
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case o := <-done:
+			if o.err != nil {
+				d.Log.Info("a checkpoint for a command", "err", o.err)
+				_ = r.fail(&messages.Error{Message: d.noCheckpoint(o.err)})
+				return
+			}
+			data, _ := json.Marshal(control.Checkpoint{Wait: o.wait})
+			r.result(data)
+			return
+		case <-t.C:
+			r.progress(r.said)
+		}
+	}
+}
+
+// noCheckpoint says why there is none. Status has the same words for it.
+func (d *daemon) noCheckpoint(err error) messages.Message {
+	if errors.Is(err, drive.ErrRepairing) {
+		return messages.Unusable(d.Space, err)
+	}
+	if no := d.drive.Status(context.Background()).NoCheckpoints; no != nil && errors.Is(err, no) {
+		err = fmt.Errorf("%w: %w", messages.ErrNoCheckpoints, no)
+	}
+	return messages.Explain(err, messages.About{Drive: d.Space})
 }
 
 // stop unmounts and ends the daemon. It goes on if the connection breaks.
