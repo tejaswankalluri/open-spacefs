@@ -450,8 +450,8 @@ func (h *Handle) Truncate(ctx context.Context, size int64) error {
 }
 
 // WriteAt writes p at off. For a Handle that appends, off is where the caller
-// believes the end to be; if somebody else has made the file longer, p goes to the
-// real end. After an error nothing of p counts as written.
+// believes the end to be; if somebody else has changed the length, p goes to the real
+// end. After an error nothing of p counts as written.
 func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if !h.flags.Write {
 		return 0, ErrNotWritable
@@ -470,7 +470,7 @@ func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) 
 	err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
 		return f.modify(ctx, e, atEnd, func(x *ingest.File) error {
 			if atEnd && !placed { // not again if a part was written and this is tried again
-				off, placed = max(asked, x.Stat().Size), true
+				off, placed = x.Stat().Size, true
 			}
 			_, err := x.WriteAt(ctx, p, off, now)
 			return err
