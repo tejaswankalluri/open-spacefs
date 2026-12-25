@@ -319,9 +319,9 @@ func supersededKeys(old, new *proto.Manifest) []string {
 	return out
 }
 
-// sameContent ignores version/mtime/writer and compares size + block list.
+// sameContent ignores version/mtime/writer and compares path, size + block list.
 func sameContent(a, b *proto.Manifest) bool {
-	if a.Size != b.Size || len(a.Blocks) != len(b.Blocks) {
+	if a.Path != b.Path || a.Size != b.Size || len(a.Blocks) != len(b.Blocks) {
 		return false
 	}
 	for i := range a.Blocks {

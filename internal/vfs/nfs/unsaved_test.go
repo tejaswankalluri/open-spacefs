@@ -71,7 +71,55 @@ func wantStored(t *testing.T, st store.Backend, path, want string) {
 	t.Fatalf("%s in the bucket: %v, %.40q (%d bytes), want %.40q", path, ok, got, len(got), want)
 }
 
+func create(t *testing.T, fx *fixture, path string) {
+	t.Helper()
+	fh, err := fx.b.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh.Close()
+}
+
 func isManifest(key string) bool { return strings.HasSuffix(key, ".manifest.json") }
+
+func TestEmptyFileIsUploaded(t *testing.T) {
+	fx, st := seedFaulty(t, nil)
+	create(t, fx, "/a")
+	wantStored(t, st, "a", "")
+}
+
+func TestWriteDuringUploadIsUploaded(t *testing.T) {
+	fx, st := seedFaulty(t, nil)
+	create(t, fx, "/a")
+	wantStored(t, st, "a", "")
+	st.SetLatency(scaletest.OpPut, 200*time.Millisecond)
+	before := st.Snapshot().Of(scaletest.OpPut)
+	rpcRound(t, fx, "/a", os.O_RDWR, 0, io.SeekStart, []byte("one"))
+	for st.Snapshot().Of(scaletest.OpPut) == before {
+		time.Sleep(5 * time.Millisecond)
+	}
+	rpcRound(t, fx, "/a", os.O_RDWR, 3, io.SeekStart, []byte("two"))
+	wantStored(t, st, "a", "onetwo")
+}
+
+// The copy of a large file takes longer than the sweeper waits. What is there so far
+// must not take the place of the former version.
+func TestHalfAFileIsNotStored(t *testing.T) {
+	t.Parallel() // it takes 6 s
+	fx, st := seedFaulty(t, map[string][]byte{"a": []byte("former")})
+	fh, err := fx.b.OpenFile("/a", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for start := time.Now(); time.Since(start) < 6*time.Second; time.Sleep(20 * time.Millisecond) {
+		if _, err := fh.Write([]byte("newer")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := stored(t, st, "a"); string(got) != "former" {
+		t.Errorf("%d bytes were stored during the copy", len(got))
+	}
+}
 
 // slowFirst holds up the first manifest that matches.
 type slowFirst struct {
@@ -103,6 +151,69 @@ func TestOlderBytesDoNotWin(t *testing.T) {
 	wantStored(t, st, "a", "two and more")
 }
 
+func TestFailedOverwriteIsTriedAgain(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"a": []byte("former")})
+	f := &scaletest.Fault{Op: scaletest.OpPut}
+	st.Inject(f)
+	fh, err := fx.b.OpenFile("/a", os.O_RDWR|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh.Close()
+	if f.Fired() == 0 {
+		t.Fatal("no fault")
+	}
+	st.ClearFaults()
+	wantStored(t, st, "a", "")
+}
+
+func TestFailedRenameChangesNothing(t *testing.T) {
+	for _, op := range []scaletest.Op{scaletest.OpGet, scaletest.OpPut} {
+		fx, st := seedFaulty(t, map[string][]byte{"a": []byte("new"), "b": []byte("former")})
+		st.Inject(&scaletest.Fault{Op: op, Match: isManifest})
+		if err := fx.b.Rename("/a", "/b"); err == nil {
+			t.Errorf("%v: a rename that was not stored reports success", op)
+		}
+		st.ClearFaults()
+		for path, want := range map[string]string{"a": "new", "b": "former"} {
+			wantStored(t, st, path, want)
+			fh, err := fx.b.Open("/" + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, 20)
+			if n, err := fh.ReadAt(got, 0); err != nil || string(got[:n]) != want {
+				t.Errorf("%v: %s in the drive: %q, %v", op, path, got[:n], err)
+			}
+			fh.Close()
+		}
+		if err := fx.b.Rename("/a", "/b"); err != nil {
+			t.Fatal(err)
+		}
+		wantStored(t, st, "b", "new")
+	}
+}
+
+// A file gets a new name while its upload runs.
+func TestRenameDuringUpload(t *testing.T) {
+	st := &slowFirst{Backend: store.NewMemory(), held: make(chan struct{})}
+	fx := seedWithStore(t, map[string][]byte{"a": []byte("zero")}, st)
+	st.on.Store(true)
+	rpcRound(t, fx, "/a", os.O_RDWR, 0, io.SeekStart, []byte("changed"))
+	<-st.held
+	if err := fx.b.Rename("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	wantStored(t, st, "b", "changed")
+	time.Sleep(300 * time.Millisecond)
+	if _, err := fx.b.Stat("/a"); err == nil {
+		t.Error("the old name is back")
+	}
+	if _, ok := stored(t, st, "a"); ok {
+		t.Error("the old name is still in the bucket")
+	}
+}
+
 // Without the stored version nobody knows what is around a change.
 func TestNoZerosAroundAChange(t *testing.T) {
 	fx, st := seedFaulty(t, map[string][]byte{"a": []byte("0123456789")})
@@ -123,4 +234,33 @@ func TestNoZerosAroundAChange(t *testing.T) {
 	st.ClearFaults()
 	rpcRound(t, fx, "/a", os.O_RDWR, 5, io.SeekStart, []byte("x"))
 	wantStored(t, st, "a", "01234x6789")
+}
+
+func TestTruncateNow(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"a": []byte("0123456789")})
+	w := fx.b.w
+	f := &scaletest.Fault{Op: scaletest.OpPut}
+	st.Inject(f)
+	if _, err := w.TruncateNow(t.Context(), "/a", 3); err == nil {
+		t.Error("a truncate that was not stored reports success")
+	}
+	fired := f.Fired()
+	time.Sleep(300 * time.Millisecond)
+	if f.Fired() != fired {
+		t.Error("it is tried again")
+	}
+	got := make([]byte, 20)
+	ent := w.EntryFor("/a")
+	if n, err := w.ReadAt(ent, got, 0); err != io.EOF || string(got[:n]) != "0123456789" {
+		t.Errorf("in the drive: %q, %v", got[:n], err)
+	}
+	st.ClearFaults()
+	rpcRound(t, fx, "/a", os.O_RDWR, 5, io.SeekStart, []byte("x"))
+	wantStored(t, st, "a", "01234x6789")
+	if _, err := w.TruncateNow(t.Context(), "/a", 3); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := stored(t, st, "a"); string(got) != "012" {
+		t.Errorf("not stored at once: %q", got)
+	}
 }

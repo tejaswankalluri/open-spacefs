@@ -50,7 +50,6 @@ type Deps struct {
 const (
 	defaultCommitIdle = 3 * time.Second
 	defaultSweepEvery = 500 * time.Millisecond
-	maxDirtyAge       = 5 * time.Second // commit cadence under continuous writes
 	maxRenameRetries  = 3
 )
 
@@ -86,7 +85,7 @@ type Entry struct {
 	cr   atomic.Pointer[cache.CachedReader] // committed-data fallback; nil for new files
 
 	lastWrite  atomic.Int64 // unix nano of last mutation
-	dirtySince atomic.Int64 // unix nano staging began; 0 = clean
+	dirtySince atomic.Int64 // unix nano staging began; 0 = clean. Changed under subMu
 
 	// committing is held by a commit. Two at a time would both write the next
 	// version, and the older bytes could win.
@@ -139,8 +138,9 @@ func (w *Registry) sweepLoop() {
 	}
 }
 
-// sweep submits newly-complete blocks to the flusher and commits sessions by
-// idle or dirty-age policy. Errors log and retry next tick — nothing here may
+// sweep submits newly-complete blocks to the flusher and commits sessions that are
+// idle. Before that the file may be half copied, and half a file must not take the
+// place of the former version. Errors log and retry next tick — nothing here may
 // wedge the mount.
 func (w *Registry) sweep() {
 	ctx := context.Background()
@@ -151,12 +151,11 @@ func (w *Registry) sweep() {
 		}
 		w.submitComplete(ent)
 
-		dirty := ent.dirtySince.Load()
-		if dirty == 0 {
+		if ent.dirtySince.Load() == 0 {
 			continue
 		}
 		idle := now.UnixNano() - ent.lastWrite.Load()
-		if idle >= int64(w.d.CommitIdle) || now.UnixNano()-dirty >= int64(maxDirtyAge) {
+		if idle >= int64(w.d.CommitIdle) {
 			if _, err := w.commitEntry(ctx, ent); err != nil &&
 				!errors.Is(err, ErrRemoved) {
 				slog.Warn("ospacefs-writes: idle commit failed; will retry",
@@ -280,6 +279,36 @@ func (w *Registry) Truncate(ent *Entry, size int64) error {
 	return err
 }
 
+// TruncateNow resizes the file at p and uploads that. If the upload fails, the file is
+// as before, unless it has other changes that wait for one. This is for callers whose
+// program closes nothing afterwards, so that it is the only chance to tell it.
+func (w *Registry) TruncateNow(ctx context.Context, p string, size int64) (*Entry, error) {
+	ent, err := w.OpenWrite(p, os.O_RDWR)
+	if err != nil || ent == nil {
+		return nil, err
+	}
+	clean := ent.dirtySince.Load() == 0
+	if err := w.Truncate(ent, size); err != nil {
+		return ent, err
+	}
+	err = w.Flush(ctx, ent)
+	if err == nil || !clean {
+		return ent, err
+	}
+	ent.committing <- struct{}{}
+	defer func() { <-ent.committing }()
+	ent.subMu.Lock()
+	defer ent.subMu.Unlock()
+	if ent.dirtySince.Load() == 0 { // the sweeper has done it since
+		return ent, nil
+	}
+	if node, nerr := w.host.Tree().Resolve(w.host.Clean(p)); nerr == nil && node.File != nil {
+		ent.sess.Reset(node.File.Size)
+		ent.dirtySince.Store(0)
+	}
+	return ent, err
+}
+
 // ReadAt overlays staged/uploaded bytes onto committed data.
 func (w *Registry) ReadAt(ent *Entry, p []byte, off int64) (int, error) {
 	total := 0
@@ -357,7 +386,7 @@ func (w *Registry) Create(p string) (*Entry, error) {
 		slog.Warn("ospacefs-writes: create tree node", "path", clean, "err", aerr)
 	}
 	ent := w.getOrAdd(clean, sess)
-	w.Touch(ent)
+	w.mutate(ent) // an empty file is also one
 	slog.Info("ospacefs-writes: created", "space", w.space, "path", clean)
 	return ent, nil
 }
@@ -383,6 +412,7 @@ func (w *Registry) OpenWrite(p string, flag int) (*Entry, error) {
 				return nil, terr
 			}
 			ent0 := w.getOrAdd(clean, sess)
+			w.mutate(ent0) // so that it is tried again if this fails
 			if _, cerr := w.commitEntry(context.Background(), ent0); cerr != nil {
 				slog.Warn("ospacefs-writes: truncate commit",
 					"path", clean, "err", cerr)
@@ -441,7 +471,35 @@ func (w *Registry) Rename(oldPath, newPath string) error {
 		return nil
 	}
 
-	// POSIX replace semantics: drop the target first — both a committed
+	row, err := w.d.DB.GetFileByPath(w.space, strings.TrimPrefix(oldClean, "/"))
+	if err != nil {
+		return fs.ErrNotExist
+	}
+	newRow := row
+
+	// Without unsaved changes the bucket comes first: if that fails, the program is
+	// told and nothing has changed, here or there. Otherwise the new name goes there
+	// with the changes.
+	stored := false
+	if ent != nil {
+		ent.committing <- struct{}{}
+	}
+	if ent == nil || ent.dirtySince.Load() == 0 {
+		var version int64
+		version, err = w.rewriteManifestPath(row.FileUUID, newClean)
+		if version > 0 {
+			newRow.MVersion = version
+		}
+		stored = true
+	}
+	if ent != nil {
+		<-ent.committing
+	}
+	if err != nil {
+		return fmt.Errorf("rename %s: %w", oldClean, err)
+	}
+
+	// POSIX replace semantics: drop the target — both a committed
 	// tree entry and any uncommitted session living at the new path.
 	if ent := w.EntryFor(newClean); ent != nil {
 		ent.removed.Store(true) // its in-flight commit must not republish below
@@ -451,16 +509,15 @@ func (w *Registry) Rename(oldPath, newPath string) error {
 		_ = ent.sess.Release()
 	}
 	if tNode, terr := w.host.Tree().Resolve(newClean); terr == nil && !tNode.IsDir {
-		if rerr := w.RemoveFile(newClean, tNode); rerr != nil {
+		if rerr := w.removeFile(newClean, tNode, stored); rerr != nil {
 			return rerr
 		}
 	}
-
-	row, err := w.d.DB.GetFileByPath(w.space, strings.TrimPrefix(oldClean, "/"))
-	if err != nil {
-		return fs.ErrNotExist
+	if ent != nil && !stored {
+		// Before the old name goes, or a commit that ends now would bring it back.
+		ent.sess.SetPath(RelPath(newClean))
+		w.mutate(ent)
 	}
-	newRow := row
 	newRow.Path = strings.TrimPrefix(newClean, "/")
 	if uerr := w.d.DB.UpsertFile(newRow); uerr != nil {
 		return uerr
@@ -479,82 +536,76 @@ func (w *Registry) Rename(oldPath, newPath string) error {
 		delete(w.byPath, oldClean)
 		ent.path = newClean
 		w.byPath[newClean] = ent
-		ent.sess.SetPath(RelPath(newClean))
+		if stored {
+			ent.sess.SetPath(RelPath(newClean))
+		}
 	}
 	w.mu.Unlock()
 
 	w.host.InvalidateReaders(oldClean)
 	w.host.InvalidateReaders(newClean)
 
-	// Clean sessions must not leave the stored manifest pointing at the old
-	// path forever: rewrite it now. Dirty sessions defer to their commit.
-	if ent := w.EntryFor(newClean); ent == nil || ent.dirtySince.Load() == 0 {
-		if err := w.rewriteManifestPath(row.FileUUID, newClean); err != nil {
-			slog.Warn("ospacefs-writes: manifest path rewrite deferred",
-				"uuid", row.FileUUID, "err", err)
-		}
-	}
 	slog.Info("ospacefs-writes: renamed", "space", w.space,
 		"from", oldClean, "to", newClean)
 	return nil
 }
 
 // rewriteManifestPath bumps the stored manifest version purely to carry the
-// new Path field (block content untouched). Bounded retries; conflicts defer
-// to the sweeper like other races.
-func (w *Registry) rewriteManifestPath(uuidv, newPath string) error {
+// new Path field (block content untouched), and returns that version, or 0 for a
+// file that was never committed. Bounded retries.
+func (w *Registry) rewriteManifestPath(uuidv, newPath string) (int64, error) {
 	ctx := context.Background()
 	for attempt := 0; attempt < maxRenameRetries; attempt++ {
 		rc, err := w.host.Store().Get(ctx, proto.ManifestKey(w.space, uuidv), 0, -1)
 		if err != nil {
 			if store.IsNotFound(err) {
-				return nil // never committed; nothing stored to rewrite
+				return 0, nil // never committed; nothing stored to rewrite
 			}
-			return err
+			return 0, err
 		}
 		man, derr := proto.Decode(rc)
 		rc.Close()
 		if derr != nil {
-			return derr
+			return 0, derr
 		}
 		man.Path = strings.TrimPrefix(newPath, "/")
 		man.Version++
 		var buf bytes.Buffer
 		if err := man.Encode(&buf); err != nil {
-			return err
+			return 0, err
 		}
 		if err := w.host.Store().Put(ctx, proto.ManifestKey(w.space, uuidv),
 			bytes.NewReader(buf.Bytes()), int64(buf.Len())); err != nil {
-			return err
+			return 0, err
 		}
 		conf, err := w.host.Store().Get(ctx, proto.ManifestKey(w.space, uuidv), 0, -1)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		got, derr := proto.Decode(conf)
 		conf.Close()
 		if derr != nil {
-			return derr
+			return 0, derr
 		}
 		if got.Version == man.Version {
 			if w.d.Journal != nil {
 				_ = w.d.Journal.ManifestCommitted(w.space, uuidv, man.Version)
 			}
-			if row, gerr := w.d.DB.GetFileByPath(w.space,
-				strings.TrimPrefix(newPath, "/")); gerr == nil {
-				row.MVersion = man.Version
-				_ = w.d.DB.UpsertFile(row)
-				_ = w.host.Tree().AddFile(row)
-			}
-			return nil
+			return man.Version, nil
 		}
 	}
-	return fmt.Errorf("rename manifest rewrite conflicted %d times", maxRenameRetries)
+	return 0, fmt.Errorf("rename manifest rewrite conflicted %d times", maxRenameRetries)
 }
 
 // removeFile unlinks a file: release any active session, delete its manifest,
 // meta row, and tree leaf, and queue orphaned block keys for GC.
 func (w *Registry) RemoveFile(clean string, node *fscore.Node) error {
+	return w.removeFile(clean, node, false)
+}
+
+// removeFile does it here even if the bucket fails when another file has replaced it
+// there: of two with one name the newer counts.
+func (w *Registry) removeFile(clean string, node *fscore.Node, replaced bool) error {
 	if node.File == nil {
 		return fs.ErrNotExist
 	}
@@ -576,7 +627,11 @@ func (w *Registry) RemoveFile(clean string, node *fscore.Node) error {
 	if err := w.host.Store().Delete(context.Background(),
 		proto.ManifestKey(w.space, node.File.UUID)); err != nil &&
 		!store.IsNotFound(err) {
-		return err
+		if !replaced {
+			return err
+		}
+		slog.Warn("ospacefs-writes: a replaced file stays in the bucket",
+			"path", clean, "uuid", node.File.UUID, "err", err)
 	}
 	if err := w.d.DB.DeleteFile(w.space, strings.TrimPrefix(clean, "/")); err != nil {
 		return err
@@ -685,6 +740,8 @@ func (w *Registry) Touch(ent *Entry) {
 func (w *Registry) mutate(ent *Entry) {
 	now := time.Now().UnixNano()
 	ent.lastWrite.Store(now)
+	ent.subMu.Lock()
+	defer ent.subMu.Unlock()
 	if ent.dirtySince.Load() == 0 {
 		ent.dirtySince.Store(now)
 	}
@@ -719,6 +776,7 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	seq := ent.sess.Seq()
 	if ent.removed.Load() {
 		// The entry was unlinked before this commit started (possibly via a
 		// stale snapshot pointer); committing would resurrect the file.
@@ -746,7 +804,7 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 	row := meta.FileRow{
 		FileUUID: man.FileUUID,
 		Space:    man.Space,
-		Path:     man.Path,
+		Path:     ent.sess.Path(), // it may have been renamed since
 		Size:     man.Size,
 		Mtime:    man.MtimeUnix,
 		MVersion: man.Version,
@@ -765,10 +823,10 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 	// Cached readers hold the old version; force re-open on next read.
 	w.host.InvalidateReaders(ent.path)
 	ent.cr.Store(w.readerFor(ent.path))
-	if ent.dirtySince.Load() != 0 {
+	ent.subMu.Lock()
+	if ent.sess.Seq() == seq { // what came in the meantime needs another commit
 		ent.dirtySince.Store(0)
 	}
-	ent.subMu.Lock()
 	ent.submitted = make(map[int64]uint32)
 	ent.subMu.Unlock()
 	return res, nil

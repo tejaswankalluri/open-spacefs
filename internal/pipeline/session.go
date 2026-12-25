@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -83,6 +84,7 @@ type Session struct {
 	blocks map[int64]*block
 	spill  *os.File
 	closed bool
+	seq    uint64 // counts changes of the bytes, the size and the path
 }
 
 // SetBackfill installs the committed-data seeding hook (NFS layer). Must be
@@ -111,7 +113,16 @@ func (s *Session) Path() string { return s.path.Load().(string) }
 func (s *Session) SetPath(p string) {
 	s.mu.Lock()
 	s.path.Store(p)
+	s.seq++
 	s.mu.Unlock()
+}
+
+// Seq returns a number that every change raises. A commit has everything only if it
+// is still the same afterwards.
+func (s *Session) Seq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
 }
 
 // BlockSize returns the fixed block size staging was opened with.
@@ -368,6 +379,7 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 	if s.closed {
 		return 0, ErrClosed
 	}
+	s.seq++
 	total := 0
 	for total < len(p) {
 		cur := off + int64(total)
@@ -538,6 +550,7 @@ func (s *Session) Truncate(n int64) error {
 	if s.closed {
 		return ErrClosed
 	}
+	s.seq++
 	for {
 		lw := s.lowWater.Load()
 		if n >= lw || s.lowWater.CompareAndSwap(lw, n) {
@@ -562,6 +575,18 @@ func (s *Session) Truncate(n int64) error {
 	}
 	s.size = n
 	return nil
+}
+
+// Reset forgets all changes. size is that of the committed version.
+func (s *Session) Reset(size int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	for idx, b := range s.blocks {
+		s.dropBlockLocked(idx, b)
+	}
+	s.size, s.baseSize = size, size
+	s.lowWater.Store(math.MaxInt64)
 }
 
 // dropBlockLocked frees a block entirely. Spilled bytes are not punched out;

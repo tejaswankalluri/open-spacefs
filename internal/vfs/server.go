@@ -117,19 +117,25 @@ func (s *server) SetInodeAttributes(ctx context.Context, op *fuseops.SetInodeAtt
 		if n.IsDir {
 			return syscall.EISDIR
 		}
-		ent := s.writes.EntryFor(p)
-		if ent == nil {
+		var ent *writes.Entry
+		if op.Handle != nil && *op.Size != 0 {
+			// The program has the file open, so close tells it whether this worked.
 			ent, err = s.writes.OpenWrite(p, os.O_RDWR)
-			if err != nil || ent == nil {
-				return fuseErr(err)
+			if err == nil && ent != nil {
+				err = s.writes.Truncate(ent, int64(*op.Size))
 			}
+		} else {
+			ent, err = s.writes.TruncateNow(ctx, p, int64(*op.Size))
 		}
-		if err := s.writes.Truncate(ent, int64(*op.Size)); err != nil {
+		if err != nil || ent == nil {
 			return fuseErr(err)
 		}
-		// Destructive truncates on NFS commit immediately; mirror that.
-		if *op.Size == 0 {
-			_ = s.writes.Flush(ctx, ent)
+		if op.Handle != nil {
+			s.mu.Lock()
+			if h := s.files[*op.Handle]; h != nil {
+				h.ent = ent
+			}
+			s.mu.Unlock()
 		}
 	}
 	if op.Mtime != nil && !n.IsDir && n.File != nil {
