@@ -43,6 +43,7 @@ This will produce the `ospacefs` CLI binary in the `bin/` directory. You can mov
    ospacefs spaces list
    ospacefs mount my-space-name  # Mounts to ~/OpenSpaceFS/my-space-name
    ```
+   A name that is not in the bucket yet becomes a new drive of the old format. On Linux, run `ospacefs create NAME` first to get the [new one](#drives-of-the-new-storage-format).
 4. **Check Status & Unmount**:
    ```bash
    ospacefs status
