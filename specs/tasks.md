@@ -849,9 +849,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   tests found three that depended on timing or order, all with Go 1.26 too: `TestDiskFaultsPassThrough`
   and `TestReadReleased` are repaired; `twoFolders` (`TestFoldAsSent`)
   as well (0daa698).
-- [ ] T6-D42 `unmount` once said that the daemon was still running (exit code 1), although it had
-  uploaded everything and ended (TestV3CrashCreate/after_24, 1 of 4 runs, 2026-12-26). Perhaps two
-  looks at /proc in `internal/daemonctl` that disagree while the process ends. Nothing is lost.
+- [x] T6-D42 `unmount` sometimes said that the daemon was still running (exit code 1), although it had
+  uploaded everything and ended. **Done 2026-12-26** (e08e8ee). The threads that were left were counted
+  in the list /proc/PID/task; if one ends while it is read, the kernel leaves out those after it.
+  Now the number comes from /proc/PID/stat, with the state. Later: a message that fits if the path
+  of the socket is too long (a very long XDG_RUNTIME_DIR); `systemProcKilled` reads the same list.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
