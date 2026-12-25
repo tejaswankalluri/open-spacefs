@@ -449,6 +449,71 @@ func TestLateFolderReplaces(t *testing.T) {
 	}
 }
 
+// TestLateFolderRemove: a new folder that was removed again cannot be read for a while.
+// Meanwhile the user makes a folder of that name and saves a file in it. The removal goes
+// first, as what the file was sent with is taken. The file must get into the log all the
+// same, and the user be told where.
+func TestLateFolderRemove(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		x := m.save(root, "keep", nil)
+		m.flush()
+		b.down.Store(true)
+		m.mkdir(root, "p")
+		check(t, m.in.Remove(bg, root, "p", true))
+		m.crash()
+		undo := spoil(t, m, ofType(recCreate))
+		check(t, m.start(&gate{}))
+		m.mkdir(root, "p")
+		b.down.Store(false)
+		time.Sleep(time.Minute)
+		b.down.Store(true)
+		m.save(m.lookup(root, "p").Ino, "work", []byte("work"))
+		m.crash()
+		undo()
+		check(t, m.start(&gate{}))
+		both := false // are to be sent
+		old := m.in.cfg.OnEvent
+		m.in.cfg.OnEvent = func(e Event) {
+			old(e)
+			m.in.mu.Lock()
+			defer m.in.mu.Unlock()
+			n := 0
+			for _, s := range m.in.steps {
+				if s.state == stepPending && (s.kind == stepRemove || s.kind == stepCreate) {
+					n++
+				}
+			}
+			both = both || n == 2 && len(m.in.late) == 0
+			checkTouch(m.in)
+		}
+		took := false
+		m.onSubmit = func(r *metalog.Request) {
+			if c, ok := r.Ops[0].(*metalog.Create); ok && c.Inode.Name == "work" && !took {
+				took = true
+				c := *c
+				c.Inode.Ino = x
+				r.Ops = []metalog.Op{&c}
+			}
+		}
+		b.down.Store(false)
+		m.flush()
+		check(t, m.log.CatchUp(bg))
+		if !both {
+			t.Error("the removal and the new file were not waiting together")
+		}
+		all := logTree(t, b)
+		if all["p (conflict me 2000-01-01)/work"] == "" {
+			t.Errorf("the log has %v", all)
+		}
+		if s := diff(m.seen(), all); s != "" {
+			t.Error(s)
+		}
+		if !slices.ContainsFunc(m.takeEvents(), func(e Event) bool { return e.Kind == Conflict && e.Name == "work" }) {
+			t.Error("the user was not told")
+		}
+	})
+}
+
 // TestLateNewFile: a new file cannot be read for a while. Meanwhile the user makes another
 // one of its name. Then it is renamed and written to, cannot be read again, and the other
 // one is removed. Whether a process creates it under its first or its last name, it

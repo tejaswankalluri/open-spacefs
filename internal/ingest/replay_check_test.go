@@ -317,7 +317,7 @@ func touch(g *Ingest, a, b *step) string {
 
 // checkTouch panics if two changes that have something in common can go in any order.
 // What is in a commit on its way goes before all that is not: nothing else is sent until
-// that has its outcome. A folder of which a record was set aside is left out: while it
+// that has its outcome. A folder of which a record was ever set aside is left out: while it
 // was, the user could go on in a folder that a late rename wants to replace. The log only
 // does that if the folder is empty and has the very name that the rename is about, and the
 // late one has a conflict name, see TestLateFolderReplaces.
@@ -325,7 +325,13 @@ func checkTouch(g *Ingest) {
 	late := map[uint64]bool{}
 	if mem := memOf(g.cfg.WAL); mem != nil {
 		mem.mu.Lock()
-		for seq := range g.late {
+		if mem.late == nil {
+			mem.late = map[uint64]bool{}
+		}
+		for seq := range g.late { // no longer once the folder has landed, see seen
+			mem.late[seq] = true
+		}
+		for seq := range mem.late {
 			if r := mem.recs[seq]; r != nil {
 				id, _ := parseIDs(r.Header)
 				late[id] = true
