@@ -171,7 +171,7 @@ func (p *tab) js(expression string) string {
 func (p *tab) until(expression string) {
 	p.t.Helper()
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if p.js("Boolean("+expression+")") == "true" {
+		if p.js("(() => { try { return Boolean("+expression+") } catch { return false } })()") == "true" { // the page may not be there yet
 			return
 		}
 		if time.Now().After(end) {
