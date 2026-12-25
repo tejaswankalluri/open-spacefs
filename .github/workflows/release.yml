@@ -1,0 +1,76 @@
+# A pushed tag like v0.1.0 becomes a release, if all tests pass. Started by hand it runs the
+# tests and builds the files, and publishes nothing: do that before a tag.
+#
+# It uses no actions of others, so there is nothing to pin: gh and git are on the runner, and
+# go fetches the version that go.mod names and checks it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+env:
+  GOTOOLCHAIN: auto
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Get the source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh repo clone "$GITHUB_REPOSITORY" . -- --quiet --depth 1 --branch "$GITHUB_REF_NAME"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+      - name: Install FUSE
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy fuse3
+      - name: Look at the code
+        run: |
+          test -z "$("$(go env GOROOT)/bin/gofmt" -l .)" # that of go.mod
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./...
+      - name: Test
+        run: go test -timeout 40m ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # only to publish
+    steps:
+      - name: Get the source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh repo clone "$GITHUB_REPOSITORY" . -- --quiet --depth 1 --branch "$GITHUB_REF_NAME"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+      - name: Build the files
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=v0.0.0-try; fi
+          make release VERSION="$version"
+          cd "dist/$version"
+          sha256sum -c checksums.txt
+          tar -xzf "open-spacefs_${version}_linux_amd64.tar.gz" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/open-spacefs_${version}_linux_amd64/ospacefs" --version)" = "ospacefs $version"
+      - name: Publish
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          kind=()
+          case $GITHUB_REF_NAME in *-*) kind=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${kind[@]}" \
+            "dist/$GITHUB_REF_NAME"/* install.sh

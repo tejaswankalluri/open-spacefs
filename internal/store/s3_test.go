@@ -4,7 +4,7 @@ package store
 
 // Integration tests against a real S3-compatible endpoint (Cloudflare R2 in
 // development, ADR-011). Skipped unless SPACEFS_ENDPOINT and SPACEFS_BUCKET
-// are set. Run: make test-integration
+// are set, or in the file that SPACEFS_ENV_FILE names. Run: make test-integration
 
 import (
 	"bytes"
@@ -24,10 +24,8 @@ import (
 func openTestBackend(t *testing.T) *S3 {
 	t.Helper()
 	cfg := config.Defaults().Storage
-	for _, p := range []string{".env", "../../.env"} {
-		if _, err := config.LoadDotEnv(p); err != nil {
-			t.Fatalf("load %s: %v", p, err)
-		}
+	if err := config.LoadEnvFile(); err != nil {
+		t.Fatal(err)
 	}
 	cfg.ApplyEnv(os.LookupEnv)
 	if cfg.Endpoint == "" || cfg.Bucket == "" {

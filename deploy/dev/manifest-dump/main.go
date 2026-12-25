@@ -11,7 +11,9 @@ import (
 )
 
 func main() {
-	config.LoadDotEnv(".env")
+	if err := config.LoadEnvFile(); err != nil {
+		panic(err)
+	}
 	cfg := config.Defaults().Storage
 	cfg.ApplyEnv(os.LookupEnv)
 	b, err := store.OpenS3(cfg)

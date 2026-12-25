@@ -321,7 +321,9 @@ func TestV3Twice(t *testing.T) {
 		t.Errorf("%v: %s", err, out)
 	}
 	must(t, write(c.path("a"), []byte("a"), false))
-	_ = exec.Command("fusermount3", "-u", c.mnt).Run()
+	if out, err := exec.Command("fusermount3", "-u", c.mnt).CombinedOutput(); err != nil {
+		t.Fatalf("fusermount3: %v: %s", err, out)
+	}
 	eventually(t, "the end", 20*time.Second, func() bool { return !c.has("unsent") })
 }
 
@@ -574,10 +576,12 @@ func TestV3MountFails(t *testing.T) {
 	must(t, write(c.path("a"), []byte("a"), false))
 	c.run(0, []string{"unmount", testSpace, "--wait", "1s"}, "not uploaded yet")
 	must(t, os.Remove(filepath.Join(c.folder(), "unsent")))
-	env := c.env
+	env, broken := c.env, filepath.Join(c.dir, "broken")
+	must(t, os.Mkdir(broken, 0o700))
+	must(t, os.WriteFile(filepath.Join(broken, "fusermount3"), []byte("#!/bin/sh\nexit 1\n"), 0o700))
 	for i, kv := range c.env {
 		if strings.HasPrefix(kv, "PATH=") {
-			c.env = append(append(append([]string{}, env[:i]...), "PATH="+c.dir), env[i+1:]...)
+			c.env = append(append(append([]string{}, env[:i]...), "PATH="+broken), env[i+1:]...)
 		}
 	}
 	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "ospacefs logs "+testSpace)

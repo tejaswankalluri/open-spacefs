@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -107,31 +108,80 @@ func TestApplyEnv(t *testing.T) {
 	}
 }
 
-func TestLoadDotEnv(t *testing.T) {
-	dir := t.TempDir()
-	p := writeTemp(t, ".env", `
-# comment
-SPACEFS_TEST_A=hello
-SPACEFS_TEST_B="quoted value"
-MALFORMED LINE
-`)
+// unset takes variables away until the end of the test.
+func unset(t *testing.T, names ...string) {
+	for _, name := range names {
+		t.Setenv(name, "") // so that it is put back
+		os.Unsetenv(name)
+	}
+}
+
+func TestLoadEnvFile(t *testing.T) {
+	others := []string{"LD_PRELOAD", "XDG_STATE_HOME", "HTTPS_PROXY", "FOO", "MY_SPACEFS_BUCKET"}
+	names := []string{"SPACEFS_TEST_A", "SPACEFS_TEST_B", "SPACEFS_TEST_C", "SPACEFS_TEST_D"}
+	unset(t, append(names, others...)...)
+	path := os.Getenv("PATH")
 	t.Setenv("SPACEFS_TEST_B", "preset")
+	p := writeTemp(t, "env", "# comment\nSPACEFS_TEST_A=hello\r\nSPACEFS_TEST_B=file\nSPACEFS_TEST_C=\"quoted value\"\nexport SPACEFS_TEST_D=mine\n"+
+		"LD_PRELOAD=./p.so\nXDG_STATE_HOME=/nonexistent\nPATH=.\nexport HTTPS_PROXY=http://x\nexport FOO=bar\nMY_SPACEFS_BUCKET=x\nno line at all\n=\n")
+	t.Setenv(envFile, p)
+	if err := LoadEnvFile(); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"hello", "preset", "quoted value", "mine"} {
+		if got := os.Getenv(names[i]); got != want {
+			t.Errorf("%s = %q, want %q", names[i], got, want)
+		}
+	}
+	for _, name := range others {
+		if v, set := os.LookupEnv(name); set {
+			t.Errorf("%s=%s", name, v)
+		}
+	}
+	if os.Getenv("PATH") != path {
+		t.Error("PATH has changed")
+	}
+	if v := os.Getenv(envFile); v != "" {
+		t.Errorf("the daemon would read %s again", v)
+	}
 
-	n, err := LoadDotEnv(p)
-	if err == nil {
-		t.Fatal("expected error for malformed line")
+	// Whoever names a file wants it to be used.
+	bad := writeTemp(t, "bad", "SPACEFS_TEST E=very-secret\n")
+	for _, p := range []string{bad, filepath.Join(t.TempDir(), "missing"), t.TempDir()} {
+		t.Setenv(envFile, p)
+		if err := LoadEnvFile(); err == nil || !strings.Contains(err.Error(), p) || strings.Contains(err.Error(), "very-secret") {
+			t.Errorf("%s: %v", p, err)
+		}
 	}
-	if n != 1 {
-		t.Errorf("applied before error = %d, want 1", n)
-	}
-	if got := os.Getenv("SPACEFS_TEST_A"); got != "hello" {
-		t.Errorf("A = %q", got)
-	}
-	if got := os.Getenv("SPACEFS_TEST_B"); got != "preset" {
-		t.Errorf("B overridden: %q", got)
-	}
+}
 
-	if n, err := LoadDotEnv(filepath.Join(dir, "missing.env")); err != nil || n != 0 {
-		t.Errorf("missing file should be a no-op, got n=%d err=%v", n, err)
+// Nobody has named the .env in the current folder.
+func TestStrayEnvFile(t *testing.T) {
+	unset(t, envFile, "SPACEFS_BUCKET")
+	for text, want := range map[string]bool{
+		"": false,
+		"FOO=bar\nexport X=y\nMY_SPACEFS_BUCKET=x": false,
+		"FOO=bar\nexport SPACEFS_BUCKET=theirs\n":  true,
+	} {
+		t.Chdir(t.TempDir())
+		if err := os.WriteFile(".env", []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := LoadEnvFile(); err != nil || os.Getenv("SPACEFS_BUCKET") != "" {
+			t.Errorf("%q: used, or %v", text, err)
+		}
+		if got := StrayEnvFile(); got != want {
+			t.Errorf("%q: %v", text, got)
+		}
+	}
+	t.Chdir(t.TempDir())
+	if StrayEnvFile() {
+		t.Error("without a file")
+	}
+	if err := os.Mkdir(".env", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if StrayEnvFile() {
+		t.Error("with a folder")
 	}
 }

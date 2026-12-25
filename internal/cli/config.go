@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -92,7 +95,8 @@ func (c *ConfigSetCmd) Run(ctx *Context) error {
 		return err
 	}
 	if ctx.JSON {
-		return ctx.printJSON(map[string]string{"path": path, "key": c.Key, "value": c.Value})
+		value, _ := cfg.GetField(c.Key, false) // not the secret
+		return ctx.printJSON(map[string]string{"path": path, "key": c.Key, "value": value})
 	}
 	ctx.println("set %s (saved %s)", c.Key, path)
 	return nil
@@ -105,16 +109,13 @@ func (c *ConfigVerifyCmd) Run(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
-		return exitf(ExitNotConfigured, "storage not configured: set storage.endpoint/bucket (ospacefs config set) or SPACEFS_* env")
-	}
-	b, err := store.OpenS3(cfg.Storage)
-	if err != nil {
+	if err := requireStorage(cfg); err != nil {
 		return err
 	}
-	defer b.Close()
-	if err := b.Probe(context.Background()); err != nil {
-		return fmt.Errorf("probe %s: %w", cfg.Storage.Bucket, err)
+	run, stop := interruptible()
+	defer stop()
+	if err := verify(run, cfg.Storage); err != nil {
+		return err
 	}
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{
@@ -127,6 +128,24 @@ func (c *ConfigVerifyCmd) Run(ctx *Context) error {
 	return nil
 }
 
+// verifyWait is for a network that swallows everything.
+const verifyWait = 45 * time.Second
+
+// verify asks the bucket whether it is there and takes the key.
+func verify(ctx context.Context, s config.Storage) error {
+	b, err := store.OpenS3(s)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	ctx, cancel := context.WithTimeout(ctx, verifyWait)
+	defer cancel()
+	if err := b.Probe(ctx); err != nil {
+		return fmt.Errorf("probe %s: %w", s.Bucket, err)
+	}
+	return nil
+}
+
 func configPath(ctx *Context) (string, error) {
 	if ctx.ConfigFile != "" {
 		return ctx.ConfigFile, nil
@@ -134,45 +153,30 @@ func configPath(ctx *Context) (string, error) {
 	return config.UserConfigPath()
 }
 
+// loadConfigForEdit returns what is in the file, without the environment.
 func loadConfigForEdit(ctx *Context) (*config.Config, string, error) {
-	if _, err := config.LoadDotEnv(".env"); err != nil {
-		return nil, "", err
-	}
 	path, err := configPath(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	cfg := config.Defaults()
-	_, err = os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, "", err
-		}
-	} else {
-		loaded, err := config.Load(path)
-		if err != nil {
-			return nil, "", err
-		}
-		cfg = *loaded
+	cfg, err := config.Read(path)
+	if errors.Is(err, os.ErrNotExist) {
+		cfg, err = config.Read("")
 	}
-	return &cfg, path, nil
+	return cfg, path, err
 }
 
 func loadEffective(ctx *Context) (*config.Config, error) {
-	if _, err := config.LoadDotEnv(".env"); err != nil {
+	if err := config.LoadEnvFile(); err != nil {
 		return nil, err
 	}
-	path := ctx.ConfigFile
-	return config.LoadEffective(path)
+	return config.LoadEffective(ctx.ConfigFile)
 }
 
 // requireStorage ensures endpoint/bucket/creds exist.
 func requireStorage(cfg *config.Config) error {
-	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
-		return exitf(ExitNotConfigured, "storage not configured")
-	}
-	if cfg.Storage.AccessKeyID == "" {
-		return exitf(ExitNotConfigured, "missing storage credentials")
+	if s := cfg.Storage; s.Endpoint == "" || s.Bucket == "" || s.AccessKeyID == "" {
+		return &ExitError{ExitNotConfigured, messages.NotConfigured(config.StrayEnvFile())}
 	}
 	return nil
 }

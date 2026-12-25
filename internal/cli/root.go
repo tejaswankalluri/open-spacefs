@@ -52,9 +52,12 @@ type Globals struct {
 type Root struct {
 	Globals
 
+	ShowVersion kong.VersionFlag `name:"version" help:"Print version"`
+
+	Setup   SetupCmd   `cmd:"" help:"Ask for the bucket and its access key, and save them"`
 	Config  ConfigCmd  `cmd:"" help:"Get/set persisted configuration"`
 	Spaces  SpacesCmd  `cmd:"" help:"Discover spaces in the configured bucket"`
-	Mount   MountCmd   `cmd:"" help:"Mount a space (supervises ospacefsd)"`
+	Mount   MountCmd   `cmd:"" help:"Mount a space"`
 	Unmount UnmountCmd `cmd:"" help:"Unmount and stop the daemon"`
 	Logs    LogsCmd    `cmd:"" help:"Tail daemon logs"`
 	Status  StatusCmd  `cmd:"" help:"Mounted spaces and cache stats"`
@@ -75,6 +78,7 @@ func SetVersion(v string) { Version = v }
 // Context is passed to Kong Run methods.
 type Context struct {
 	*Globals
+	Stdin  *os.File
 	Stdout io.Writer
 	Stderr io.Writer
 }
@@ -87,7 +91,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		kong.Description("Open-SpaceFS control CLI — configure storage, discover spaces, mount drives."),
 		kong.UsageOnError(),
 		kong.ConfigureHelp(kong.HelpOptions{Compact: true}),
-		kong.Vars{"version": Version},
+		kong.Vars{"version": "ospacefs " + Version}, // for the flag
+		kong.Writers(stdout, stderr),
 	)
 	if err != nil {
 		fmt.Fprintf(stderr, "ospacefs: %v\n", err)
@@ -98,7 +103,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ospacefs: %v\n", err)
 		return ExitUsage
 	}
-	ctx := &Context{Globals: &root.Globals, Stdout: stdout, Stderr: stderr}
+	ctx := &Context{Globals: &root.Globals, Stdin: os.Stdin, Stdout: stdout, Stderr: stderr}
 	if err := kctx.Run(ctx); err != nil {
 		var said *messages.Error
 		if errors.As(err, &said) && ctx.JSON {

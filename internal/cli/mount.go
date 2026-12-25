@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
-	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
@@ -18,13 +18,16 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
-// MountCmd mounts a space by supervising ospacefsd.
+// MountCmd mounts a space by supervising its daemon.
 type MountCmd struct {
 	Space string `arg:"" help:"Space name to mount"`
 	At    string `name:"at" help:"Mountpoint directory (default: ~/OpenSpaceFS/<space>)" type:"path"`
 }
 
 func (c *MountCmd) Run(ctx *Context) error {
+	if err := checkFUSE(); err != nil {
+		return err
+	}
 	cfg, err := loadEffective(ctx)
 	if err != nil {
 		return err
@@ -39,10 +42,14 @@ func (c *MountCmd) Run(ctx *Context) error {
 			return err
 		}
 	}
-	// Persist effective config to a temp path the daemon can read, or use user config.
-	cfgPath, err := ensureDaemonConfig(ctx, cfg)
+	// The daemon reads the same file. What the variables say it gets from this process, so
+	// nothing of that is ever written down.
+	cfgPath, err := configPath(ctx)
 	if err != nil {
 		return err
+	}
+	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
+		cfgPath = ""
 	}
 	state, err := daemonctl.StateDir()
 	if err != nil {
@@ -87,16 +94,25 @@ func (c *MountCmd) Run(ctx *Context) error {
 	return nil
 }
 
-func ensureDaemonConfig(ctx *Context, cfg *config.Config) (string, error) {
-	path, err := configPath(ctx)
-	if err != nil {
-		return "", err
+var fuseDevice = "/dev/fuse" // tests change it
+
+// checkFUSE says what is missing for a mount on Linux.
+func checkFUSE() error {
+	if goos != "linux" {
+		return nil
 	}
-	// Always rewrite so env-applied values land in the file the daemon reads.
-	if err := config.Save(path, cfg); err != nil {
-		return "", err
+	if _, err := os.Stat(fuseDevice); errors.Is(err, os.ErrNotExist) {
+		return messages.NoFUSE("/dev/fuse")
 	}
-	return path, nil
+	if os.Geteuid() == 0 { // it needs no helper
+		return nil
+	}
+	for _, helper := range []string{"fusermount3", "fusermount"} {
+		if _, err := exec.LookPath(helper); err == nil {
+			return nil
+		}
+	}
+	return messages.NoFUSE("fusermount3")
 }
 
 // UnmountCmd stops a supervised daemon.

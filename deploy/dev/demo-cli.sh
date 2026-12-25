@@ -15,6 +15,9 @@ cd "$REPO"
 SPACE="${SPACE_NAME:-m2bench}"
 MP="${HOME}/OpenSpaceFS/${SPACE}"
 CLI="${REPO}/bin/ospacefs"
+if [ -z "${SPACEFS_ENV_FILE:-}" ] && [ -f .env ]; then
+  export SPACEFS_ENV_FILE="$REPO/.env"
+fi
 
 log() { printf '\n== %s ==\n' "$*"; }
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }

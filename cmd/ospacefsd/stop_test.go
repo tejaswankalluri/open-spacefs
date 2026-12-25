@@ -29,6 +29,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/cli"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/testenv"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
@@ -44,7 +45,7 @@ func TestMain(m *testing.M) {
 	case "ospacefs":
 		cli.Main()
 	}
-	os.Exit(m.Run())
+	os.Exit(testenv.Run(m))
 }
 
 const (
@@ -230,14 +231,7 @@ func newRig(t *testing.T) *rig {
 	}
 	dir := t.TempDir()
 	r := &rig{t: t, b: newBucket(t), config: filepath.Join(dir, "config.yaml"), cache: filepath.Join(dir, "cache"), mnt: filepath.Join(dir, "mnt")}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(exe, filepath.Join(dir, "ospacefsd")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	r.b.objects["spaces/"+testSpace+"/files/.keep"] = nil // so it is an old drive, and mount takes it
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	for _, kv := range os.Environ() { // nothing of a real setup

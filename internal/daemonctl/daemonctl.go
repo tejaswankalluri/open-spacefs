@@ -117,27 +117,6 @@ func FreePort() (string, error) {
 	return addr, nil
 }
 
-// FindDaemon returns the path to ospacefsd (sibling of current binary, then PATH).
-func FindDaemon() (string, error) {
-	exe, err := os.Executable()
-	if err == nil {
-		sibling := filepath.Join(filepath.Dir(exe), "ospacefsd")
-		if st, err := os.Stat(sibling); err == nil && !st.IsDir() {
-			return sibling, nil
-		}
-		// When running via go run / tests, prefer bin/ next to module if present.
-	}
-	if p, err := exec.LookPath("ospacefsd"); err == nil {
-		return p, nil
-	}
-	// Dev convenience: ./bin/ospacefsd from cwd.
-	if st, err := os.Stat("bin/ospacefsd"); err == nil && !st.IsDir() {
-		abs, _ := filepath.Abs("bin/ospacefsd")
-		return abs, nil
-	}
-	return "", fmt.Errorf("ospacefsd not found (place it next to ospacefs or on PATH)")
-}
-
 // FetchStatus GETs /v1/status JSON into dest (map or struct via json).
 func FetchStatus(adminAddr string, dest any) error {
 	client := &http.Client{Timeout: 2 * time.Second}

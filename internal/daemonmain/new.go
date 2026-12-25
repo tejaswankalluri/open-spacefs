@@ -1,7 +1,8 @@
-package main
+package daemonmain
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -15,6 +16,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
+	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/vfs"
@@ -72,6 +74,19 @@ func runNew(ctx context.Context, start *daemon.Start, cfg *config.Config, l *slo
 	if no := messages.ForKind(info, false); no != nil {
 		b.Close()
 		return fail(no.Message)
+	}
+	if info.Kind == spaces.None && runtime.GOOS == "linux" { // a Mac has only old drives
+		// An old drive that never uploaded anything looks the same. What it has left after a
+		// crash is taken care of by the old way alone.
+		left, dir, err := pipeline.Left(cfg.Cache.Dir, o.Space, false)
+		if err != nil {
+			b.Close()
+			return true, fmt.Errorf("cannot tell whether there are files of an old drive in %s: %w", dir, err)
+		}
+		if left == 0 {
+			b.Close()
+			return fail(messages.NoDrive(o.Space, s.Bucket).Message)
+		}
 	}
 	if info.Kind != spaces.V3 {
 		signal.Stop(signals)

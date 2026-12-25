@@ -1,6 +1,6 @@
 // Command seed uploads a synthetic demo space to the configured bucket:
-// spaces/<space>/{files/*.manifest.json, blocks/*}. Run from repo root
-// (reads .env). Idempotent: identical content produces identical block keys.
+// spaces/<space>/{files/*.manifest.json, blocks/*}. The bucket is
+// that of the variables SPACEFS_*, or of the file in SPACEFS_ENV_FILE. Idempotent: identical content produces identical block keys.
 package main
 
 import (
@@ -24,7 +24,7 @@ func main() {
 	bs := flag.Int64("block-size", int64(4)<<20, "block size in bytes")
 	flag.Parse()
 
-	if _, err := config.LoadDotEnv(".env"); err != nil {
+	if err := config.LoadEnvFile(); err != nil {
 		fatal(err)
 	}
 	cfg := config.Defaults().Storage

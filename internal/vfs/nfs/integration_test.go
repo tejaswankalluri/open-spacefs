@@ -3,7 +3,7 @@
 package nfs
 
 // Reproduces kernel-style random-offset reads directly against the backend,
-// bypassing NFS, to isolate EIO sources. Requires SPACEFS_* env (.env).
+// bypassing NFS, to isolate EIO sources. Requires SPACEFS_* env, or SPACEFS_ENV_FILE.
 
 import (
 	"bytes"
@@ -24,7 +24,7 @@ import (
 
 func TestIntegrationRandomOffsetsAgainstR2(t *testing.T) {
 	cfg := config.Defaults()
-	if _, err := config.LoadDotEnv("../../../.env"); err != nil {
+	if err := config.LoadEnvFile(); err != nil {
 		t.Fatal(err)
 	}
 	cfg.Storage.ApplyEnv(os.LookupEnv)

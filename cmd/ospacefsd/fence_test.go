@@ -17,6 +17,7 @@ func TestFencedDrive(t *testing.T) {
 	r := newRig(t)
 	block := proto.BlockKey(testSpace, strings.Repeat("0", 64))
 	r.b.mu.Lock()
+	clear(r.b.objects)
 	r.b.objects[fence.Key(testSpace)] = []byte(fence.Body)
 	r.b.objects[block] = []byte("unused")
 	r.b.mu.Unlock()
