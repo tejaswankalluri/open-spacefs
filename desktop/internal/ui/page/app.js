@@ -80,7 +80,9 @@ function render() {
   $("hint").hidden = !s.hint;
   const wrong = createWrong || s.listError || s.problem || s.warning;
   $("list-error").hidden = !wrong;
+  if (!wrong) setText($("list-error-text"), "");
   if (wrong) {
+    if ($("list-error-text").textContent !== wrong.text) say(wrong.text);
     setText($("list-error-text"), wrong.text);
     setText($("list-error-next"), wrong.next || "");
   }
@@ -268,7 +270,9 @@ async function save(anyway) {
   if (id === "endpoint" && values.service === "r2") id = "account";
   if (id) return mark($(id), wrong);
   $("setup-error").hidden = false;
-  setText($("setup-error").firstElementChild, [wrong.text, wrong.next].filter(Boolean).join(" "));
+  const text = [wrong.text, wrong.next].filter(Boolean).join(" ");
+  setText($("setup-error").firstElementChild, text);
+  say(text); // a box that only becomes visible is not read aloud
 }
 
 $("theme").addEventListener("change", async (e) => {

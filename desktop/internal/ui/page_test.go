@@ -183,6 +183,9 @@ func TestPageSetup(t *testing.T) {
 	p.click("#save")
 	p.has("The access key is refused")
 	p.picture("setup-error")
+	if got := p.js(`document.getElementById("said").textContent`); !strings.HasPrefix(got, "The access key is refused") {
+		t.Errorf("said: %q", got)
+	}
 	if p.js(`document.getElementById("secret").type`) != "password" {
 		t.Error("the secret can be seen")
 	}
