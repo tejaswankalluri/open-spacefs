@@ -419,6 +419,11 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   Merged 2026-12-26: what it needs from the CLI (`setup --stdin`, sizes in `spaces list --json`, errors
   as JSON). WebKitGTK 6 needs its sandbox, which Ubuntu 24.04 only allows with an AppArmor profile:
   so the app comes as a .deb.
+  First version 2026-12-26 on t6-desktop (a48b62a), review next: list with sizes, setup, new space,
+  settings, menu in the top bar, light and dark, .deb with the AppArmor profile, sandbox always on.
+  Open: the first start with the sandbox (needs the installed package), a switch for the cleanup,
+  how it is released, the build with cgo instead of the experimental one.
+  Users read "space" instead of "drive" everywhere since 2026-12-26; in the code it stays a drive.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → Done 2026-12-25 and removed again the same day (T6-17): the owner decided that old drives
   are not migrated. The code is in the history, last in 99ef54b (`internal/importer/`).
