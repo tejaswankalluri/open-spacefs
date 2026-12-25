@@ -527,8 +527,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   is stored only within 48 h of the upload of its blocks. This comes on top of `gc_grace_seconds`.
   The clean-up at mount ends after 10 s. **For the release notes:** all machines that share an old
   drive need this version, and deleted data keeps its space for at least 72 h. Known gaps: a DELETE
-  that is cut off and lands later, while the same content is saved again (seconds, after 72 h
-  unused); from about 100,000 blocks on (estimate) nothing is cleaned up at mount.
+  that is cut off can land later (after a network outage perhaps not only seconds later), and takes
+  the block with it if the same content was saved again meanwhile, after 72 h unused; from about
+  100,000 blocks on (estimate) nothing is cleaned up at mount; at 100 ms per request one mount
+  deletes about 400 blocks, so a machine that never runs for 72 h at a stretch can gain garbage.
+  Test gaps: a mount given up during the clean-up, `maybeStored` after a failed PUT.
 - [x] T6-D5 Write log salvage tool (`internal/wal/`, `OpenSalvage`).
   → **Done 2026-12-25**: four review rounds. Reads a damaged log without changing it, writes
   the readable records to a new log, and swaps it in with one atomic exchange or not at all
