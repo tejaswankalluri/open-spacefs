@@ -254,22 +254,27 @@ func ScrubStale() error {
 	return nil
 }
 
-// FindByMountOrSpace resolves a registry entry by space name or mountpoint path.
+// FindByMountOrSpace resolves a registry entry by space name or mountpoint path. If there
+// are several for one path, the one with a running daemon is mounted there now.
 func FindByMountOrSpace(ref string) (*Entry, error) {
 	ents, damaged, err := ListEntries()
 	if err != nil {
 		return nil, err
 	}
 	abs, _ := filepath.Abs(ref)
+	var there *Entry
 	for i := range ents {
 		e := &ents[i]
 		if e.Space == ref {
 			return e, nil
 		}
 		mp, _ := filepath.Abs(e.MountPoint)
-		if mp == abs || e.MountPoint == ref {
-			return e, nil
+		if (mp == abs || e.MountPoint == ref) && (there == nil || !there.Running() && e.Running()) {
+			there = e
 		}
+	}
+	if there != nil {
+		return there, nil
 	}
 	for space, err := range damaged {
 		// The mount point of a damaged entry is not known.

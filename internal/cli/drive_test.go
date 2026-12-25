@@ -221,6 +221,12 @@ func TestUnmountUnknown(t *testing.T) {
 		if e.Running() || w.entry() != nil {
 			t.Error("it goes on")
 		}
+		// An old drive uploads nothing at the next mount.
+		var out bytes.Buffer
+		if err := (&UnmountCmd{}).unmounted(&Context{Globals: &Globals{}, Stdout: &out}, e, control.Status{}); err != nil ||
+			!strings.Contains(out.String(), "There may be changes") || strings.Contains(out.String(), "ospacefs mount") != (format != "") {
+			t.Errorf("format %q: %s, %v", format, out.String(), err)
+		}
 		if _, err := os.Stat(calls); err == nil {
 			t.Error("unmounted something without a look at what it is")
 		}

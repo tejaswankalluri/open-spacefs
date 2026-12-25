@@ -186,6 +186,35 @@ func TestLockEntry(t *testing.T) {
 	again()
 }
 
+// A drive that has crashed keeps its entry, while another one can be mounted at its folder.
+func TestFindRunningFirst(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	at := t.TempDir()
+	start, err := procStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashed := Entry{MountPoint: at, PID: 1 << 30, ProcStart: "1", Format: FormatNew}
+	runs := Entry{MountPoint: at, PID: os.Getpid(), ProcStart: start, Format: FormatOld}
+	for name, e := range map[string]Entry{"films": crashed, "music": runs, "photos": crashed} {
+		e.Space = name
+		if err := SaveEntry(&e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for ref, want := range map[string]string{at: "music", "films": "films", "photos": "photos"} {
+		if e, err := FindByMountOrSpace(ref); err != nil || e.Space != want {
+			t.Errorf("%s: %+v, %v, want %s", ref, e, err, want)
+		}
+	}
+	if err := os.Remove(filepath.Join(os.Getenv("XDG_STATE_HOME"), appName, "mounts", "music.json")); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := FindByMountOrSpace(at); err != nil || e.Running() {
+		t.Errorf("crashed: %+v, %v", e, err)
+	}
+}
+
 // copyOfLock returns what closes a copy of the open lock file of a space.
 func copyOfLock(t *testing.T, space string) func() {
 	t.Helper()

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
@@ -75,16 +74,12 @@ func TestPrepareCarefully(t *testing.T) {
 	}
 
 	// One that hangs is not dead.
-	defer func(d time.Duration) { statWait = d }(statWait)
-	statWait = 50 * time.Millisecond
-	release := make(chan struct{})
-	defer close(release)
-	statMount = func(string) error { <-release; return nil }
 	dir := t.TempDir()
 	mountInfo = filepath.Join(t.TempDir(), "info")
 	if err := os.WriteFile(mountInfo, []byte("36 25 0:32 / "+dir+" rw - fuse.ospacefs ospacefs rw\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	statMount = func(string) error { return os.ErrDeadlineExceeded }
 	var e *messages.Error
 	if err := prepareCarefully(dir); !errors.As(err, &e) || e.Code != "folder-in-use" {
 		t.Errorf("a mount that hangs: %v", err)

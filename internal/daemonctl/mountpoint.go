@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
@@ -18,21 +17,8 @@ import (
 // Tests replace these.
 var (
 	mountInfo = "/proc/self/mountinfo"
-	statMount = func(dir string) error { _, err := os.Stat(dir); return err }
-	statWait  = 5 * time.Second
+	statMount = lookAt
 )
-
-// answers returns the error of a look at a mount. One that hangs is not dead.
-func answers(dir string) error {
-	result, look := make(chan error, 1), statMount
-	go func() { result <- look(dir) }()
-	select {
-	case err := <-result:
-		return err
-	case <-time.After(statWait):
-		return os.ErrDeadlineExceeded
-	}
-}
 
 // Occupied reports whether something is mounted at dir, or in it, or may be.
 func Occupied(dir string) bool {
@@ -102,7 +88,7 @@ func clearDead(dir string) error {
 	if err != nil || !mounted {
 		return err
 	}
-	if !ours || !errors.Is(answers(dir), syscall.ENOTCONN) {
+	if !ours || !errors.Is(statMount(dir), syscall.ENOTCONN) {
 		return messages.FolderInUse(dir, true)
 	}
 	_ = ForceUnmount(dir)
