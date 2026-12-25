@@ -844,3 +844,77 @@ func TestWrittenAfterLanding(t *testing.T) {
 		}
 	}
 }
+
+// TestChangedAfterLanding: the same, and then the file is removed, renamed or
+// replaced by its name. That is meant for what the user sees, the newer one.
+func TestChangedAfterLanding(t *testing.T) {
+	for _, stateLost := range []bool{false, true} {
+		for _, then := range []string{"remove", "rename", "replace", "rename over another", "rmdir"} {
+			t.Run(fmt.Sprintf("%s, state lost %v", then, stateLost), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					dir := m.mkdir(root, "dir")
+					m.save(root, "other", []byte("other"))
+					m.flush()
+					older := b.newState(t)
+					l, err := metalog.Open(bg, metalog.Config{Backend: b.Backend, Space: space, Host: "me", State: older})
+					check(t, err)
+					check(t, l.CatchUp(bg))
+					check(t, l.Close(bg))
+					m.save(dir, "f", []byte("abc"))
+					m.mem.noDone.Store(true)
+					time.Sleep(time.Minute)
+					f := m.open(dir, "f")
+					m.write(f, 3, []byte("def"))
+					check(t, f.Close())
+					check(t, m.in.Sync(bg))
+					m.crash()
+					m.mem.noDone.Store(false)
+					b.down.Store(true)
+					if stateLost {
+						m.st, m.behind = older, true
+					}
+					check(t, m.start(&gate{}))
+					var want []string
+					switch then {
+					case "remove":
+						check(t, m.in.Remove(bg, dir, "f", false))
+						want = []string{"other"}
+					case "rename":
+						check(t, m.in.Rename(bg, dir, "f", root, "g"))
+						want = []string{"abcdef", "other"}
+					case "replace":
+						m.save(dir, "tmp", []byte("edited"))
+						check(t, m.in.Rename(bg, dir, "tmp", dir, "f"))
+						want = []string{"edited", "other"}
+					case "rename over another":
+						check(t, m.in.Rename(bg, dir, "f", root, "other"))
+						want = []string{"abcdef"}
+					case "rmdir":
+						wantErr(t, m.in.Remove(bg, root, "dir", true), ErrNotEmpty)
+						check(t, m.in.Remove(bg, dir, "f", false))
+						if o := m.in.Overlay(dir); len(o) != 1 || o["f"] != 0 {
+							t.Errorf("the folder has %v", o)
+						}
+						check(t, m.in.Remove(bg, root, "dir", true))
+						want = []string{"other"}
+					}
+					seen := m.seen()
+					m.restart()
+					if s := diff(m.seen(), seen); s != "" {
+						t.Error("after another restart:", s)
+					}
+					b.down.Store(false)
+					m.flush()
+					synctest.Wait()
+					m.noEvents()
+					if have := slices.Sorted(slices.Values(contents(t, b))); !slices.Equal(have, want) {
+						t.Errorf("the log has %q, want %q", have, want)
+					}
+					if s := diff(logTree(t, b), seen); s != "" {
+						t.Error(s)
+					}
+				})
+			})
+		}
+	}
+}

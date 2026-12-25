@@ -131,14 +131,6 @@
 // sent. Once the rename or removal has landed they are dropped, and if it was
 // refused they go on.
 //
-// In one case that happens although nobody else has touched the file. A new file
-// had landed, more was written to it through a new handle before that was stored,
-// and the process died. Until the log has answered again, the WAL has two inodes
-// for the one file. All ways to look at it show the newer content, but a removal
-// or a rename by name goes to the older one. So if the user removes the file
-// then, the removal is refused, and the event has the name of the file. If it is
-// replaced, the new content becomes a conflict copy. Nothing is lost.
-//
 // # Inode numbers
 //
 // An inode number belongs to one TxnID for good. If two published it, every

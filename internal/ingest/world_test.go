@@ -180,8 +180,11 @@ func TestWorld(t *testing.T) {
 		for i := range *worldOps {
 			m := ms[r.IntN(3)]
 			in := m.in
+			// Now and then no outcome was stored since the last turn. Whoever tries to
+			// has doneMu.
+			stuck := m.mem.noDone.Load()
 			held := in.doneMu.TryLock()
-			for ; !held && !m.gate.isDead(); held = in.doneMu.TryLock() {
+			for ; !held && !stuck && !m.gate.isDead(); held = in.doneMu.TryLock() {
 				time.Sleep(time.Millisecond)
 			}
 			world <- struct{}{}
@@ -384,7 +387,10 @@ func TestWorld(t *testing.T) {
 				in.doneMu.Unlock()
 			}
 			if what != "" {
-				log.add("%d %s: %s in %d: %.14q: %v", i, m.host, what, dir, tok, err)
+				log.add("%d %s: %s in %d: %.14q: %v, no outcome stored %v", i, m.host, what, dir, tok, err, stuck)
+			}
+			if stuck && r.IntN(3) > 0 {
+				m.gate.kill()
 			}
 			switch r.IntN(6) {
 			case 0:
@@ -396,6 +402,7 @@ func TestWorld(t *testing.T) {
 			}
 			if m.gate.isDead() || r.IntN(30) == 0 {
 				m.crash()
+				m.mem.noDone.Store(false)
 				m.files = nil
 				note(m)
 				power := r.IntN(2) == 0
@@ -443,11 +450,13 @@ func TestWorld(t *testing.T) {
 				}
 			}
 			note(m)
+			m.mem.noDone.Store(r.IntN(8) == 0)
 		}
 		world <- struct{}{}
 		done = true
 		<-world
 		for _, m := range ms {
+			m.mem.noDone.Store(false)
 			m.restart()
 			m.flush()
 			note(m)

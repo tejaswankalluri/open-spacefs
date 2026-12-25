@@ -798,14 +798,29 @@ func (g *Ingest) pendingDir(dir uint64) bool {
 	return u != nil && u.maker != nil
 }
 
+// named returns the node that a name has after these edits, nil if none.
+//
+// After a restart there may be two nodes of a new file that had landed: if it was
+// changed through a new handle before that was stored, it has two ids in the WAL.
+// The edit has the older one, and the newer one counts, see replayer.open.
+func (g *Ingest) named(edits []nameEdit) *node {
+	n := edits[len(edits)-1].node
+	if n == nil {
+		return nil
+	}
+	if x := g.nodes[n.base.logIno]; x != nil {
+		n = x
+	}
+	if n.gone {
+		return nil
+	}
+	return n
+}
+
 // child returns the node of an entry, nil if there is none.
 func (g *Ingest) child(v metalog.View, dir uint64, name string) (*node, error) {
 	if edits := g.names[g.logIno(dir)][name]; len(edits) > 0 {
-		n := edits[len(edits)-1].node
-		if n != nil && n.gone {
-			n = nil
-		}
-		return n, nil
+		return g.named(edits), nil
 	}
 	ino, err := g.childInLog(v, dir, name)
 	if err != nil || ino == 0 {
@@ -847,7 +862,7 @@ func (g *Ingest) empty(v metalog.View, dir uint64) (bool, error) {
 		if old != 0 {
 			count--
 		}
-		if n := edits[len(edits)-1].node; n != nil && !n.gone {
+		if g.named(edits) != nil {
 			count++
 		}
 	}
