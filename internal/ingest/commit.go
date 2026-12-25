@@ -1285,7 +1285,9 @@ func (g *Ingest) send() bool {
 			res, err := tickets[i].Wait(g.ctx)
 			var refused *metalog.RejectError
 			if err == nil || errors.As(err, &refused) || errors.Is(err, metalog.ErrTxnSettled) {
+				g.mu.Lock()
 				t.done, t.res, t.err = true, res, err
+				g.mu.Unlock()
 				if err == nil && !res.Duplicate {
 					segments[res.Seq] = struct{}{}
 				}
