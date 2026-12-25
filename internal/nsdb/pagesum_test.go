@@ -6,11 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -106,6 +108,132 @@ func TestPageSums(t *testing.T) {
 		if check(t, c.close()); !errors.Is(err, ErrDamaged) {
 			t.Errorf("%s: %v", what, err)
 		}
+	}
+
+	// With a WAL, SQLite does not compare the size of the file with the header.
+	d, m = newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+	setWAL(d, 1, 1)
+	check(t, d.Apply(ctx, m.segmentOf(1, 1)))
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.setChecked(ctx, time.Now()))
+	size := must[os.FileInfo](t)(os.Stat(d.path())).Size()
+	check(t, os.Truncate(d.path(), size-pageSize))
+	c := must[*conn](t)(openConn(d.path()))
+	_, err := c.texts(ctx, `SELECT total(length(data)) FROM sqlite_dbpage`)
+	wantErr(t, err, ErrDamaged)
+	check(t, c.close())
+}
+
+// TestOldPages puts back pages as they were before the last segments, as a disk does
+// that lost a write. The list of pages tells after Close, and while the database is in
+// use. If the list is lost, a Check is due, and nothing is damaged.
+func TestOldPages(t *testing.T) {
+	delay := checkDelay
+	defer func() { checkDelay = delay }()
+	checkDelay = time.Hour
+	d, m := newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(200, 100)))
+	check(t, d.Close())
+	old := must[[]byte](t)(os.ReadFile(d.path()))
+	d = openDB(t, d.dir)
+	check(t, d.Apply(ctx, m.segmentOf(50, 20)))
+	want := digest(t, d)
+	check(t, d.Close())
+	files := map[string][]byte{}
+	for _, name := range []string{dbFile, markFile, pagesFile} {
+		files[name] = must[[]byte](t)(os.ReadFile(filepath.Join(d.live(), name)))
+	}
+	open := func(change func(files map[string][]byte)) *DB {
+		dir, files := t.TempDir(), maps.Clone(files)
+		change(files)
+		check(t, os.Mkdir(filepath.Join(dir, "live"), 0o700))
+		for name, b := range files {
+			check(t, os.WriteFile(filepath.Join(dir, "live", name), b, 0o600))
+		}
+		return openDB(t, dir)
+	}
+	putOld := func(b []byte, page int) { copy(b[page*pageSize:(page+1)*pageSize], old[page*pageSize:]) }
+	tried := 0
+	for page := range len(old) / pageSize {
+		at := page * pageSize
+		if bytes.Equal(old[at:at+pageSize], files[dbFile][at:at+pageSize]) {
+			continue
+		}
+		tried++
+		d := open(func(files map[string][]byte) {
+			files[dbFile] = slices.Clone(files[dbFile])
+			putOld(files[dbFile], page)
+		})
+		if d.MovedAside() == nil {
+			wantErr(t, d.Check(ctx), ErrDamaged)
+		}
+		check(t, d.Close())
+	}
+	if tried < 10 {
+		t.Errorf("only %d pages", tried)
+	}
+
+	for what, change := range map[string]func(files map[string][]byte){
+		"no list":        func(files map[string][]byte) { delete(files, pagesFile) },
+		"an older list":  func(files map[string][]byte) { files[pagesFile] = make([]byte, len(files[pagesFile])) },
+		"half of a list": func(files map[string][]byte) { files[pagesFile] = files[pagesFile][:len(files[pagesFile])/2] },
+	} {
+		d := open(change)
+		if d.MovedAside() != nil || !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || digest(t, d) != want {
+			t.Errorf("%s: moved aside %v, or no Check is due, or another state", what, d.MovedAside())
+		}
+		check(t, d.Check(ctx))
+		check(t, d.Close())
+		d = openDB(t, d.dir)
+		if must[time.Time](t)(d.LastCheck(ctx)).IsZero() {
+			t.Errorf("%s: a Check is still due", what)
+		}
+		check(t, d.Check(ctx))
+	}
+
+	// Close cannot store the list.
+	d = open(func(files map[string][]byte) { delete(files, pagesFile) })
+	check(t, d.Check(ctx))
+	check(t, os.Mkdir(filepath.Join(d.live(), pagesFile), 0o700))
+	check(t, d.Close())
+	d = openDB(t, d.dir)
+	if d.MovedAside() != nil || !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || digest(t, d) != want {
+		t.Errorf("without a place for the list: moved aside %v, or no Check is due, or another state", d.MovedAside())
+	}
+
+	// While it is in use, and after a kill, when there is no list at first.
+	for _, killed := range []bool{false, true} {
+		d := open(func(files map[string][]byte) {})
+		if killed {
+			setWAL(d, 1<<40, 1<<40)
+			check(t, d.setChecked(ctx, time.Now())) // so that there is a WAL
+			dir := t.TempDir()
+			check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+			d = openDB(t, dir)
+			known := 0
+			for _, sum := range d.pages.sums {
+				if sum != 0 {
+					known++
+				}
+			}
+			if !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || known > len(old)/pageSize/2 {
+				t.Errorf("%d pages are known, or no Check is due", known)
+			}
+			check(t, d.Check(ctx))
+		}
+		page := treePages(t, d, "aliases")[0] - 1
+		f := must[*os.File](t)(os.OpenFile(d.path(), os.O_RDWR, 0))
+		t.Cleanup(func() { f.Close() }) // earlier would drop the locks of SQLite
+		b := make([]byte, pageSize)
+		must[int](t)(f.ReadAt(b, int64(page)*pageSize))
+		b[pageSize-reserved-1] ^= 1 // valid, but another one
+		sealPage(b, int64(page)*pageSize)
+		must[int](t)(f.WriteAt(b, int64(page)*pageSize))
+		c := must[*conn](t)(openConn(d.path()))
+		_, err := c.row(sAlias, 2, int64(1))
+		wantErr(t, err, ErrDamaged)
+		check(t, c.close())
 	}
 }
 

@@ -35,19 +35,29 @@ const reserved = 8
 type ioMethods struct {
 	sqlite3.Tsqlite3_io_methods
 	system uintptr // the table that was there before
+	list   int64   // the number of the list of pages, or 0
 }
 
-var sums struct {
+// listParam is a parameter of the URI that a database is opened with, the number of its
+// list of pages.
+const listParam = "pages"
+
+var sums = struct {
 	once   sync.Once
 	err    error
 	system uintptr // the usual sqlite3_vfs
 	mu     sync.Mutex
-	tables map[tableKey]uintptr // *ioMethods, never freed
-}
+	tables map[tableKey]uintptr // *ioMethods, never freed: a few hundred bytes for each Open
+
+	lists   sync.Map         // by their number, *pageList
+	numbers map[string]int64 // of the list that belongs to a path
+	last    int64
+}{tables: map[tableKey]uintptr{}, numbers: map[string]int64{}}
 
 type tableKey struct {
 	system uintptr
 	wal    bool
+	list   int64
 }
 
 type (
@@ -72,7 +82,6 @@ func registerSums() error {
 	sums.once.Do(func() {
 		tls := libc.NewTLS()
 		defer tls.Close()
-		sums.tables = map[tableKey]uintptr{}
 		if sums.system = sqlite3.Xsqlite3_vfs_find(tls, 0); sums.system == 0 {
 			sums.err = errors.New("nsdb: SQLite has no file system")
 			return
@@ -101,9 +110,16 @@ func sumOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uintptr) int
 		return rc
 	}
 	f := at[sqliteFile](file)
+	var list int64
+	if !wal {
+		param := tls.Alloc(len(listParam) + 1)
+		copy(bytesAt(param, int32(len(listParam)+1)), listParam+"\x00")
+		list = sqlite3.Xsqlite3_uri_int64(tls, name, param, 0)
+		tls.Free(len(listParam) + 1)
+	}
 	sums.mu.Lock()
 	defer sums.mu.Unlock()
-	key := tableKey{f.FpMethods, wal}
+	key := tableKey{f.FpMethods, wal, list}
 	if sums.tables[key] == 0 {
 		p := libc.Xcalloc(tls, 1, libc.Tsize_t(unsafe.Sizeof(ioMethods{})))
 		if p == 0 {
@@ -112,7 +128,7 @@ func sumOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uintptr) int
 			return sqlite3.SQLITE_NOMEM
 		}
 		m := at[ioMethods](p)
-		m.Tsqlite3_io_methods, m.system = *at[sqlite3.Tsqlite3_io_methods](f.FpMethods), f.FpMethods
+		m.Tsqlite3_io_methods, m.system, m.list = *at[sqlite3.Tsqlite3_io_methods](f.FpMethods), f.FpMethods, list
 		m.FiVersion = min(m.FiVersion, 2) // 3 can map the file into memory, and nobody would see the reads
 		if wal {
 			m.FxRead = cFunc(walRead)
@@ -123,6 +139,33 @@ func sumOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uintptr) int
 	}
 	f.FpMethods = sums.tables[key]
 	return rc
+}
+
+// followPages lets connections that are opened to path from now on use a list.
+func followPages(path string, l *pageList) {
+	sums.mu.Lock()
+	defer sums.mu.Unlock()
+	old := sums.numbers[path]
+	sums.lists.Delete(old)
+	delete(sums.numbers, path)
+	if l != nil {
+		sums.last++
+		sums.numbers[path] = sums.last
+		sums.lists.Store(sums.last, l)
+	}
+}
+
+func listNumber(path string) int64 {
+	sums.mu.Lock()
+	defer sums.mu.Unlock()
+	return sums.numbers[path]
+}
+
+// listOf returns the list of a file, or nil.
+func listOf(file uintptr) *pageList {
+	l, _ := sums.lists.Load(at[ioMethods](at[sqliteFile](file).FpMethods).list)
+	list, _ := l.(*pageList)
+	return list
 }
 
 func systemMethods(file uintptr) *sqlite3.Tsqlite3_io_methods {
@@ -144,12 +187,24 @@ func sealPage(b []byte, off int64) {
 	binary.LittleEndian.PutUint64(b[pageSize-reserved:], pageSum(b, off))
 }
 
+// sumOf returns the checksum in a page.
+func sumOf(b []byte) uint32 { return binary.LittleEndian.Uint32(b[pageSize-reserved:]) }
+
 func pageWrite(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 	if n != pageSize || off%pageSize != 0 {
 		return sqlite3.SQLITE_IOERR_WRITE
 	}
-	sealPage(bytesAt(buf, n), off)
-	return goFunc[ioFunc](systemMethods(file).FxWrite)(tls, file, buf, n, off)
+	b := bytesAt(buf, n)
+	sealPage(b, off)
+	rc := goFunc[ioFunc](systemMethods(file).FxWrite)(tls, file, buf, n, off)
+	if l := listOf(file); l != nil {
+		sum := sumOf(b)
+		if rc != sqlite3.SQLITE_OK {
+			sum = 0 // nobody knows what is there now
+		}
+		l.put(off/pageSize, sum)
+	}
+	return rc
 }
 
 // pageRead returns SQLITE_CORRUPT for anything but a whole page with the right
@@ -170,6 +225,8 @@ func pageRead(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 		return sqlite3.SQLITE_CORRUPT
 	}
 	if b := bytesAt(buf, n); binary.LittleEndian.Uint64(b[pageSize-reserved:]) != pageSum(b, off) {
+		return sqlite3.SQLITE_CORRUPT
+	} else if l := listOf(file); l != nil && !l.fits(off/pageSize, sumOf(b)) {
 		return sqlite3.SQLITE_CORRUPT
 	}
 	return rc

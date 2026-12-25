@@ -229,13 +229,14 @@ func TestMark(t *testing.T) {
 	for _, name := range []string{dbFile + "-wal", markFile} {
 		check(t, os.WriteFile(filepath.Join(hurt, name), must[[]byte](t)(os.ReadFile(filepath.Join(d.live(), name))), 0o600))
 	}
-	if _, err := checkWAL(hurt); err != nil {
+	if _, _, err := checkWAL(hurt); err != nil {
 		t.Error(err)
 	}
 	wal := must[[]byte](t)(os.ReadFile(filepath.Join(hurt, dbFile+"-wal")))
 	wal[walHeaderSize+walFrameSize+8] ^= 1
 	check(t, os.WriteFile(filepath.Join(hurt, dbFile+"-wal"), wal, 0o600))
-	wantErr(t, second(checkWAL(hurt)), ErrDamaged)
+	_, _, err := checkWAL(hurt)
+	wantErr(t, err, ErrDamaged)
 
 	// The writer waits for others as before, once the WAL has started anew.
 	setWAL(d, 1, 2)
@@ -248,11 +249,9 @@ func TestMark(t *testing.T) {
 	}))
 
 	check(t, d.Close())
-	if x := mark(); x != (walMark{}) {
-		t.Errorf("a closed database has %+v", x)
-	}
-	if clean, err := checkWAL(d.live()); !clean || err != nil {
-		t.Errorf("clean %v, %v", clean, err)
+	x, closed, err := checkWAL(d.live())
+	if due, listed, _ := x.closed(); x.frames != 0 || due || !listed || !closed || err != nil {
+		t.Errorf("a closed database has %+v; %v, %v", x, closed, err)
 	}
 	check(t, os.WriteFile(filepath.Join(d.live(), markFile), []byte("nonsense"), 0o600))
 	if openDB(t, dir).MovedAside() == nil {
@@ -293,7 +292,8 @@ func TestDirSync(t *testing.T) {
 }
 
 // TestSyncOrder: the WAL must be on disk before the mark, and the mark before
-// anything is copied, or else a power loss leaves a mixture that nobody notices.
+// anything is copied, or else a power loss leaves a mixture that nobody notices. The
+// mark of a closed database vouches for the list of pages, so that is on disk before.
 func TestSyncOrder(t *testing.T) {
 	d, m := newMadeDB(t, t.TempDir())
 	setWAL(d, 1000, 10000)
@@ -322,7 +322,7 @@ func TestSyncOrder(t *testing.T) {
 	check(t, d.Apply(ctx, m.segmentOf(10, 1)))
 	old, log = must[[]byte](t)(os.ReadFile(d.path())), nil
 	check(t, d.Close())
-	if want := []string{"ns.db-wal", "mark true", "mark false after copying"}; !slices.Equal(log, want) {
+	if want := []string{"ns.db-wal", "mark true", "ns.db-pages after copying", "mark false after copying"}; !slices.Equal(log, want) {
 		t.Errorf("Close synced %q, want %q", log, want)
 	}
 }

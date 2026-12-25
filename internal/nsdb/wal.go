@@ -52,17 +52,26 @@ type walMark struct {
 	frames uint64
 }
 
-// markDue is the mark of a database that was closed while a Check was due, so that the
-// next Open knows. Storing it earlier would take a transaction, for which Open would
+// closedMark makes the mark of a database that is closed. In the place of the salts:
+//
+//	1 if a Check is still due | 1 if there is a list of pages | 0, 0 | checksum of the list, 4 bytes
+//
+// To store earlier that a Check is due would take a transaction, for which Open would
 // have to wait, or which could come too late.
-var markDue = walMark{salts: [8]byte([]byte("checkdue"))}
-
-// closedMark is that of a database that is closed.
-func (d *DB) closedMark() walMark {
-	if d.due.Load() {
-		return markDue
+func closedMark(due, listed bool, list uint32) (m walMark) {
+	if due {
+		m.salts[0] = 1
 	}
-	return walMark{}
+	if listed {
+		m.salts[1] = 1
+		binary.LittleEndian.PutUint32(m.salts[4:], list)
+	}
+	return m
+}
+
+// closed returns what closedMark was given.
+func (m walMark) closed() (due, listed bool, list uint32) {
+	return m.salts[0] != 0, m.salts[1] != 0, binary.LittleEndian.Uint32(m.salts[4:])
 }
 
 // writeMark writes in place: a sector is written whole or not at all, and a bad mark
@@ -106,18 +115,16 @@ func readMark(dir string) (m walMark, err error) {
 }
 
 // checkWAL returns ErrDamaged if the database file needs frames that the WAL does
-// not have. clean is false if a Check is due: the last user did not close the
-// database, or did not get to the Check that was due then. It reads only as much of
-// the WAL as may have been copied. SQLite does the same again, but does not know how
-// far the WAL has to go.
-func checkWAL(dir string) (clean bool, err error) {
-	m, err := readMark(dir)
-	if err != nil {
-		return false, err
+// not have. closed is false if the last user did not close the database; else see
+// closedMark. It reads only as much of the WAL as may have been copied. SQLite does
+// the same again, but does not know how far the WAL has to go.
+func checkWAL(dir string) (m walMark, closed bool, err error) {
+	if m, err = readMark(dir); err != nil {
+		return m, false, err
 	}
 	f, err := os.Open(filepath.Join(dir, dbFile+"-wal"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, fmt.Errorf("nsdb: %w", err)
+		return m, false, fmt.Errorf("nsdb: %w", err)
 	}
 	var r io.Reader = bytes.NewReader(nil)
 	if err == nil {
@@ -127,13 +134,13 @@ func checkWAL(dir string) (clean bool, err error) {
 	h := make([]byte, walHeaderSize)
 	n, err := io.ReadFull(r, h)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return false, fmt.Errorf("nsdb: %w", err)
+		return m, false, fmt.Errorf("nsdb: %w", err)
 	}
 	if m.frames == 0 {
-		return n == 0 && m != markDue, nil
+		return m, n == 0, nil
 	}
 	if n < len(h) {
-		return false, damaged("the WAL is missing")
+		return m, false, damaged("the WAL is missing")
 	}
 	var words binary.ByteOrder = binary.LittleEndian
 	if h[3]&1 != 0 {
@@ -142,25 +149,25 @@ func checkWAL(dir string) (clean bool, err error) {
 	sum := walSum{order: words}
 	sum.add(h[:24])
 	if binary.BigEndian.Uint32(h)&^1 != 0x377f0682 || !sum.is(h[24:]) {
-		return false, damaged("the header of the WAL is not valid")
+		return m, false, damaged("the header of the WAL is not valid")
 	}
 	if !bytes.Equal(h[16:24], m.salts[:]) {
-		return false, nil
+		return m, false, nil
 	}
 	frame := make([]byte, walFrameSize)
 	for i := range m.frames {
 		if _, err := io.ReadFull(r, frame); err == io.EOF || err == io.ErrUnexpectedEOF {
-			return false, damaged("the WAL has %d frames, and %d may have been copied", i, m.frames)
+			return m, false, damaged("the WAL has %d frames, and %d may have been copied", i, m.frames)
 		} else if err != nil {
-			return false, fmt.Errorf("nsdb: %w", err)
+			return m, false, fmt.Errorf("nsdb: %w", err)
 		}
 		sum.add(frame[:8])
 		sum.add(frame[24:])
 		if !bytes.Equal(frame[8:16], m.salts[:]) || !sum.is(frame[16:24]) {
-			return false, damaged("frame %d of the WAL is not valid, and %d may have been copied", i+1, m.frames)
+			return m, false, damaged("frame %d of the WAL is not valid, and %d may have been copied", i+1, m.frames)
 		}
 	}
-	return false, nil
+	return m, false, nil
 }
 
 // walSum is the running checksum of the WAL, as the file format of SQLite
@@ -274,6 +281,7 @@ func (d *DB) closeWriter(c *conn) error {
 	if d.walFile != nil {
 		err = errors.Join(err, d.walFile.Close())
 	}
+	followPages(d.path(), nil)
 	return err
 }
 
@@ -291,7 +299,9 @@ func (d *DB) copyAll(c *conn) (whole bool, err error) {
 	if err != nil || busy || frames != copied {
 		return false, err
 	}
-	err = writeMark(d.markFile, d.closedMark())
+	// Without a list, a Check has to do.
+	list, lerr := d.pages.store(d.live())
+	err = writeMark(d.markFile, closedMark(d.due.Load() || lerr != nil, lerr == nil, list))
 	return err == nil, err
 }
 

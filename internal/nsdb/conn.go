@@ -29,7 +29,7 @@ type conn struct {
 // openConn opens the database file, which must exist.
 func openConn(path string, pragmas ...string) (*conn, error) {
 	// A URI, because the driver cuts a plain path at the first question mark.
-	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + "?mode=rw&vfs=" + sumVFS
+	uri := "file:" + (&url.URL{Path: path}).EscapedPath() + fmt.Sprintf("?mode=rw&vfs=%s&%s=%d", sumVFS, listParam, listNumber(path))
 	if err := registerSums(); err != nil {
 		return nil, err
 	}

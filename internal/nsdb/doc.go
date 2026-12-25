@@ -12,11 +12,12 @@
 //	dir/lock             flock, held while a DB is open
 //	dir/live/ns.db       the database, with -wal and -shm beside it
 //	dir/live/ns.db-mark  how much of the WAL the database cannot do without
+//	dir/live/ns.db-pages the checksums of all pages, written by Close
 //	dir/live/CONDEMNED   the reason, if damage was found while it was in use
 //	dir/new/             a database that is being created
 //	dir/aside-*/         former live directories, the newest two
 //
-// SQLite needs its three files to stay together: a database without its WAL can
+// All files under live/ have to stay together: a database without its WAL can
 // be silently inconsistent. As they have a directory of their own, one rename
 // moves all of them, and a crash cannot separate them. For the same reason a
 // new database is finished before it gets its name, so that anything incomplete
@@ -72,11 +73,14 @@
 // What a checksum cannot see is a lost write: the disk said that a page was written,
 // and later returns the old one, which is valid and in its place. Such a page can hide
 // a file or bring one back, and this machine may then publish what the others refuse.
-// Check notices it where something is stored twice: the names and inodes of entries,
-// their contents, copies and folders. Neither Check nor the comparison when a checkpoint
-// is made notices an older page of aliases, dirs of removed inodes, packs, remaps,
-// streams, txns or meta, and Check does not notice one of entries in which only
-// attributes are older. Check runs by itself after an unclean stop, and once a day.
+// So a DB remembers the checksum of each page that it wrote or read, and Close stores
+// the list for the next one. After a kill there is none: an old page that is read then
+// is believed, and Check, which is due, has to do. It notices such a page where
+// something is stored twice: the names and inodes of entries, their contents, copies
+// and folders. Neither Check nor the comparison when a checkpoint is made notices an
+// older page of aliases, dirs of removed inodes, packs, remaps, streams, txns or meta,
+// and Check does not notice one of entries in which only attributes are older. Check
+// runs by itself after an unclean stop, and once a day.
 //
 // The checksums are in bytes that SQLite leaves free for such a use, so its shell can
 // read the database. If that writes to it, the pages it wrote count as damaged.
