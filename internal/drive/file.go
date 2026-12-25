@@ -655,8 +655,9 @@ func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32
 		if err != nil {
 			return err
 		}
+		ino := x.Ino() // not with d.mu held
 		d.mu.Lock()
-		ino := d.now(x.Ino())
+		ino = d.now(ino)
 		d.mu.Unlock()
 		d.touchIno(ino)
 		d.touchPlace(at, ino)

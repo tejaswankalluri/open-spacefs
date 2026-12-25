@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"runtime/pprof"
@@ -23,6 +24,59 @@ func watchdog(t *testing.T, limit time.Duration) {
 		panic(t.Name() + " hangs")
 	})
 	t.Cleanup(func() { w.Stop() })
+}
+
+// TestManyNew has several programs make new things as fast as they can, while others
+// look at them. All of it lands meanwhile, which takes the locks of ingest and of the
+// Drive in turn. If a call takes them the other way round, it hangs.
+func TestManyNew(t *testing.T) {
+	t.Parallel()
+	watchdog(t, time.Minute)
+	b := newStore()
+	m := boot(t, testConfig(b, t.TempDir()))
+	end := time.Now().Add(time.Duration(few(20, 2)) * time.Second)
+	wants := make([]map[string]string, 6)
+	var wg sync.WaitGroup
+	for w := range wants {
+		want := map[string]string{}
+		wants[w] = want
+		wg.Go(func() {
+			for i := 0; time.Now().Before(end); i++ {
+				dir := fmt.Sprintf("%d-%d", w, i)
+				ok(t, m.mkdir(dir))
+				ok(t, m.put(dir+"/f", "x"))
+				ok(t, m.rename(dir+"/f", dir+"/g"))
+				ok(t, m.put(dir+"/f", dir))
+				ok(t, m.remove(dir+"/g", false))
+				want[dir+"/"], want[dir+"/f"] = "755", "644 "+dir
+				h, err := m.open(dir+"/f", Flags{Write: true})
+				ok(t, err)
+				_, err = h.WriteAt(bg, []byte("+"), int64(len(dir)))
+				ok(t, err)
+				want[dir+"/f"] += "+"
+				_, err = m.Stat(bg, h.ID())
+				ok(t, err)
+				ok(t, h.Close())
+				a, err := m.Resolve(bg, dir)
+				ok(t, err)
+				_, err = m.ReadDir(bg, a.ID, "", 10, true, func(e *Entry) bool { return false })
+				ok(t, err)
+				m.Forget(a.ID, 1)
+			}
+		})
+	}
+	wg.Wait()
+	m.flush()
+	all := map[string]string{}
+	for _, w := range wants {
+		maps.Copy(all, w)
+	}
+	for _, x := range []*machine{m, bootOther(t, testConfig(b, t.TempDir()))} {
+		if d := diffTrees(x.tree(), all); d != "" {
+			t.Errorf("%.2000s", d)
+		}
+	}
+	t.Logf("%d files and folders", len(all))
 }
 
 // TestAlone has programs work while the local state is opened again and again, or made
@@ -128,6 +182,9 @@ func TestAlone(t *testing.T) {
 						result(p.open, err, string(overwrite([]byte(p.want[p.open]), []byte(s), 0)))
 					}
 				default:
+					if r.IntN(2) == 0 { // ingest tells of landings while it is asked for numbers
+						name = fmt.Sprintf("p%d-new-%d-%d", i, round, n)
+					}
 					result(name, m.put(name, s), s)
 				}
 			}
