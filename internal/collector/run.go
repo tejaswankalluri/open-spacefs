@@ -83,6 +83,7 @@ type Report struct {
 
 	Retired int   // packs that begin to wait at the next sweep
 	GivenUp int   // packs whose wait is over
+	Barred  int   // packs that nobody has named and nobody can name any more
 	Deleted int   // objects
 	Freed   int64 // their bytes
 
@@ -242,8 +243,8 @@ func (c *Collector) Run(ctx context.Context, o Order) (*Report, error) {
 		return rep, errors.New("collector: only who acts can take the lease")
 	}
 	err := c.round(ctx, o, rep)
-	for n, up := 1, 0; err == nil && o.Act && o.AtOnce && n < rounds && rep.GivenUp > up; n++ {
-		up = rep.GivenUp
+	for n, up := 1, 0; err == nil && o.Act && o.AtOnce && n < rounds && rep.GivenUp+rep.Barred > up; n++ {
+		up = rep.GivenUp + rep.Barred
 		err = c.round(ctx, o, rep)
 	}
 	return rep, errors.Join(err, c.finish(ctx, rep, err))

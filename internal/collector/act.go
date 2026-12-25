@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -88,9 +90,10 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 	if err := c.states(ctx, p, plan, steps, rep); err != nil {
 		return errors.Join(derr, err)
 	}
-	made := (want || rep.GivenUp > 0) && c.checkpoint(ctx)
+	berr := c.bar(ctx, p, plan, steps, rep)
+	made := (want || rep.GivenUp+rep.Barred > 0) && c.checkpoint(ctx)
 	rep.more = made || rep.Retired > 0
-	return errors.Join(derr, ctx.Err())
+	return errors.Join(derr, berr, ctx.Err())
 }
 
 // delete deletes objects, one after the other. Those that are given up are deleted in
@@ -156,7 +159,7 @@ func (c *Collector) states(ctx context.Context, p *permit, plan *Plan, steps []S
 	}{{up, &rep.GivenUp}, {retire, &rep.Retired}} {
 		ops := slices.DeleteFunc(x.ops, func(op metalog.Op) bool { return used[op.(*metalog.SetPackState).Pack] })
 		for part := range slices.Chunk(ops, opsAtOnce) {
-			n, err := c.commit(ctx, p, part)
+			n, err := c.commit(ctx, p, part, 1)
 			*x.n += n
 			if err != nil {
 				return err
@@ -195,9 +198,10 @@ func (c *Collector) usedSince(ctx context.Context, pos metalog.Position) (map[pa
 	return used, nil
 }
 
-// commit writes ops in one transaction and returns how many of them have worked. Those
-// that the log refuses are left out: another machine was faster.
-func (c *Collector) commit(ctx context.Context, p *permit, ops []metalog.Op) (int, error) {
+// commit writes ops in one transaction. Each pack has as many of them in a row as each
+// says. It returns how many packs have worked. Those that the log refuses are left out:
+// another machine was faster.
+func (c *Collector) commit(ctx context.Context, p *permit, ops []metalog.Op, each int) (int, error) {
 	ops = slices.Clone(ops)
 	for len(ops) > 0 {
 		if err := p.check(ctx); err != nil {
@@ -208,15 +212,139 @@ func (c *Collector) commit(ctx context.Context, p *permit, ops []metalog.Op) (in
 		c.o.Log.Settled(c.stream, c.n+1) // never again, whatever the outcome: the next sweep sees it
 		if r := (*metalog.RejectError)(nil); errors.As(err, &r) && r.Op >= 0 && r.Op < len(ops) {
 			c.o.Logger.Debug("collector: refused", "op", ops[r.Op], "err", err)
-			ops = slices.Delete(ops, r.Op, r.Op+1)
+			first := r.Op - r.Op%each
+			ops = slices.Delete(ops, first, first+each)
 			continue
 		}
 		if err != nil {
-			return 0, fmt.Errorf("collector: change the state of %d packs: %w", len(ops), err)
+			return 0, fmt.Errorf("collector: change the state of %d packs: %w", len(ops)/each, err)
 		}
-		return len(ops), nil
+		return len(ops) / each, nil
 	}
 	return 0, nil
+}
+
+// bar enters packs in the log that nothing has named for unnamedWait, and gives them up
+// there at once. There are two that could still name one:
+//
+//   - A commit that is late. The log refuses it, as it has the pack by then, and its
+//     owner uploads again. If that one was first, ours is refused.
+//   - A checkpoint that is late. ROOT is changed here before its lists are read again. So
+//     the swap of a writer that has begun before fails, and it does not begin again if it
+//     has already taken hours. One that begins later uploads packs with new ids.
+func (c *Collector) bar(ctx context.Context, p *permit, plan *Plan, steps []Step, rep *Report) (err error) {
+	var adds []*metalog.AddPack
+	failed := 0
+	for _, s := range steps {
+		if s.Do != Bar {
+			continue
+		}
+		kind, kerr := c.kind(ctx, s.Pack)
+		switch {
+		case kerr == nil:
+			adds = append(adds, &metalog.AddPack{Pack: s.ID, Size: s.Size, Kind: kind})
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case store.IsNotFound(kerr):
+		case errors.Is(kerr, pack.ErrUnsupported): // a newer build knows what it is for
+			c.o.Logger.Warn("collector: left alone", "pack", s.ID, "err", kerr)
+		default:
+			err = errors.Join(err, fmt.Errorf("collector: look at pack %s: %w", s.ID, kerr))
+			if failed++; failed == maxFailed {
+				return err
+			}
+		}
+	}
+	if len(adds) == 0 {
+		return err
+	}
+	root, herr := c.hold(ctx, plan.LogID, false, true)
+	if herr != nil {
+		return errors.Join(err, herr)
+	}
+	named, lerr := c.named(ctx, root)
+	if lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	var ops []metalog.Op
+	for _, a := range adds {
+		if named[a.Pack] {
+			continue
+		}
+		ops = append(ops, a)
+		for s := metalog.PackRetiring; s <= metalog.PackBarred; s++ {
+			ops = append(ops, &metalog.SetPackState{Pack: a.Pack, State: s})
+		}
+	}
+	const each = 1 + int(metalog.PackBarred-metalog.PackLive)
+	for part := range slices.Chunk(ops, opsAtOnce/each*each) {
+		n, cerr := c.commit(ctx, p, part, each)
+		rep.Barred += n
+		if cerr != nil {
+			return errors.Join(err, cerr)
+		}
+	}
+	return err
+}
+
+// kind reads what a pack is for. One that is damaged counts as data.
+func (c *Collector) kind(ctx context.Context, x Pack) (pack.Kind, error) {
+	idx, err := pack.Open(ctx, object{c.o.Store.Backend, pack.Key(c.o.Store.Space, x.ID)}, x.ID, x.Size, 0)
+	if errors.Is(err, pack.ErrCorrupt) {
+		return pack.KindData, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return idx.Kind(), nil
+}
+
+// named returns the packs that the checkpoint of root names in any way.
+func (c *Collector) named(ctx context.Context, root *metalog.StoredRoot) (map[pack.ID]bool, error) {
+	ids := map[pack.ID]bool{}
+	if root.Checkpoint == nil {
+		return ids, nil
+	}
+	r, err := checkpoint.OpenReader(ctx, c.o.Store, root, 0)
+	if err != nil {
+		return nil, err
+	}
+	l, err := r.Lists(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range l.Own {
+		ids[id] = true
+	}
+	for _, x := range l.Dropped {
+		ids[x.ID] = true
+	}
+	for id := range l.Packs {
+		ids[id] = true
+	}
+	return ids, nil
+}
+
+// object reads one, for package pack.
+type object struct {
+	b   store.Backend
+	key string
+}
+
+func (o object) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	body, err := o.b.Get(ctx, o.key, off, int64(len(p)))
+	if errors.Is(err, store.ErrOutOfRange) {
+		return 0, io.EOF
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer body.Close()
+	n, err := io.ReadFull(body, p)
+	if err != nil { // it was cut off, which says nothing about the object
+		return n, fmt.Errorf("%s: %w", o.key, io.ErrUnexpectedEOF)
+	}
+	return n, nil
 }
 
 // checkpoint asks for one. What waits for it can also wait for the next one.
