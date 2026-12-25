@@ -514,6 +514,12 @@ unspecified. M4 needs concrete choices so `ospacefs` can supervise detached
 4. **Config** persists at `~/.config/open-spacefs/config.yaml` mode 0600;
    `SPACEFS_*` env overrides still win. Default mountpoint is `~/OpenSpaceFS/<space>`.
 5. **Detach model:** Setsid + stdout/stderr → log file; CLI polls `/readyz` then exits.
+6. **One program** *(amended 2026-12-26, T6-18)*: `ospacefs` contains the daemon and starts itself
+   under the name `ospacefsd`, never another file. All versions know a daemon by that name, so it
+   must stay. `cmd/ospacefsd` is only for scripts.
+7. **Settings** *(amended 2026-12-26, T6-18)*: config.yaml, then the file that `SPACEFS_ENV_FILE`
+   names, then the variables; the later ones win. No `.env` is read by itself: it can come with a
+   foreign project. Only `setup` and `config set` write config.yaml.
 
 ### Consequences
 

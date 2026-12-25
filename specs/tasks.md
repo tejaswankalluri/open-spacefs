@@ -439,12 +439,21 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   2. Only when v3 has replaced it in daily use: the v1/v2 write paths and the old cache
      (`pipeline`, `vfs/writes`, `vfs/nfs`, `fscore`, `cache`, `meta`). Until then it is the
      version that the owner uses, and macOS has no other.
-- [ ] T6-18 One program and one command to install it. **Wanted by the owner 2026-12-25.** `ospacefs`
+- [x] T6-18 One program and one command to install it. **Wanted by the owner 2026-12-25.** `ospacefs`
   has the daemon in it, so `go install .../cmd/ospacefs@latest` is enough; version numbers;
   `ospacefs setup` for the keys; `mount` of an unknown name makes no old drive on Linux; release
   files for linux amd64 and arm64 with checksums and licences, a workflow for tags, install.sh,
   README. First release v0.1.0, published only with the owner's OK. Before it: T6-D11.
   Tried 2026-12-25: `go install .../cmd/...@m6-scale` works in an empty folder, 78 s, two programs.
+  → **Built 2026-12-26** (43fbec5, 19eeec6, 27aaf29), reviewed twice. `ospacefs` starts itself as
+  `ospacefsd` through /proc/self/exe; no other `ospacefsd` is ever started. Only `setup` and
+  `config set` write config.yaml. **No `.env` of the current folder is read any more**, as it can
+  belong to a foreign project and ran code or changed the bucket; `SPACEFS_ENV_FILE` names a file,
+  and only `SPACEFS_*` is taken from it. Open before the tag: merge to `main`, start the workflow
+  by hand (never run yet; its runner has an older kernel), the owner's OK.
+  Later: say when variables choose another place than config.yaml; pasting all answers of `setup`
+  at once shows the secret; staged files of an old drive under another cache folder are not
+  found; an old drive with only deleted files is refused; arm64 is built and never run.
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
 macOS code must keep compiling. v3 stays off by default there until tested on a real Mac.
@@ -780,7 +789,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   1. → **Done 2026-12-25** (81dc408): each of two `sync` at the same time names every file that nobody
      had been told of when it began. Gap: `ospacefs` dies after the answer and before it prints it.
   2. `mount` of an unknown name makes a drive of the old format. Say "run `ospacefs create` first"
-     instead, in T6-18.
+     instead. → **Done 2026-12-26** in T6-18.
   3. Drive also visible through a bind mount: a daemon that hangs after a kill is not freed.
   4. `/debug/pprof` can be read by other users of the computer (no secrets found).
   5. After a failed mount the text can speak of changes that may not be uploaded, with none left;
@@ -795,7 +804,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      hours stays untested; look at it in daily use. The run begun at 23:45 was stopped after 13 minutes
      without a failure. It does not see a leak below about 8 MB an hour, and only logs the
      open cache files, 2 to 3 more with each start (T6-D38).
-- [ ] T6-D38 Follow-ups for the fast reading (T6-D33) from its review, none loses data:
+- [x] T6-D38 Follow-ups for the fast reading (T6-D33) from its review, none loses data:
   1. The short last chunk of a large file counts as a small file: reading the start and end of
      60 photos of 3 MB fetched 220 MB instead of 65 MB, with 72 requests instead of 120.
   2. If the disk of the cache hangs, each uploaded pack waits 2 s for it; skip the cache for a while.
@@ -804,6 +813,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      overwritten buffers (.git/review-artifacts/t6-d33).
   5. Each start of the daemon leaves up to 4 small files of the cache behind, all of them open: 81
      after 60 starts in the soak. They are only removed with the budget; put small ones together.
+  → **Done 2026-12-26** (14035bd), all five, reviewed: 65 MB for the 60 photos, 10 GETs for 1,000
+  small files, at most 7 segments after 60 starts. Later: after a restart a half-full segment with
+  ordinary chunks can go on as one for unread ones, which are pushed out earlier.
 - [x] T6-D39 A conflict copy that cannot be opened. **Done 2026-12-25** (d2be53e), reviewed. If a program
   closes a file just when the drive finds out that it became a conflict copy, the forgotten node
   gets the number of the copy, and each open says "file no longer exists" until the daemon starts

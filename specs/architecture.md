@@ -12,7 +12,7 @@
 - Sparse block cache with LRU eviction and sequential readahead
 - Pipelined writes: chunks upload before close; partial files readable mid-upload ("pre-upload access")
 - Crash-safe write journaling and recovery
-- Single static binaries (`ospacefsd`, `ospacefs`), CGO-free
+- One static binary, `ospacefs`, CGO-free; it starts itself as the daemon `ospacefsd` (ADR-018)
 
 **Non-goals (v1)**
 
