@@ -1066,7 +1066,9 @@ func (w *world) delete(id pack.ID) {
 	}
 	// Who is no further behind than the least wait can still read all it knows. But a pack
 	// whose name was lost with the end of the log is one that nobody has named, and its 14
-	// days are over that long after the upload. What was saved with it is lost anyway.
+	// days are over that long after the upload. The file is lost with the name. A computer
+	// that knew it, and has changed a part of it offline, may have to park that change. This
+	// is a known limit.
 	stored := w.stored[id]
 	if stored.IsZero() {
 		stored = info.ModTime

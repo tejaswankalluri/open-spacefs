@@ -270,8 +270,8 @@ func TestAtTheSameTime(t *testing.T) {
 
 // TestLostName: a pack gets its name in the log 13 days after the upload, and then the
 // end of the log is lost with the name and the file. No sweep has seen it, so the pack
-// has had no name since the upload, and goes 14 days after that. The world knows this, as
-// it can happen in TestRandomWorlds too.
+// has had no name since the upload, and goes 14 days after that. The world knows this
+// limit, see world.delete, as it can happen in TestRandomWorlds too.
 func TestLostName(t *testing.T) {
 	w := newWorld(t, 95, 2)
 	m, other := w.machines[0], w.machines[1]
