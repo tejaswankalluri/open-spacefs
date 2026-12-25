@@ -65,8 +65,8 @@ ospacefs unmount trial    # what is not uploaded yet stays on this computer unti
 - It needs Linux. Macs cannot open such a drive.
 - Files that you delete still take up space in the bucket.
 - Files of old drives cannot be moved automatically. Mount both drives and copy them.
-- Hard links do not work: programs get "Operation not permitted". Most copy the file instead, `npm` and esbuild too.
-- Programs that watch files, such as Vite or an editor, do not notice when another computer has changed one. The file itself is right as soon as it is opened again.
+- Hard links do not work: programs that make one get "Operation not permitted". `npm install` works all the same.
+- Programs that watch files, such as Vite or an editor, do not notice when another computer has changed one. The file itself is right.
 - Never copy the folder `~/.local/state/open-spacefs` to another computer. Each computer makes its own when it mounts the drive.
 - Never open programs with a database (mail programs, photo catalogues, accounting, password files, browser profiles, virtual machines) on two computers at once. Close the program, run `ospacefs sync NAME`, wait for "Everything is uploaded", and only then open it on the other computer.
 
