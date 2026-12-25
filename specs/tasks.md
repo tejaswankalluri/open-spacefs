@@ -574,6 +574,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   4. A waiting `mv` holds up all others, and `ls` of the same folder; two files of one name
      after a kill between the steps of `mv`; a manifest upload that was given up can arrive
      after `rm` and bring the file back.
+  5. Tests for planted mistakes that nothing catches (mut3-result.txt): readers keep the old
+     version after an upload (take over `TestRV2Holes`); a read behind the stored end doesn't
+     clear the buffer; a write while the daemon stops is accepted; the old name is not uploaded
+     again when `mv` fails here after its upload; a write in the middle of a file during an
+     upload counts as an append. Not tried yet: a full disk, 90 s shutdown with large files.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
