@@ -10,7 +10,9 @@
 // nothing below files/ and blocks/ but the fence, but it does not show them either.
 //
 // Whoever makes a drive writes the fence before ROOT, so that no old program ever takes
-// the space for an empty one. Nobody deletes it.
+// the space for an empty one. No code deletes it. If an old program saves a file at that
+// moment, there may be no v3 drive in the end, and only then the user may remove it by
+// hand: messages.ForKind says how.
 package fence
 
 import (

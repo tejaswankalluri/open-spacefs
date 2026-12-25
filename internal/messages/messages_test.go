@@ -19,6 +19,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
+	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
@@ -163,6 +164,7 @@ var claims = regexp.MustCompile(`(?i)\bsafe\b|not lost|not affected|unchanged|no
 // known says for the texts with a claim why it is true.
 var known = map[string]string{
 	"local-changes-damaged": "the write log has only what is not uploaded",
+	"locked":                "create only writes, and the fence keeps old programs from deleting",
 	"rescue-too-large":      "OpenSalvage only reads",
 	"rescue-impossible":     "Replace says so of ErrNoExchange",
 }
@@ -304,6 +306,22 @@ func TestExplainRequests(t *testing.T) {
 	}
 }
 
+// Nothing but the user can take the lock off a drive whose name was taken by create. The
+// text names the object, and says when removing it does no harm.
+func TestWayOutOfLock(t *testing.T) {
+	for _, create := range []bool{false, true} {
+		m := ForKind(spaces.Info{Name: "photos", Kind: spaces.OldLocked, HasOldFiles: maybe.Yes}, create)
+		for _, want := range []string{
+			"has deleted nothing", "Choose another name", "only if no drive of the new format with this name exists",
+			"and nothing else. Its name ends with: " + fence.Key("photos"),
+		} {
+			if !strings.Contains(m.String(), want) {
+				t.Errorf("create %v: nothing about %q: %s", create, want, m)
+			}
+		}
+	}
+}
+
 func TestForKind(t *testing.T) {
 	why := errors.New("why")
 	for _, c := range []struct {
@@ -338,7 +356,7 @@ func TestForKind(t *testing.T) {
 				continue
 			}
 			all := m.String()
-			if m.Code != want || m.Next == "" || strings.ContainsAny(all, "{}") || !strings.Contains(m.Text, "photos") || claims.MatchString(all) {
+			if m.Code != want || m.Next == "" || strings.ContainsAny(all, "{}") || !strings.Contains(m.Text, "photos") || claims.MatchString(all) && known[m.Code] == "" {
 				t.Errorf("%+v, create %v: %+v, want %s", c.info, create, m, want)
 			}
 			if c.info.Why != nil && !strings.Contains(m.Detail, "why") {
