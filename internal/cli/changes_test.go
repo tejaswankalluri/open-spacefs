@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
@@ -91,6 +92,14 @@ func TestSaveIncomplete(t *testing.T) {
 				t.Errorf("%v: %s", err, text)
 			}
 		})
+	}
+}
+
+// While an unmounted space still uploads, its folder can be gone.
+func TestSaveWithoutMountpoint(t *testing.T) {
+	dir := t.TempDir()
+	if got, err := outside(dir, &daemonctl.Entry{Space: "photos", MountPoint: filepath.Join(dir, "gone")}); err != nil || got != dir {
+		t.Errorf("%q, %v", got, err)
 	}
 }
 
