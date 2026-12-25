@@ -620,16 +620,26 @@ func TestKeep(t *testing.T) {
 	if to := plan(); to != next {
 		t.Errorf("raise to %d, but %d is the first that is new", to, next)
 	}
-	tr.Store.Backend = &noList{Backend: w.b}
-	if to := plan(); to != 0 {
-		t.Errorf("raise to %d by a listing that is empty", to)
+	// A listing lacks some at the border, or all.
+	lacks := &lacking{Backend: w.b}
+	tr.Store.Backend = lacks
+	for _, x := range []struct{ from, to, want uint64 }{{next, next + 2, next}, {next - 2, next + 2, next - 2}, {3, 5, next}, {1, 1 << 40, 0}} {
+		lacks.from, lacks.to = metalog.SegmentKey(testSpace, x.from), metalog.SegmentKey(testSpace, x.to)
+		if to := plan(); to != x.want {
+			t.Errorf("raise to %d, not %d, by a listing without %d to %d", to, x.want, x.from, x.to)
+		}
 	}
 }
 
-type noList struct{ store.Backend }
+// lacking leaves out the keys from from to to in a listing.
+type lacking struct {
+	store.Backend
+	from, to string
+}
 
-func (*noList) ListAfter(context.Context, string, string, int) ([]store.ObjectInfo, error) {
-	return nil, nil
+func (l *lacking) ListAfter(ctx context.Context, prefix, after string, n int) ([]store.ObjectInfo, error) {
+	objs, err := l.Backend.ListAfter(ctx, prefix, after, n)
+	return slices.DeleteFunc(objs, func(x store.ObjectInfo) bool { return x.Key >= l.from && x.Key < l.to }), err
 }
 
 // TestTruncateNewSpace: the space is deleted and made again while the segments of

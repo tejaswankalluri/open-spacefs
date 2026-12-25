@@ -141,33 +141,36 @@ func (t *Truncator) Plan(ctx context.Context) (*metalog.StoredRoot, TruncatePlan
 
 // oldEnough returns the highest floor below which all segments were stored long enough
 // ago, 0 if that is not above the present one. The time that they stay below the floor
-// counts. If the listing lacks some, they go a bit earlier, but the checkpoint covers all
-// that are below it.
+// counts. It is right behind the last one that is seen to be old, and not at the first that
+// is new: a listing may lack some.
 func (t *Truncator) oldEnough(ctx context.Context, root *metalog.StoredRoot) (uint64, error) {
 	prefix, end := metalog.LogPrefix(t.Store.Space), metalog.SegmentKey(t.Store.Space, root.Checkpoint.Seq)
-	for after := ""; ; {
-		objs, err := t.Store.Backend.ListAfter(ctx, prefix, after, listPage)
+	last := ""
+	for more := true; more; {
+		objs, err := t.Store.Backend.ListAfter(ctx, prefix, last, listPage)
 		if err != nil {
 			return 0, fmt.Errorf("checkpoint: list segments: %w", err)
 		}
+		more = len(objs) > 0
 		for _, x := range objs {
-			if x.Key < end && !x.ModTime.IsZero() && root.At.Sub(x.ModTime) >= t.Keep-metalog.TruncateGrace {
-				continue
+			if x.Key >= end || x.ModTime.IsZero() || root.At.Sub(x.ModTime) < t.Keep-metalog.TruncateGrace {
+				more = false
+				break
 			}
-			seq, err := strconv.ParseUint(strings.TrimPrefix(x.Key, prefix), 16, 64)
-			if err != nil {
-				return 0, fmt.Errorf("checkpoint: %s is no segment", x.Key)
-			}
-			if seq = min(seq, root.Checkpoint.Seq); seq > root.LogFloor {
-				return seq, nil
-			}
-			return 0, nil
+			last = x.Key
 		}
-		if len(objs) == 0 {
-			return 0, nil // that of the checkpoint is always there, so the listing is wrong
-		}
-		after = objs[len(objs)-1].Key
 	}
+	if last == "" {
+		return 0, nil
+	}
+	seq, err := strconv.ParseUint(strings.TrimPrefix(last, prefix), 16, 64)
+	if err != nil {
+		return 0, fmt.Errorf("checkpoint: %s is no segment", last)
+	}
+	if seq++; seq > root.LogFloor {
+		return seq, nil
+	}
+	return 0, nil
 }
 
 func (t *Truncator) check(root *metalog.StoredRoot) error {
