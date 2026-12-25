@@ -732,12 +732,12 @@ func TestRemoveUnknown(t *testing.T) {
 		o := newOther(t, b)
 		defer o.log.Close(bg)
 		o.edit(o.at("doc"), "theirs")
-		stream := m.in.stream
+		in := m.in
 		for !m.gate.isDead() {
 			time.Sleep(time.Second)
-			stream = m.in.stream
 		}
 		m.crash()
+		stream := in.stream
 		o.log.Settled(stream, lastN)
 		o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "d", Type: metalog.TypeDir}})
 		m.tune = nil

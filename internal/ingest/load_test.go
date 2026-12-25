@@ -131,7 +131,9 @@ func TestCredit(t *testing.T) {
 					time.Sleep(3 * time.Second)
 					m.restart()
 				}
-				most := 20 + int64(time.Since(start)/(10*time.Second)) + 2
+				// Now and then the log takes the first transaction of a commit before the
+				// others are there, and needs a second request.
+				most := 20 + int64(time.Since(start)/(10*time.Second)) + 15
 				t.Logf("%d commits in %v", b.commits.Load(), time.Since(start))
 				if n := b.commits.Load(); n > most {
 					t.Errorf("%d commits, want at most %d", n, most)

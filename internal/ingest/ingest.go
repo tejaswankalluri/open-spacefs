@@ -20,7 +20,6 @@ type Ingest struct {
 	chunker *chunker.Chunker
 	data    *packer // of file content
 	meta    *packer // of the chunk lists of very long files
-	most    int64   // bytes of the WAL that changes may use; the rest is for the upload
 	credit  credit
 
 	ctx    context.Context
@@ -113,7 +112,7 @@ func Open(cfg Config) (*Ingest, error) {
 		cfg.Logger.Warn("write log: dropped an incomplete tail that was never synced", "bytes", st.TornBytes)
 	}
 	g := &Ingest{
-		cfg: cfg, chunker: mustChunker(), most: min(cfg.MaxBytes, st.MaxBytes-max(st.MaxBytes/8, 2*cfg.WAL.MaxPayload())),
+		cfg: cfg, chunker: mustChunker(),
 		credit: credit{size: cfg.Credit, every: cfg.CreditEvery},
 		plan:   make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
 		nodes: map[uint64]*node{}, names: map[uint64]map[string][]nameEdit{}, dirs: map[uint64]*dirUse{},
@@ -127,7 +126,7 @@ func Open(cfg Config) (*Ingest, error) {
 		return nil, err
 	}
 	if !g.hasRoom(0) {
-		cfg.Logger.Warn("ingest: the write log holds more than it may, so everything is uploaded now and new changes wait", "bytes", st.UsedBytes, "limit", g.most)
+		cfg.Logger.Warn("ingest: the write log holds more than it may, so everything is uploaded now and new changes wait", "bytes", st.UsedBytes, "limit", g.most(st))
 	}
 	g.wg.Go(g.planLoop)
 	g.wg.Go(g.commitLoop)
@@ -346,16 +345,21 @@ func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
 	}
 }
 
+// most is how many bytes of the WAL changes may use. The rest is for the upload.
+func (g *Ingest) most(st wal.Stats) int64 {
+	return min(g.cfg.MaxBytes, st.MaxBytes-max(st.MaxBytes/8, 2*g.cfg.WAL.MaxPayload()))
+}
+
 // hasRoom reports whether a change of n bytes may be saved now. g.mu is held.
 func (g *Ingest) hasRoom(n int64) bool {
 	st := g.cfg.WAL.Stats()
-	return st.UsedBytes+n+1024 <= g.most && st.LiveRecords < st.MaxRecords-st.MaxRecords/8 && g.pending < g.cfg.MaxPending
+	return st.UsedBytes+n+1024 <= g.most(st) && st.LiveRecords < st.MaxRecords-st.MaxRecords/8 && g.pending < g.cfg.MaxPending
 }
 
 // nearlyFull reports whether changes will soon have to wait. g.mu is held.
 func (g *Ingest) nearlyFull() bool {
 	st := g.cfg.WAL.Stats()
-	return st.LiveBytes > g.most/4*3 || st.LiveRecords > st.MaxRecords/4*3 || g.pending > g.cfg.MaxPending/4*3
+	return st.LiveBytes > g.most(st)/4*3 || st.LiveRecords > st.MaxRecords/4*3 || g.pending > g.cfg.MaxPending/4*3
 }
 
 func (g *Ingest) full() error {
