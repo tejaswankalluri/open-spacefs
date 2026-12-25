@@ -10,8 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jacobsa/fuse"
+	"github.com/jacobsa/fuse/fuseops"
+	"github.com/jacobsa/fuse/fuseutil"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
@@ -278,5 +283,150 @@ func TestMeasureMount(t *testing.T) {
 		_ = d.Close(ctx)
 		show("drive.Open, again", func() { d, err = drive.Open(ctx, c); ok(t, err) })
 		_ = d.Close(ctx)
+	}
+}
+
+// TestMeasureRead reads one file through more and more layers.
+func TestMeasureRead(t *testing.T) {
+	measure(t)
+	const size = 256 << 20
+	b := newStore()
+	state := t.TempDir()
+	m := start(t, b, state, tune{drive: real})
+	f, err := os.Create(m.path("f"))
+	ok(t, err)
+	_, err = io.CopyBuffer(struct{ io.Writer }{f}, scaletest.Random(3, size), make([]byte, 1<<20))
+	ok(t, err)
+	ok(t, f.Close())
+	m.flush()
+	for range 2 { // everything into the chunk cache
+		m = m.again()
+		sh(t, "/", "cat", m.path("f"))
+	}
+	cpu := func() time.Duration {
+		var u syscall.Rusage
+		ok(t, syscall.Getrusage(syscall.RUSAGE_SELF, &u))
+		return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+	}
+	show := func(what string, fn func()) {
+		before, c, began := b.Snapshot().BytesDown, cpu(), time.Now()
+		fn()
+		d := time.Since(began)
+		t.Logf("%-32s %5.0f MB/s, %v CPU here, %d MiB from the store", what, size/1e6/d.Seconds(), (cpu() - c).Round(time.Millisecond), (b.Snapshot().BytesDown-before)>>20)
+	}
+	for range 2 {
+		m = m.again()
+		show("Drive.ReadAt, 1 MiB each", func() {
+			ctx := context.Background()
+			a, err := m.d.Resolve(ctx, "f")
+			ok(t, err)
+			h, err := m.d.OpenFile(ctx, a.ID, drive.Flags{})
+			ok(t, err)
+			defer h.Close()
+			p := make([]byte, 1<<20)
+			for off := int64(0); off < size; off += int64(len(p)) {
+				_, err := h.ReadAt(ctx, p, off)
+				ok(t, err)
+			}
+		})
+		m = m.again()
+		show("dd through the mount", func() { sh(t, "/", "dd", "if="+m.path("f"), "of=/dev/null", "bs=1M") })
+		show("dd, from the kernel", func() { sh(t, "/", "dd", "if="+m.path("f"), "of=/dev/null", "bs=1M") })
+	}
+}
+
+// plainFS is one file named f that is served from a local file, and nothing else.
+type plainFS struct {
+	fuseutil.NotImplementedFileSystem
+	f    *os.File
+	size uint64
+}
+
+func (p *plainFS) attrs(id fuseops.InodeID) fuseops.InodeAttributes {
+	if id == fuseops.RootInodeID {
+		return fuseops.InodeAttributes{Nlink: 1, Mode: os.ModeDir | 0o755, Uid: uint32(os.Getuid())}
+	}
+	return fuseops.InodeAttributes{Nlink: 1, Mode: 0o644, Size: p.size, Uid: uint32(os.Getuid())}
+}
+func (p *plainFS) StatFS(context.Context, *fuseops.StatFSOp) error { return nil }
+func (p *plainFS) LookUpInode(_ context.Context, op *fuseops.LookUpInodeOp) error {
+	if op.Name != "f" {
+		return syscall.ENOENT
+	}
+	op.Entry = fuseops.ChildInodeEntry{Child: 2, Attributes: p.attrs(2)}
+	return nil
+}
+func (p *plainFS) GetInodeAttributes(_ context.Context, op *fuseops.GetInodeAttributesOp) error {
+	op.Attributes = p.attrs(op.Inode)
+	return nil
+}
+func (p *plainFS) OpenFile(context.Context, *fuseops.OpenFileOp) error { return nil }
+func (p *plainFS) ReadFile(_ context.Context, op *fuseops.ReadFileOp) (err error) {
+	op.BytesRead, err = p.f.ReadAt(op.Dst, op.Offset)
+	if err == io.EOF {
+		err = nil
+	}
+	return err
+}
+
+// TestMeasurePlain is what the kernel and the library allow for.
+func TestMeasurePlain(t *testing.T) {
+	measure(t)
+	const size = 256 << 20
+	path := filepath.Join(t.TempDir(), "src")
+	f, err := os.Create(path)
+	ok(t, err)
+	defer f.Close()
+	_, err = io.Copy(f, scaletest.Random(3, size))
+	ok(t, err)
+	dir := t.TempDir()
+	m, err := fuse.Mount(dir, fuseutil.NewFileSystemServer(&plainFS{f: f, size: size}), &fuse.MountConfig{
+		FSName: "ospacefs-test-plain", EnableAsyncReads: true, DisableWritebackCaching: true})
+	ok(t, err)
+	defer func() {
+		ok(t, fuse.Unmount(dir))
+		ok(t, m.Join(context.Background()))
+	}()
+	for range 3 {
+		_, d := sh(t, "/", "dd", "if="+path, "of=/dev/null", "bs=1M")
+		t.Logf("the file itself: %.0f MB/s", size/1e6/d.Seconds())
+		_, d = sh(t, "/", "dd", "if="+filepath.Join(dir, "f"), "of=/dev/null", "bs=1M")
+		t.Logf("through a mount that does nothing: %.0f MB/s", size/1e6/d.Seconds())
+	}
+}
+
+// TestMeasureWrite writes one file with and without the upload at the same time.
+func TestMeasureWrite(t *testing.T) {
+	measure(t)
+	const size = 256 << 20
+	src := filepath.Join(t.TempDir(), "src")
+	f, err := os.Create(src)
+	ok(t, err)
+	_, err = io.Copy(f, scaletest.Random(3, size))
+	ok(t, err)
+	ok(t, f.Close())
+	cpu := func() time.Duration {
+		var u syscall.Rusage
+		ok(t, syscall.Getrusage(syscall.RUSAGE_SELF, &u))
+		return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+	}
+	dd := func(what, to string) {
+		c := cpu()
+		_, d := sh(t, "/", "dd", "if="+src, "of="+to, "bs=1M")
+		t.Logf("%-34s %4.0f MB/s, %v CPU here", what, size/1e6/d.Seconds(), (cpu() - c).Round(time.Millisecond))
+	}
+	for range 2 {
+		dd("to the disk", src+"2")
+		ok(t, os.Remove(src+"2"))
+		m := start(t, newStore(), t.TempDir(), tune{drive: real})
+		dd("through the mount, uploading", m.path("f"))
+		m.stop()
+		c := &cable{Backend: newStore()}
+		m = start(t, c, t.TempDir(), tune{drive: real})
+		c.cut.Store(true)
+		dd("through the mount, no network", m.path("f"))
+		c.cut.Store(false)
+		m.flush()
+		m.stop()
 	}
 }
