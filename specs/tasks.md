@@ -408,8 +408,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   voids a transaction that healthy machines refuse, and judges its operations again so the
   save survives as a conflict copy. Only a freshly rebuilt, complete replica may write it.
   Prototype: `TestR07VoidRecord` in the T6-07 review tests.
-- [ ] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
+- [x] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
+  → **Done 2026-12-25**: `store.WithServerTime`, `StoredRoot.ServerTime` and `MayTruncate`.
+  R2 sends `Date` with PUT, 412, GET, HEAD and 404 (checked live). The 48 h rule alone was
+  unsafe if a machine stalls during the PUT; the floor must also have been in ROOT for 2 h.
+  T6-11 has to use these before deletion is switched on.
 - [x] T6-D6 Keep enough R2 connections open (`internal/store/s3.go`).
   → **Done 2026-12-25**: 128 idle connections per host instead of 16; five bursts of 48
   parallel requests open 48 connections instead of 176. Live R2 store tests pass. The
