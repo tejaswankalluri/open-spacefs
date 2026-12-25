@@ -78,7 +78,7 @@ func (d *Drive) ask() error {
 	d.mu.Unlock()
 	defer d.release(e)
 
-	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(e.ctx, 90*time.Second)
 	defer cancel()
 	err := d.connect(ctx, e)
 	if err == nil {
@@ -123,6 +123,8 @@ func (l locator) CatchUp(ctx context.Context) error {
 		return err
 	}
 	defer l.d.release(e)
+	ctx, done := e.within(ctx)
+	defer done()
 	return l.d.connect(ctx, e)
 }
 

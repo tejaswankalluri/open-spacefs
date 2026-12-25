@@ -126,6 +126,11 @@ type Drive struct {
 
 // engine is what is replaced as a whole when one of its parts breaks.
 type engine struct {
+	// ctx ends when the engine is about to be closed, so that nobody holds it while
+	// waiting for the network.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	wal *wal.Log
 	ns  Namespace
 	st  metalog.State // ns, watched
@@ -203,6 +208,7 @@ const newMark = "namespace-incomplete"
 // openEngine opens the four parts. It waits for the store only if it has to.
 func (d *Drive) openEngine(ctx context.Context) (_ *engine, err error) {
 	e := &engine{own: newOwnLog(d), lock: make(chan struct{}, 1)}
+	e.ctx, e.cancel = context.WithCancel(context.Background())
 	defer func() {
 		if err != nil {
 			d.shut(e, nil)
@@ -348,7 +354,8 @@ func (d *Drive) shut(e *engine, why error) {
 		}
 	}
 	if e.log != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Whoever waited for a commit has gone. What is on its way is sent again.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second/2)
 		report("log", e.log.Close(ctx))
 		cancel()
 	}
@@ -409,6 +416,7 @@ func (d *Drive) release(e *engine) {
 
 // drain waits until nobody uses e, which is not Drive.eng any more.
 func (d *Drive) drain(e *engine) {
+	e.cancel()
 	d.mu.Lock()
 	if e.refs == 0 {
 		d.mu.Unlock()
@@ -423,27 +431,31 @@ func (d *Drive) drain(e *engine) {
 // do runs fn with the engine. It loads what a partly loaded namespace lacks, and
 // has the engine repaired if fn finds it broken. fn is then called again, so it
 // must not have changed anything if it returns an error.
-func (d *Drive) do(ctx context.Context, fn func(*engine) error) error {
+func (d *Drive) do(ctx context.Context, fn func(context.Context, *engine) error) error {
 	for repairs := 0; ; {
 		e, err := d.acquire(ctx)
 		if err != nil {
 			return err
 		}
+		ectx, done := e.within(ctx)
 		for loads := 0; ; loads++ {
-			err = fn(e)
+			err = fn(ectx, e)
 			var need *metalog.NotLoadedError
 			l, ok := e.ns.(metalog.Loader)
 			if !ok || loads >= 100 || !errors.As(err, &need) {
 				break
 			}
-			if err = l.Load(ctx, []*metalog.NotLoadedError{need}); err != nil {
+			if err = l.Load(ectx, []*metalog.NotLoadedError{need}); err != nil {
 				break
 			}
 		}
+		done()
 		act := Classify(err)
 		if act == Reopen || act == Rebuild {
 			d.repair(e, err)
 			repairs++
+		} else if errors.Is(err, context.Canceled) && ctx.Err() == nil && e.ctx.Err() != nil {
+			act = Reopen // somebody else has begun a repair, or Close
 		}
 		d.release(e)
 		if act != Reopen && act != Rebuild || repairs > 2 {
@@ -452,16 +464,23 @@ func (d *Drive) do(ctx context.Context, fn func(*engine) error) error {
 	}
 }
 
+// within returns ctx, but it also ends when e is about to be closed.
+func (e *engine) within(ctx context.Context) (context.Context, func()) {
+	out, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(e.ctx, cancel)
+	return out, func() { stop(); cancel() }
+}
+
 // change is do for something that changes the drive.
-func (d *Drive) change(ctx context.Context, fn func(*engine) error) error {
-	return d.do(ctx, func(e *engine) error {
+func (d *Drive) change(ctx context.Context, fn func(context.Context, *engine) error) error {
+	return d.do(ctx, func(ctx context.Context, e *engine) error {
 		d.mu.Lock()
 		err := d.halt
 		d.mu.Unlock()
 		if err != nil {
 			return halted(err)
 		}
-		return fn(e)
+		return fn(ctx, e)
 	})
 }
 
@@ -562,12 +581,12 @@ func (d *Drive) changedAll() {
 
 // Sync makes everything saved so far survive a power loss.
 func (d *Drive) Sync(ctx context.Context) error {
-	return d.do(ctx, func(e *engine) error { return e.ing.Sync(ctx) })
+	return d.do(ctx, func(ctx context.Context, e *engine) error { return e.ing.Sync(ctx) })
 }
 
 // Flush waits until everything saved before the call is uploaded.
 func (d *Drive) Flush(ctx context.Context) error {
-	return d.do(ctx, func(e *engine) error { return e.ing.Flush(ctx) })
+	return d.do(ctx, func(ctx context.Context, e *engine) error { return e.ing.Flush(ctx) })
 }
 
 // Close closes the Drive. It waits for the upload of what is pending until ctx

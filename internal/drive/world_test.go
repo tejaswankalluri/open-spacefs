@@ -311,3 +311,13 @@ func (m *machine) atRest() {
 		return nil
 	})
 }
+
+func object(t testing.TB, b store.Backend, key string) []byte {
+	t.Helper()
+	r, err := b.Get(bg, key, 0, 0)
+	ok(t, err)
+	defer r.Close()
+	s, err := io.ReadAll(r)
+	ok(t, err)
+	return s
+}

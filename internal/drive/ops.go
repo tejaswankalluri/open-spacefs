@@ -123,7 +123,7 @@ func (d *Drive) give(i *info) Attr {
 // Lookup finds a name in a folder. The caller gets a reference to the ID and has to
 // Forget it.
 func (d *Drive) Lookup(ctx context.Context, dir uint64, name string) (a Attr, err error) {
-	err = d.do(ctx, func(e *engine) error {
+	err = d.do(ctx, func(ctx context.Context, e *engine) error {
 		ino, err := d.folder(dir)
 		if err != nil {
 			return err
@@ -157,7 +157,7 @@ func (d *Drive) Stat(ctx context.Context, id uint64) (a Attr, err error) {
 			return a, nil
 		}
 	}
-	err = d.do(ctx, func(e *engine) error {
+	err = d.do(ctx, func(ctx context.Context, e *engine) error {
 		i, err := d.stat(ctx, e, d.ino(n))
 		if isGone(err) {
 			if f != nil {
@@ -190,7 +190,7 @@ func (d *Drive) Readlink(ctx context.Context, id uint64) (target string, err err
 	if n.typ != metalog.TypeSymlink {
 		return "", ingest.ErrInvalid
 	}
-	err = d.do(ctx, func(e *engine) error {
+	err = d.do(ctx, func(ctx context.Context, e *engine) error {
 		ino := d.ino(n)
 		if d.isDirty(ino) {
 			s, err := e.ing.Stat(ctx, ino)
@@ -228,7 +228,7 @@ type Entry struct {
 // is the end. If give is set, each entry comes with a reference to its ID.
 func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int, give bool) (out []Entry, err error) {
 	var is []info
-	err = d.do(ctx, func(e *engine) error {
+	err = d.do(ctx, func(ctx context.Context, e *engine) error {
 		ino, err := d.folder(dir)
 		if err != nil {
 			return err
@@ -365,7 +365,7 @@ func (d *Drive) entered(dirs ...uint64) {
 
 // Mkdir makes a folder. The caller gets a reference to its ID.
 func (d *Drive) Mkdir(ctx context.Context, dir uint64, name string, mode uint32) (Attr, error) {
-	return d.make(ctx, dir, name, func(e *engine, dir uint64, now int64) (uint64, info, error) {
+	return d.make(ctx, dir, name, func(ctx context.Context, e *engine, dir uint64, now int64) (uint64, info, error) {
 		ino, err := e.ing.Mkdir(ctx, dir, name, mode, now)
 		return ino, info{typ: metalog.TypeDir, mode: mode, mtime: now}, err
 	})
@@ -373,21 +373,21 @@ func (d *Drive) Mkdir(ctx context.Context, dir uint64, name string, mode uint32)
 
 // Symlink makes a symbolic link. The caller gets a reference to its ID.
 func (d *Drive) Symlink(ctx context.Context, dir uint64, name, target string) (Attr, error) {
-	return d.make(ctx, dir, name, func(e *engine, dir uint64, now int64) (uint64, info, error) {
+	return d.make(ctx, dir, name, func(ctx context.Context, e *engine, dir uint64, now int64) (uint64, info, error) {
 		ino, err := e.ing.Symlink(ctx, dir, name, target, now)
 		return ino, info{typ: metalog.TypeSymlink, mode: 0o777, mtime: now, size: int64(len(target))}, err
 	})
 }
 
-func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(e *engine, dir uint64, now int64) (uint64, info, error)) (a Attr, err error) {
-	err = d.change(ctx, func(e *engine) error {
+func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(ctx context.Context, e *engine, dir uint64, now int64) (uint64, info, error)) (a Attr, err error) {
+	err = d.change(ctx, func(ctx context.Context, e *engine) error {
 		parent, err := d.folder(dir)
 		if err != nil {
 			return err
 		}
 		at := metalog.Place{Parent: parent, Name: name}
 		d.touchPlace(at)
-		ino, i, err := fn(e, parent, time.Now().UnixNano())
+		ino, i, err := fn(ctx, e, parent, time.Now().UnixNano())
 		if err != nil {
 			return err
 		}
@@ -408,7 +408,7 @@ func (d *Drive) Remove(ctx context.Context, dir uint64, name string, rmdir bool)
 	d.names.Lock()
 	defer d.names.Unlock()
 	defer kick(d.keep)
-	return d.change(ctx, func(e *engine) error {
+	return d.change(ctx, func(ctx context.Context, e *engine) error {
 		parent, err := d.folder(dir)
 		if err != nil {
 			return err
@@ -452,7 +452,7 @@ func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint
 	d.names.Lock()
 	defer d.names.Unlock()
 	defer kick(d.keep)
-	return d.change(ctx, func(e *engine) error {
+	return d.change(ctx, func(ctx context.Context, e *engine) error {
 		from, err := d.folder(dir)
 		if err != nil {
 			return err
@@ -543,7 +543,7 @@ func (d *Drive) setAttr(ctx context.Context, n *node, s *SetAttr) error {
 	kept := f.kept != nil
 	f.mu.RUnlock()
 	if !kept {
-		err := d.change(ctx, func(e *engine) error {
+		err := d.change(ctx, func(ctx context.Context, e *engine) error {
 			ino := d.ino(n)
 			d.touchIno(ino)
 			err := e.ing.SetAttr(ctx, ino, s.Mode, s.Mtime)

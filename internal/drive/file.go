@@ -265,7 +265,7 @@ func (f *file) openIngest(ctx context.Context, e *engine) error {
 
 func (f *file) truncate(ctx context.Context, size int64) error {
 	now := time.Now().UnixNano()
-	err := f.d.changeFile(ctx, f, func(e *engine) error {
+	err := f.d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
 		return f.modify(ctx, e, false, func(x *ingest.File) error { return x.Truncate(ctx, size, now) })
 	})
 	if !errors.Is(err, errKept) {
@@ -277,7 +277,7 @@ func (f *file) truncate(ctx context.Context, size int64) error {
 }
 
 // changeFile is change, but a file that was removed can be changed in any case.
-func (d *Drive) changeFile(ctx context.Context, f *file, fn func(*engine) error) error {
+func (d *Drive) changeFile(ctx context.Context, f *file, fn func(context.Context, *engine) error) error {
 	f.mu.RLock()
 	k := f.kept
 	f.mu.RUnlock()
@@ -325,7 +325,7 @@ func (d *Drive) OpenFile(ctx context.Context, id uint64, flags Flags) (*Handle, 
 	ok := f.kept != nil || f.ing != nil || f.have && !f.stale.Load()
 	f.mu.RUnlock()
 	if !ok {
-		err = d.do(ctx, func(e *engine) error {
+		err = d.do(ctx, func(ctx context.Context, e *engine) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if f.kept != nil || f.ing != nil {
@@ -345,7 +345,7 @@ func (d *Drive) OpenFile(ctx context.Context, id uint64, flags Flags) (*Handle, 
 // it opens what is there. The caller gets a reference to the ID and a Handle.
 func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32, flags Flags) (a Attr, h *Handle, err error) {
 	flags.Write = true
-	err = d.change(ctx, func(e *engine) error {
+	err = d.change(ctx, func(ctx context.Context, e *engine) error {
 		parent, err := d.folder(dir)
 		if err != nil {
 			return err
@@ -445,7 +445,7 @@ func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) 
 	}
 	f, d := h.f, h.f.d
 	now := time.Now().UnixNano()
-	atEnd := false
+	atEnd, placed := false, false
 	if h.flags.Append {
 		// Only a write to where the caller was told the end is. A page of a mapped file
 		// that is written back also comes through such a Handle.
@@ -454,10 +454,10 @@ func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) 
 		d.mu.Unlock()
 	}
 	asked := off
-	err := d.changeFile(ctx, f, func(e *engine) error {
+	err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
 		return f.modify(ctx, e, atEnd, func(x *ingest.File) error {
-			if atEnd {
-				off = max(asked, x.Stat().Size)
+			if atEnd && !placed { // not again if a part was written and this is tried again
+				off, placed = max(asked, x.Stat().Size), true
 			}
 			_, err := x.WriteAt(ctx, p, off, now)
 			return err
@@ -498,7 +498,7 @@ func (h *Handle) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	ok, err := f.quick(&s, p, off)
 	f.mu.RUnlock()
 	if !ok {
-		err = f.d.do(ctx, func(e *engine) error { return f.read(ctx, e, &s, p, off) })
+		err = f.d.do(ctx, func(ctx context.Context, e *engine) error { return f.read(ctx, e, &s, p, off) })
 	}
 	if err != nil {
 		return 0, err
