@@ -87,6 +87,8 @@ type Plan struct {
 	WantCheckpoint bool
 	// Alarm are packs that were dead and are in use now. There are no steps then.
 	Alarm []pack.ID
+	// AlarmFiles are paths that use those that are new, as far as the checkpoint has them.
+	AlarmFiles []string
 
 	checked bool // there was a Config.Local
 }

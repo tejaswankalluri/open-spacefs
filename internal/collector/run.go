@@ -59,6 +59,8 @@ type Order struct {
 	// Act is the switch. Without it Run only looks. It writes nothing to the bucket
 	// then, but for an alarm.
 	Act bool
+	// TakeLease takes the lease from another machine. Needs Act.
+	TakeLease bool
 }
 
 // Report is what Run has done, also if it ends with an error.
@@ -70,7 +72,8 @@ type Report struct {
 type NewsKind string
 
 const (
-	LogEndLost NewsKind = "log end lost"
+	LogEndLost  NewsKind = "log end lost"
+	AlarmRaised NewsKind = "alarm"
 )
 
 // News is something that a person has to be told.
@@ -90,6 +93,7 @@ type Lease struct {
 type Status struct {
 	Last  Summary // of the last complete sweep; Time is zero if there was none
 	Lease Lease
+	Alarm *Alarm // nil if there is none
 	News  []News // that nobody has acknowledged
 	Err   string // why the last sweep did not end, or empty
 	Freed int64  // bytes that this machine has deleted
@@ -157,7 +161,7 @@ func (c *Collector) known() file {
 // Status never waits for a Run.
 func (c *Collector) Status() Status {
 	f := c.known()
-	return Status{Last: f.Last, Lease: f.Lease, News: slices.Clone(f.News), Err: f.Err, Freed: f.Freed}
+	return Status{Last: f.Last, Lease: f.Lease, Alarm: f.alarm(), News: slices.Clone(f.News), Err: f.Err, Freed: f.Freed}
 }
 
 // Acknowledge says that a person has read the news.
@@ -194,6 +198,9 @@ func (c *Collector) Run(ctx context.Context, o Order) (*Report, error) {
 	case <-ctx.Done():
 		return rep, ctx.Err()
 	}
+	if o.TakeLease && !o.Act {
+		return rep, errors.New("collector: only who acts can take the lease")
+	}
 	err := c.round(ctx, o, rep)
 	return rep, errors.Join(err, c.finish(ctx, err))
 }
@@ -207,6 +214,9 @@ func (c *Collector) finish(ctx context.Context, err error) error {
 			f.Fails = 0
 		case ctx.Err() != nil:
 			wait = retryFirst // it was only interrupted
+		case isTurnedAway(err):
+			f.Fails = 0
+			wait = askEvery
 		default:
 			f.Err = err.Error()
 			wait = min(retryFirst<<min(f.Fails, 10), sweepEvery)
@@ -216,18 +226,46 @@ func (c *Collector) finish(ctx context.Context, err error) error {
 	})
 }
 
+// isTurnedAway reports whether err says that this machine has nothing to do for now.
+func isTurnedAway(err error) bool {
+	var lease *LeaseError
+	var alarm *AlarmError
+	return errors.As(err, &lease) || errors.As(err, &alarm)
+}
+
 func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 	rules, err := c.o.Rules.withDefaults()
 	if err != nil {
 		return err
 	}
+	// Who only looks can do so while there is an alarm.
+	alarm := error(nil)
+	if err := c.begin(ctx, o); err != nil {
+		if e := (*AlarmError)(nil); o.Act || !errors.As(err, &e) {
+			return err
+		}
+		alarm = err
+	}
 	plan, mem, err := c.sweep(ctx, rules)
 	if err != nil {
-		return err
+		return errors.Join(err, alarm)
 	}
 	rep.Plan = plan
 	// Before anything is done: the waits are in here.
-	return c.update(func(f *file) { f.Memory, f.Last = mem, plan.Summary() })
+	if err := c.update(func(f *file) { f.Memory, f.Last = mem, plan.Summary() }); err != nil {
+		return err
+	}
+	if alarm != nil {
+		return alarm
+	}
+	if len(plan.Alarm) > 0 {
+		return c.raise(ctx, plan.LogID, plan.Alarm, plan.AlarmFiles)
+	}
+	if !o.Act {
+		return nil
+	}
+	_, err = c.hold(ctx, plan.LogID, o.TakeLease, false)
+	return err
 }
 
 // sweep calls Sweep, and again if something came in between.

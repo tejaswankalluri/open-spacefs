@@ -255,7 +255,7 @@ func TestRunFails(t *testing.T) {
 	}
 
 	// A new checkpoint during the sweep: it begins again by itself.
-	w.after2(&o, 2, func() { m.file("b", 1); w.write() })
+	w.after2(&o, 3, func() { m.file("b", 1); w.write() }) // the first look is for the lease
 	expect(t, "after another checkpoint", run(t, open(t, o), Order{}).Plan.of(ids[0]), Used, Keep)
 
 	check(t, os.WriteFile(o.File, []byte("x"), 0o600))

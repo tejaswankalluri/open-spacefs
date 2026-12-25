@@ -188,6 +188,15 @@ func Sweep(ctx context.Context, cfg Config, old *Memory) (*Plan, *Memory, error)
 	plan, mem := decide(f, rules, old)
 	plan.checked = cfg.Local != nil
 	mem.show = cfg.Local == nil
+	if len(plan.Alarm) > len(old.Alarm) { // for a person to look at, so an error does not matter
+		lost := map[pack.ID]bool{}
+		for _, id := range plan.Alarm {
+			lost[id] = true
+		}
+		if e := (*DamageError)(nil); errors.As(f.damage(ctx, st, lost), &e) {
+			plan.AlarmFiles = e.Files
+		}
+	}
 	return plan, mem, nil
 }
 
