@@ -47,6 +47,15 @@
 // The chunk lists of long files are read and compared with Content.PagePacks. That
 // field was made by the machine that wrote the file, and nobody else has checked it.
 //
+// # Packs that are half empty
+//
+// Files that were uploaded together share packs. If most of them are deleted, a pack
+// stays for those that are left. A Collector that may act copies these chunks to a new
+// pack and changes the places in the files, see compact.go. The old pack is retiring
+// then, and goes the way of all others. The remaps that this leaves stay for ever: 170
+// bytes for each chunk that has moved in the database of every machine, and 95 in the
+// checkpoint, which a new machine reads completely. ForgetPack could end that.
+//
 // # Order of reading
 //
 // First the checkpoint, then the listing of all packs, then the log to its end. An

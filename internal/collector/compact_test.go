@@ -263,9 +263,12 @@ func TestChoose(t *testing.T) {
 	for range 20 {
 		add(16*mb, 7*mb, nil)
 	}
-	if n := len(choose(&p, u, remaps, must[Rules](t)(Rules{Full: 1}.withDefaults()))); n != 3+8 { // 1 + 3 + 8 * 7
+	if n := len(choose(&p, u, remaps, must[Rules](t)(Rules{Full: 1}.withDefaults()))); n != 3+6 { // 1 + 3 + 6 * 7, as d still takes up 16
 		t.Errorf("%d packs although the drive is full", n)
 	}
+	e := add(64*mb, mb, func(x *Pack, _ *use) { x.Reason = Dead })
+	remaps[e] = []pack.Ref{{}}
+	want("full, and the last ones are still there", Rules{Full: 1}, d)
 	// A twentieth of 2 GB is more than all of that.
 	p.Total = 2000 * mb
 	want("a large drive", Rules{maxCopy: 12 * mb}, d)

@@ -40,8 +40,8 @@ import (
 
 const (
 	// maxCopy is how much one sweep copies. The copies take up space beside the old
-	// packs for the whole wait. So it is only fullCopy if the drive is above Rules.Full
-	// or would get there.
+	// packs for the whole wait. So if the drive is above Rules.Full or would get there,
+	// it is only fullCopy, and not before the packs from earlier sweeps are deleted.
 	maxCopy  = 512 << 20
 	fullCopy = 64 << 20
 	// maxSources bounds the requests, which are about 5 for each pack at most.
@@ -73,7 +73,11 @@ type source struct {
 // most half is in use, the emptiest first.
 func choose(p *Plan, u *uses, remaps map[pack.ID][]pack.Ref, rules Rules) []source {
 	var out []source
+	waiting := int64(0)
 	for _, x := range p.Packs {
+		if x.Object && len(remaps[x.ID]) > 0 {
+			waiting += x.Size
+		}
 		use := u.packs[x.ID]
 		if use == nil || x.Reason != Used && x.Reason != Stuck || !x.Object || x.Kind != pack.KindData || use.paged || use.remap {
 			continue
@@ -94,7 +98,7 @@ func choose(p *Plan, u *uses, remaps map[pack.ID][]pack.Ref, rules Rules) []sour
 		share := func(s source) float64 { return float64(s.need) / float64(s.size) }
 		return cmp.Or(cmp.Compare(share(a), share(b)), comparePacks(a.id, b.id))
 	})
-	left := min(rules.maxCopy, max(fullCopy, rules.Full-p.Total))
+	left := min(rules.maxCopy, max(rules.Full-p.Total, fullCopy-waiting, 0))
 	n, begun, gain := 0, 0, int64(0)
 	for ; n < min(len(out), maxSources) && out[n].need <= left; n++ {
 		left -= out[n].need
