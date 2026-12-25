@@ -328,6 +328,13 @@
 // The object is at most 64 MiB. This frame is frozen, so any build can check
 // any segment for damage and see who wrote it.
 //
+// Version 0xffff (SegmentVersionStopper) is reserved, and no future format may use
+// it. Such a segment ends the log for good: it takes the next free number, no build
+// ever reads it, and so nobody can commit behind it. It is written before a drive
+// is removed. Its frame follows the rules above like any other, with the real nonce
+// of the segment before it. With another one, a Log that is behind reports ErrGap
+// instead of ErrUnsupported.
+//
 // A reader checks in this order: over 64 MiB is ErrUnsupported; a wrong magic,
 // a length that does not add up or a wrong checksum is ErrCorrupt; an unknown
 // version, codec or reserved bit is ErrUnsupported. In an intact body of version
@@ -408,6 +415,12 @@
 // ROOT without it would lose it. Each update has a new random nonce, so no two
 // versions are equal, and ROOT lists the last 16, so a writer whose answer was
 // lost finds out that its update landed even if others built on it.
+//
+// Format 1<<30 (RootFormatRemoved) is reserved, and no future format may use it. It
+// marks a drive that is being removed: no build opens it, updates it or creates
+// another ROOT in its place. A Log that is open already sees this only when it
+// reads ROOT again, up to RootMaxAge later. Until then only the stopper holds it
+// up, and nothing does once that is deleted.
 //
 // # Costs
 //
