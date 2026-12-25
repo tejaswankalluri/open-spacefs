@@ -105,21 +105,21 @@
 //	      uvarint length | SHA-256
 //
 // Keys ascend and have at most 512 bytes. The first key of a list shares nothing. All
-// keys of a page together, with what they share written out for each, have at most
-// 4 MiB (4,194,304 bytes); in a top page this goes for all of its lists together. A
+// keys of a page together, with what they share written out for each, have at most 4
+// MiB (4,194,304 bytes); in a top page this goes for all of its lists together. A
 // writer stays below, and a reader refuses a page above, which would take up far more
-// memory than its size suggests. A map names packs in the order in which its leaves use them first. Counts of rows
-// are of what is in the pages; that of a table is what is left when the second run
-// has hidden its part. A ref has room for compression and encryption of pages: a
-// build that does not know them says ErrUnsupported.
+// memory than its size suggests. A map names packs in the order in which its leaves
+// use them first. Counts of rows are of what is in the pages; that of a table is what
+// is left when the second run has hidden its part. A ref has room for compression and
+// encryption of pages: a build that does not know them says ErrUnsupported.
 //
 // The digest of a table is the sum of the SHA-256 of all rows it has, as 256-bit
 // little-endian numbers without the carry out of the top. The hash of a row is that
-// of u8 table | u32 length of the key, little-endian | key | value. A writer keeps it up to date by
-// changed rows only. Whoever reads a whole table can check that merging runs and
-// reusing pages has lost nothing. For table 2 it is zero, because the hash of a
-// content is in the entry. metalog.Digest is not in the format, since it may change
-// between builds; this digest covers the same.
+// of u8 table | u32 length of the key, little-endian | key | value. A writer keeps it
+// up to date by changed rows only. Whoever reads a whole table can check that merging
+// runs and reusing pages has lost nothing. For table 2 it is zero, because the hash
+// of a content is in the entry. metalog.Digest is not in the format, since it may
+// change between builds; this digest covers the same.
 //
 // The first list of packs in a top page has all packs with pages in use, sorted,
 // but not the pack of the top page itself. The second one has the packs that
@@ -243,9 +243,9 @@
 // are gone. The list is cut at 20,000. What falls out, and packs of writers that
 // crashed, are found by a listing: meta packs that nobody names and that are older
 // than 48 hours. Write gives up after 6 hours, but a machine may sleep between its
-// last look at the clock and the swap. So before such packs are deleted, ROOT has to be changed, by renewing the
-// lease for example, and after that the lists read once more. Any swap based on an
-// older ROOT fails then.
+// last look at the clock and the swap. So before such packs are deleted, ROOT has to
+// be changed, by renewing the lease for example, and after that the lists read once
+// more. Any swap based on an older ROOT fails then.
 //
 // If a pack is gone all the same, reads say ErrGone. State then looks for a newer
 // checkpoint and loads from that.
