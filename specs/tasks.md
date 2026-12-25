@@ -418,9 +418,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   → **Done 2026-12-25**: 128 idle connections per host instead of 16; five bursts of 48
   parallel requests open 48 connections instead of 176. Live R2 store tests pass. The
   daemon should call `Close` on the backend when it stops (T6-16).
-- [ ] T6-D9 Cheaper catch-up in `internal/metalog/`. Ask for segment pos+1 with a HEAD
+- [x] T6-D9 Cheaper catch-up in `internal/metalog/`. Ask for segment pos+1 with a HEAD
   (class B) and LIST (class A, 1M a month free) only if it exists; the log has no gaps.
   Then lower `missingFor` in the read path from 10 s to about 1 s. **Before T6-16.**
+  → **Done 2026-12-25**: catch-up GETs the next 1, 2, then 4 segments and LISTs only when all
+  exist, or once an hour. A commit looks at the following segment in parallel with its PUT,
+  so it can't land in a gap unnoticed (one class B request per commit). Checked live on R2.
+  Polling rule for T6-16 in metalog's doc.go. Known limit: the loss of the newest segments,
+  or of several in a row, is noticed late.
 - [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
