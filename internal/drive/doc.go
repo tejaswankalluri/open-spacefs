@@ -175,7 +175,8 @@
 //     keeps an ingest.File open from the start if something is pending.
 //   - A repair closes it early (detach). From then on the drive looks for our versions
 //     in the segments that come in (versions), also for those of a conflict copy, with
-//     which the open file goes on (followCopy).
+//     which the open file goes on (follow). Only segments always come, in order, and
+//     before anybody can read what is in them. What ingest reports comes later.
 //   - If the log was not followed segment by segment, but a checkpoint was loaded,
 //     neither may help. Then a write becomes a conflict copy in any case, made of the
 //     change and what is there now.
@@ -185,6 +186,8 @@
 // the kernel writes the pages of a mapped file back through any handle that can write.
 // So a write at the start of a page counts as one by a reader if there is a handle
 // that can read and write.
+//
+// To open a file counts as reading it, also if there is no network to read it with.
 //
 // If such a change went into a version that another program here has not seen, and that
 // one writes too, before it is in the log, it gets ErrStale: there is only one pending
@@ -270,6 +273,8 @@
 //   - After the local database was made anew from a checkpoint, the first write to a
 //     file that was open and had pending changes then can become a conflict copy,
 //     though nobody else has changed it.
+//   - A program that writes over what it has read gets ErrStale while an append or
+//     truncate here to a newer version of the file is not in the log yet.
 //   - Two machines that use one database file at the same time, as with SQLite, get
 //     conflict copies. There are no locks between machines.
 //   - A folder without a log-id, of a build before this one, whose database is lost

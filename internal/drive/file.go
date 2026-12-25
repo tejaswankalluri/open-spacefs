@@ -38,15 +38,16 @@ type file struct {
 	// anything. While ing is set and seen is a version, ing is based on something that
 	// they have not seen.
 	seen atomic.Pointer[seen]
-	// own is the last version of ours that came into the log since seen is local.
-	own atomic.Pointer[version]
+	// own is the last version of ours that came into the log since seen is local, or
+	// nil if there was none or it may have been missed.
+	own atomic.Pointer[landing]
+	// before is what own was before the content that saw is about was read.
+	before *landing
 	// theirs counts the versions of others that came into the log. at is what it was
 	// before the content was looked up that is shown now; it is guarded by mu.
 	theirs atomic.Uint64
 	at     uint64
 	lost   bool // removed while there was no handle
-	// copied is the number of the conflict copy that ours became, or 0.
-	copied atomic.Uint64
 
 	// mappers is how many handles can read and write. Only these can be mapped so that
 	// a write to the memory changes the file.
@@ -56,6 +57,11 @@ type file struct {
 type version struct {
 	ver     uint64
 	content metalog.Content
+}
+
+type landing struct {
+	version
+	ino uint64 // where it is, another one if it became a conflict copy
 }
 
 type seen struct {
@@ -79,9 +85,28 @@ func (f *file) saw() {
 			f.seen.Store(&seen{version: version{f.ver, f.content}})
 		}
 	} else if s == nil || !s.local {
-		f.own.Store(nil)
-		f.seen.Store(&seen{local: true, at: f.at})
+		at := f.at
+		f.d.mu.Lock()
+		m, ok := f.d.moved[f.n.ino]
+		doubt := ok && m.ino == 0 || f.d.blur
+		if !ok || doubt {
+			f.own.CompareAndSwap(f.before, nil)
+		} else {
+			f.own.CompareAndSwap(f.before, &m)
+		}
+		f.d.mu.Unlock()
+		if doubt {
+			at-- // so that what is there after a repair does not count as this
+		}
+		f.seen.Store(&seen{local: true, at: at})
 	}
+}
+
+// noted says that ingest has no change of the file that may be in the log already.
+func (d *Drive) noted(ino uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.moved, ino)
 }
 
 // landed notes that the local content is in the log now, and what it is. f.mu is held
@@ -94,7 +119,7 @@ func (f *file) landed(c metalog.Content, i *metalog.Inode) {
 	// known. One that no version has does as well: the content is what counts.
 	v := version{metalog.NewVersion(), c}
 	if own := f.own.Load(); own != nil && sameContent(&own.content, &c) {
-		v = *own
+		v = own.version
 	}
 	if i != nil && sameContent(&i.Content, &c) {
 		v = version{i.Ver, i.Content}
@@ -158,7 +183,7 @@ func (d *Drive) unhold(f *file, writer bool) {
 }
 
 // detach closes everything of the engine that open files hold.
-func (d *Drive) detach() {
+func (d *Drive) detach(ctx context.Context, e *engine) {
 	d.mu.Lock()
 	var fs []*file
 	for _, n := range d.ids {
@@ -170,8 +195,14 @@ func (d *Drive) detach() {
 	for _, f := range fs {
 		f.mu.Lock()
 		if f.ing != nil {
-			if _, below, _, err := f.ing.ReadAt(nil, 0); err == nil && !f.ing.Stat().Pending {
-				f.landed(below, nil)
+			st := f.ing.Stat() // first, as it may land before the next line
+			if err := d.sameNumber(ctx, e, f, &st); err != nil && ctx.Err() == nil {
+				d.cfg.Logger.Warn("drive: open file", "ino", st.Ino, "err", err)
+			}
+			if !st.Pending {
+				if _, below, _, err := f.ing.ReadAt(nil, 0); err == nil {
+					f.landed(below, nil)
+				}
 			}
 			_ = f.ing.Close()
 			f.ing, f.have = nil, false
@@ -188,9 +219,11 @@ func (f *file) load(ctx context.Context, e *engine) error {
 	if f.lost {
 		return ErrStale
 	}
-	f.followCopy()
+	if err := f.follow(ctx, e); err != nil {
+		return err
+	}
 	f.stale.Store(false) // before reading, so that no change is missed
-	f.at = f.theirs.Load()
+	f.at, f.before = f.theirs.Load(), f.own.Load()
 	ino := d.ino(f.n)
 	if d.isDirty(ino) {
 		s, err := e.ing.Stat(ctx, ino)
@@ -204,6 +237,7 @@ func (f *file) load(ctx context.Context, e *engine) error {
 				f.have = false
 				return nil
 			}
+			d.noted(ino)
 			ino = i.ino
 		} else if !isGone(err) {
 			f.stale.Store(true)
@@ -235,27 +269,16 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) (bool, error) {
 		return true, nil
 	}
 	if f.ing == nil {
-		f.followCopy()
+		err := f.follow(ctx, e)
 		// So that a handle still has the content if somebody removes the file.
-		var err error
-		if !f.have {
+		if err == nil && !f.have {
 			err = f.load(ctx, e)
 		}
 		return err == nil && f.have || f.lost, err
 	}
 	st := f.ing.Stat()
-	ino := d.ino(f.n)
-	if s, err := e.ing.Stat(ctx, ino); err == nil && s.Ino != st.Ino || isGone(err) {
-		// The open file went on as a conflict copy, or was made again.
-		to := st.Ino
-		if !st.Pending {
-			var err error
-			if to, err = d.canon(ctx, e, &st); err != nil {
-				return false, err
-			}
-		}
-		d.touchIno(to)
-		d.renumber(f.n, to)
+	if err := d.sameNumber(ctx, e, f, &st); err != nil {
+		return false, err
 	}
 	if st.Pending {
 		return false, nil
@@ -271,7 +294,7 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) (bool, error) {
 	// While it was open, changes of others did not show. The caller was told, but may
 	// have asked again and got the old answer.
 	f.stale.Store(false)
-	ino = d.ino(f.n)
+	ino := d.ino(f.n)
 	if i, err := e.ns.Inode(ctx, ino); err == nil {
 		same := sameContent(&i.Content, &below)
 		if !same || i.Mode != st.Mode || i.Mtime != st.Mtime {
@@ -353,6 +376,20 @@ func (f *file) modify(ctx context.Context, e *engine, alone, reader bool, fn fun
 
 // openIngest makes ingest the source. f.mu is held for writing. reader is as in
 // modify.
+//
+// Ingest fixes at Open which version the changes are based on. After that only a
+// change of ours that lands moves it. So what was known about the log before has to
+// be true still after Open, or this begins again:
+//
+//   - A version of ours came in. Then what was pending may not be so any more, and x is
+//     based on something older than what programs here have seen. While f.mu is held
+//     nobody adds a change, so that can happen only as often as there were some.
+//   - A version of others came in, and x is based on whatever is there, as nothing
+//     else had come in since programs here read the file. That is so at most once.
+//   - The file got another number, because somebody else has the one that it was made
+//     with. That is so at most once, too.
+//
+// A machine that saves the file all the time cannot keep this going.
 func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 	if f.ing != nil || f.kept != nil {
 		return nil
@@ -360,10 +397,26 @@ func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 	if f.lost {
 		return ErrStale
 	}
-	f.followCopy()
+	for {
+		if err := f.follow(ctx, e); err != nil {
+			return err
+		}
+		x, again, err := f.tryIngest(ctx, e, reader)
+		if err != nil || !again {
+			return err
+		}
+		if err := x.Close(); err != nil {
+			return stale(err)
+		}
+	}
+}
+
+// tryIngest is one attempt of openIngest. If it has to be made again, x is to be
+// closed.
+func (f *file) tryIngest(ctx context.Context, e *engine, reader bool) (x *ingest.File, again bool, err error) {
 	ino := f.d.ino(f.n)
 	f.d.touchIno(ino)
-	at := f.theirs.Load()
+	own, at := f.own.Load(), f.theirs.Load()
 	was := f.seen.Load()
 	// v is what programs here have seen, or nil if that is not known: it was ours, and
 	// came into the log unnoticed, as when the local database was made anew.
@@ -372,49 +425,92 @@ func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 	switch {
 	case was == nil:
 	case was.local:
-		v = f.own.Load()
-		pure = v == nil && was.at == at
+		if own != nil {
+			v = &own.version
+		}
+		pure = own == nil && was.at == at
 	default:
 		v = &was.version
-		f.own.Store(nil)
 	}
-	x, err := f.openBase(ctx, e, ino, v, reader && !pure)
-	if err != nil {
-		return stale(err)
+	if f.d.opening != nil {
+		f.d.opening()
+	}
+	if x, err = f.openBase(ctx, e, ino, v, reader && !pure); err != nil {
+		return nil, false, stale(err)
+	}
+	if was != nil && was.local {
+		moved := own != nil && own.ino != ino && !x.Stat().Pending // see follow
+		if moved || f.d.ino(f.n) != ino || f.own.Load() != own || pure && f.theirs.Load() != at {
+			return x, true, nil
+		}
 	}
 	if !pure {
 		_, below, _, err := x.ReadAt(nil, 0)
 		if err != nil {
 			_ = x.Close()
-			return stale(err)
+			return nil, false, stale(err)
 		}
 		same := v != nil && sameContent(&v.content, &below)
 		switch {
 		case was.local && (same || reader || v == nil && x.Stat().Pending):
 		case same:
+			f.own.CompareAndSwap(own, nil)
 			f.seen.Store(&seen{local: true, at: at})
 		case reader: // something is pending here that is based on another version
 			_ = x.Close()
-			return ErrStale
+			return nil, false, ErrStale
 		case v == nil:
 			f.seen.Store(&seen{version: version{metalog.NewVersion(), below}})
 		default:
 			f.seen.Store(&seen{version: *v})
 		}
 	}
+	if !x.Stat().Pending {
+		f.d.noted(ino)
+	}
 	f.take(x, at)
+	f.before = own
+	return x, false, nil
+}
+
+// follow goes on with another number, if what programs here have seen went there while
+// there was no ingest.File, as during a repair: a conflict copy. Only the segments
+// say so (Drive.versions). They come in order, and before anybody can read what is in
+// them; the event of ingest comes later. f.mu is held for writing.
+func (f *file) follow(ctx context.Context, e *engine) error {
+	s, own, ino := f.seen.Load(), f.own.Load(), f.d.ino(f.n)
+	if f.ing != nil || f.kept != nil || s == nil || !s.local || own == nil || own.ino == ino {
+		return nil
+	}
+	// Until ingest hears about it too, it has what came after that version under the
+	// old number.
+	if s, err := e.ing.Stat(ctx, ino); err == nil && s.Pending {
+		return nil
+	} else if err != nil && !isGone(err) {
+		return err
+	}
+	f.d.touchIno(own.ino)
+	f.d.renumber(f.n, own.ino)
+	f.have = false
 	return nil
 }
 
-// followCopy goes on with the conflict copy, if what programs here have seen became
-// one while there was no ingest.File, as during a repair. f.mu is held for writing.
-func (f *file) followCopy() {
-	to := f.copied.Swap(0)
-	if s := f.seen.Load(); to != 0 && f.ing == nil && f.kept == nil && s != nil && s.local {
-		f.d.touchIno(to)
-		f.d.renumber(f.n, to)
-		f.have = false
+// sameNumber takes over the number of the open ingest.File, which st is of, if it went
+// on as a conflict copy or was made again. f.mu is held for writing.
+func (d *Drive) sameNumber(ctx context.Context, e *engine, f *file, st *ingest.Stat) error {
+	s, err := e.ing.Stat(ctx, d.ino(f.n))
+	if err == nil && s.Ino == st.Ino || err != nil && !isGone(err) {
+		return nil
 	}
+	to := st.Ino
+	if !st.Pending {
+		if to, err = d.canon(ctx, e, st); err != nil {
+			return err
+		}
+	}
+	d.touchIno(to)
+	d.renumber(f.n, to)
+	return nil
 }
 
 // take makes x the source. f.mu is held for writing.
@@ -538,6 +634,9 @@ func (d *Drive) OpenFile(ctx context.Context, id uint64, flags Flags) (*Handle, 
 				x, err := e.ing.Open(ctx, f.d.ino(f.n))
 				if err != nil {
 					return stale(err)
+				}
+				if !x.Stat().Pending { // it just came into the log
+					return stale(x.Close())
 				}
 				f.take(x, f.at)
 			}
@@ -797,23 +896,30 @@ func (f *file) read(ctx context.Context, e *engine, s *source, p []byte, off int
 	if ok, err := f.quick(s, p, off); ok {
 		return err
 	}
-	if err := f.load(ctx, e); err != nil {
+	for {
+		if err := f.load(ctx, e); err != nil {
+			return err
+		}
+		f.saw()
+		own, ino := f.own.Load(), f.d.ino(f.n)
+		if f.have {
+			s.committed(&f.content, p, off)
+			return nil
+		}
+		// Something is pending, but nobody writes. An ingest.File that stays open would
+		// delay the upload.
+		x, err := e.ing.Open(ctx, ino)
+		if err != nil {
+			return stale(err)
+		}
+		if !x.Stat().Pending || f.own.Load() != own || f.theirs.Load() != f.at || f.d.ino(f.n) != ino { // see openIngest
+			_ = x.Close()
+			continue
+		}
+		err = s.ingest(x, p, off)
+		_ = x.Close()
 		return err
 	}
-	if f.have {
-		f.saw()
-		s.committed(&f.content, p, off)
-		return nil
-	}
-	f.saw()
-	// Something is pending, but nobody writes. An ingest.File that stays open would
-	// delay the upload.
-	x, err := e.ing.Open(ctx, f.d.ino(f.n))
-	if err != nil {
-		return stale(err)
-	}
-	defer x.Close()
-	return s.ingest(x, p, off)
 }
 
 // fill reads all of p from a committed version.

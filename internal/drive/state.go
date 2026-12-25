@@ -109,6 +109,9 @@ func (d *Drive) applied(s *metalog.Segment) (mine bool) {
 // the namespace. It must be known before anybody can read them.
 func (d *Drive) versions(s *metalog.Segment) {
 	d.mu.Lock()
+	if d.landing != nil {
+		defer d.landing()
+	}
 	defer d.mu.Unlock()
 	if s.Seq <= d.followed {
 		return
@@ -129,14 +132,23 @@ func (d *Drive) versions(s *metalog.Segment) {
 				continue
 			}
 			f := d.fileOf(ino)
-			if c, ok := r.(*metalog.CreateRecord); ok && own && f == nil {
-				if f = d.fileOf(c.Inode.Origin); f != nil { // a conflict copy
-					d.copies[ino] = f
+			if c, ok := r.(*metalog.CreateRecord); ok && own && c.Inode.Origin != 0 { // a conflict copy
+				d.moved[c.Inode.Origin] = landing{v, ino}
+				if f == nil {
+					if f = d.fileOf(c.Inode.Origin); f != nil {
+						d.copies[ino] = f
+					}
+				}
+			} else if own {
+				for i, m := range d.moved {
+					if m.ino == ino {
+						d.moved[i] = landing{v, ino}
+					}
 				}
 			}
 			if f == nil {
 			} else if own {
-				f.own.Store(&v)
+				f.own.Store(&landing{v, ino})
 			} else {
 				f.theirs.Add(1)
 			}
@@ -166,8 +178,14 @@ func (d *Drive) skippedLocked(seq uint64) {
 		return
 	}
 	d.followed = seq
+	d.jumps++
+	for i := range d.dirty {
+		d.moved[i] = landing{}
+	}
+	d.blur = d.blur || d.unsure
 	for _, n := range d.ids {
 		if n.file != nil {
+			n.file.own.Store(nil) // there may be a newer one
 			n.file.theirs.Add(1)
 		}
 	}

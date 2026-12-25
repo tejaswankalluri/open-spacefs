@@ -210,17 +210,17 @@ func (r chunkReader) ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, er
 
 // event is ingest.Config.OnEvent. It runs in the upload and holds no locks there.
 func (d *Drive) event(ev ingest.Event) {
-	if ev.Kind == ingest.Conflict && ev.NewIno != 0 {
-		d.mu.Lock()
-		if f := d.fileOf(ev.Ino); f != nil {
-			f.copied.Store(ev.NewIno)
-		}
-		d.mu.Unlock()
-	}
 	if ev.Kind == ingest.Conflict || ev.Kind == ingest.Refused {
 		d.touchIno(ev.Ino, ev.NewIno)
 		d.touchPlace(metalog.Place{Parent: ev.Parent, Name: ev.Name}, ev.NewIno)
 		d.changed(d.around(ev.Ino, ev.NewIno))
+	}
+	if ev.Kind == ingest.Conflict && ev.NewIno != 0 {
+		d.mu.Lock()
+		if m, ok := d.moved[ev.Ino]; ok && (m.ino == 0 || m.ino == ev.NewIno) {
+			delete(d.moved, ev.Ino)
+		}
+		d.mu.Unlock()
 	}
 	if ev.Kind == ingest.Parked {
 		d.mu.Lock()
@@ -295,7 +295,7 @@ func (d *Drive) keeper() {
 func (d *Drive) settle(ctx context.Context, e *engine) {
 	if e.ing.Stats().Pending == 0 {
 		d.mu.Lock()
-		d.unsure = false
+		d.unsure, d.blur = false, false
 		d.mu.Unlock()
 	}
 	type item struct{ ino, gen uint64 }
@@ -317,6 +317,7 @@ func (d *Drive) settle(ctx context.Context, e *engine) {
 		d.mu.Lock()
 		if d.dirty[i.ino] == i.gen {
 			delete(d.dirty, i.ino)
+			delete(d.moved, i.ino)
 		}
 		d.mu.Unlock()
 	}

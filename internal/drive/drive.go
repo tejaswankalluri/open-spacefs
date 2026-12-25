@@ -166,8 +166,18 @@ type Drive struct {
 	// streams are those of our own transactions.
 	streams  map[metalog.ID]bool
 	followed uint64 // the last segment that versions has seen
+	jumps    int    // how often segments were skipped, see skipped
 	// copies are conflict copies of open files that go on with them, see fileOf.
 	copies map[uint64]*file
+	// moved has the conflict copies of ours that are in the log, by the number of the
+	// file that they were made from, until ingest has taken note: until then it has the
+	// content under that number. The number of the copy is 0 if there may be one.
+	moved map[uint64]landing
+	// blur says that this may be so for whatever was pending before the start.
+	blur bool
+	// For tests: called while a file is opened for a change, and after a segment was
+	// looked at, before ingest hears of it. mu is held to set the second.
+	opening, landing func()
 	// times has when the entries of a folder changed last, as the log has no such
 	// time.
 	times map[uint64]int64
@@ -224,7 +234,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, places: map[metalog.Place]*touch{}, unsure: true,
-		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, times: map[uint64]int64{}, flow: make(chan struct{}),
+		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, moved: map[uint64]landing{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
 	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -781,7 +791,7 @@ func (d *Drive) replace(e *engine, why error) {
 			rebuild = false
 		}
 	}
-	d.detach()
+	d.detach(d.ctx, e)
 	if rebuild {
 		d.shut(e, why)
 	} else {
@@ -889,7 +899,7 @@ func (d *Drive) Close(ctx context.Context) error {
 		d.mu.Lock()
 		d.last = e
 		d.mu.Unlock()
-		d.detach() // so that nothing waits for the end of an open file
+		d.detach(ctx, e) // so that nothing waits for the end of an open file
 		if ferr := d.finish(ctx, e); ferr != nil {
 			if n := e.ing.Stats().Pending; n > 0 {
 				err = fmt.Errorf("%w: %d: %w", ErrNotUploaded, n, ferr)
