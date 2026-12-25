@@ -913,6 +913,69 @@ func TestBlindThenSeen(t *testing.T) {
 	}
 }
 
+// TestOpenedSecond opens a file for reading while another handle, which cannot read, has
+// it open. Opened counts as read, so the write must not go into a version that came later.
+func TestOpenedSecond(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(b, t.TempDir()))
+	ok(t, o.put("x", "version 0"))
+	o.flush()
+	ok(t, m.ask())
+	h1, err := m.open("x", Flags{Write: true, WriteOnly: true})
+	ok(t, err)
+	defer h1.Close()
+	h2, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	ok(t, o.put("x", "VERSION 1"))
+	o.flush()
+	ok(t, m.ask())
+	_, err = h2.WriteAt(bg, []byte("mine"), 0)
+	ok(t, err)
+	ok(t, h2.Close())
+	m.flush()
+	m.settled()
+	tree := m.tree()
+	if tree["x"] != "644 VERSION 1" || len(tree) != 2 {
+		t.Errorf("%q", tree)
+	}
+}
+
+// TestChmodCopy changes the mode of an open file that has become a conflict copy, before
+// the drive has moved it there. That is about the copy.
+func TestChmodCopy(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &noCommit{Backend: b}
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
+	ok(t, o.put("x", "version 0"))
+	o.flush()
+	ok(t, m.ask())
+	h, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h.Close()
+	f.down.Store(true)
+	_, err = h.WriteAt(bg, []byte("mine"), 0)
+	ok(t, err)
+	ok(t, o.put("x", "VERSION 1"))
+	o.flush()
+	h.f.mu.RLock()
+	f.down.Store(false)
+	m.flush()
+	mode := uint32(0o600)
+	a, err := m.SetAttr(bg, h.ID(), SetAttr{Mode: &mode})
+	h.f.mu.RUnlock()
+	ok(t, err)
+	eq(t, "mode", a.Mode, mode)
+	m.flush()
+	m.settled()
+	for p, s := range m.tree() {
+		if want := map[bool]string{true: "644 VERSION 1", false: "600 mineion 0"}[p == "x"]; s != want {
+			t.Errorf("%s: %q, want %q", p, s, want)
+		}
+	}
+}
+
 // TestGoesOn has a file become a copy while its node is still at the old number. What lands
 // there now is not its own. Only a file that nobody has read stays there, and only if
 // nothing has landed since that was looked up.
@@ -964,4 +1027,58 @@ func TestGoesOn(t *testing.T) {
 	eq(t, "goes, if it stays", goes(), 0)
 	land(4, x)
 	eq(t, "own", f.own.Load().ino, x)
+}
+
+// TestLandedAfterWrite is TestLandedTwice, but the program has written into the copy
+// again before the landing is repeated.
+func TestLandedAfterWrite(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &noCommit{Backend: b}
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
+	ok(t, m.put("x", "version 0"))
+	m.flush()
+	m.settled()
+	ok(t, o.ask())
+	h, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h.Close()
+	_, err = readAll(h)
+	ok(t, err)
+	from := m.ino(h.f.n)
+	f.down.Store(true)
+	_, err = h.WriteAt(bg, []byte("mine"), 0)
+	ok(t, err)
+	ok(t, o.put("x", "VERSION 1"))
+	o.flush()
+	f.down.Store(false)
+	m.flush()
+	m.settled()
+	own := h.f.own.Load()
+	eq(t, "is a copy", own != nil && own.ino != from && own.ino == m.ino(h.f.n), true)
+
+	f.down.Store(true)
+	h2, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h2.Close()
+	_, err = readAll(h2)
+	ok(t, err)
+	_, err = h2.WriteAt(bg, []byte("more"), 0)
+	ok(t, err)
+	_, err = readAll(h)
+	ok(t, err)
+	_, err = h.WriteAt(bg, []byte("MINE"), 0)
+	ok(t, err)
+	t.Logf("own after the write: %v", h.f.own.Load())
+	m.onLanded(ingest.Landing{Result: ingest.Diverted, Op: "write", Ino: from, Now: own.ino, Ver: own.ver, Content: own.content})
+	m.reopen()
+	f.down.Store(false)
+	m.flush()
+	for i, h := range []*Handle{h, h2} {
+		s, err := readAll(h)
+		ok(t, err)
+		if want := []string{"MINEion 0", "moreION 1"}[i]; s != want {
+			t.Errorf("handle %d: %q, want %q", i, s, want)
+		}
+	}
 }
