@@ -170,10 +170,21 @@ func TestUnmountNew(t *testing.T) {
 		{"files are open", scenario{
 			Replies: map[string][]control.Reply{control.CallStop: {{Error: &messages.Message{Code: "files-open", Text: "Still in use by: gedit."}, End: true}}},
 		}, ExitRuntime, "Still in use by: gedit.", true},
+		// All is uploaded, it says, but then it dies before its last word.
+		{"it dies after a result", scenario{
+			Replies: map[string][]control.Reply{control.CallStop: {{Result: mustJSON(control.Status{Pending: maybe.Exactly(0)})}}}, Dies: control.CallStop,
+		}, ExitOK, "There may be changes on this computer", false},
+		{"it does not end", scenario{
+			Replies: map[string][]control.Reply{control.CallStop: result(control.Status{Pending: maybe.Exactly(0)})},
+		}, ExitRuntime, "still running", true},
 		{"it breaks off", scenario{Replies: map[string][]control.Reply{control.CallStop: {left(12)}}}, ExitRuntime, "does not answer", true},
 		{"it ends without a result", scenario{Replies: map[string][]control.Reply{control.CallStop: {{End: true}}}}, ExitRuntime, "does not answer", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			defer func(d time.Duration) { endWait = d }(endWait)
+			if c.name == "it does not end" {
+				endWait = 200 * time.Millisecond
+			}
 			w := newWorld(t)
 			w.daemon(c.sc)
 			w.mount()
@@ -182,6 +193,82 @@ func TestUnmountNew(t *testing.T) {
 				t.Errorf("entry %+v, want it mounted: %v", e, c.mounted)
 			}
 		})
+	}
+}
+
+// ospacefs was killed while the daemon started, so nobody knows how to reach it.
+func TestUnmountUnknown(t *testing.T) {
+	for _, format := range []string{daemonctl.FormatNew, ""} {
+		w := newWorld(t)
+		w.daemon(scenario{})
+		w.mount()
+		calls := filepath.Join(t.TempDir(), "calls")
+		bin, _, _ := strings.Cut(os.Getenv("PATH"), ":")
+		for _, name := range []string{"umount", "fusermount3"} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho x >> "+calls+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e := w.entry()
+		e.Socket, e.Format = "", format
+		if err := daemonctl.SaveEntry(e); err != nil {
+			t.Fatal(err)
+		}
+		text := w.run(ExitOK, []string{"--json", "unmount", "photos"})
+		if !strings.Contains(text, `"pending": null`) {
+			t.Error(text)
+		}
+		if e.Running() || w.entry() != nil {
+			t.Error("it goes on")
+		}
+		if _, err := os.Stat(calls); err == nil {
+			t.Error("unmounted something without a look at what it is")
+		}
+	}
+}
+
+// After a crash status shows the drive and what may be left, until somebody unmounts it.
+func TestCrash(t *testing.T) {
+	w := newWorld(t)
+	w.daemon(scenario{})
+	w.mount()
+	w.put(localstate.UnsentFile, "")
+	e := w.entry()
+	if err := syscall.Kill(e.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for range 500 {
+		if !e.Running() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	w.run(ExitOK, []string{"status"}, "ospacefsd has ended", "photos  not mounted. There may be changes")
+	w.run(ExitNotMounted, []string{"sync", "photos"}, "not mounted")
+	w.run(ExitOK, []string{"unmount", "photos"}, "unmounted photos", "There may be changes")
+	if text := w.run(ExitOK, []string{"status"}, "There may be changes"); strings.Contains(text, "has ended") {
+		t.Error(text)
+	}
+}
+
+// Drives of two buckets can have the same name.
+func TestStatusOfNamesakes(t *testing.T) {
+	for _, old := range []bool{true, false} {
+		w := newWorld(t)
+		w.daemon(scenario{Old: old, Replies: map[string][]control.Reply{control.CallStatus: result(control.Status{})}})
+		w.mount()
+		w.put(localstate.DriveFile, `{"format":1,"bucket":"attic","space":"photos"}`, "photos-0ther")
+		w.put(localstate.UnsentFile, "", "photos-0ther")
+		text := w.run(ExitOK, []string{"status"}, "photos  not mounted. There may be changes", "is another drive", "folder 0ther, for the bucket attic")
+		if strings.Contains(text, "ospacefs mount photos") {
+			t.Error(text)
+		}
+		if !old { // its own mark is there while it is mounted
+			w.put(localstate.UnsentFile, "")
+			if text := w.run(ExitOK, []string{"status"}); strings.Count(text, "not mounted") != 1 {
+				t.Error(text)
+			}
+		}
 	}
 }
 
@@ -281,7 +368,11 @@ func TestForget(t *testing.T) {
 		t.Fatalf("%v, locked %q, not %q", err, locked, dir)
 	}
 
-	w.put(localstate.DriveFile, "{}", "photos-other") // the same name in another bucket
+	w.put(localstate.DriveFile, `{"format":2,"bucket":"b","space":"photos"}`, "photos-newer")
+	w.run(ExitRuntime, []string{"forget", "photos", "--folder", "newer"}, "newer version of ospacefs")
+	w.run(ExitOK, []string{"forget", "photos", "--folder", "newer", "--keep-copy"}, localstate.Forgotten(w.state))
+
+	w.put(localstate.DriveFile, `{"format":1,"bucket":"b","space":"photos"}`, "photos-other") // the same name in another bucket
 	w.run(ExitUsage, []string{"forget", "photos"}, "--folder other")
 	w.run(ExitOK, []string{"forget", "photos", "--folder", "other"}, "still in the bucket")
 	if _, err := os.Stat(filepath.Join(localstate.Drives(w.state), "photos-other")); !errors.Is(err, os.ErrNotExist) {
@@ -337,21 +428,29 @@ func TestCareful(t *testing.T) {
 	w := newWorld(t)
 	cfg := &config.Config{Storage: w.bucket.Storage("")}
 	c := &MountCmd{Space: "photos"}
-	if c.careful(t.Context(), cfg, w.state, maybe.No) {
+	calls := filepath.Join(t.TempDir(), "calls")
+	bin, _, _ := strings.Cut(os.Getenv("PATH"), ":")
+	if err := os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\necho x >> "+calls+"\necho x on "+w.at+" type fuse\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if c.careful(t.Context(), cfg, w.state, w.at, maybe.No) {
 		t.Error("careful without a way to know the format")
+	}
+	if _, err := os.Stat(calls); err == nil {
+		t.Error("it has looked at the mount point for nothing")
 	}
 	for kind := spaces.Unknown; kind <= spaces.Gone; kind++ {
 		fakeDetect(spaces.Info{Kind: kind}, nil)
-		if got, want := c.careful(t.Context(), cfg, w.state, maybe.No), kind != spaces.Old && kind != spaces.None; got != want {
+		if got, want := c.careful(t.Context(), cfg, w.state, w.at, maybe.No), kind != spaces.Old && kind != spaces.None; got != want {
 			t.Errorf("%v: %v", kind, got)
 		}
 	}
 	fakeDetect(spaces.Info{Kind: spaces.Old}, errors.New("no network"))
-	if !c.careful(t.Context(), cfg, w.state, maybe.No) {
+	if !c.careful(t.Context(), cfg, w.state, w.at, maybe.No) {
 		t.Error("not careful although the format is not known")
 	}
 	fakeDetect(spaces.Info{Kind: spaces.Old}, nil)
-	if !c.careful(t.Context(), cfg, w.state, maybe.Yes) || !c.careful(t.Context(), cfg, w.state, maybe.Unknown) {
+	if !c.careful(t.Context(), cfg, w.state, w.at, maybe.Yes) || !c.careful(t.Context(), cfg, w.state, w.at, maybe.Unknown) {
 		t.Error("not careful with a drive that was used in the new format")
 	}
 	if daemonctl.Occupied(t.TempDir()) || !daemonctl.Occupied(w.at) {

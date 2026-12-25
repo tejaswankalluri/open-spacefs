@@ -8,7 +8,6 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
-	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
 // StatusCmd shows mounted spaces and live cache stats.
@@ -41,9 +40,7 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		return err
 	}
 	var rows []statusRow
-	mounted := map[string]bool{}
 	for _, space := range slices.Sorted(maps.Keys(damaged)) {
-		mounted[space] = true // it may be
 		if c.Space == "" {
 			rows = append(rows, statusRow{Space: space, Error: damaged[space].Error()})
 		}
@@ -62,7 +59,6 @@ func (c *StatusCmd) Run(ctx *Context) error {
 			LogPath:    e.LogPath,
 			Format:     e.Format,
 		}
-		mounted[e.Space] = true
 		if alive && e.Socket != "" {
 			row.ask(&e)
 		} else if alive && e.AdminAddr != "" {
@@ -75,7 +71,7 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		}
 		rows = append(rows, row)
 	}
-	waiting, err := c.waiting(mounted)
+	waiting, err := c.waiting(ents, damaged)
 	if err != nil {
 		return err
 	}
@@ -117,8 +113,7 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		ctx.println("%s", line)
 	}
 	for _, w := range waiting {
-		ctx.println("%s  not mounted. %s", w.Space, messages.Waiting(w.Pending))
-		ctx.println("  To upload them: ospacefs mount %s", w.Space)
+		w.print(ctx)
 	}
 	return nil
 }

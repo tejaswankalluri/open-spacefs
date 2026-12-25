@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -176,10 +177,32 @@ func TestLockEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	other()
+	defer copyOfLock(t, "photos")() // as a program has that is being started
 	unlock()
 	again, err := lockEntry(t.Context(), "photos")
 	if err != nil {
 		t.Fatal(err)
 	}
 	again()
+}
+
+// copyOfLock returns what closes a copy of the open lock file of a space.
+func copyOfLock(t *testing.T, space string) func() {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return func() {} // not on a Mac
+	}
+	for _, fd := range fds {
+		if at, _ := os.Readlink("/proc/self/fd/" + fd.Name()); strings.HasSuffix(at, "/mounts/"+space+".lock") {
+			n, _ := strconv.Atoi(fd.Name())
+			copied, err := syscall.Dup(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() { syscall.Close(copied) }
+		}
+	}
+	t.Fatal("the lock file is not open")
+	return nil
 }

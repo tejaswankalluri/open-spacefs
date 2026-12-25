@@ -42,7 +42,12 @@ func lockEntry(ctx context.Context, space string) (unlock func(), err error) {
 	for deadline := time.Now().Add(lockWait); ; {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			return func() { f.Close() }, nil
+			return func() {
+				// A program that is being started has a copy of f for a moment. Closing
+				// alone would leave the lock to it.
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				f.Close()
+			}, nil
 		}
 		switch {
 		case errors.Is(err, syscall.EINTR):
@@ -234,14 +239,15 @@ func ListEntries() (entries []Entry, damaged map[string]error, err error) {
 	return entries, damaged, nil
 }
 
-// ScrubStale deletes registry entries whose daemon is not running any more.
+// ScrubStale deletes registry entries whose daemon is not running any more. Those of new
+// drives stay until the next mount or unmount, which also clears a dead mount.
 func ScrubStale() error {
 	ents, _, err := ListEntries()
 	if err != nil {
 		return err
 	}
 	for _, e := range ents {
-		if !e.Running() {
+		if e.Format != FormatNew && !e.Running() {
 			_ = e.remove(nil)
 		}
 	}

@@ -33,13 +33,22 @@ func (c *MountCmd) daemonArgs() (args []string) {
 	return args
 }
 
+// folder is the ID of the folder that the daemon will use, if the drive is new.
+func (c *MountCmd) folder(cfg *config.Config) string {
+	if c.UseFolder != "" {
+		return c.UseFolder
+	}
+	return address(cfg, c.Space).ID()
+}
+
 // careful reports whether what is at the mount point must not simply be unmounted, as is
-// done for drives of the old format. It is asked only if there is something.
-func (c *MountCmd) careful(ctx context.Context, cfg *config.Config, state string, used maybe.Bool) bool {
+// done for drives of the old format. It looks there only if that matters, and asks the
+// bucket only if there is something.
+func (c *MountCmd) careful(ctx context.Context, cfg *config.Config, state, at string, used maybe.Bool) bool {
 	if used != maybe.No {
 		return true
 	}
-	if parts.detect == nil {
+	if parts.detect == nil || !daemonctl.Occupied(at) {
 		return false
 	}
 	b, err := store.OpenS3(cfg.Storage)
@@ -50,6 +59,9 @@ func (c *MountCmd) careful(ctx context.Context, cfg *config.Config, state string
 	info, err := parts.detect(ctx, b, state, address(cfg, c.Space))
 	return err != nil || info.Kind != spaces.Old && info.Kind != spaces.None
 }
+
+// endWait is how long a daemon may take to end after it has answered.
+var endWait = control.Silence
 
 // ended waits until a daemon has ended.
 func ended(ctx context.Context, e *daemonctl.Entry, wait time.Duration) bool {
@@ -70,6 +82,12 @@ func (c *UnmountCmd) unmountNew(ctx *Context, e *daemonctl.Entry) error {
 	run, stop := interruptible()
 	defer stop()
 	var st control.Status // if the daemon has ended by itself, nobody knows what is left
+	if e.Socket == "" {
+		if err := daemonctl.UnmountUnknown(e); err != nil {
+			return err
+		}
+		return c.unmounted(ctx, e, st)
+	}
 	if e.Running() {
 		err := e.Call(run, control.Request{Call: control.CallStop, Wait: c.Wait}, ctx.progress(e.Space), &st)
 		if errors.Is(err, daemonctl.ErrNoAnswer) && ended(run, e, 2*time.Second) {
@@ -78,13 +96,18 @@ func (c *UnmountCmd) unmountNew(ctx *Context, e *daemonctl.Entry) error {
 		if err != nil {
 			return failed(run, e.Space, err)
 		}
-		if !ended(run, e, control.Silence) {
+		if !ended(run, e, endWait) {
 			return messages.StillRunning(e.Space, e.PID, true)
 		}
 	}
 	if err := e.CleanUp(); err != nil {
 		return err
 	}
+	return c.unmounted(ctx, e, st)
+}
+
+// unmounted says what is left.
+func (c *UnmountCmd) unmounted(ctx *Context, e *daemonctl.Entry, st control.Status) error {
 	if ctx.JSON {
 		return ctx.printJSON(map[string]any{"unmounted": e.Space, "pending": st.Pending})
 	}

@@ -6,9 +6,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
@@ -17,12 +19,45 @@ import (
 var (
 	mountInfo = "/proc/self/mountinfo"
 	statMount = func(dir string) error { _, err := os.Stat(dir); return err }
+	statWait  = 5 * time.Second
 )
+
+// answers returns the error of a look at a mount. One that hangs is not dead.
+func answers(dir string) error {
+	result, look := make(chan error, 1), statMount
+	go func() { result <- look(dir) }()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(statWait):
+		return os.ErrDeadlineExceeded
+	}
+}
 
 // Occupied reports whether something is mounted at dir, or in it, or may be.
 func Occupied(dir string) bool {
+	if IsMountPoint(dir) { // first, as a mount can hang
+		return true
+	}
 	entries, err := os.ReadDir(dir)
-	return len(entries) > 0 || err != nil && !errors.Is(err, fs.ErrNotExist) || IsMountPoint(dir)
+	return len(entries) > 0 || err != nil && !errors.Is(err, fs.ErrNotExist)
+}
+
+// UnmountUnknown is for a daemon that has not said how to reach it, for example because
+// ospacefs was killed while it started. Its drive may be new, and in use. So the daemon is
+// only asked to stop, and nothing is unmounted but a dead mount of ospacefs.
+func UnmountUnknown(e *Entry) error {
+	if runtime.GOOS != "linux" { // there are only old drives
+		return Unmount(e)
+	}
+	if err := e.stop(); err != nil {
+		var said *messages.Error
+		if errors.As(err, &said) && said.Code == "still-running" && IsMountPoint(e.MountPoint) {
+			return messages.StillRunning(e.Space, e.PID, true) // do not advise to kill it
+		}
+		return err
+	}
+	return e.CleanUp()
 }
 
 // CleanUp removes what a daemon that has ended leaves: its entry, and its mount if that
@@ -67,7 +102,7 @@ func clearDead(dir string) error {
 	if err != nil || !mounted {
 		return err
 	}
-	if !ours || !errors.Is(statMount(dir), syscall.ENOTCONN) {
+	if !ours || !errors.Is(answers(dir), syscall.ENOTCONN) {
 		return messages.FolderInUse(dir, true)
 	}
 	_ = ForceUnmount(dir)

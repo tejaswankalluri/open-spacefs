@@ -25,6 +25,9 @@ func (c *SyncCmd) Run(ctx *Context) error {
 	if e.Format == daemonctl.FormatOld {
 		return messages.OnlyNew("sync", e.Space)
 	}
+	if !e.Running() {
+		return exitf(ExitNotMounted, "not mounted: %s", e.Space)
+	}
 	run, stop := interruptible()
 	defer stop()
 	var st control.Status

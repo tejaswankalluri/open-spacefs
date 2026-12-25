@@ -23,7 +23,23 @@ import (
 type waitingRow struct {
 	Space   string    `json:"space"`
 	Folder  string    `json:"folder"`
+	Bucket  string    `json:"bucket,omitempty"`
 	Pending maybe.Int `json:"pending"`
+
+	other bool // another drive of the same name is mounted
+}
+
+func (w waitingRow) print(ctx *Context) {
+	ctx.println("%s  not mounted. %s", w.Space, messages.Waiting(w.Pending))
+	if !w.other {
+		ctx.println("  To upload them: ospacefs mount %s", w.Space)
+		return
+	}
+	where := "the folder " + w.Folder
+	if w.Bucket != "" {
+		where += ", for the bucket " + w.Bucket
+	}
+	ctx.println("  What is mounted as %s now is another drive. These changes are in %s.", w.Space, where)
 }
 
 // ask gets the status of the daemon.
@@ -38,7 +54,7 @@ func (r *statusRow) ask(e *daemonctl.Entry) {
 	r.Status = &st
 }
 
-func (c *StatusCmd) waiting(mounted map[string]bool) (out []waitingRow, err error) {
+func (c *StatusCmd) waiting(ents []daemonctl.Entry, damaged map[string]error) (out []waitingRow, err error) {
 	state, err := daemonctl.StateDir()
 	if err != nil {
 		return nil, err
@@ -48,12 +64,30 @@ func (c *StatusCmd) waiting(mounted map[string]bool) (out []waitingRow, err erro
 		return nil, err
 	}
 	for _, f := range folders {
-		if f.Unsent == maybe.No || mounted[f.Space] || c.Space != "" && f.Space != c.Space {
+		if f.Unsent == maybe.No || damaged[f.Space] != nil || c.Space != "" && f.Space != c.Space {
 			continue
 		}
-		out = append(out, waitingRow{f.Space, f.ID(), lastStatus(f).Pending})
+		mounted, other := inUse(ents, f)
+		if !mounted {
+			out = append(out, waitingRow{f.Space, f.ID(), f.Bucket, lastStatus(f).Pending, other})
+		}
 	}
 	return out, nil
+}
+
+// inUse reports whether a daemon has the folder, or may have it. If not, other says that
+// another drive of the same name is mounted: one from another bucket, or an old one.
+func inUse(ents []daemonctl.Entry, f localstate.Folder) (mounted, other bool) {
+	for _, e := range ents {
+		if e.Space != f.Space || !e.Running() {
+			continue
+		}
+		if e.Format != daemonctl.FormatOld && (e.Folder == "" || e.Folder == f.ID()) {
+			return true, false
+		}
+		other = true
+	}
+	return false, other
 }
 
 // printNew shows a drive of the new format. What the daemon does not say is shown as not
@@ -63,7 +97,8 @@ func (c *StatusCmd) printNew(ctx *Context, r statusRow) {
 	st := r.Status
 	switch {
 	case !*r.Alive:
-		ctx.println("  Its ospacefsd has ended. %s To mount it again: ospacefs mount %s", messages.Waiting(maybe.Int{}), r.Space)
+		// If there may be changes, there is another line for them.
+		ctx.println("  Its ospacefsd has ended. To mount it again: ospacefs mount %s", r.Space)
 		return
 	case st == nil:
 		ctx.println("  Its ospacefsd does not answer: %s", r.Error)

@@ -63,7 +63,8 @@ func (c *MountCmd) Run(ctx *Context) error {
 		MountPoint: mp,
 		ConfigPath: cfgPath,
 		Args:       c.daemonArgs(),
-		Careful:    daemonctl.Occupied(mp) && c.careful(runCtx, cfg, state, used),
+		Folder:     c.folder(cfg),
+		Careful:    func() bool { return c.careful(runCtx, cfg, state, mp, used) },
 		OnEvent: func(ev control.StartEvent) {
 			if ev.Progress != nil {
 				progress(*ev.Progress)
@@ -112,12 +113,19 @@ type UnmountCmd struct {
 	Wait time.Duration `name:"wait" default:"5m" hidden:"" help:"New format: how long the upload may take. What is left stays on this computer"`
 }
 
+// Help is what "ospacefs unmount --help" shows below the summary.
+func (c *UnmountCmd) Help() string {
+	return `A drive of the new format can be unmounted while changes are not uploaded yet. They stay on this
+computer until the next mount, and the exit code is 0. A script that must know reads "pending" in
+the output of --json (null: not known), or runs "ospacefs sync" first.`
+}
+
 func (c *UnmountCmd) Run(ctx *Context) error {
 	e, err := daemonctl.FindByMountOrSpace(c.Target)
 	if err != nil {
 		return notFound(err)
 	}
-	if e.Socket != "" {
+	if e.Format != daemonctl.FormatOld {
 		return c.unmountNew(ctx, e)
 	}
 	if err := daemonctl.Unmount(e); err != nil {
