@@ -859,3 +859,104 @@ A new version number. Readers of v1 refuse it cleanly as unsupported.
 A new page version or table count, which v1 readers refuse cleanly. The log below the
 checkpoint is deleted 48 hours or more later, so after that the checkpoint is the only copy
 of the old state.
+
+---
+
+## ADR-025: Payload format of `internal/ingest` in the write log
+
+**Status:** Accepted, 2026-12-25 (T6-09)
+
+**Context.** `internal/wal` keeps records with a type, a header and a payload, and knows nothing
+of their meaning. `internal/ingest` stores in them every change that is not in the shared log yet.
+A build finds records of older builds after an update, and of newer ones after a step back.
+
+**Decision.**
+
+*Encoding.* Each payload begins with a version byte, 1. Integers are uvarints; a u64 and a time
+(nanoseconds) are 8 bytes, little-endian; a str is its length and bytes; a flag is one byte, 0 or
+1; seqs are a count and ascending numbers, each as the difference to the one before. The layouts
+are in the package doc, section "Records". `testdata/records_v1.golden` pins them; it is made by
+`testdata/records_v1.py`, which knows only that doc (`TestGolden`).
+
+*Header.* `Header.File` is u64 id | u64 other, little-endian. id is the inode that the record is
+about, 0 for types 1, 9 and 10. other is the time of the write in types 3 and 4, the id of the
+replaced inode in type 7, otherwise 0. `Header.Offset` is the position in type 3 and the new size
+in type 4, otherwise 0. An id names an inode within one write log for good: the first inode number
+of what was created here, otherwise random. The number in the shared log can change, the id never
+does.
+
+*Types.*
+
+| Type | Name | Payload after the version byte |
+|---|---|---|
+| 1 | stream | 16 bytes, a `TxnID.Stream`, stored before its first use |
+| 2 | base | info: what the pending changes of an inode build on |
+| 3 | data | the bytes |
+| 4 | truncate | nothing |
+| 5 | create | id, u8 type, parent, str name, str name of the parent, mode, time, str link target |
+| 6 | setattr | id, flag [mode], flag [time] |
+| 7 | rename | id, old parent, str old name, parent, str name, str name of the parent, id of the replaced inode or 0 |
+| 8 | remove | id, parent, str name |
+| 9 | intent | u64 ID of the write log, 16 bytes stream, N, time credit, seqs of the records it covers, count of operations with their u8 kind (1 create, 2 write, 3 setattr, 4 rename, 5 remove, 6 add pack) |
+| 10 | done | u64 ID of the write log, time credit, sent, seqs still needed, seqs of those that are late, count of new inode numbers, each old, new, before |
+| 11 | next | info, takes the place of the base |
+| 12 | lost | nothing: a change of this inode is missing |
+
+*Rules.*
+1. A commit is stored as an intent (9) and synced before it is submitted. After a crash it is
+   submitted again under the same TxnID. A commit is read as it was sent: renames folded into a
+   creation, and merged changes of attributes, count as the intent says.
+2. The last done record (10) alone says which older records are still needed; all others are
+   finished, even if a power loss brings them back. A next record (11) counts only once a later
+   done record lists it.
+3. If a done record cannot be read, nobody knows what before it is finished. All inodes with a
+   record before it are set aside, and nothing before it is ever finished by that process (the
+   barrier). It stops counting once a later done record does not list it.
+4. Seqs mean something only together with the ID of their write log, so types 9 and 10 carry it.
+   In any other log they count as unreadable. Whoever salvages a log has to call `Adopt`, which
+   translates them and writes type 12 for each inode of which a change may be missing.
+5. An inode number belongs to one TxnID for good. If a number turns out to be taken, the inode
+   gets another one, stored in type 10 as old, new, before: in records before the Seq `before`,
+   old means new; in later ones it means what others have under old. `before` = 0 stands for the
+   done record itself, which does not know its own Seq.
+6. Nothing names a new number before its creation has landed as ours, except in the same
+   transaction. A replaced file is exempt, as its random version guards it. Symlinks and folders
+   have no version (T6-D32).
+7. Late content, and late new names, go beside a newer change and never replace it. Late renames,
+   removals and attributes of what is in the log are only reported.
+
+*What a build does with what it cannot read* (damage, an unknown type, another version byte):
+- With an id: it sets aside all records of that inode and of those tied to it, keeps them, reports
+  them (Parked, Flush fails), and goes on with everything else. A build that can read them carries
+  on later.
+- Without an id: it reports the record, keeps it, and goes on.
+- An intent (9): no open commit is submitted again; the changes are sent as new ones, at worst as
+  second copies.
+- A done record (10): rule 3.
+- Type 12 counts as unreadable for every build, for good.
+
+*What may never change.*
+- Numbers of types and of operations are never reused.
+- The meaning of `Header.File` (id first, then the replaced id for a rename). A new type about an
+  inode has its id there, and an inode that must not be used without it as other. Otherwise an
+  older build could not set its records aside.
+- The bytes of data records are not read at Open. So a new layout of data needs a new type, not
+  only a new version byte.
+- A change in what "finished" means needs a new version of the done record.
+- Type 12 stays empty and unreadable.
+- Uploads read each record with its header from the disk (`ReadRecord`) and compare type and id,
+  so both must stay in the header.
+
+**What the drive gets for changed numbers:** `OnNumber(old, new)` before anything is sent under
+the new number; `Numbers`/`WithNumbers`, so that a call with an outdated number does nothing;
+`OnLanded` for each outcome; `Stat.LogIno`, `Written`, `Ver` and `New`; `Config.Damaged` for a
+part of the checkpoint that cannot be read.
+
+**Consequences.**
+- An older build after a newer one leaves alone what it does not know, and loses nothing. The user
+  sees those files as the shared log has them until the newer build is back.
+- After damage, files can be there twice. Nothing is mixed.
+- A copied write log ends the stream of a running original, which then goes on in a new one. Files
+  that were unsent when it was copied are there twice (T6-D31).
+- Accepted: a program reads a file and replaces it by rename. What another machine saved in
+  between is replaced without an event. A file system cannot know what a program has read.
