@@ -46,7 +46,7 @@ const (
 	MaxChunkSize = 4 << 20
 
 	DefaultDiskBytes   = 20 << 30
-	DefaultRAMBytes    = 128 << 20
+	DefaultRAMBytes    = 64 << 20
 	DefaultRAMMaxChunk = 256 << 10 // FastCDC's minimum: exactly the whole small files
 
 	// MinDiskBytes is the smallest usable disk budget.

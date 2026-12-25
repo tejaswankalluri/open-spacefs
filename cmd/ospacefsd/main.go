@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -40,6 +41,11 @@ func main() {
 
 func run() error {
 	start := daemon.OpenStart() // before anything else
+	if os.Getenv("GOGC") == "" {
+		// The heap is mostly large buffers, which cost the collector nothing to look
+		// at. With the default of 100 the process takes twice what it uses.
+		debug.SetGCPercent(50)
+	}
 	configPath := flag.String("config", "", "path to YAML config file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	mountPoint := flag.String("mount", "", "mount the space at this directory")
