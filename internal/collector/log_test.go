@@ -428,6 +428,61 @@ func TestStuckSegments(t *testing.T) {
 	}
 }
 
+// afterFailed fails the DELETEs of some segments, and reports one that was sent without a
+// new look at ROOT after that.
+type afterFailed struct {
+	store.Backend
+	t       *testing.T
+	looked  bool
+	n, fail int
+	do      func() // after the second one that failed
+}
+
+func (a *afterFailed) GetWithInfo(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
+	a.looked = a.looked || key == metalog.RootKey(testSpace)
+	return a.Backend.GetWithInfo(ctx, key, off, n)
+}
+
+func (a *afterFailed) Delete(ctx context.Context, key string) error {
+	if !strings.HasPrefix(key, metalog.LogPrefix(testSpace)) {
+		return a.Backend.Delete(ctx, key)
+	}
+	if !a.looked {
+		a.t.Errorf("DELETE %s by an old ROOT", key)
+	}
+	a.n++
+	if !strings.HasSuffix(key, "1") && !strings.HasSuffix(key, "3") {
+		return a.Backend.Delete(ctx, key)
+	}
+	a.looked = false
+	if a.fail++; a.fail == 2 {
+		a.do()
+	}
+	return errWrite
+}
+
+// TestRootAfterFailedDelete: a DELETE that failed may have taken days. So ROOT is read
+// before the next one, and an alarm or a new space ends it.
+func TestRootAfterFailedDelete(t *testing.T) {
+	for name, do := range map[string]func(w *world){
+		"nothing": func(*world) {},
+		"alarm": func(w *world) {
+			w.setLease(metalog.Lease{Owner: alarmOwner, Epoch: 9, Expires: w.now().UnixMilli() + alarmFor})
+		},
+		"new space": func(w *world) {
+			check(w.t, w.b.Delete(ctx, metalog.RootKey(testSpace)))
+			must[*metalog.StoredRoot](w.t)(metalog.CreateRoot(ctx, w.b, testSpace))
+		},
+	} {
+		w, _, o := raised(t, 141)
+		x := &afterFailed{Backend: w.b, t: t, do: func() { do(w) }}
+		o.Store.Backend = x
+		if _, err := open(t, o).Run(ctx, Order{Act: true}); err == nil || (x.n > 3) != (name == "nothing") {
+			t.Errorf("%s: %d requests, %v", name, x.n, err)
+		}
+	}
+}
+
 // TestTwoTruncate: while one machine deletes segments another one takes the lease and
 // does the same, sweeps and all.
 func TestTwoTruncate(t *testing.T) {

@@ -695,7 +695,7 @@ func TestNothingCanBeDeleted(t *testing.T) {
 	writeCheckpoint(t, w)
 	pass(t, w.b, metalog.TruncateGrace+time.Minute)
 	floor := loadRoot(t, w.b).LogFloor
-	if floor <= maxFailed {
+	if floor <= 2*maxFailed+2 {
 		t.Fatalf("the floor is %d, this test needs more", floor)
 	}
 	did, err := tr.Run(ctx)
@@ -703,7 +703,26 @@ func TestNothingCanBeDeleted(t *testing.T) {
 		t.Errorf("%d requests, %+v", n, did)
 	}
 
-	// Now it can, and it says how much that was.
+	// Every second one can: more fail than that in all, but never in a row.
+	n = 0
+	f.before = func(_ int64, op, _ string) error {
+		if op == "delete" {
+			if n++; n%2 == 0 {
+				return errRefused
+			}
+		}
+		return nil
+	}
+	did, err = tr.Run(ctx)
+	if wantErr(t, err, errRefused); did.Deleted != int(floor)/2 || n != int(floor-1) {
+		t.Errorf("%d requests, %+v, the floor was %d", n, did, floor)
+	}
+
+	// Now all can, and it says how much that was.
+	w.run(20)
+	writeCheckpoint(t, w)
+	pass(t, w.b, metalog.TruncateGrace+time.Minute)
+	left := loadEnd(t, w.b)
 	size := func() (n int64) {
 		for _, x := range must[[]store.ObjectInfo](t)(w.b.List(ctx, metalog.LogPrefix(testSpace))) {
 			n += x.Size
@@ -713,7 +732,7 @@ func TestNothingCanBeDeleted(t *testing.T) {
 	tr.Store.Backend = w.b
 	before := size()
 	did = must[TruncatePlan](t)(tr.Run(ctx))
-	if did.Deleted != int(floor-1) || did.Bytes != before-size() {
+	if did.Deleted == 0 || did.Deleted != int(left-loadEnd(t, w.b)) || did.Bytes != before-size() {
 		t.Errorf("%+v, but %d bytes are gone", did, before-size())
 	}
 }
