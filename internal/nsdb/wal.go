@@ -1,0 +1,284 @@
+package nsdb
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+const (
+	pageSize      = 4096
+	walHeaderSize = 32
+	walFrameSize  = 24 + pageSize
+
+	// checkpointEvery frames, 16 MiB, are copied to the database at once.
+	checkpointEvery = 4096
+	// maxFrames, 64 MiB, is when readers have to wait for the WAL to start anew.
+	maxFrames = 16384
+	// restartWait is how long that waits for readers, in milliseconds. Segments
+	// are held up meanwhile.
+	restartWait = 500
+	busyWait    = 10_000
+)
+
+// markFile says what the database file needs from the WAL to be consistent. While
+// pages are copied, the file is a mixture of old and new ones, and only the WAL
+// makes it whole. If that is lost or ends early, SQLite does not notice.
+//
+//	magic, 8 bytes | salts of the WAL, 8 | frames that may have been copied, 8 | CRC-32C, 4
+//
+// Zero frames mean that the file is whole on its own. The mark is synced before
+// frames are copied. A WAL that started anew has other salts, and SQLite does that
+// only once all frames of the old one are in the database and synced. So the mark
+// does not have to be taken back then.
+const markFile = "ns.db-mark"
+
+const markMagic = "nsdbwal1"
+
+type walMark struct {
+	salts  [8]byte
+	frames uint64
+}
+
+func (d *DB) writeMark(dir string, m walMark) error {
+	b := append([]byte(markMagic), m.salts[:]...)
+	b = binary.LittleEndian.AppendUint64(b, m.frames)
+	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, castagnoli))
+	// In place: a sector is written whole or not at all, and a bad mark only
+	// costs a rebuild.
+	f, err := os.OpenFile(filepath.Join(dir, markFile), os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("nsdb: %w", err)
+	}
+	_, err = f.WriteAt(b, 0)
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return fmt.Errorf("nsdb: %w", err)
+	}
+	return nil
+}
+
+func readMark(dir string) (m walMark, err error) {
+	b, err := os.ReadFile(filepath.Join(dir, markFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return m, damaged("%s is missing", markFile)
+	}
+	if err != nil {
+		return m, fmt.Errorf("nsdb: %w", err)
+	}
+	if len(b) != 28 || string(b[:8]) != markMagic || binary.LittleEndian.Uint32(b[24:]) != crc32.Checksum(b[:24], castagnoli) {
+		return m, damaged("%s is not valid", markFile)
+	}
+	copy(m.salts[:], b[8:])
+	m.frames = binary.LittleEndian.Uint64(b[16:])
+	return m, nil
+}
+
+// checkWAL returns ErrDamaged if the database file needs frames that the WAL does
+// not have. clean is false if the last user did not close the database. It reads
+// only as much of the WAL as may have been copied. SQLite does the same again,
+// but does not know how far the WAL has to go.
+func checkWAL(dir string) (clean bool, err error) {
+	m, err := readMark(dir)
+	if err != nil {
+		return false, err
+	}
+	f, err := os.Open(filepath.Join(dir, dbFile+"-wal"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("nsdb: %w", err)
+	}
+	var r io.Reader = bytes.NewReader(nil)
+	if err == nil {
+		defer f.Close()
+		r = bufio.NewReaderSize(f, 1<<20)
+	}
+	h := make([]byte, walHeaderSize)
+	n, err := io.ReadFull(r, h)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return false, fmt.Errorf("nsdb: %w", err)
+	}
+	if m.frames == 0 {
+		return n == 0, nil
+	}
+	if n < len(h) {
+		return false, damaged("the WAL is missing")
+	}
+	var words binary.ByteOrder = binary.LittleEndian
+	if h[3]&1 != 0 {
+		words = binary.BigEndian
+	}
+	sum := walSum{order: words}
+	sum.add(h[:24])
+	if binary.BigEndian.Uint32(h)&^1 != 0x377f0682 || !sum.is(h[24:]) {
+		return false, damaged("the header of the WAL is not valid")
+	}
+	if !bytes.Equal(h[16:24], m.salts[:]) {
+		return false, nil
+	}
+	frame := make([]byte, walFrameSize)
+	for i := range m.frames {
+		if _, err := io.ReadFull(r, frame); err == io.EOF || err == io.ErrUnexpectedEOF {
+			return false, damaged("the WAL has %d frames, and %d may have been copied", i, m.frames)
+		} else if err != nil {
+			return false, fmt.Errorf("nsdb: %w", err)
+		}
+		sum.add(frame[:8])
+		sum.add(frame[24:])
+		if !bytes.Equal(frame[8:16], m.salts[:]) || !sum.is(frame[16:24]) {
+			return false, damaged("frame %d of the WAL is not valid, and %d may have been copied", i+1, m.frames)
+		}
+	}
+	return false, nil
+}
+
+// walSum is the running checksum of the WAL, as the file format of SQLite
+// describes it.
+type walSum struct {
+	order  binary.ByteOrder
+	s0, s1 uint32
+}
+
+func (s *walSum) add(b []byte) {
+	s0, s1 := s.s0, s.s1
+	if s.order == binary.LittleEndian { // the loop is much faster without the interface
+		for ; len(b) >= 8; b = b[8:] {
+			s0 += binary.LittleEndian.Uint32(b) + s1
+			s1 += binary.LittleEndian.Uint32(b[4:]) + s0
+		}
+	} else {
+		for ; len(b) >= 8; b = b[8:] {
+			s0 += binary.BigEndian.Uint32(b) + s1
+			s1 += binary.BigEndian.Uint32(b[4:]) + s0
+		}
+	}
+	s.s0, s.s1 = s0, s1
+}
+
+func (s *walSum) is(b []byte) bool {
+	return binary.BigEndian.Uint32(b) == s.s0 && binary.BigEndian.Uint32(b[4:]) == s.s1
+}
+
+// wal runs one of the sWal statements.
+func (c *conn) wal(id stmtID) (busy bool, frames, copied int64, err error) {
+	r, err := c.row(id, 3)
+	if err != nil {
+		return false, 0, 0, err
+	}
+	var n [3]int64
+	for i := range n {
+		n[i], _ = r[i].(int64)
+	}
+	return n[0] != 0, n[1], n[2], nil
+}
+
+// mark must be called before any checkpoint.
+func (d *DB) mark(frames int64) error {
+	if frames <= 0 {
+		return nil
+	}
+	f, err := os.Open(d.path() + "-wal")
+	if err != nil {
+		return fmt.Errorf("nsdb: %w", err)
+	}
+	defer f.Close()
+	// Or else a power loss could leave a mark for frames that are not there, though
+	// nothing was copied yet.
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("nsdb: %w", err)
+	}
+	m := walMark{frames: uint64(frames)}
+	if _, err := f.ReadAt(m.salts[:], 16); err != nil {
+		return fmt.Errorf("nsdb: %w", err)
+	}
+	return d.writeMark(d.live(), m)
+}
+
+// checkpoint is called with the writing connection after each commit. SQLite could
+// do it by itself within the commit, but could not set the mark, and would let the
+// WAL grow for as long as there is always some reader: it starts anew only at a
+// moment when nobody reads from it.
+//
+// If something fails, nothing is lost. The next call tries again.
+func (d *DB) checkpoint(c *conn) error {
+	_, frames, copied, err := c.wal(sWalState)
+	if err != nil {
+		return err
+	}
+	d.walFrames.Store(frames)
+	if frames < d.tried {
+		d.tried = 0 // it started anew
+	}
+	if frames > 4*d.maxFrames {
+		d.stopCheck()
+	}
+	// After a try that a reader held up, wait for the WAL to grow.
+	if frames-max(copied, d.tried) < d.every {
+		return nil
+	}
+	d.tried = frames
+	if err := d.mark(frames); err != nil {
+		return err
+	}
+	if frames < d.maxFrames {
+		_, _, _, err = c.wal(sWalCopy)
+		return err
+	}
+	if err := c.run(fmt.Sprintf("PRAGMA busy_timeout = %d", restartWait)); err != nil {
+		return err
+	}
+	_, _, _, err = c.wal(sWalRestart)
+	return errors.Join(err, c.run(fmt.Sprintf("PRAGMA busy_timeout = %d", busyWait)))
+}
+
+// closeWriter closes the last connection, which removes the WAL.
+func (d *DB) closeWriter(c *conn) error {
+	_, frames, _, err := c.wal(sWalState)
+	if err == nil {
+		err = d.mark(frames)
+	}
+	whole := false
+	if err == nil {
+		var busy bool
+		var copied int64
+		busy, frames, copied, err = c.wal(sWalCopyAll)
+		if whole = err == nil && !busy && frames == copied; whole {
+			err = d.writeMark(d.live(), walMark{})
+		}
+	}
+	err = errors.Join(err, wrap(c.close()))
+	if !whole {
+		// If SQLite could do it after all, the WAL is gone.
+		if _, serr := os.Stat(d.path() + "-wal"); errors.Is(serr, fs.ErrNotExist) {
+			err = errors.Join(err, d.writeMark(d.live(), walMark{}))
+		}
+	}
+	return err
+}
+
+// Stats is what someone who looks after a DB wants to know.
+type Stats struct {
+	// WALBytes is how much the WAL held after the last segment. It starts anew
+	// above 64 MiB, which takes a moment without readers.
+	WALBytes int64
+	// LongestRead is for how long the longest call that still runs has been
+	// reading. A View that never ends makes the WAL grow without limit.
+	LongestRead time.Duration
+}
+
+// Stats returns numbers about the running DB. It is cheap.
+func (d *DB) Stats() Stats {
+	s := Stats{WALBytes: d.walFrames.Load() * walFrameSize}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, start := range d.reads {
+		s.LongestRead = max(s.LongestRead, time.Since(start))
+	}
+	return s
+}
