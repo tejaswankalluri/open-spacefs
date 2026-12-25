@@ -373,3 +373,74 @@ func TestBroughtBack(t *testing.T) {
 		})
 	}
 }
+
+// inodeView is a View of a few inodes.
+type inodeView struct {
+	metalog.View
+	inodes []metalog.Inode
+}
+
+func (v inodeView) Inode(ino uint64) (*metalog.Inode, error) {
+	for _, n := range v.inodes {
+		if n.Ino == ino {
+			return &n, nil
+		}
+	}
+	return nil, nil
+}
+
+func (v inodeView) CopyOf(origin, ver uint64) (uint64, error) {
+	for _, n := range v.inodes {
+		if n.Origin == origin && n.Ver == ver {
+			return n.Ino, nil
+		}
+	}
+	return 0, nil
+}
+
+func (v inodeView) Alias(uint64) (uint64, error) { return 0, nil }
+
+// TestWhereIsCreate: a new file is found by its number and version. If a repair
+// of the log gave it another number, because the first was used twice, it is not
+// taken for the other file.
+func TestWhereIsCreate(t *testing.T) {
+	const ino, copied, ver, later = 50, 60, 7, 8
+	inode := func(ino, ver, origin uint64, name string) metalog.Inode {
+		return metalog.Inode{Ino: ino, Parent: root, Name: name, Type: metalog.TypeFile, Ver: ver, Origin: origin}
+	}
+	for _, c := range []struct {
+		name   string
+		inodes []metalog.Inode
+		want   metalog.Effect
+	}{
+		{"there", []metalog.Inode{inode(ino, ver, 0, "f")}, metalog.Effect{Ino: ino, Parent: root, Name: "f"}},
+		{"changed since", []metalog.Inode{inode(ino, later, 0, "f")}, metalog.Effect{Ino: ino, Parent: root, Name: "f"}},
+		{"repaired", []metalog.Inode{inode(ino, later, 0, "f"), inode(copied, ver, ino, "f (conflict)")}, metalog.Effect{Ino: copied, Parent: root, Name: "f (conflict)", Diverted: true}},
+		{"gone, but its copy is not", []metalog.Inode{inode(copied, ver, ino, "f")}, metalog.Effect{Ino: copied, Parent: root, Name: "f", Diverted: true}},
+		{"gone", nil, metalog.Effect{}},
+	} {
+		op := &metalog.Create{Inode: inode(ino, ver, 0, "f")}
+		e, shows, err := whereIs(inodeView{inodes: c.inodes}, op, false)
+		if e != c.want || shows != (c.inodes != nil) || err != nil {
+			t.Errorf("%s: %+v, %v, %v", c.name, e, shows, err)
+		}
+	}
+
+	// The old number is the other file for the caller, too.
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		b.down.Store(true)
+		ino := m.save(root, "f", []byte("x"))
+		for !m.in.isOpen() {
+			time.Sleep(time.Millisecond)
+		}
+		m.in.mu.Lock()
+		n, x := m.in.nodes[ino], *m.in.open[0]
+		x.effects = []metalog.Effect{{Ino: copied, Parent: root, Name: "f (conflict)", Diverted: true}}
+		ev := m.in.outcome(&x)
+		if len(ev) != 1 || ev[0].Ino != ino || ev[0].NewIno != copied || n.base.logIno != copied || m.in.logIno(ino) != ino {
+			t.Errorf("%+v, number %d", ev, n.base.logIno)
+		}
+		m.in.mu.Unlock()
+		m.gate.kill()
+	})
+}

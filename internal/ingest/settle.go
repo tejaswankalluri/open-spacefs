@@ -243,7 +243,11 @@ func whereIs(v metalog.View, op metalog.Op, renamed bool) (e metalog.Effect, sho
 	}
 	switch o := op.(type) {
 	case *metalog.Create:
-		n, err := inode(o.Inode.Ino)
+		// If a repair of the log has found the number twice, ours can be a copy now.
+		// Without a copy it is under its number, with a content that was written
+		// since. Only if the copy has been written to as well, the other file is taken
+		// for ours: nothing tells them apart.
+		n, _, err := find(o.Inode.Ino, o.Inode.Ver)
 		if err != nil {
 			return e, false, err
 		}
@@ -373,9 +377,9 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		if n.base.typ == metalog.TypeFile {
 			n.base.content, n.base.size, n.base.mtime = o.Inode.Content, o.Inode.Content.Size, o.Inode.Mtime
 		}
-		n.dead = false // it was, if something before it removed the file
-		if e.Ino != 0 {
-			g.setIno(n, e.Ino, true)
+		n.dead = false  // it was, if something before it removed the file
+		if e.Ino != 0 { // a file with another number is a copy, see whereIs
+			g.setIno(n, e.Ino, n.base.typ == metalog.TypeDir)
 		}
 	case *metalog.Write:
 		n.base.content, n.base.hasContent = o.Content, true
