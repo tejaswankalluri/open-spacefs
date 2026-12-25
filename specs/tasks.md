@@ -714,7 +714,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   to somebody else's symlink replaces that symlink. **Before real files go on a v3 drive**: this
   rule decides how each machine replays the log, so machines with different builds would come
   to different trees. Needs a note in ADR-023 and a test with an old and a new log.
-- [ ] T6-D33 Load the small files of a folder together. **First after T6-15.**
+- [x] T6-D33 Load the small files of a folder together. **First after T6-15.**
   Measured on R2 2026-12-25 (577efe7, one run, laptop busy) with a React/Vite project of 4,377
   files, 75 MB: `npm install` 19.3 s on the drive, 17.6 s on the local disk; build 9.4 s and
   7.3 s. On an empty second computer the first build takes 192 s, with about 220 reads one after
@@ -724,6 +724,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   its footer lists hash, place and length, and the cache finds chunks by hash. The files of this
   build lie in at most about 20 packs. It needs a limit for scattered reads, must not push
   out what is in use, and the file asked for must not wait for the whole pack.
+  → **Done 2026-12-25** (d52c5fb), reviewed. On the real R2, 1,000 files of 4 KiB and one of
+  50 MiB: first read on a second computer 80 s instead of 18 minutes, with 73 GETs; after a restart
+  of the daemon 8 s with the mount, 7 GETs. At most 2 whole packs are fetched at a time; it pauses
+  if the line is slow, or if 1 GiB in an hour was fetched and hardly read. Daemon defaults: GOGC=50 and
+  64 MiB for the RAM part of the chunk cache.
 - [ ] T6-D34 Limits seen with npm, for the README: no hard links (EPERM; esbuild falls back to its
   start script); a file watcher does not notice changes of another computer, the files are
   right. Later: can the kernel be told so that inotify reports them?
@@ -740,12 +745,15 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   after that it is a second copy, with an event. Proposal: ingest does not show an entry whose
   version is that of a write in the commit under way, as it does for new files already
   (`Ingest.child`). Does not hold up the merges of T6-09 and T6-15: nobody uses v3 yet.
-- [ ] T6-D36 Reading without a network. **First after v0.1, with T6-D33.** What is uploaded is not
+- [x] T6-D36 Reading without a network. **First after v0.1, with T6-D33.** What is uploaded is not
   put into the chunk cache, so a file that was saved here cannot be opened without a network
   until it has been read here once (EIO). Ingest has the chunks in its hands: put them into the
   cache when they land. Also: the first GET of a read gives up after a few seconds, long before
   `ReadTimeout` (60 s), so a short outage of the Wi-Fi ends a build with EIO; a read should go on
   trying for longer. Found by the soak of T6-16 (`TestV3Soak`, 2026-12-25).
+  → **Done 2026-12-25** with T6-D33: uploaded packs go into the chunk cache (10% of a full one),
+  and a GET that a reader waits for is repeated until `ReadTimeout`. Soak with network cuts: no
+  failed read in 8 minutes, before 370 in 20 minutes.
 - [ ] T6-D37 Follow-ups for the daemon of v3 from its review (none loses data in normal use):
   1. Two `sync` at the same time: only one names the files that were not saved, the other can say
      "Everything is uploaded."
@@ -759,6 +767,13 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      by statfs only, planted mistakes for the new code, CRASH_FULL=1, a disk that is really full,
      kernels before 6.15. Delete trydrive when nothing uses it.
   7. The review findings under T6-16 that can wait.
+- [ ] T6-D38 Follow-ups for the fast reading (T6-D33) from its review, none loses data:
+  1. The short last chunk of a large file counts as a small file: reading the start and end of
+     60 photos of 3 MB fetched 220 MB instead of 65 MB, with 72 requests instead of 120.
+  2. If the disk of the cache hangs, each uploaded pack waits 2 s for it; skip the cache for a while.
+  3. Reading the same cached files again and again raises the limit of 1 GiB for unused data.
+  4. Take over the reviewer's tests for the planted mistakes that were not found, and the one with
+     overwritten buffers (.git/review-artifacts/t6-d33).
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
