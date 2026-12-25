@@ -178,7 +178,16 @@ func (osFS) Lock(path string, create bool) (io.Closer, error) {
 		f.Close()
 		return nil, err
 	}
-	return f, nil
+	return dirLock{f}, nil
+}
+
+// dirLock gives the lock back when it is closed. Closing the file alone is not enough: a
+// program that is being started holds a copy of it for a moment, and the lock with it.
+type dirLock struct{ f *os.File }
+
+func (l dirLock) Close() error {
+	unlock := func() error { return unix.Flock(int(l.f.Fd()), unix.LOCK_UN) }
+	return errors.Join(retryEINTR(unlock), l.f.Close())
 }
 
 // lockFile locks f, which was opened as path. It fails if path now leads to

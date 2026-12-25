@@ -71,7 +71,7 @@ var (
 // implements metalog.State.
 type DB struct {
 	dir   string
-	lock  *os.File
+	lock  io.Closer
 	aside *Aside
 	// suspect is the segment that a condemned database failed on, for the new one.
 	suspect metalog.Position
