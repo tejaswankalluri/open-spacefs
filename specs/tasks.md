@@ -397,6 +397,10 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 **Wave 4 — switch over**
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
 - [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
+  Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
+  `mount`, with status, sync and forget. Before the import of the real drive: `move`,
+  `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
+  are. The first mount of an imported drive ends the way back, so it must be asked for.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
@@ -486,6 +490,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   were accepted, or a slow upload starts over again and again (repro in the T6-13 design
   review); an event after several refusals; a complete later save replaces a parked change
   of the same file; list, save elsewhere and discard parked changes.
+- [ ] T6-D18 `ospacefs unmount` can stop a program that has nothing to do with it
+  (`internal/daemonctl/`): the registry knows a daemon only by its process number, which can
+  belong to another program after a restart of the computer; SIGTERM, then SIGKILL after
+  15 s. Store the start time of the process and signal only a match. In the current
+  version too. Found in the T6-16 design.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
