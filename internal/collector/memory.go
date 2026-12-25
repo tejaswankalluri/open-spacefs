@@ -72,3 +72,13 @@ func (m *Memory) restart() *Memory {
 	}
 	return &Memory{Format: m.Format, Space: m.Space, LogID: m.LogID, Alarm: m.Alarm}
 }
+
+// rebuilt is restart for a new local namespace. What it knows about the end of the log
+// stays, so that the next sweep can tell if that was lost.
+func (m *Memory) rebuilt() *Memory {
+	n := m.restart()
+	if n != nil {
+		n.Time, n.End, n.EndNonce = m.Time, m.End, m.EndNonce
+	}
+	return n
+}

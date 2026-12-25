@@ -156,7 +156,7 @@ func TestStopInTheMiddle(t *testing.T) {
 			return nil
 		}, func(err error) bool { return errors.Is(err, metalog.ErrRootChanged) }, 2},
 		"the clock is wrong": {func(w *world, c *Collector) error {
-			c.o.clock = func() time.Time { return w.now().Add(-day) }
+			c.o.Clock = func() time.Time { return w.now().Add(-day) }
 			return nil
 		}, func(err error) bool { return errors.Is(err, metalog.ErrClock) }, 2},
 		"another drive in its place": {func(w *world, _ *Collector) error {

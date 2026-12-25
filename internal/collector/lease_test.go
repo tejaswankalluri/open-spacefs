@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -110,7 +112,7 @@ func TestLease(t *testing.T) {
 	_, err = b.Run(ctx, do)
 	wantLease(t, err, end)
 	early := w.machines[1].options(w.b)
-	early.clock = func() time.Time { return w.now().Add(10 * time.Minute) } // only the server's time counts
+	early.Clock = func() time.Time { return w.now().Add(10 * time.Minute) } // only the server's time counts
 	_, err = open(t, early).Run(ctx, do)
 	wantLease(t, err, end)
 	w.ahead += time.Minute + time.Second
@@ -129,7 +131,7 @@ func TestLease(t *testing.T) {
 
 	// Without the right time nobody knows whether a lease has ended.
 	x := w.machines[1].options(w.b)
-	x.clock = func() time.Time { return w.now().Add(30 * day) }
+	x.Clock = func() time.Time { return w.now().Add(30 * day) }
 	if _, err := open(t, x).Run(ctx, do); !errors.Is(err, metalog.ErrClock) {
 		t.Errorf("with a wrong clock: %v", err)
 	}
@@ -270,10 +272,11 @@ func TestAlarmForAll(t *testing.T) {
 		if b.Status().Alarm != nil {
 			t.Error("still an alarm")
 		}
-		run(t, b, Order{Act: true})
-		w.ahead += 8 * day
+		if n := b.Status().News; len(n) != 1 || n[0].Kind != AlarmRaised {
+			t.Errorf("news of the other one: %v", n)
+		}
 		a = open(t, o)
-		run(t, a, Order{Act: true})
+		run(t, a, Order{Act: true}) // at once: who cleared it does not hold the lease
 		if s := a.Status(); s.Alarm != nil || len(a.known().Memory.Alarm) != 0 {
 			t.Errorf("status of the first one: %+v", s)
 		}
@@ -317,11 +320,10 @@ func TestAlarmIsNotLost(t *testing.T) {
 		t.Errorf("no alarm in ROOT after %d writes", busy)
 	}
 
-	// The clock of the server is not to be trusted. An alarm does not wait for that, but
-	// clearing it does.
+	// The clock of the server is not to be trusted. An alarm does not wait for that.
 	w2, o, _ := alarmed(t, 44)
 	c := open(t, o)
-	c.o.clock = func() time.Time { return w2.now().Add(time.Hour) }
+	c.o.Clock = func() time.Time { return w2.now().Add(time.Hour) }
 	mem := c.known().Memory
 	_, err = c.Run(ctx, Order{Act: true})
 	if !errors.Is(err, metalog.ErrClock) {
@@ -330,7 +332,107 @@ func TestAlarmIsNotLost(t *testing.T) {
 	check(t, c.update(func(f *file) { f.Memory.Alarm = append(f.Memory.Alarm, slices.Collect(maps.Keys(mem.Packs))...) }))
 	_, err = c.Run(ctx, Order{Act: true})
 	wantAlarm(t, err, len(c.known().Memory.Alarm))
-	if err := c.ClearAlarm(ctx); !errors.Is(err, metalog.ErrClock) {
-		t.Errorf("cleared without the time: %v", err)
+}
+
+// TestAlarmDuringLook: a machine that only looks sweeps once a day during an alarm, and
+// an error of its sweep is not hidden by the alarm.
+func TestAlarmDuringLook(t *testing.T) {
+	w, o, _ := alarmed(t, 45)
+	_, err := open(t, o).Run(ctx, Order{Act: true})
+	wantAlarm(t, err, 1)
+	b := open(t, w.machines[1].options(w.b))
+	_, err = b.Run(ctx, Order{})
+	wantAlarm(t, err, 0)
+	if w.ahead += 23 * time.Hour; b.Due() {
+		t.Error("due again on the same day")
+	}
+	if w.ahead += time.Hour; !b.Due() {
+		t.Error("not due after a day")
+	}
+	b = open(t, w.machines[1].options(&onlyList{w.b}))
+	if _, err = b.Run(ctx, Order{}); !errors.Is(err, errWrite) || b.Status().Err == "" || b.Status().Alarm == nil {
+		t.Errorf("%v, status %+v", err, b.Status())
+	}
+}
+
+// TestAlarmIsTold: whatever happens to the change of ROOT, a person hears of it, and
+// once only.
+func TestAlarmIsTold(t *testing.T) {
+	for _, lands := range []bool{false, true} { // the answer of the change is lost
+		w, o, _ := alarmed(t, 46)
+		var told []News
+		o.News = func(n News) { told = append(told, n) }
+		x := o
+		x.Store.Backend = &hooked{Backend: w.b, before: func(string) error {
+			if _, up := alarmIn(w.storedRoot().GC); lands && !up {
+				w.setLease(metalog.Lease{Owner: alarmOwner, Epoch: epoch(w.storedRoot().GC) + 1, Expires: w.now().UnixMilli() + alarmFor})
+			}
+			return errWrite
+		}}
+		for range 2 {
+			_, _ = open(t, x).Run(ctx, Order{})
+		}
+		if len(told) != 1 || !strings.Contains(told[0].Text, "holiday.jpg") {
+			t.Errorf("lands %v: told %v", lands, told)
+		}
+		_, err := open(t, o).Run(ctx, Order{Act: true})
+		if wantAlarm(t, err, 1); len(told) != 1 {
+			t.Errorf("lands %v: told %d times in the end", lands, len(told))
+		}
+	}
+}
+
+// TestSecondFinding: a machine that only looks finds another pack during an alarm. Who
+// clears that one elsewhere knows nothing of it, so it becomes an alarm of its own.
+func TestSecondFinding(t *testing.T) {
+	w, o, _ := alarmed(t, 47)
+	a := open(t, o)
+	_, err := a.Run(ctx, Order{Act: true})
+	wantAlarm(t, err, 1)
+	m := w.machines[1]
+	_, ids := m.file("second.jpg", 1)
+	w.write()
+	must[metalog.Result](t)(m.commit(&metalog.SetPackState{Pack: ids[0], State: metalog.PackRetiring}))
+	b := open(t, m.options(w.b))
+	_, err = b.Run(ctx, Order{})
+	wantAlarm(t, err, 0)
+	check(t, b.update(func(f *file) { f.Memory.Packs[ids[0]] = Entry{Dead, w.now().UnixMilli()} }))
+	_, err = b.Run(ctx, Order{})
+	wantAlarm(t, err, 0) // that of ROOT, as it was before the sweep
+	if n := b.Status().News; len(n) != 2 || !strings.Contains(n[1].Text, "second.jpg") {
+		t.Fatalf("news %v", n)
+	}
+	check(t, a.ClearAlarm(ctx))
+	_, err = b.Run(ctx, Order{Act: true})
+	wantAlarm(t, err, 1)
+	if _, err = a.Run(ctx, Order{Act: true}); len(b.Status().News) != 2 {
+		t.Error("told again")
+	}
+	wantAlarm(t, err, 0)
+	check(t, a.ClearAlarm(ctx))
+	run(t, b, Order{Act: true})
+}
+
+// TestOtherDrive: the drive is made again at the worst moment. Nothing is written to
+// the new one.
+func TestOtherDrive(t *testing.T) {
+	w, o, _ := alarmed(t, 48)
+	w.setLease(metalog.Lease{Owner: metalog.NewID(), Epoch: 5, Expires: 1})
+	r := w.storedRoot().Root
+	r.LogID = metalog.NewID()
+	data := must[[]byte](t)(metalog.EncodeRoot(&r))
+	check(t, w.b.Put(ctx, metalog.RootKey(testSpace), bytes.NewReader(data), int64(len(data))))
+	c := open(t, o)
+	log := c.known().Memory.LogID
+	if err := c.raise(ctx, log, []pack.ID{{1}}); !errors.Is(err, metalog.ErrRootChanged) {
+		t.Errorf("raise: %v", err)
+	}
+	if _, err := c.hold(ctx, log, false, false); !errors.Is(err, metalog.ErrRootChanged) {
+		t.Errorf("hold: %v", err)
+	}
+	check(t, c.update(func(f *file) { f.Memory.Alarm = []pack.ID{{1}} }))
+	check(t, c.checkAlarm(ctx, w.storedRoot())) // that alarm is of the old one
+	if l := w.storedRoot().GC; l.Epoch != 5 {
+		t.Errorf("lease %+v", l)
 	}
 }

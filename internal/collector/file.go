@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
 const (
@@ -40,10 +41,16 @@ type file struct {
 	// Mark is the epoch of the alarm that this machine has seen in ROOT, 0 for none.
 	Mark       uint64    `json:"mark,omitempty"`
 	AlarmSince time.Time `json:"alarm_since,omitzero"`
-	News       []News    `json:"news,omitempty"`
-	Err        string    `json:"err,omitempty"`
-	Freed      int64     `json:"freed,omitempty"`
+	// Marked are the packs of the alarm in Memory at that time. Who clears the alarm of
+	// ROOT on another machine knows nothing of those that were found after it.
+	Marked []pack.ID `json:"marked,omitempty"`
+	News   []News    `json:"news,omitempty"`
+	Err    string    `json:"err,omitempty"`
+	Freed  int64     `json:"freed,omitempty"`
 }
+
+// errDamaged is for a file that will never be readable again.
+var errDamaged = errors.New("collector: the memory is damaged")
 
 // Load reads the memory of a Collector, for a dry run by somebody else. If there is
 // none, or it cannot be used, the result is nil: then all waiting begins again. The
@@ -66,14 +73,14 @@ func loadFile(path, space string) (*file, error) {
 	}
 	sum, body, _ := bytes.Cut(b, []byte("\n"))
 	if want := sha256.Sum256(body); string(sum) != hex.EncodeToString(want[:]) {
-		return nil, fmt.Errorf("collector: %s is damaged", path)
+		return nil, fmt.Errorf("%w: %s has a wrong checksum", errDamaged, path)
 	}
 	f := &file{}
 	if err := json.Unmarshal(body, f); err != nil {
-		return nil, fmt.Errorf("collector: read memory: %w", err)
+		return nil, fmt.Errorf("%w: %s: %v", errDamaged, path, err)
 	}
 	if f.Format != fileFormat || f.Space != space || f.Owner.IsZero() {
-		return nil, fmt.Errorf("collector: %s has format %d and is of space %q", path, f.Format, f.Space)
+		return nil, fmt.Errorf("%w: %s has format %d and is of space %q", errDamaged, path, f.Format, f.Space)
 	}
 	return f, nil
 }

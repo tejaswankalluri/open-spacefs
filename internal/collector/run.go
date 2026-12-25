@@ -51,8 +51,10 @@ type Options struct {
 	News   func(News)
 	Logger *slog.Logger
 
-	clock   func() time.Time // of this machine, for tests
-	planned func(*Plan)      // for tests
+	// Clock is that of this machine. Nil is time.Now, anything else is for tests. A wrong
+	// one can only delay, as the time of the server decides.
+	Clock   func() time.Time
+	planned func(*Plan) // for tests
 }
 
 // Order says what Run may do.
@@ -113,7 +115,8 @@ type Collector struct {
 	f     file
 }
 
-// Open reads the file of a Collector. If it is damaged, all waits begin again.
+// Open reads the file of a Collector. If it is damaged, all waits begin again. If it
+// can't be read at this moment, that is an error, as a new one would replace it.
 func Open(o Options) (*Collector, error) {
 	if o.Log == nil || o.File == "" || o.Generation == "" || o.Checkpoint == nil {
 		return nil, errors.New("collector: options are missing")
@@ -121,14 +124,17 @@ func Open(o Options) (*Collector, error) {
 	if _, err := o.Rules.withDefaults(); err != nil {
 		return nil, err
 	}
-	if o.clock == nil {
-		o.clock = time.Now
+	if o.Clock == nil {
+		o.Clock = time.Now
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
 	c := &Collector{o: o, running: make(chan struct{}, 1)}
 	f, err := loadFile(o.File, o.Store.Space)
+	if err != nil && !errors.Is(err, errDamaged) {
+		return nil, err
+	}
 	if err != nil {
 		o.Logger.Warn("collector: all waits begin again", "err", err)
 	}
@@ -136,24 +142,29 @@ func Open(o Options) (*Collector, error) {
 		f = &file{Format: fileFormat, Space: o.Store.Space, Owner: metalog.NewID()}
 	}
 	if f.Generation != o.Generation {
-		f.Generation, f.Memory = o.Generation, f.Memory.restart()
+		f.Generation, f.Memory = o.Generation, f.Memory.rebuilt()
 	}
 	c.f = *f
 	return c, nil
 }
 
-// update changes what is known, and saves it.
+// update changes what is known and saves it, or does neither.
 func (c *Collector) update(change func(*file)) error {
 	c.write.Lock()
 	defer c.write.Unlock()
-	c.mu.Lock()
-	change(&c.f)
-	b, err := c.f.encode()
-	c.mu.Unlock()
+	f := c.known()
+	change(&f)
+	b, err := f.encode()
 	if err != nil {
 		return err
 	}
-	return replace(c.o.File, b)
+	if err := replace(c.o.File, b); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.f = f
+	return nil
 }
 
 func (c *Collector) known() file {
@@ -168,18 +179,22 @@ func (c *Collector) Status() Status {
 	return Status{Last: f.Last, Lease: f.Lease, Alarm: f.alarm(), News: slices.Clone(f.News), Err: f.Err, Freed: f.Freed}
 }
 
-// Acknowledge says that a person has read the news.
-func (c *Collector) Acknowledge() error { return c.update(func(f *file) { f.News = nil }) }
+// Acknowledge says that a person has read the news up to that Time.
+func (c *Collector) Acknowledge(until time.Time) error {
+	return c.update(func(f *file) {
+		f.News = slices.DeleteFunc(slices.Clone(f.News), func(n News) bool { return !n.Time.After(until) })
+	})
+}
 
 // Due reports whether it is time for a Run. That is about once a day.
 func (c *Collector) Due() bool {
-	next, now := time.UnixMilli(c.known().Next), c.o.clock()
+	next, now := time.UnixMilli(c.known().Next), c.o.Clock()
 	return !now.Before(next) || next.Sub(now) > 2*sweepEvery // the clock was set back
 }
 
 // tell saves news. The text is for a person.
 func (c *Collector) tell(kind NewsKind, text string, change func(*file)) error {
-	n := News{c.o.clock().UTC().Round(0), kind, text}
+	n := News{c.o.Clock().UTC().Round(0), kind, text}
 	c.o.Logger.Warn("collector: "+text, "kind", kind)
 	err := c.update(func(f *file) {
 		change(f)
@@ -206,12 +221,12 @@ func (c *Collector) Run(ctx context.Context, o Order) (*Report, error) {
 		return rep, errors.New("collector: only who acts can take the lease")
 	}
 	err := c.round(ctx, o, rep)
-	return rep, errors.Join(err, c.finish(ctx, err))
+	return rep, errors.Join(err, c.finish(ctx, rep, err))
 }
 
 // finish notes how a Run has ended and when to try again.
-func (c *Collector) finish(ctx context.Context, err error) error {
-	return c.update(func(f *file) {
+func (c *Collector) finish(ctx context.Context, rep *Report, err error) error {
+	note := func(f *file) {
 		wait := sweepEvery
 		switch f.Err = ""; {
 		case err == nil:
@@ -220,14 +235,23 @@ func (c *Collector) finish(ctx context.Context, err error) error {
 			wait = retryFirst // it was only interrupted
 		case isTurnedAway(err):
 			f.Fails = 0
-			wait = askEvery
+			if rep.Plan == nil { // that was one request, and not a whole sweep
+				wait = askEvery
+			}
 		default:
 			f.Err = err.Error()
 			wait = min(retryFirst<<min(f.Fails, 10), sweepEvery)
 			f.Fails++
 		}
-		f.Next = c.o.clock().Add(wait).UnixMilli()
-	})
+		f.Next = c.o.Clock().Add(wait).UnixMilli()
+	}
+	serr := c.update(note)
+	if serr != nil { // a full disk must not lead to one sweep after the other
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		note(&c.f)
+	}
+	return serr
 }
 
 // isTurnedAway reports whether err says that this machine has nothing to do for now.
@@ -252,21 +276,25 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 	}
 	plan, mem, err := c.sweep(ctx, rules)
 	if err != nil {
-		return errors.Join(err, alarm)
+		return err // Status has the alarm
 	}
 	rep.Plan = plan
 	if c.o.planned != nil {
 		c.o.planned(plan)
 	}
-	// Before anything is done: the waits are in here.
-	if err := c.update(func(f *file) { f.Memory, f.Last = mem, plan.Summary() }); err != nil {
-		return err
+	// Before anything is done: the waits are in here. What a person has to know goes
+	// with it, whether or not ROOT can be changed after that.
+	save := func(f *file) { f.Memory, f.Last = mem, plan.Summary() }
+	if found := plan.found; found > 0 {
+		err = c.tell(AlarmRaised, alarmText(found, plan.AlarmFiles), save)
+	} else {
+		err = c.update(save)
 	}
-	if alarm != nil {
-		return alarm
+	if len(plan.Alarm) > 0 && alarm == nil {
+		return errors.Join(err, c.raise(ctx, plan.LogID, plan.Alarm))
 	}
-	if len(plan.Alarm) > 0 {
-		return c.raise(ctx, plan.LogID, plan.Alarm, plan.AlarmFiles)
+	if err != nil || alarm != nil {
+		return errors.Join(err, alarm)
 	}
 	if !o.Act {
 		return nil
@@ -279,7 +307,7 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 
 // sweep calls Sweep, and again if something came in between.
 func (c *Collector) sweep(ctx context.Context, rules Rules) (*Plan, *Memory, error) {
-	cfg := Config{Store: c.o.Store, Rules: rules, Local: c.position, clock: c.o.clock}
+	cfg := Config{Store: c.o.Store, Rules: rules, Local: c.position, clock: c.o.Clock}
 	lost := 0
 	for n := 1; ; n++ {
 		old := c.known().Memory

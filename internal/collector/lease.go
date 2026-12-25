@@ -101,25 +101,53 @@ func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error
 	}
 	if since, ok := alarmIn(r.GC); ok {
 		if f.Mark != r.GC.Epoch {
-			if err := c.update(func(f *file) { f.Mark, f.AlarmSince = r.GC.Epoch, since }); err != nil {
+			mark := func(f *file) { f.Mark, f.AlarmSince, f.Marked = r.GC.Epoch, since, packs }
+			err := error(nil)
+			if len(packs) > 0 { // that has been told
+				err = c.update(mark)
+			} else {
+				err = c.tell(AlarmRaised, "Another computer has stopped the deletion on this drive for all computers. "+
+					"There you find why. No space is freed until somebody allows it again.", mark)
+			}
+			if err != nil {
 				return err
 			}
 		}
 		return &AlarmError{since, packs}
 	}
-	switch {
-	case f.Mark > 0 && epoch(r.GC) > f.Mark:
+	if f.Mark > 0 && epoch(r.GC) > f.Mark {
 		// A person has cleared it, maybe on another machine.
-		return c.update(func(f *file) { f.Mark, f.AlarmSince, f.Memory = 0, time.Time{}, f.Memory.forgetAlarm() })
-	case len(packs) > 0:
-		return c.raise(ctx, r.LogID, packs, nil)
+		packs = slices.DeleteFunc(slices.Clone(packs), func(id pack.ID) bool { return slices.Contains(f.Marked, id) })
+		if err := c.update(func(f *file) {
+			f.Mark, f.AlarmSince, f.Marked, f.Memory = 0, time.Time{}, nil, f.Memory.restart()
+			if f.Memory != nil {
+				f.Memory.Alarm = packs
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	if len(packs) > 0 {
+		return c.raise(ctx, r.LogID, packs)
 	}
 	return nil
 }
 
+func alarmText(packs int, files []string) string {
+	s := fmt.Sprintf("No space is freed on this drive any more, on any computer. %d packs of data were given up for good, "+
+		"but then a file used them. That must not happen, and it is a fault in ospacefs or in the drive. "+
+		"Please report it before you allow deletion again.", packs)
+	if len(files) > 0 {
+		s += fmt.Sprintf(" Files that use them: %q.", files[:min(len(files), 5)])
+	}
+	return s
+}
+
 // raise stops all machines. It returns an *AlarmError, or another error if ROOT could not
-// be changed. Then the memory has the alarm, and the next Run tries again.
-func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, files []string) error {
+// be changed. Then the memory has the alarm, and the next Run tries again. If the answer
+// of a change that has worked is lost and a person clears the alarm before that, it comes
+// back once.
+func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID) error {
 	for n := 1; ; n++ {
 		r, err := c.root(ctx)
 		if err != nil {
@@ -132,7 +160,7 @@ func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, 
 		if !ok {
 			// An alarm does not wait for a clock that is right.
 			if since = r.At; since.IsZero() {
-				since = c.o.clock()
+				since = c.o.Clock()
 			}
 			since = since.UTC().Truncate(time.Millisecond)
 			r, err = c.setLease(ctx, r, metalog.Lease{Owner: alarmOwner, Epoch: epoch(r.GC) + 1, Expires: since.UnixMilli() + alarmFor})
@@ -146,13 +174,7 @@ func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, 
 				return fmt.Errorf("%w: the alarm is gone again", metalog.ErrRootChanged)
 			}
 		}
-		text := fmt.Sprintf("No space is freed on this drive any more, on any computer. %d packs of data were given up for good, "+
-			"but then a file used them. That must not happen, and it is a fault in ospacefs or in the drive. "+
-			"No data was deleted because of it. Please report it before you allow deletion again.", len(packs))
-		if len(files) > 0 {
-			text += fmt.Sprintf(" Files that use them: %q.", files[:min(len(files), 5)])
-		}
-		if err := c.tell(AlarmRaised, text, func(f *file) { f.Mark, f.AlarmSince = r.GC.Epoch, since }); err != nil {
+		if err := c.update(func(f *file) { f.Mark, f.AlarmSince, f.Marked = r.GC.Epoch, since, packs }); err != nil {
 			return err
 		}
 		return &AlarmError{since, packs}
@@ -160,7 +182,8 @@ func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, 
 }
 
 // ClearAlarm lets all machines delete again. Only a person may decide that. All waits of
-// this machine begin again.
+// this machine begin again. It leaves a lease that has ended, so that any machine can
+// take it, and the epoch says that the alarm was cleared.
 func (c *Collector) ClearAlarm(ctx context.Context) error {
 	select {
 	case c.running <- struct{}{}:
@@ -174,11 +197,7 @@ func (c *Collector) ClearAlarm(ctx context.Context) error {
 			return err
 		}
 		if _, ok := alarmIn(r.GC); ok {
-			now, err := r.ServerTime(c.o.clock())
-			if err != nil {
-				return err
-			}
-			_, err = c.setLease(ctx, r, metalog.Lease{Owner: c.known().Owner, Epoch: r.GC.Epoch + 1, Expires: now.Add(leaseFor).UnixMilli()})
+			_, err = c.setLease(ctx, r, metalog.Lease{Owner: c.known().Owner, Epoch: r.GC.Epoch + 1, Expires: 1})
 			if errors.Is(err, metalog.ErrRootChanged) && n < 2*tries {
 				continue
 			}
@@ -187,7 +206,10 @@ func (c *Collector) ClearAlarm(ctx context.Context) error {
 			}
 		}
 		return c.update(func(f *file) {
-			f.Mark, f.AlarmSince, f.Memory, f.Next, f.Fails = 0, time.Time{}, f.Memory.forgetAlarm(), 0, 0
+			f.Mark, f.AlarmSince, f.Marked, f.Next, f.Fails = 0, time.Time{}, nil, 0, 0
+			if f.Memory = f.Memory.restart(); f.Memory != nil {
+				f.Memory.Alarm = nil
+			}
 		})
 	}
 }
@@ -195,7 +217,7 @@ func (c *Collector) ClearAlarm(ctx context.Context) error {
 // standing returns nil if this machine may collect by what r says: the lease is its
 // own, or free, or take is set.
 func (c *Collector) standing(r *metalog.StoredRoot, take bool) (mine bool, left time.Duration, err error) {
-	now, err := r.ServerTime(c.o.clock())
+	now, err := r.ServerTime(c.o.Clock())
 	if err != nil {
 		return false, 0, err
 	}
@@ -279,14 +301,6 @@ func (c *Collector) hold(ctx context.Context, log metalog.ID, take, always bool)
 		until := time.UnixMilli(r.GC.Expires).UTC()
 		return r, c.update(func(f *file) { f.Lease = Lease{Mine: true, Until: until} })
 	}
-}
-
-// forgetAlarm returns a memory without an alarm, in which all waits begin again.
-func (m *Memory) forgetAlarm() *Memory {
-	if m = m.restart(); m != nil {
-		m.Alarm = nil
-	}
-	return m
 }
 
 func (f *file) alarm() *Alarm {
