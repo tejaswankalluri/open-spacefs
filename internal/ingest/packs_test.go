@@ -300,6 +300,43 @@ func TestKeptIsReleased(t *testing.T) {
 	}
 }
 
+// TestDeletedButThere: the log has the packs of the old content as deleted, but they are
+// still there for some days. As long as the store cannot be reached, nobody knows that. So
+// the change is not parked.
+func TestDeletedButThere(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, "f", noise(1, 1<<20))
+		m.flush()
+		_, was := m.content(m.lookup(root, "f").Ino)
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		done := map[pack.ID]bool{}
+		for _, c := range was.Chunks {
+			if ref, _ := c.Ref(); !done[ref.Pack] {
+				done[ref.Pack] = true
+				o.do(&metalog.SetPackState{Pack: ref.Pack, State: metalog.PackRetiring})
+				o.do(&metalog.SetPackState{Pack: ref.Pack, State: metalog.PackDeleted})
+			}
+		}
+		check(t, m.log.CatchUp(bg))
+		m.reader.fail.Store(true)
+		f := m.open(root, "f")
+		m.write(f, 5, []byte("a part"))
+		check(t, f.Close())
+		time.Sleep(time.Minute)
+		if st := m.in.Stats(); st.Parked != 0 || st.Pending != 1 {
+			t.Errorf("%+v", st)
+		}
+		m.reader.fail.Store(false)
+		want := m.seen()
+		m.flush()
+		if s := diff(logTree(t, b), want); s != "" {
+			t.Fatal(s)
+		}
+		m.noEvents()
+	})
+}
+
 // TestLaterSave: a change is parked, as old content that it needs is gone. A later save
 // that has all of the file takes its place. One that has not waits with it.
 func TestLaterSave(t *testing.T) {
@@ -449,8 +486,23 @@ func TestLaterSave(t *testing.T) {
 					if died.Load() {
 						m.restart()
 					}
-					time.Sleep(time.Minute)
+					time.Sleep(90 * time.Second)
 					e := m.takeEvents()
+					waiting := 0
+					e = slices.DeleteFunc(e, func(e Event) bool {
+						if e.Kind != Waiting {
+							return false
+						}
+						waiting++
+						if e.Name != "f" || e.Op != "write" || !errors.Is(e.Err, ErrWaits) || !errors.Is(e.Err, errDamaged) {
+							t.Errorf("%+v", e)
+						}
+						return true
+					})
+					// After a restart both are one, and so they are if the first was not begun.
+					if want := map[bool]int{true: 1}[!s.lands && when != "offline, then a crash"]; waiting != want && (when != "at once" || waiting > want) {
+						t.Errorf("%d events about changes that wait, want %d", waiting, want)
+					}
 					for _, e := range e {
 						if e.Kind != Parked || e.Name != "f" || !errors.Is(e.Err, errDamaged) {
 							t.Errorf("%+v", e)

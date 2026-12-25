@@ -37,6 +37,9 @@ var (
 	ErrRemoved = errors.New("ingest: file was removed")
 	// ErrStopped wraps the error that stopped the upload, see Ingest.Resume.
 	ErrStopped = errors.New("ingest: upload stopped")
+	// ErrWaits is in a Waiting event, with the reason for which the earlier change is
+	// parked.
+	ErrWaits = errors.New("ingest: the change waits for an earlier one that cannot be uploaded")
 	// ErrPacksLost is in a Delayed event: the upload of a file takes so long that the
 	// collector gives up its first packs before the last one is stored. It goes on, with
 	// those packs only.
@@ -93,7 +96,8 @@ type Index interface {
 
 // Reader reads committed chunks. The read path provides it. It has to follow
 // remaps (metalog.ResolveRef) for a chunk whose pack was retired. If the store says
-// that the pack does not exist, the error must be a store.ErrNotFound.
+// that the pack does not exist, the error must be a store.ErrNotFound, and the State should
+// have read the log since: it says whether the pack was deleted for good.
 type Reader interface {
 	ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, error)
 }
@@ -325,6 +329,10 @@ const (
 	// row, for example because a committed part of it cannot be read, or was refused
 	// several times, see ErrPacksLost. Attempts go on, about once a minute.
 	Delayed
+	// Waiting: a change could go, but waits for an earlier one that is parked, for a
+	// minute by now. Err says for which. There is one such event for a file, until its
+	// changes go on.
+	Waiting
 )
 
 func (k EventKind) String() string {
@@ -337,6 +345,8 @@ func (k EventKind) String() string {
 		return "parked"
 	case Delayed:
 		return "delayed"
+	case Waiting:
+		return "waiting"
 	}
 	return fmt.Sprintf("event(%d)", uint8(k))
 }

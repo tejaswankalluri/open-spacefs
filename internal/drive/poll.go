@@ -180,6 +180,15 @@ func (l locator) Resolve(ctx context.Context, refs []pack.Ref) error {
 	return readpath.LogLocator(e.ns, nil).Resolve(ctx, refs)
 }
 
+func (l locator) Deleted(ctx context.Context, id pack.ID) (bool, error) {
+	e, err := l.acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer l.d.release(e)
+	return readpath.LogLocator(e.ns, nil).Deleted(ctx, id)
+}
+
 func (l locator) CatchUp(ctx context.Context) error {
 	e, err := l.acquire(ctx)
 	if err != nil {

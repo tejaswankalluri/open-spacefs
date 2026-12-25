@@ -257,6 +257,14 @@ type fakeLog struct {
 	catchUps int
 	err      error
 	hook     func(ctx context.Context) // runs in CatchUp
+	deleted  map[pack.ID]bool
+	badState error // of Deleted
+}
+
+func (l *fakeLog) Deleted(_ context.Context, id pack.ID) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.deleted[id], l.badState
 }
 
 func newFakeLog() *fakeLog {

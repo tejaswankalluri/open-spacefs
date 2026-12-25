@@ -95,12 +95,16 @@ func (g *Ingest) wait(c chan struct{}) bool {
 
 // planLoop starts the chunking of large files and looks after the WAL.
 func (g *Ingest) planLoop() {
-	var lastDone time.Time
+	var lastDone, lastTold time.Time
 	for g.wait(g.plan) {
 		start := time.Now()
 		g.mu.Lock()
 		g.steps = slices.DeleteFunc(g.steps, func(s *step) bool { return s.state == stepSettled })
 		g.replaceParked(start)
+		if g.parked > 0 && start.Sub(lastTold) >= waitingAfter/4 {
+			lastTold = start
+			g.tellWaiting(start)
+		}
 		for _, s := range g.steps {
 			if g.building >= g.cfg.Builders {
 				break
@@ -249,11 +253,21 @@ func (g *Ingest) event(kind EventKind, s *step, err error) Event {
 
 func (g *Ingest) parkLocked(s *step, err error) {
 	if s.state != stepSettled {
-		s.state = stepParked
+		s.state, g.why[s] = stepParked, err
 		g.parked++
 		g.lastErr = err
 		g.releaseKept(s)
 	}
+}
+
+// unpark is called before s gets another state. It reports whether it was parked.
+func (g *Ingest) unpark(s *step) bool {
+	if s.state != stepParked {
+		return false
+	}
+	g.parked--
+	delete(g.why, s)
+	return true
 }
 
 // commitLoop puts what is ready into the log, one group after the other. As the
@@ -434,7 +448,7 @@ func (g *Ingest) report() {
 		switch e.Kind {
 		case Refused:
 			text = "ingest: a change is not carried out"
-		case Delayed:
+		case Delayed, Waiting:
 			text = "ingest: a change is not uploaded yet"
 		}
 		g.cfg.Logger.Error(text, "ino", e.Ino, "name", e.Name, "op", e.Op, "err", e.Err)
@@ -642,15 +656,15 @@ func (g *Ingest) rebuild(s *step) {
 	if s.w == nil || s.w.prep == nil {
 		return
 	}
-	kept := s.w.kept
+	kept := s.w.rare().kept
 	if kept == nil {
 		kept = &prep{packs: packSet{}, meta: packSet{}}
 	}
 	g.data.keep(s.w.prep.packs, kept.packs)
 	g.meta.keep(s.w.prep.meta, kept.meta)
-	s.w.kept = nil
+	s.w.rarely().kept = nil
 	g.discard(s)
-	s.w.kept = kept
+	s.w.seldom.kept = kept
 	kick(g.plan)
 }
 
@@ -665,15 +679,16 @@ func (g *Ingest) packsRefused(s *step, err error) {
 		return
 	}
 	g.rebuild(s)
-	s.w.refused++
-	if n := s.w.refused - 3; n >= 0 { // usually the second one lands
+	r := s.w.rarely()
+	r.refused++
+	if n := r.refused - 3; n >= 0 { // usually the second one lands
 		s.w.retry = time.Now().Add(min(backoffMin<<min(n, 6), backoffMax)).UnixNano()
 	}
-	if s.w.refused >= refusedAfter {
-		g.lastErr = fmt.Errorf("%w, %d times: %v", ErrPacksLost, s.w.refused, err)
+	if r.refused >= refusedAfter {
+		g.lastErr = fmt.Errorf("%w, %d times: %v", ErrPacksLost, r.refused, err)
 		g.repeated = g.lastErr
 	}
-	if s.w.refused == refusedAfter {
+	if r.refused == refusedAfter {
 		g.tell(g.event(Delayed, s, g.lastErr))
 	}
 }
@@ -824,27 +839,88 @@ func (g *Ingest) replaceWrites(n *node, from int, ok func(*step) bool) bool {
 	all := n.steps[from:to]
 	if slices.ContainsFunc(all, func(x *step) bool {
 		return x.state != stepPending && x.state != stepParked || x.held != nil || x.w != nil && x.w.building
-	}) || !slices.ContainsFunc(all, func(x *step) bool { return x.w != nil && x.w.by < last }) { // or it was tried with this one
+	}) || !slices.ContainsFunc(all, func(x *step) bool { return x.w != nil && x.w.rare().by < last }) { // or it was tried with this one
 		return false
 	}
 	for _, x := range all {
 		if x.w != nil {
 			g.discard(x)
-			if x.w.own == nil {
+			r := x.w.rarely()
+			if r.own == nil {
 				own := x.w.layer
-				x.w.own = &own
+				r.own = &own
 			}
 			x.w.layer = layer{ext: slices.Clone(by.w.ext), size: by.w.size}
-			x.w.by, x.w.frozen = last, true
+			r.by, x.w.frozen = last, true
 			x.w.retry, x.w.fails = 0, 0
 		}
-		if x.state == stepParked {
+		if g.unpark(x) {
 			x.state = stepPending
-			g.parked--
 		}
 	}
 	n.refresh()
 	return true
+}
+
+// waitingAfter is how long a change waits for a parked one until the user is told. By then
+// a save that is made in several steps is complete.
+const waitingAfter = time.Minute
+
+// tellWaiting tells the user of the files with changes that could go, if they did not wait
+// for a parked one. Such a change can be about another file, for example the new one that
+// has the name now. g.mu is held.
+func (g *Ingest) tellWaiting(now time.Time) {
+	blocked := g.blocked(func(*step) bool { return false })
+	still := map[*node]bool{}
+	for _, s := range g.steps {
+		if _, ok := blocked[s]; !ok || s.state != stepPending || s.held != nil {
+			continue
+		}
+		n := s.node
+		if s.kind == stepCreate && n.base.typ == metalog.TypeFile && len(n.steps) > 1 && n.steps[1].state == stepParked {
+			continue // the event was about both
+		}
+		if still[n] = true; n.waits || !g.eligible(s, now) || now.UnixNano()-s.since < int64(waitingAfter) {
+			continue
+		}
+		n.waits = true
+		err := ErrWaits
+		if p := g.waitsFor(s); p != nil {
+			err = fmt.Errorf("%w: %q: %w", ErrWaits, p.node.base.name, g.why[p])
+		}
+		g.tell(g.event(Waiting, s, err))
+		kick(g.commit) // it tells
+	}
+	for _, s := range g.steps {
+		if s.node.waits && !still[s.node] {
+			s.node.waits = false
+		}
+	}
+}
+
+// waitsFor returns a parked change that s waits for, if it finds one.
+func (g *Ingest) waitsFor(s *step) *step {
+	seen := map[*step]bool{s: true}
+	for todo := []*step{s}; len(todo) > 0; todo = todo[1:] {
+		at := todo[0]
+		if at.state == stepParked {
+			return at
+		}
+		next := slices.Clone(at.deps)
+		if at.kind == stepCreate && len(at.node.steps) > 1 && at.node.steps[0] == at {
+			next = append(next, at.node.steps[1]) // goes with its content
+		}
+		if at.held != nil {
+			next = append(next, at.held)
+		}
+		for _, d := range next {
+			if d.state != stepSettled && !seen[d] {
+				seen[d] = true
+				todo = append(todo, d)
+			}
+		}
+	}
+	return nil
 }
 
 // isWhole reports whether nothing of the content below shows.

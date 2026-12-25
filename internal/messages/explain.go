@@ -124,6 +124,15 @@ var table = []entry{
 		text: `The history of "{drive}" is damaged in the bucket, so it cannot be opened here.`,
 		next: "Do not delete anything. Copy the files that you can still open to another disk.",
 	}, {
+		// It wraps the reason of the earlier one.
+		code: "change-waits", errs: []error{ingest.ErrWaits},
+		text: `A change in "{drive}" waits on this computer for an earlier one that cannot be uploaded.`, pending: true,
+		next: "Save the whole file once more, or keep a copy of it somewhere else. See which one: ospacefs status {drive}",
+	}, {
+		code: "version-deleted", errs: []error{readpath.ErrDeleted},
+		text: `This is an old version of a file of "{drive}". Its data was deleted from the bucket some time after the file was changed or deleted.`,
+		next: "Open the file again to get the present version, if there is one.",
+	}, {
 		code: "data-damaged", errs: []error{readpath.ErrMissing, readpath.ErrInvalid, pack.ErrCorrupt, chunkcache.ErrIntegrity},
 		text: `Part of a file of "{drive}" is missing or damaged in the bucket. That part cannot be read.`,
 		next: "Do not delete anything. Copy the files that you can still open to another disk.",

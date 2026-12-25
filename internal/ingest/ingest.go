@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ type Ingest struct {
 	steps       []*step          // all pending ones in order, and some settled
 	pending     int
 	parked      int
+	why         map[*step]error // of those that are parked
 	names       map[uint64]map[string][]nameEdit
 	dirs        map[uint64]*dirUse
 	lastDirMove *step
@@ -206,6 +208,7 @@ func (g *Ingest) reset() {
 	g.creates, g.rebased = map[uint64]createTxn{}, map[*node]struct{}{}
 	g.moved, g.callers = map[uint64]movedIno{}, map[uint64]uint64{}
 	g.untold, g.taken = map[uint64]bool{}, map[uint64]bool{}
+	g.why = map[*step]error{}
 }
 
 // Close stops the upload at once and waits until it has ended. What is pending
@@ -260,14 +263,17 @@ func (g *Ingest) Flush(ctx context.Context) error {
 	for {
 		g.kick()
 		g.mu.Lock()
+		g.replaceParked(time.Now()) // by what was saved just before
 		left, err := 0, g.stopErr
+		var why error
 		for _, s := range g.steps {
 			if s.state != stepSettled && len(s.seqs) > 0 && s.seqs[0] <= to {
 				left++
+				why = cmp.Or(why, g.why[s])
 			}
 		}
 		if err == nil && left > 0 && g.parked > 0 && left <= len(g.blocked(func(*step) bool { return false })) {
-			err = fmt.Errorf("ingest: %d changes are parked: %w", g.parked, g.lastErr)
+			err = fmt.Errorf("ingest: %d changes are parked: %w", g.parked, cmp.Or(why, g.lastErr, ErrWaits))
 		}
 		if g.closed {
 			err = ErrClosed

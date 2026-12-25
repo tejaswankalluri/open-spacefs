@@ -126,7 +126,7 @@ func checkReplay(g *Ingest) {
 	}
 	replaced := map[uint64]bool{}
 	for _, s := range g.steps {
-		if s.w != nil && s.w.own != nil && s.state != stepSettled {
+		if s.w != nil && s.w.rare().own != nil && s.state != stepSettled {
 			replaced[s.seqs[0]] = true
 		}
 	}

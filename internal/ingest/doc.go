@@ -274,7 +274,12 @@
 // If a later save has all of the file, a parked change does not matter any more. It is
 // sent with the content of that save (Ingest.replaceWrites), and keeps its place and its
 // records. So a commit covers what it always did, and the parked data is only released
-// once the newer is in the log.
+// once the newer is in the log. If not, the later changes wait for the parked one, and the
+// user is told of that too (Waiting).
+//
+// The parked change can need a part of the old content that nobody has any more: the file
+// was replaced by another machine, and the collector has deleted the old version since.
+// The State says so, once the store does not have the pack (build.gone).
 //
 // # Requests
 //

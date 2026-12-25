@@ -132,7 +132,8 @@ func TestLeaveOneChunk(t *testing.T) {
 // slowState blocks while it looks up places.
 type slowState struct{ asked, goOn chan struct{} }
 
-func (slowState) CatchUp(context.Context) error { return nil }
+func (slowState) CatchUp(context.Context) error                  { return nil }
+func (slowState) Deleted(context.Context, pack.ID) (bool, error) { return false, nil }
 func (l slowState) Resolve(context.Context, []pack.Ref) error {
 	l.asked <- struct{}{}
 	<-l.goOn
@@ -357,6 +358,7 @@ func (p panics) Resolve(context.Context, []pack.Ref) error {
 	}
 	return nil
 }
+func (panics) Deleted(context.Context, pack.ID) (bool, error) { panic("test") }
 func (p panics) CatchUp(context.Context) error {
 	if p.catchUp {
 		panic("catch up")

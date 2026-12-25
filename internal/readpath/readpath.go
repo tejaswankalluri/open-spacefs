@@ -50,7 +50,8 @@
 //     help, this chunk fails with pack.ErrCorrupt; its neighbours do not.
 //   - The pack is gone: garbage collection may have moved the chunk. The Locator
 //     catches up with the log and the chunk is read from its new place. Without
-//     one the read fails with ErrMissing.
+//     one the read fails with ErrDeleted if the log says that the pack was deleted, and
+//     with ErrMissing otherwise. Both also match store.ErrNotFound.
 //   - The backend or the Locator panics: the reads that need it fail.
 //
 // The next read tries again. Only looking for a missing pack costs a request to
@@ -125,8 +126,13 @@ const (
 var (
 	// ErrClosed is returned after Close of the File or the Fetcher.
 	ErrClosed = errors.New("readpath: closed")
-	// ErrMissing means an object is gone and the log knows no other place.
+	// ErrMissing means an object is gone although the log says that it is there, or the
+	// log could not be asked. In the first case the drive is damaged.
 	ErrMissing = errors.New("readpath: object is missing")
+	// ErrDeleted means the garbage collector has deleted an object, and the log knows no
+	// other place for the data. It happens to a content that is not the last one, some
+	// time after it was replaced. Trying again is no use.
+	ErrDeleted = errors.New("readpath: the data was deleted for good, as no file used it any more")
 	// ErrInvalid means the file record contradicts itself.
 	ErrInvalid = errors.New("readpath: invalid content")
 )
@@ -182,7 +188,7 @@ type Fetcher struct {
 
 	pages   pageCache
 	pieces  *lru.Cache[legacyKey, []pack.Hash] // see splitLegacy
-	missing *lru.Cache[pack.ID, time.Time]     // when a pack was not found
+	missing *lru.Cache[pack.ID, lostPack]      // packs that were not found
 
 	// See sweep.go.
 	misses    *lru.Cache[section, time.Time] // the last one in a section
@@ -285,7 +291,7 @@ func New(o Options) (*Fetcher, error) {
 	// These fail only for a size below 1.
 	r.pages.lru, _ = simplelru.NewLRU[metalog.Page, *page](math.MaxInt, nil)
 	r.pieces, _ = lru.New[legacyKey, []pack.Hash](keptSplit)
-	r.missing, _ = lru.New[pack.ID, time.Time](keptMissing)
+	r.missing, _ = lru.New[pack.ID, lostPack](keptMissing)
 	r.misses, _ = lru.New[section, time.Time](keptSections)
 	r.sections, _ = lru.New[section, *sweptSection](keptSections)
 	r.ctx, r.cancel = context.WithCancel(context.Background())
@@ -332,6 +338,10 @@ type Locator interface {
 	// Resolve replaces every ref by the present place of the same chunk, as far
 	// as the local state knows. It does no network access.
 	Resolve(ctx context.Context, refs []pack.Ref) error
+	// Deleted reports whether the local state has this pack as deleted, or barred, or
+	// does not have it any more. It is asked only right after CatchUp and Resolve, about
+	// a pack that the store does not have.
+	Deleted(ctx context.Context, id pack.ID) (bool, error)
 	// CatchUp brings the local state to the end of the log. It must return soon
 	// after ctx ends, which happens after catchUpLimit or when no reader waits any
 	// more. Otherwise it goes on beside the next one, and Close waits for it.
@@ -362,6 +372,17 @@ func (l logLocator) Resolve(ctx context.Context, refs []pack.Ref) error {
 		}
 		return nil
 	})
+}
+
+func (l logLocator) Deleted(ctx context.Context, id pack.ID) (deleted bool, err error) {
+	err = l.state.View(ctx, func(v metalog.View) error {
+		p, err := v.Pack(id)
+		// A content cannot get into the log before its packs. So one that the log does not
+		// know was there once, and is forgotten.
+		deleted = p == nil || p.State >= metalog.PackDeleted
+		return err
+	})
+	return deleted && err == nil, err
 }
 
 // refOf returns the place of a chunk that is not inline. A legacy chunk is a Ref

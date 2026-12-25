@@ -80,8 +80,13 @@ type write struct {
 	building bool
 	prep     *prep
 	// After a failure the next attempt is at retry.
-	retry int64
-	fails int
+	retry  int64
+	fails  int
+	seldom *seldom // read it with rare
+}
+
+// seldom has what few writes need. There can be very many small ones.
+type seldom struct {
 	// kept are packs of a content that was refused. They are fine themselves, so what
 	// is made in its place finds its chunks there. refused counts the refusals.
 	kept    *prep
@@ -91,6 +96,21 @@ type write struct {
 	// is the last record of that save.
 	own *layer
 	by  uint64
+}
+
+func (w *write) rare() seldom {
+	if w.seldom == nil {
+		return seldom{}
+	}
+	return *w.seldom
+}
+
+// rarely is rare for a caller that changes it.
+func (w *write) rarely() *seldom {
+	if w.seldom == nil {
+		w.seldom = &seldom{}
+	}
+	return w.seldom
 }
 
 // nameEdit says what a pending change put under a name; nil removes the entry.
@@ -163,6 +183,8 @@ type node struct {
 	// hidden is set if the user sees a newer node of the same file, without the
 	// content that is pending here. So it must go beside the file.
 	hidden bool
+	// waits is set while the user knows that changes of the file wait, see tellWaiting.
+	waits bool
 	// resent is set until the outcome of a write that an earlier process has sent. It can
 	// have the content of a later save, see replaceWrites, and those between them do not
 	// fit on that.
@@ -766,9 +788,7 @@ func (g *Ingest) settled(s *step) {
 			}
 		}
 	}
-	if s.state == stepParked {
-		g.parked--
-	}
+	g.unpark(s)
 	s.state = stepSettled
 	s.deps, s.next, s.holds = nil, nil, nil
 	g.pending--
@@ -811,9 +831,9 @@ func (g *Ingest) discard(s *step) {
 // releaseKept ends the use of what rebuild has kept, now that the content is made or is
 // not needed any more.
 func (g *Ingest) releaseKept(s *step) {
-	if s.w != nil && s.w.kept != nil {
-		g.releasePrep(s.w.kept)
-		s.w.kept = nil
+	if s.w != nil && s.w.rare().kept != nil {
+		g.releasePrep(s.w.seldom.kept)
+		s.w.seldom.kept = nil
 	}
 }
 
