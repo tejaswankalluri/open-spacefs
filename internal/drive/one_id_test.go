@@ -541,3 +541,43 @@ func TestOneIDOpening(t *testing.T) {
 		})
 	}
 }
+
+// TestDroppedMoves: the keeper and a repair go through the open files without holding them.
+// So one can be closed and forgotten just before it is brought to the number of its conflict
+// copy. No name may lead to it then, and an ID of the copy that is out stays.
+func TestDroppedMoves(t *testing.T) {
+	t.Parallel()
+	m := boot(t, testConfig(newStore(), t.TempDir()))
+	ok(t, m.put("a", "aaaa"))
+	ok(t, m.put("b", "bbbb"))
+	m.flush()
+	m.settled()
+	for _, known := range []bool{false, true} {
+		h, err := m.open("a", Flags{})
+		ok(t, err)
+		n := h.f.n
+		ok(t, h.Close())
+		b, err := m.Resolve(bg, "b")
+		ok(t, err)
+		copy, err := m.node(b.ID)
+		ok(t, err)
+		ino := m.ino(copy)
+		if !known {
+			m.Forget(b.ID, 1)
+		}
+		m.renumber(n, ino)
+		if m.ino(n) != ino {
+			t.Error("look would go on for ever")
+		}
+		for name, want := range map[string]string{"a": "aaaa", "b": "bbbb"} {
+			if s, err := m.get(name); err != nil || s != want {
+				t.Errorf("known %v: %s is %q, %v", known, name, s, err)
+			}
+		}
+		if known {
+			_, err := m.Stat(bg, b.ID)
+			ok(t, err)
+			m.Forget(b.ID, 1)
+		}
+	}
+}
