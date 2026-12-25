@@ -670,3 +670,45 @@ func TestJustAbove(t *testing.T) {
 		t.Errorf("%d refused, %d sent", refused, sent)
 	}
 }
+
+// TestRoomForOutcome: an intent is stored only if there is room for its outcome
+// too. Or else the WAL could be full of things that nothing can finish.
+func TestRoomForOutcome(t *testing.T) {
+	stored, waits := 0, 0
+	try := func(limit func(w *memWAL, st wal.Stats), free func(st wal.Stats, files int) bool) {
+		bubble(t, func(c *Config) { c.Linger = time.Second }, func(t *testing.T, b *netStore, m *machine) {
+			b.down.Store(true)
+			for i := range 5 {
+				m.save(root, fmt.Sprint(i), []byte("x"))
+			}
+			st := m.mem.Stats()
+			m.mem.set(func() { limit(m.mem, st) })
+			time.Sleep(10 * time.Second)
+			if !m.in.isOpen() {
+				waits++
+				return
+			}
+			stored++
+			sent := map[*node]bool{} // each may get a new base
+			m.in.mu.Lock()
+			for _, x := range m.in.open {
+				for _, s := range x.steps {
+					sent[s.node] = true
+				}
+			}
+			m.in.mu.Unlock()
+			if st := m.mem.Stats(); !free(st, len(sent)) {
+				t.Errorf("an intent is stored, and there is no room for the outcome: %+v", st)
+			}
+		})
+	}
+	for more := range 24 {
+		try(func(w *memWAL, st wal.Stats) { w.maxRecords = st.LiveRecords + more },
+			func(st wal.Stats, files int) bool { return st.LiveRecords+files+1 <= st.MaxRecords })
+		try(func(w *memWAL, st wal.Stats) { w.maxBytes = st.UsedBytes + int64(more)*400 },
+			func(st wal.Stats, files int) bool { return st.UsedBytes+int64(files)*250+100 <= st.MaxBytes })
+	}
+	if stored < 10 || waits < 10 {
+		t.Errorf("%d stored, %d not", stored, waits)
+	}
+}
