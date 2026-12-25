@@ -592,6 +592,13 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Refused: they go on as new ones. A counter in Stats, a line in LastErr and the log, and tests
   fail on any count above 0. Not covered: a file that replay has dropped with its deletion can
   come back once; missing or damaged records; two commits that create one number.
+- [ ] T6-D29 Today's version: fewer requests for the clean-up. A single change or delete still costs
+  one GET per file in the space, because the GC reads all manifests before it deletes blocks.
+  With 10,000 files, about 1,000 separate changes a month use up R2's 10 million free reads.
+  Wait longer after changes, so that one reading serves many of them (for example once an hour,
+  and at the end), and ask the list for what has changed instead of reading every manifest.
+  v3 has no manifest per file and doesn't need this. Also: the GC section of
+  specs/architecture.md after T6-D26.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
