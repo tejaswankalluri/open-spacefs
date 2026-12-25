@@ -23,6 +23,18 @@
 // Chunks go to the cache in the background, after their readers were served. The
 // queue is bounded and gives up its oldest chunks when the disk is too slow.
 //
+// # Small files
+//
+// A folder of small files is mostly in one pack, but a program reads one file after
+// the other. The first miss in a pack fetches just what is wanted. The second one
+// within some seconds starts a sweep: one GET for the whole pack, whose chunks all
+// go to the cache, as chunks that nobody has asked for (chunkcache.PutAhead). Readers whose bytes will come soon wait for it and get them on
+// arrival; the others send their own GET. A sweep that fails harms nobody.
+//
+// There is at most one sweep for a pack and two in total, and none if the cache is
+// small, the line is slow, or nearly nothing of what was swept before
+// was read. See sweep.go.
+//
 // # Errors
 //
 // Every byte returned was checked against the hash in the file record. Otherwise
@@ -31,7 +43,9 @@
 //   - The connection breaks in the middle of a body, or neither an answer nor data
 //     comes for stallTimeout: the missing rest is requested again, a few times. No
 //     other layer does this.
-//   - The request itself fails: no repetition, the store client has done that.
+//   - The request itself fails: the store client has repeated it already, for some
+//     seconds. If the store cannot be reached and a reader waits, it is repeated
+//     until Options.Outage is over or the reader gives up.
 //   - A chunk does not match its hash: it is read once more. If that does not
 //     help, this chunk fails with pack.ErrCorrupt; its neighbours do not.
 //   - The pack is gone: garbage collection may have moved the chunk. The Locator
@@ -59,6 +73,7 @@ import (
 	"math"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -96,6 +111,8 @@ const (
 	maxResumes = 20
 	maxStalls  = 3
 	progress   = 256 << 10
+	// outagePause is between two attempts to reach the store, see Options.Outage.
+	outagePause = 500 * time.Millisecond
 	// maxMoves is how often one fetch follows a chunk to another pack. It only ends
 	// what would go on for ever: a chunk that keeps moving does exist.
 	maxMoves = 64
@@ -129,6 +146,11 @@ type Options struct {
 	StreamReadahead int64 // most bytes read ahead for one file
 	InsertQueue     int64 // most bytes waiting for the cache
 
+	// Outage is how long a request that a reader waits for is repeated while the
+	// store cannot be reached. The read can end it earlier. 0 means not at all: then
+	// only the store client repeats it.
+	Outage time.Duration
+
 	// Test hooks.
 	stallTimeout time.Duration
 	retryDelay   time.Duration
@@ -138,6 +160,7 @@ type Options struct {
 	missingFor   time.Duration // how long the log is not asked again for a missing pack
 	warmWait     time.Duration
 	beforeInsert func()           // called where the cache may hang
+	sweeps       int              // -1: none, 1: whatever the limits say
 	now          func() time.Time // the clock of the readahead
 }
 
@@ -160,6 +183,12 @@ type Fetcher struct {
 	pieces  *lru.Cache[legacyKey, []pack.Hash] // see splitLegacy
 	missing *lru.Cache[pack.ID, time.Time]     // when a pack was not found
 
+	// See sweep.go.
+	misses    *lru.Cache[section, time.Time] // the last one in a section
+	sections  *lru.Cache[section, time.Time] // swept ones, and when they may be again
+	sweptUsed atomic.Int64                   // bytes read from them
+	keeps     chan struct{}                  // held by running Keeps
+
 	mu     sync.Mutex
 	closed bool
 	table  map[pack.Ref]*chunk // by the place in the file record
@@ -171,6 +200,8 @@ type Fetcher struct {
 	catchAgain time.Time // before that nobody tries again
 
 	loads map[metalog.Page]*pageLoad // see loadPage
+
+	sweeps sweeps // see sweep.go
 
 	// Scheduler, see fetch.go.
 	urgent, background  list.List // of *fetch
@@ -204,6 +235,7 @@ type Stats struct {
 	Failed      int64 // chunks that could not be read
 	BytesWanted int64 // of chunks that arrived
 	NotCached   int64 // chunks that the cache was too slow to take
+	Sweeps      int64 // whole packs fetched, see sweep.go
 
 	Fetching    int   // GETs running
 	Queued      int   // GETs waiting for their turn
@@ -241,6 +273,8 @@ func New(o Options) (*Fetcher, error) {
 		table:       map[pack.Ref]*chunk{},
 		loads:       map[metalog.Page]*pageLoad{},
 		runs:        map[*run]struct{}{},
+		sweeps:      sweeps{running: map[section]*sweep{}},
+		keeps:       make(chan struct{}, maxKeeps),
 		wake:        make(chan struct{}, 1),
 		room:        make(chan struct{}),
 		fetched:     make(chan struct{}),
@@ -250,6 +284,8 @@ func New(o Options) (*Fetcher, error) {
 	r.pages.lru, _ = simplelru.NewLRU[metalog.Page, *page](math.MaxInt, nil)
 	r.pieces, _ = lru.New[legacyKey, []pack.Hash](keptSplit)
 	r.missing, _ = lru.New[pack.ID, time.Time](keptMissing)
+	r.misses, _ = lru.New[section, time.Time](keptSections)
+	r.sections, _ = lru.New[section, time.Time](keptSections)
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	go r.inserter()
 	return r, nil

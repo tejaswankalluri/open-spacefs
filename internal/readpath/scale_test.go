@@ -287,7 +287,7 @@ func TestRandomRequests(t *testing.T) {
 }
 
 // TestSmallFileRequests reads a folder of 1,000 files of 5 KiB, 5 MB in one pack:
-// one GET with WarmUp, one per file without.
+// one GET with WarmUp, two without: for the first file, and for the pack.
 func TestSmallFileRequests(t *testing.T) {
 	set := scaletest.FileSet{Seed: 1, Count: 1000, Size: 5 * kib}
 	mem := store.NewMemory()
@@ -302,7 +302,7 @@ func TestSmallFileRequests(t *testing.T) {
 	for _, warm := range []bool{false, true} {
 		s := newSetup(t, func(o *Options) { o.Backend = scaletest.Wrap(mem) })
 		b := s.o.Backend.(*scaletest.Instrumented)
-		want := int64(set.Count)
+		want := int64(2)
 		if warm {
 			want = 1
 			check(t, s.WarmUp(t.Context(), files))

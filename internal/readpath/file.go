@@ -306,7 +306,9 @@ func (r *Fetcher) local(q *request) bool {
 		return true
 	}
 	r.mu.Unlock()
-	q.done = r.readCache(q.ref, q.dst, q.off)
+	if q.done = r.readCache(q.ref, q.dst, q.off); q.done {
+		r.used(q.ref, len(q.dst))
+	}
 	return q.done
 }
 
