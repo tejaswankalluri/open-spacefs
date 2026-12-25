@@ -43,6 +43,7 @@ func newComputer(t *testing.T, b *s3test.Server) *computer {
 	}
 	dir, err := os.MkdirTemp("", "t616-") // the path of a socket must be short
 	must(t, err)
+	cleanLater(t, dir)
 	c := &computer{t: t, b: b, dir: dir, mnt: filepath.Join(dir, "mnt")}
 	exe, err := os.Executable()
 	must(t, err)
