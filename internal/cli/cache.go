@@ -11,7 +11,6 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
-	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 )
 
 // CacheCmd groups cache management commands.
@@ -97,13 +96,6 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	}
 	// What may be the only copy of a file stays.
 	sayUnsaved(ctx, c.Space)
-	staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
-	if aside, _ := pipeline.Aside(cfg.Cache.Dir, c.Space); aside > 0 {
-		// sayUnsaved has said that
-	} else if left, _ := os.ReadDir(staging); len(left) > 0 {
-		fmt.Fprintf(ctx.Stderr, "%s  changes of a daemon that did not end properly are kept: %s\n", c.Space, staging)
-	}
-
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{"cleared": c.Space, "dir": dir})
 	}

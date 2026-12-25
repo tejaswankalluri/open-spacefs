@@ -182,7 +182,7 @@ func TestStagedFilesThatCannotBeMoved(t *testing.T) {
 	if got := filesIn(t, staged); !maps.Equal(got, want) {
 		t.Errorf("in staging %q\nwant %q", got, want)
 	}
-	if n, dir := Aside(cacheDir, "sp"); n != 3 || dir != staged {
+	if n, dir, err := Left(cacheDir, "sp", true); n != 3 || dir != staged || err != nil {
 		t.Errorf("Aside: %d, %s", n, dir)
 	}
 

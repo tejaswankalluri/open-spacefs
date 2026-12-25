@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -48,6 +49,14 @@ func unsavedFiles(ctx *Context, space string) ([]unsavedRow, error) {
 		slices.Sort(spaces)
 		spaces = slices.Compact(spaces)
 	}
+	ents, _, err := daemonctl.ListEntries()
+	if err != nil {
+		return nil, err
+	}
+	running := map[string]bool{}
+	for _, e := range ents {
+		running[e.Space] = e.Running()
+	}
 	var rows []unsavedRow
 	for _, s := range spaces {
 		n, err := pipeline.Unsaved(cfg.Cache.Dir, s)
@@ -57,7 +66,11 @@ func unsavedFiles(ctx *Context, space string) ([]unsavedRow, error) {
 		if n > 0 {
 			rows = append(rows, unsavedRow{s, n, pipeline.UnsavedDir(cfg.Cache.Dir, s)})
 		}
-		if n, dir := pipeline.Aside(cfg.Cache.Dir, s); n > 0 {
+		n, dir, err := pipeline.Left(cfg.Cache.Dir, s, running[s])
+		if err != nil {
+			return nil, err
+		}
+		if n > 0 {
 			rows = append(rows, unsavedRow{s, n, dir})
 		}
 	}
@@ -128,11 +141,14 @@ func namesText(p *pipeline.Pending) string {
 // the daemon. If an upload makes no progress, or a program uses the drive, it fails and
 // the drive stays as it is.
 func (c *UnmountCmd) unmountOld(ctx *Context, e *daemonctl.Entry) error {
+	var res unmounted
 	count := func() (n int) {
-		rows, _ := unsavedFiles(ctx, e.Space)
-		for _, r := range rows {
-			n += r.Files
+		cfg, err := loadEffective(ctx)
+		if err == nil {
+			res.dir = pipeline.UnsavedDir(cfg.Cache.Dir, e.Space)
+			n, err = pipeline.Unsaved(cfg.Cache.Dir, e.Space)
 		}
+		res.err = cmp.Or(res.err, err)
 		return n
 	}
 	before := count()
@@ -140,7 +156,8 @@ func (c *UnmountCmd) unmountOld(ctx *Context, e *daemonctl.Entry) error {
 		if err := daemonctl.Unmount(e); err != nil {
 			return err
 		}
-		return c.done(ctx, e, 0, nil)
+		sayUnsaved(ctx, e.Space) // what it has left
+		return c.done(ctx, e, unmounted{})
 	}
 	left, err := c.awaitUploads(ctx, e)
 	if err != nil {
@@ -155,8 +172,8 @@ func (c *UnmountCmd) unmountOld(ctx *Context, e *daemonctl.Entry) error {
 			return fmt.Errorf("cannot unmount %s, so the daemon goes on: %w", e.MountPoint, err)
 		}
 	}
-	if e.Running() {
-		left = nil // it takes care of the rest when it ends
+	if left != nil && !e.Running() { // or it takes care of them when it ends
+		res.pending = *left
 	}
 	stop := daemonctl.Unmount
 	if c.Force {
@@ -165,27 +182,42 @@ func (c *UnmountCmd) unmountOld(ctx *Context, e *daemonctl.Entry) error {
 	if err := stop(e); err != nil {
 		return err
 	}
-	return c.done(ctx, e, count()-before, left)
+	res.kept = count() - before
+	return c.done(ctx, e, res)
 }
 
-// done tells the result. kept is how many files went into the folder. left is what was not
-// uploaded when the daemon ended by itself.
-func (c *UnmountCmd) done(ctx *Context, e *daemonctl.Entry, kept int, left *pipeline.Pending) error {
+// unmounted is what is known about the changes after an unmount.
+type unmounted struct {
+	dir     string           // for files that did not get into the bucket
+	kept    int              // how many went there now
+	err     error            // why that is not known
+	pending pipeline.Pending // was left when the daemon ended by itself
+}
+
+// done tells the result. It is no success if changes did not get into the bucket, or if
+// nobody knows, except that --force allows them in the folder.
+func (c *UnmountCmd) done(ctx *Context, e *daemonctl.Entry, res unmounted) error {
 	out := map[string]any{"unmounted": e.Space}
 	text := "unmounted " + e.Space
-	if kept > 0 {
-		rows, err := unsavedFiles(ctx, e.Space)
-		if err != nil {
-			return err
-		}
-		text += fmt.Sprintf(". %s did not get into the bucket: %s", files(kept), rows[0].Dir)
-		if !c.Force && (left == nil || left.Files <= kept) {
-			return errors.New(text)
-		}
-		out["unsaved"] = unsavedRow{e.Space, kept, rows[0].Dir}
+	if res.err != nil {
+		return fmt.Errorf("%s, but cannot tell whether there are files that did not get into the bucket. They would be in the folder unsaved of the cache: %w", text, res.err)
 	}
-	if left != nil && left.Files > kept {
-		return fmt.Errorf("%s. The daemon had ended before everything was uploaded. Not all of these files are in the bucket or on this computer, as far as is known, so changes may be lost:\n%sIts log: ospacefs logs %s", text, namesText(left), e.Space)
+	if res.kept > 0 {
+		text += fmt.Sprintf(". %s did not get into the bucket: %s", files(res.kept), res.dir)
+		out["unsaved"] = unsavedRow{e.Space, res.kept, res.dir}
+	}
+	if res.pending.Files > res.kept {
+		text += fmt.Sprintf(". But its daemon had ended before everything was uploaded, and changes of these files may be lost:\n%s", namesText(&res.pending))
+		rows, _ := unsavedFiles(ctx, e.Space)
+		for _, r := range rows {
+			if r.Dir != res.dir {
+				text += fmt.Sprintf("Parts of them may be in %s. The next mount puts those into %s\n", r.Dir, res.dir)
+			}
+		}
+		return fmt.Errorf("%sThe log: ospacefs logs %s", text, e.Space)
+	}
+	if res.kept > 0 && !c.Force {
+		return errors.New(text)
 	}
 	if ctx.JSON {
 		return ctx.printJSON(out)

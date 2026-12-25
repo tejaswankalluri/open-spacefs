@@ -48,17 +48,31 @@ func isNote(name string) bool {
 	return ok
 }
 
-// Aside returns how many files of a daemon that did not end properly could not be moved
-// to UnsavedDir, and where they are.
-func Aside(cacheDir, space string) (files int, dir string) {
+// Left returns how many files a daemon that did not end properly has left in the staging
+// folder, and where that is. While a daemon runs, only those count that could not be moved
+// to UnsavedDir, since the others are its own.
+func Left(cacheDir, space string, running bool) (files int, dir string, err error) {
 	dir = stagedDir(filepath.Join(cacheDir, "staging"), space)
-	ents, _ := os.ReadDir(dir)
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		err = nil
+	}
 	for _, e := range ents {
-		if strings.HasSuffix(e.Name(), asideSuffix) {
+		if strings.HasSuffix(e.Name(), asideSuffix) || !running && holdsChanges(e) {
 			files++
 		}
 	}
-	return files, dir
+	return files, dir, err
+}
+
+// holdsChanges reports whether an entry of a staging folder whose daemon has ended is a
+// file with changes that may not be uploaded.
+func holdsChanges(e fs.DirEntry) bool {
+	if e.IsDir() || strings.HasSuffix(e.Name(), noteSuffix) || strings.HasSuffix(e.Name(), storedSuffix) {
+		return false
+	}
+	info, err := e.Info()
+	return err != nil || info.Size() > 0
 }
 
 // UnsavedFolder is one folder for the files of one stop.
@@ -204,7 +218,7 @@ func keepStaged(db *meta.DB, stagingDir, space string) (kept int, dir string, er
 		if e.IsDir() || strings.HasSuffix(e.Name(), noteSuffix) {
 			continue
 		}
-		if info, err := e.Info(); strings.HasSuffix(e.Name(), storedSuffix) || err == nil && info.Size() == 0 {
+		if !holdsChanges(e) {
 			_ = os.Remove(old) // a new session takes the name over if that fails
 			continue
 		}

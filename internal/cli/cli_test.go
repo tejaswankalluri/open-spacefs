@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
@@ -223,5 +225,80 @@ func TestCacheClearKeepsUnsaved(t *testing.T) {
 		if !strings.Contains(errb.String(), filepath.Join(cfg.Cache.Dir, where)) {
 			t.Errorf("%s is not named: %s", where, errb.String())
 		}
+	}
+}
+
+// unmount of an old drive reports success only if it knows that nothing is lost.
+func TestUnmountOld(t *testing.T) {
+	const nothing, one = `{"pending":{"files":0}}`, `{"pending":{"files":1,"bytes":7,"names":["d/a"]}}`
+	was := daemonctl.Patience
+	t.Cleanup(func() { daemonctl.Patience = was })
+	daemonctl.Patience = 500 * time.Millisecond
+	for _, c := range []struct {
+		name   string
+		answer string // of the daemon
+		then   string // its next answer
+		keeps  bool   // the daemon puts a file into the folder at its end
+		staged bool   // and there is one in staging
+		locked bool   // nobody can read the folder
+		args   []string
+		code   int
+		wants  []string
+		runs   bool // the daemon goes on
+	}{
+		{name: "nothing is left", answer: nothing, code: ExitOK, wants: []string{"unmounted photos\n"}},
+		{name: "a file is kept", answer: nothing, keeps: true, code: ExitRuntime, wants: []string{"unmounted photos. 1 file did not get into the bucket: "}},
+		{name: "a file is kept as wanted", answer: one, keeps: true, args: []string{"--force"}, code: ExitOK, wants: []string{"  d/a\n", "unmounted photos. 1 file did not get into the bucket: "}},
+		{name: "no answer", answer: "", code: ExitRuntime, wants: []string{"does not say what is not uploaded, so nothing was unmounted"}, runs: true},
+		{name: "an older daemon", answer: "{}", code: ExitOK, wants: []string{"is of an older version and cannot say", "unmounted photos\n"}},
+		{name: "the daemon ends by itself", answer: one, then: "end", staged: true, code: ExitRuntime, wants: []string{"may be lost:\n  d/a\n", filepath.Join("staging", "spaces", "photos")}},
+		{name: "the folder cannot be read", answer: nothing, locked: true, code: ExitRuntime, wants: []string{"cannot tell whether there are files"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t)
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			cache := strings.TrimSpace(w.run(ExitOK, []string{"config", "get", "cache.dir"}))
+			unsaved, status := filepath.Join(cache, "unsaved", "photos"), filepath.Join(t.TempDir(), "status")
+			sc := scenario{Old: true, Status: status}
+			if c.keeps {
+				sc.Keeps = filepath.Join(unsaved, "2026-01-02_03-04-05", "d", "a")
+			}
+			w.daemon(sc)
+			w.run(ExitOK, []string{"mount", "photos", "--at", w.at})
+			answer := func(text string) {
+				if err := os.WriteFile(status, []byte(text), 0o600); err != nil {
+					t.Error(err)
+				}
+			}
+			answer(c.answer)
+			if c.then != "" {
+				time.AfterFunc(300*time.Millisecond, func() { answer(c.then) })
+			}
+			staged := filepath.Join(cache, "staging", "spaces", "photos", "id.staging")
+			if c.staged {
+				if err := errors.Join(os.MkdirAll(filepath.Dir(staged), 0o700), os.WriteFile(staged, []byte("part"), 0o600)); err != nil {
+					t.Fatal(err)
+				}
+				if text := w.run(ExitOK, []string{"status"}); strings.Contains(text, "did not get") {
+					t.Errorf("a running daemon has it: %s", text)
+				}
+			}
+			if c.locked {
+				if err := errors.Join(os.MkdirAll(unsaved, 0o700), os.Chmod(unsaved, 0)); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(unsaved, 0o700) })
+				if _, err := os.ReadDir(unsaved); err == nil {
+					t.Skip("this user can read everything")
+				}
+			}
+			w.run(c.code, append([]string{"unmount", "photos"}, c.args...), c.wants...)
+			if e := w.entry(); (e != nil && e.Running()) != c.runs {
+				t.Errorf("the daemon runs: %v", !c.runs)
+			}
+			if c.staged {
+				w.run(ExitOK, []string{"status"}, "no mounts", "photos  1 file that did not get into the bucket: "+filepath.Dir(staged))
+			}
+		})
 	}
 }
