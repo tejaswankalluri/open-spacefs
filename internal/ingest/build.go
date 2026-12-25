@@ -489,7 +489,7 @@ func (b *build) copyPiece(p []byte, c piece) error {
 		for off := c.off; len(p) > 0; {
 			i := sort.Search(len(b.old), func(i int) bool { return b.at[i+1] > off })
 			if i == len(b.old) {
-				return fmt.Errorf("%w: committed content is shorter than its size", errDamaged)
+				return errShort
 			}
 			if b.chunkI != i {
 				data, err := b.read(b.old[i])

@@ -285,6 +285,104 @@ func TestGiveUpNotStored(t *testing.T) {
 	})
 }
 
+// TestSaveAfterLanding: of two changes of a file one has landed. The new base is in a record
+// after those of the other. Then a record cannot be read, so the file is set aside. Save has
+// both changes, wherever the process ended.
+func TestSaveAfterLanding(t *testing.T) {
+	old := noise(1, 5000)
+	seconds := []struct {
+		name string
+		do   func(t *testing.T, m *machine, f *File)
+		want func() []byte
+	}{
+		{"write", func(t *testing.T, m *machine, f *File) { m.write(f, 2000, []byte("two")) },
+			func() []byte { return append(append(slices.Clone(old[:2000]), "two"...), old[2003:]...) }},
+		{"append", func(t *testing.T, m *machine, f *File) { m.write(f, 6000, []byte("two")) },
+			func() []byte { return append(append(slices.Clone(old), make([]byte, 1000)...), "two"...) }},
+		{"shorten", func(t *testing.T, m *machine, f *File) { check(t, f.Truncate(bg, 3000, 5)) },
+			func() []byte { return slices.Clone(old[:3000]) }},
+		{"shorten and extend", func(t *testing.T, m *machine, f *File) {
+			check(t, f.Truncate(bg, 3000, 5))
+			check(t, f.Truncate(bg, 7000, 5))
+		}, func() []byte { return append(slices.Clone(old[:3000]), make([]byte, 4000)...) }},
+	}
+	for _, second := range seconds {
+		hits := 0
+		for k := 1; k < 40; k++ {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "f", old)
+				m.flush()
+				b.down.Store(true)
+				f := m.open(root, "f")
+				m.write(f, 1000, []byte("one"))
+				mode, mtime := uint32(0o600), int64(9)
+				check(t, m.in.SetAttr(bg, f.Ino(), &mode, nil))
+				second.do(t, m, f)
+				check(t, m.in.SetAttr(bg, f.Ino(), nil, &mtime))
+				check(t, f.Close())
+				m.gate.mu.Lock()
+				m.gate.n, m.gate.killAt = 0, k
+				m.gate.mu.Unlock()
+				b.down.Store(false)
+				time.Sleep(3 * time.Minute)
+				m.crash()
+				types := map[uint16]int{}
+				last := uint64(0)
+				for _, r := range m.mem.Live() {
+					types[r.Type]++
+					if r.Type == recAttr {
+						last = r.Seq
+					}
+				}
+				if last == 0 || types[recData]+types[recTruncate] == 0 {
+					return
+				}
+				if types[recNext] > 0 {
+					hits++
+				}
+				m.mem.recs[last].data[0]++
+				check(t, m.start(&gate{}))
+				time.Sleep(3 * time.Minute)
+				want := second.want()
+				copy(want[1000:], "one")
+				if len(m.in.Kept()) == 0 { // that record was done
+					m.flush()
+					_, files := logFiles(t, b)
+					for name, have := range files {
+						if !bytes.Equal(have, want) {
+							t.Errorf("%s, killed at step %q: %s is wrong in the log", second.name, m.gate.at, name)
+						}
+					}
+					return
+				}
+				k := m.one("f")
+				s := sink{}
+				got, err := m.in.Save(bg, k.ID, &s)
+				check(t, err)
+				have := append(s.b, make([]byte, max(0, int(got.Size)-len(s.b)))...)
+				if len(got.Missing)+len(got.Notes) > 0 || k.Size != got.Size || !bytes.Equal(have, want) {
+					t.Errorf("%s, killed at step %q, records %v: %d bytes, want %d; %+v", second.name, m.gate.at, types, len(have), len(want), got)
+				}
+			})
+		}
+		if hits == 0 {
+			t.Errorf("%s: it never came to that", second.name)
+		}
+	}
+}
+
+// TestSaveShort: the content in the log is shorter than its size. Save says so.
+func TestSaveShort(t *testing.T) {
+	r := &salvor{ctx: bg, w: &sink{}}
+	b := &build{old: []metalog.Chunk{{Kind: metalog.ChunkInline, Len: 3, Data: []byte("abc")}}, at: []int64{0, 3}}
+	for _, p := range []piece{{kind: pieceBelow, off: 1, n: 5}, {kind: pieceBelow, off: 10, n: 2}} {
+		check(t, r.below(b, p))
+	}
+	if all := r.out.Missing; len(all) != 2 || all[0].Off != 3 || all[0].Len != 3 || all[1].Off != 10 || all[1].Len != 2 || !errors.Is(all[0].Err, errShort) {
+		t.Errorf("%+v", all)
+	}
+}
+
 // TestGiveUpAside: Open could not read a record about something.
 func TestGiveUpAside(t *testing.T) {
 	old := noise(1, 2<<20)

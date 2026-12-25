@@ -303,6 +303,9 @@ func (r *replayer) noteAsides(names map[uint64]Event) {
 	}
 }
 
+// errShort means that the content in the log ends before its size.
+var errShort = fmt.Errorf("%w: committed content is shorter than its size", errDamaged)
+
 // salvor reads what is left of a file.
 type salvor struct {
 	g      *Ingest
@@ -314,39 +317,57 @@ type salvor struct {
 	out    Saved
 }
 
-// aside finds out what the file was from its records, in their order. Those of data say in
-// their header where they belong.
+// aside finds out what the file was from its records, as a restart would (replayer.apply):
+// the last base counts, and on top of it goes every write that is still there. A base of
+// type next has a higher number than writes that are not in it. One of type base has all
+// before it. Data records say in their header where they belong.
 func (r *salvor) aside(a *asideFile) {
-	l := layer{cut: MaxFileSize} // as long as nobody knows what is below, and how long that is
 	bad := func(rec wal.Record, err error) {
 		r.out.Notes = append(r.out.Notes, fmt.Errorf("record %d: %w", rec.Seq, err))
 	}
-	for _, rec := range a.recs {
+	if errors.Is(a.kept.Err, errBarrier) {
+		r.out.Notes = append(r.out.Notes, errors.New("it is not known which of the changes in the write log are in the space already, so some may be old"))
+	}
+	from, size, created := 0, int64(0), false
+	for i, rec := range a.recs {
+		if rec.Type != recBase && rec.Type != recNext && rec.Type != recCreate || created {
+			continue // of a new file all is there from the beginning
+		}
+		b, err := r.g.cfg.WAL.Read(rec.Location)
+		var base info
+		switch {
+		case err != nil:
+		case rec.Type == recCreate:
+			var c createRec
+			if c, err = decodeCreate(b); err == nil {
+				created, base.hasContent = true, c.typ == metalog.TypeFile
+			}
+		default:
+			base, err = decodeBase(b)
+		}
+		switch {
+		case err != nil:
+			bad(rec, err)
+		case base.hasContent:
+			r.base, r.known, size = base.content, true, base.size
+			if rec.Type == recBase {
+				from = i
+			}
+		case rec.Type == recNext:
+			r.known = false // something has landed since, and it is not known what is there now
+		}
+	}
+	l := layer{cut: size, size: size}
+	if !r.known {
+		from = 0
+		l = layer{cut: MaxFileSize} // as long as nobody knows what is below, and how long that is
+		r.out.Notes = append(r.out.Notes, errors.New("the content that the file had before the change is not known, so what was not written since is missing"))
+	}
+	for i, rec := range a.recs {
+		if i < from && (rec.Type == recData || rec.Type == recTruncate) {
+			continue
+		}
 		switch rec.Type {
-		case recBase, recNext, recCreate:
-			b, err := r.g.cfg.WAL.Read(rec.Location)
-			var i info
-			switch {
-			case err != nil:
-			case rec.Type == recCreate:
-				var c createRec
-				if c, err = decodeCreate(b); err == nil {
-					i.hasContent = c.typ == metalog.TypeFile
-				}
-			default:
-				i, err = decodeBase(b)
-			}
-			if err != nil {
-				bad(rec, err)
-				continue
-			}
-			if !i.hasContent {
-				continue // attributes only
-			}
-			if rec.Type == recBase || !r.known { // all before it is in it
-				l = layer{cut: i.size, size: i.size}
-			}
-			r.base, r.known = i.content, true
 		case recData:
 			n := rec.Length - 1
 			if off := rec.Header.Offset; n < 0 || off < 0 || off > MaxFileSize-n {
@@ -362,13 +383,10 @@ func (r *salvor) aside(a *asideFile) {
 			}
 		case recLost:
 			bad(rec, errors.New("changes may be missing, as the write log was damaged and repaired"))
-		case recAttr, recRename, recRemove: // not about the content
+		case recBase, recNext, recCreate, recAttr, recRename, recRemove: // seen above, or not about the content
 		default:
 			bad(rec, fmt.Errorf("%w: unknown type %d", errRecord, rec.Type))
 		}
-	}
-	if !r.known {
-		r.out.Notes = append(r.out.Notes, errors.New("the content that the file had before the change is not known, so what was not written since is missing"))
 	}
 	r.writes, r.out.Size = []*write{{layer: l}}, l.size
 }
@@ -464,6 +482,9 @@ func (r *salvor) below(b *build, p piece) error {
 			return err
 		}
 	}
+	if top := max(p.off, b.at[len(b.old)]); top < end {
+		r.missing(top, end-top, errShort)
+	}
 	return nil
 }
 
@@ -471,9 +492,8 @@ func (r *salvor) below(b *build, p piece) error {
 // and new ones are gone. Later renames and attributes of a file go on. If a new one was
 // replaced by yet another file since, that one goes on too. But it no longer replaces
 // anything: if the name is taken in the log, it gets a name beside it, with a Conflict.
-// ids has to name all
-// that is given up: if others belong to one of them (Kept.With), and are not there too, the
-// error is ErrTied. In case of an error nothing was given up, unless it is ErrNotStored.
+// ids has to name all that is given up: if others belong to one of them (Kept.With), and
+// are not there too, the error is ErrTied. In case of an error nothing was given up, unless it is ErrNotStored.
 // Like any change it waits if nothing can be stored, and fails with ErrFull after a while.
 //
 // The caller has to look at the files again (Lookup, Stat). There is no Event.
