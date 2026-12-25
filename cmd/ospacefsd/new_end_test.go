@@ -408,6 +408,43 @@ func TestV3Finishing(t *testing.T) {
 	c.run(0, []string{"forget", testSpace}, "still in the bucket")
 }
 
+// status names a file that two computers have changed with its whole path, also after the
+// next mount.
+func TestV3Conflict(t *testing.T) {
+	b, c := newMounted(t)
+	must(t, os.MkdirAll(c.path("Taxes/old"), 0o755))
+	must(t, write(c.path("Taxes/old/a.ods"), []byte("first"), false))
+	c.run(0, []string{"sync", testSpace})
+	other := newComputer(t, b)
+	other.mount()
+	other.want("Taxes/old/a.ods", []byte("first"))
+	other.run(0, []string{"unmount", testSpace})
+	b.SetDown(true)
+	other.mount()
+	must(t, write(other.path("Taxes/old/a.ods"), []byte("of the other"), false))
+	other.run(0, []string{"unmount", testSpace, "--wait", "10ms"}, "not uploaded yet")
+	b.SetDown(false)
+	must(t, write(c.path("Taxes/old/a.ods"), []byte("of this one"), false))
+	c.run(0, []string{"sync", testSpace, "--wait", "1m"}, "Everything is uploaded.")
+	other.mount()
+	other.run(0, []string{"sync", testSpace, "--wait", "1m"}, "Everything is uploaded.")
+	other.want("Taxes/old/a.ods", []byte("of this one"))
+	entries, err := os.ReadDir(other.path("Taxes/old"))
+	must(t, err)
+	if len(entries) != 2 {
+		t.Fatalf("%d files", len(entries))
+	}
+	text := other.run(0, []string{"status"}, "Taxes/old/", "conflict", "Another computer has changed it too")
+	other.unmount()
+	other.mount()
+	if again := other.run(0, []string{"status"}, "Taxes/old/"); strings.Count(again, "Taxes/old/") != strings.Count(text, "Taxes/old/") {
+		t.Errorf("before:\n%s\nafter the next mount:\n%s", text, again)
+	}
+	t.Log(text)
+	other.unmount()
+	c.unmount()
+}
+
 // The folder of the user in /run goes away at the last logout, and comes back later.
 func TestV3SocketGone(t *testing.T) {
 	_, c := newMounted(t)

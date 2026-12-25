@@ -27,7 +27,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -89,13 +88,15 @@ type daemon struct {
 	stops     chan stopCall
 	ended     chan struct{} // closed when final is set
 	final     control.Status
-	closing   atomic.Bool // the drive does not count any more
 
 	mu       sync.Mutex
 	uploads  control.Progress // while it ends
 	notices  map[string]messages.Message
 	events   []control.Event
+	fresh    []freshEvent  // the paths are not known yet
 	eventing chan struct{} // to write them
+
+	naming sync.Mutex // so that they stay in order, see named
 }
 
 type stopCall struct {
@@ -408,7 +409,6 @@ func (d *daemon) finish(limit time.Duration) {
 	get() // programs that still use the drive could go on until now
 	stop()
 	st := d.status()
-	d.closing.Store(true)
 	cerr := d.drive.Close(ctx)
 	switch {
 	case !all:

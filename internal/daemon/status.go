@@ -42,12 +42,13 @@ func (d *daemon) status() control.Status {
 	defer cancel()
 	s, sent := d.drive.Status(ctx), d.Backend.Traffic()
 	st := control.Status{Space: d.Space, MountPoint: d.MountPoint, At: time.Now(), Online: online(sent, time.Now())}
-	if s.Repairing == nil && !d.closing.Load() {
+	if s.Counted {
 		st.Pending = maybe.Exactly(int64(s.Upload.Pending))
 	}
 	if s.Connected {
 		st.Looked = sent.Answered
 	}
+	d.named(ctx)
 	d.mu.Lock()
 	for _, code := range slices.Sorted(maps.Keys(d.notices)) {
 		st.NeedsYou = append(st.NeedsYou, d.notices[code])
@@ -78,7 +79,7 @@ func needs(s drive.Status, about messages.About) (out []messages.Message) {
 	}
 	add(s.ReadOnly)
 	add(s.Newer)
-	if s.Repairing != nil && drive.Classify(s.Repairing) == drive.Stop {
+	if s.Repairing != nil && s.Problem != "" && s.ReadOnly == nil && s.Newer == nil {
 		out = append(out, messages.Unusable(about.Drive, s.Repairing))
 	}
 	add(s.Upload.WALErr)
@@ -123,28 +124,49 @@ func details(s drive.Status, sent store.Traffic) map[string]any {
 	return d
 }
 
-// event is drive.Config.OnEvent. It must not wait.
+// event is drive.Config.OnEvent. It must not wait, so named looks up the path later.
 func (d *daemon) event(e ingest.Event) {
 	d.Log.Warn("a change did not go as asked", "kind", e.Kind.String(), "op", e.Op, "name", e.Name, "err", e.Err)
-	var m messages.Message
-	switch {
-	case e.Kind == ingest.Conflict && e.Name != "":
-		m = messages.WentElsewhere(e.Name, true, e.Err)
-	case e.Kind == ingest.Refused:
-		m = messages.WentElsewhere(e.Name, false, e.Err)
-	default: // a parked one is under "Needs you" as long as it is
-		return
+	if e.Kind != ingest.Refused && (e.Kind != ingest.Conflict || e.Name == "") {
+		return // a parked one is under "Needs you" as long as it is
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if n := len(d.events); n > 0 && d.events[n-1].Path == e.Name && d.events[n-1].Message.Code == m.Code && time.Since(d.events[n-1].At) < time.Minute {
-		return // it can come twice
-	}
-	d.events = append(d.events, control.Event{At: time.Now(), Path: e.Name, Message: m})
-	d.events = slices.Clone(d.events[max(0, len(d.events)-maxEvents):])
+	d.fresh = append(d.fresh, freshEvent{time.Now(), e})
+	d.fresh = d.fresh[max(0, len(d.fresh)-maxEvents):]
 	select {
 	case d.eventing <- struct{}{}:
 	default:
+	}
+}
+
+type freshEvent struct {
+	at time.Time
+	ingest.Event
+}
+
+// named moves the new events to those that status shows, with their paths.
+func (d *daemon) named(ctx context.Context) {
+	d.naming.Lock()
+	defer d.naming.Unlock()
+	d.mu.Lock()
+	fresh := d.fresh
+	d.fresh = nil
+	d.mu.Unlock()
+	for _, e := range fresh {
+		path := e.Name
+		if path != "" {
+			path = d.drive.PathOf(ctx, e.Parent, e.Name)
+		}
+		m := messages.WentElsewhere(path, e.Kind == ingest.Conflict, e.Err)
+		d.mu.Lock()
+		n := len(d.events)
+		// It can come twice.
+		if n == 0 || d.events[n-1].Path != path || d.events[n-1].Message.Code != m.Code || e.at.Sub(d.events[n-1].At) > time.Minute {
+			d.events = append(d.events, control.Event{At: e.at, Path: path, Message: m})
+			d.events = slices.Clone(d.events[max(0, len(d.events)-maxEvents):])
+		}
+		d.mu.Unlock()
 	}
 }
 
@@ -156,6 +178,9 @@ func (d *daemon) writeEvents() {
 		default:
 			return
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		d.named(ctx)
+		cancel()
 		d.mu.Lock()
 		events := slices.Clone(d.events)
 		d.mu.Unlock()
