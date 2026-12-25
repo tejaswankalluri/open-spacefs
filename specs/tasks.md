@@ -518,7 +518,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Later, all rare: a folder name that is not valid UTF-8 in an entry of an older build; a
   "cannot tell" that lasts because of another user's process; one state folder shared by a
   container and its host.
-- [ ] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
+- [x] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
   (`internal/vfs/mount.go`, `internal/vfs/writes`, `internal/daemonctl`): the daemon uploads
   for at most 15 s and is killed then, `unmount` reports success, and the next mount
   deletes the files that wait for upload. Show how much is left, wait for it, and say so
@@ -527,6 +527,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Also in this task, found 2026-12-25 while building it: a save during the background upload
   of the same file can be replaced by the older state; a change in the middle of a file whose
   stored version cannot be read right then stores zeros around it. Both without an error.
+  → **Done 2026-12-25**, after three reviews: `unmount` waits as long as uploads get on, keeps
+  what could not be uploaded in `unsaved/` and says so; the kernel's write-back cache is off;
+  `rm` and `mv` change the bucket first. Follow-ups: T6-D22, T6-D25, T6-D27. T6-D26 is older.
 - [x] T6-D20 A machine never publishes an inode number that it has not judged
   (`internal/metalog`). Today a number that the partly loaded state does not know counts as
   free, so a copied or restored state folder can create one that is taken, and then no
@@ -552,6 +555,40 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
   and the speed comparison that were postponed.
+- [ ] T6-D26 **Loses data in today's version.** Blocks of a deleted or changed file are deleted from
+  the bucket although a new file uses them. A delete queues the blocks for 5 s (an edit for
+  300 s); `ensureChunk` finds such a block still there and doesn't upload it; the GC then asks
+  `SpaceRefs`, whose list of manifests is up to 30 s old, or the new file has no manifest yet.
+  `close` has reported success. Seen: 60 small files deleted, 10 copied back after 1 s, all 10
+  without blocks (`TestRV9SomeFilesComeBack`, `TestRV8DeleteAndCopyAgain` in
+  .git/review-artifacts/t6-d19). Fix within one daemon: a commit takes the key off the GC's list
+  before it skips or uploads a block, and waits if it is just being deleted, in `ensureChunk`
+  and `Flusher.PutBlock`; also for the forced clean-up at the end. Two machines: see T6-D11.
+- [ ] T6-D27 Follow-ups of T6-D19 (tests in .git/review-artifacts/t6-d19):
+  1. Soon: a program that reads a file while it is deleted or replaced can get an I/O error
+     (`TestRV8ReaderSlowManifest`); for `rm` this is new since T6-D19.
+  2. `unmount --force` can report success if the daemon is killed while it stores the last files
+     (`TestRV7KilledDuringForce`). The daemon should write down at its end which files are
+     neither uploaded nor kept; without that note `unmount` reports an error.
+  3. A failed truncate stays pending if the time of the file is set just then (from reading).
+  4. A waiting `mv` holds up all others, and `ls` of the same folder; two files of one name
+     after a kill between the steps of `mv`; a manifest upload that was given up can arrive
+     after `rm` and bring the file back.
+  5. Tests for planted mistakes that nothing catches (mut3-result.txt): readers keep the old
+     version after an upload (take over `TestRV2Holes`); a read behind the stored end doesn't
+     clear the buffer; a write while the daemon stops is accepted; the old name is not uploaded
+     again when `mv` fails here after its upload; a write in the middle of a file during an
+     upload counts as an append. Not tried yet: a full disk, 90 s shutdown with large files.
+- [ ] T6-D28 Safety net in `internal/ingest` for commit records that are whole but don't fit what
+  replay has worked out. **Before real files go on a v3 drive.** Today one such record makes all
+  open commits count as unreadable, and everything is sent again (B14, B17, B18: second copies).
+  The record holds the transaction's ID, all its operations and the numbers of the write log
+  records it covers, so no format changes. Instead: only this commit is treated apart; the first
+  commit after Open sends it exactly as recorded under the same ID, which finds the old outcome
+  or lands it now, and nothing else goes before it. Landed: the changes it covers are finished.
+  Refused: they go on as new ones. A counter in Stats, a line in LastErr and the log, and tests
+  fail on any count above 0. Not covered: a file that replay has dropped with its deletion can
+  come back once; missing or damaged records; two commits that create one number.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
