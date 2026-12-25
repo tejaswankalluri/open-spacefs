@@ -231,3 +231,141 @@ func TestNumbersAfterRestart(t *testing.T) {
 		m.noEvents()
 	})
 }
+
+// TestSharedNew: the write log is copied while a new file waits in it, and the copy is used first: it
+// uploads the file and ends the stream of the original. Meanwhile the user of the
+// original has written the file, or put something into the new folder.
+func TestSharedNew(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		for _, how := range []string{"write", "write, mode, name", "write, mode, name, the copy too", "folder", "folder, theirs renamed", "folder, renamed", "folder, removed"} {
+			t.Run(fmt.Sprintf("early %v, %s", early, how), func(t *testing.T) {
+				bubble(t, func(c *Config) {
+					c.MaxAge = time.Second
+				}, func(t *testing.T, b *netStore, m *machine) {
+					m.save(root, "first", []byte("first"))
+					m.flush()
+					b.latency = 10 * time.Millisecond
+					folder := how[:3] == "fol"
+					var f *File
+					var d uint64
+					if folder {
+						b.down.Store(true)
+						m.save(root, "busy", []byte("busy")) // its commit is on its way for long
+						time.Sleep(5 * time.Second)
+						d = m.mkdir(root, "dir") // not in that one
+					} else {
+						f = m.create(root, "doc")
+						m.write(f, 0, []byte("shared"))
+					}
+					check(t, m.in.Sync(bg))
+					x := copyOf(t, b, m)
+					defer func() { x.stop() }()
+					edit := func() {
+						if folder {
+							m.save(d, "in it", []byte("MINE"))
+							switch how {
+							case "folder, renamed":
+								check(t, m.in.Rename(bg, root, "dir", root, "other"))
+							case "folder, removed":
+								check(t, m.in.Remove(bg, d, "in it", false))
+								check(t, m.in.Remove(bg, root, "dir", true))
+							}
+							return
+						}
+						m.write(f, 0, []byte("MINE!!"))
+						check(t, f.Close())
+						if how != "write" {
+							mode := uint32(0o600)
+							check(t, m.in.SetAttr(bg, f.Ino(), &mode, nil))
+							check(t, m.in.Rename(bg, root, "doc", root, "moved"))
+						}
+					}
+					if early {
+						b.down.Store(true)
+						edit()
+						time.Sleep(10 * time.Minute) // its commit is formed, and it tries rarely
+					}
+					b.down.Store(false)
+					check(t, x.start(&gate{}))
+					if how == "write, mode, name, the copy too" {
+						mode := uint32(0o600)
+						check(t, x.in.SetAttr(bg, x.lookup(root, "doc").Ino, &mode, nil))
+						check(t, x.in.Rename(bg, root, "doc", root, "moved"))
+					}
+					x.flush()
+					if how == "folder, theirs renamed" {
+						check(t, x.in.Rename(bg, root, "dir", root, "dir of the copy"))
+						x.flush()
+					}
+					x.save(root, "last", []byte("last")) // tells the log that the stream has ended
+					x.flush()
+					if !early {
+						edit()
+					}
+					m.flush()
+					for _, e := range m.takeEvents() {
+						t.Logf("event %v %v %q %v", e.Kind, e.Op, e.Name, e.Err)
+					}
+					have := contents(t, b)
+					slices.Sort(have)
+					t.Logf("%q %v", have, slices.Sorted(maps.Keys(logTree(t, b))))
+					if how != "folder, removed" && !slices.ContainsFunc(have, func(s string) bool { return s[:min(4, len(s))] == "MINE" }) {
+						t.Errorf("MINE is lost")
+					}
+					if mine := "moved (conflict me 2000-01-01)"; how == "write, mode, name, the copy too" {
+						if s := logTree(t, b)[mine]; s != describe(metalog.TypeFile, 0o600, []byte("MINE!!"), "") {
+							t.Errorf("%s is %s", mine, s)
+						}
+					}
+					if s := diff(m.seen(), logTree(t, b)); s != "" {
+						t.Errorf("seen %s", s)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestShownAtLast: the copy ends the stream of the original before it has uploaded the new file or folder
+// that both have. So the original creates it under another number. Then that of the copy
+// lands under the number of both, and the user of the original has to see it.
+func TestShownAtLast(t *testing.T) {
+	for _, folder := range []bool{false, true} {
+		t.Run(fmt.Sprint("folder ", folder), func(t *testing.T) {
+			bubble(t, func(c *Config) { c.MaxAge = time.Second }, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "first", []byte("first"))
+				m.flush()
+				b.down.Store(true)
+				if folder {
+					m.mkdir(root, "new")
+				} else {
+					m.save(root, "new", []byte("shared"))
+				}
+				check(t, m.in.Sync(bg))
+				x := copyOf(t, b, m)
+				defer func() { x.stop() }()
+				check(t, x.start(&gate{}))
+				check(t, x.in.Rename(bg, root, "new", root, "of the copy")) // both are used
+				time.Sleep(10 * time.Minute)
+				// The stream of the original ends, without anything of the copy.
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				b.down.Store(false)
+				o.log.Settled(m.in.stream, lastN)
+				o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "other", Type: metalog.TypeDir, Mode: 0o755}})
+				m.flush()
+				x.flush()
+				time.Sleep(time.Hour)
+				check(t, m.log.CatchUp(bg))
+				if _, err := m.in.Lookup(bg, root, "of the copy"); err != nil {
+					t.Errorf("an hour after it has landed: %v", err)
+				}
+				m.crash()
+				check(t, m.start(&gate{}))
+				if _, err := m.in.Lookup(bg, root, "of the copy"); err != nil {
+					t.Errorf("after a restart: %v", err)
+				}
+			})
+		})
+	}
+}
