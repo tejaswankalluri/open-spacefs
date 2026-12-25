@@ -24,8 +24,12 @@ import (
 
 // newDaemon returns one with a drive but without a mount.
 func newDaemon(t *testing.T) *daemon {
+	return newDaemonOf(t, s3test.New(t, ""), func(*drive.Config) {})
+}
+
+func newDaemonOf(t *testing.T, bucket *s3test.Server, change func(*drive.Config)) *daemon {
 	t.Helper()
-	b, err := store.OpenS3(s3test.New(t, "").Storage(""))
+	b, err := store.OpenS3(bucket.Storage(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +51,9 @@ func newDaemon(t *testing.T) *daemon {
 	if _, err := d.held.MarkUnsent(); err != nil {
 		t.Fatal(err)
 	}
-	if d.drive, err = drive.Open(t.Context(), drive.Config{Backend: b, Space: "photos", Dir: d.held.Dir, CacheDir: t.TempDir()}); err != nil {
+	cfg := drive.Config{Backend: b, Space: "photos", Dir: d.held.Dir, CacheDir: t.TempDir()}
+	change(&cfg)
+	if d.drive, err = drive.Open(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.drive.Close(context.Background()) })

@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
@@ -41,6 +43,11 @@ func (c *CleanupCmd) change(ctx *Context) error {
 	}
 	req := control.Request{Call: control.CallCleanupOff}
 	switch {
+	case c.Now:
+		req.Call = control.CallCleanupNow
+		if err := c.sure(ctx, e); err != nil {
+			return err
+		}
 	case c.On:
 		req.Call = control.CallCleanupOn
 	case c.Take:
@@ -48,8 +55,8 @@ func (c *CleanupCmd) change(ctx *Context) error {
 		if !ctx.JSON {
 			fmt.Fprintf(ctx.Stderr, "%s: looking at all of the drive in the bucket. This can take some minutes\n", c.Drive)
 		}
-	case c.Seen:
-		req.Call = control.CallCleanupSeen
+	case c.Seen != "":
+		req.Call, req.ID = control.CallCleanupSeen, c.Seen
 	case c.ClearAlarm != "":
 		req.Call, req.ID = control.CallClearAlarm, c.ClearAlarm
 	}
@@ -104,12 +111,53 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 		ctx.println(cleanupOn, c.Drive)
 	case c.Off:
 		ctx.println("The cleanup of %s is off. This computer deletes nothing from the bucket.", c.Drive)
+	case c.Now && now.FreedNow > 0:
+		ctx.println("Freed: %s", bytesText(now.FreedNow))
+	case c.Now:
+		ctx.println("Nothing was freed yet. To see what is left over, and since when: ospacefs cleanup %s", c.Drive)
 	case c.Take:
 		ctx.println("This computer cleans up %s from now on. What is left over may have to wait again.", c.Drive)
-	case c.Seen:
-		ctx.println("Status does not show these messages any more.")
+	case c.Seen != "":
+		ctx.println("Status does not show this message any more.")
 	default:
 		ctx.println("The cleanup of %s is allowed again, on all computers. All waiting begins again.", c.Drive)
+	}
+	return nil
+}
+
+const cleanupNow = `This deletes what is left over in the bucket for more than 48 hours, and does not wait for the
+rest of the 14 days. It cannot be undone.
+
+If a computer was offline for longer than 48 hours and has changed a part of a large file, and
+somebody has replaced this file meanwhile, it may not be able to upload this change.
+
+`
+
+// sure asks the user, unless they have said yes.
+func (c *CleanupCmd) sure(ctx *Context, e *daemonctl.Entry) error {
+	switch {
+	case c.Yes:
+		return nil
+	case ctx.JSON || !isTerminal(ctx.Stdin):
+		return exitf(ExitUsage, "--now deletes something, and nobody can be asked here. If you are sure, add --yes. Nothing was deleted")
+	}
+	run, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var st control.Status
+	if err := e.Call(run, control.Request{Call: control.CallStatus}, nil, &st); err != nil {
+		return failed(run, c.Drive, err)
+	}
+	if st.Cleanup == nil || !st.Cleanup.On {
+		return messages.CleanupOff(c.Drive)
+	}
+	fmt.Fprint(ctx.Stderr, cleanupNow)
+	if !st.Cleanup.Last.IsZero() {
+		fmt.Fprintf(ctx.Stderr, "On %s, %s could go.\n", st.Cleanup.Last.Local().Format("2 Jan 15:04"), bytesText(st.Cleanup.AtOnce))
+	}
+	fmt.Fprintf(ctx.Stderr, "Delete it from %s now? [y/N] ", c.Drive)
+	line, _ := bufio.NewReader(ctx.Stdin).ReadString('\n')
+	if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+		return exitf(ExitRuntime, "Nothing was deleted.")
 	}
 	return nil
 }
@@ -153,6 +201,8 @@ func cleanupText(c *control.Cleanup) string {
 		return "stopped, as something was wrong. See: ospacefs status"
 	case !c.Elsewhere.IsZero():
 		return fmt.Sprintf("on, but another computer does it, at least until %s", c.Elsewhere.Local().Format(day))
+	case !c.Known && c.Error != "":
+		return "does not work until the next mount: " + c.Error
 	case !c.Known:
 		return "on, while the drive is mounted"
 	}

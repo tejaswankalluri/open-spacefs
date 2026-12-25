@@ -60,7 +60,7 @@ func (d *daemon) status() control.Status {
 	var more []messages.Message
 	st.Cleanup, more = d.cleanup()
 	st.NeedsYou = append(st.NeedsYou, more...)
-	if s, _, ok := d.drive.CollectorStatus(); ok && !s.Last.Time.IsZero() {
+	if s, _, err := d.drive.CollectorStatus(); err == nil && !s.Last.Time.IsZero() {
 		st.Stored = &control.Stored{Bytes: maybe.Exactly(s.Last.Total), At: s.Last.Time}
 	}
 	st.Details = details(s, sent)

@@ -242,7 +242,7 @@ func TestCleanupSwitch(t *testing.T) {
 	w := newWorld(t)
 	w.filled()
 	// This computer has never had it.
-	for _, do := range []string{"--on", "--off", "--take", "--seen", "--clear-alarm=x"} {
+	for _, do := range []string{"--on", "--off", "--take", "--seen=x", "--clear-alarm=x"} {
 		w.run(ExitRuntime, []string{"cleanup", "photos", do}, "is not mounted on this computer")
 	}
 	w.run(ExitUsage, []string{"cleanup", "photos", "--on", "--off"})
@@ -282,7 +282,7 @@ func TestCleanupSwitch(t *testing.T) {
 		{"--on", control.CallCleanupOn, "The cleanup of photos is on"},
 		{"--off", control.CallCleanupOff, "is off"},
 		{"--take", control.CallCleanupTake, "This computer cleans up photos"},
-		{"--seen", control.CallCleanupSeen, "does not show"},
+		{"--seen=abc", control.CallCleanupSeen, "does not show"},
 		{"--clear-alarm=abc", control.CallClearAlarm, "is allowed again"},
 	} {
 		w.run(ExitOK, []string{"cleanup", "photos", x[0]}, x[2])

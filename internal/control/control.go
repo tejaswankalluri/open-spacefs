@@ -86,17 +86,18 @@ const (
 	// These are about freeing space in the bucket. The Result is the Status after it.
 	CallCleanupOn   = "cleanup-on" // from now on, once a day; also after the next mount
 	CallCleanupOff  = "cleanup-off"
+	CallCleanupNow  = "cleanup-now"  // do it once now, without the longest part of the wait
 	CallCleanupTake = "cleanup-take" // do it on this computer from now on, not on another one
-	CallCleanupSeen = "cleanup-seen" // the user has read what NeedsYou had about it
 
 	// These two take a Wait. The Result is the Status after it. All is uploaded only
 	// if its Pending is known to be 0.
 	CallSync = "sync" // upload what was changed so far
 	CallStop = "stop" // unmount, upload, end; goes on if the connection breaks
 
-	// These two need an ID, which says what the user has seen and agreed to.
-	CallDiscard    = "discard"     // give up one Change
-	CallClearAlarm = "clear-alarm" // let the collector go on after an alarm
+	// These need an ID, which says what the user has seen and agreed to.
+	CallDiscard     = "discard"      // give up one Change
+	CallClearAlarm  = "clear-alarm"  // let the collector go on after an alarm
+	CallCleanupSeen = "cleanup-seen" // stop showing what NeedsYou had about the cleanup
 )
 
 // DefaultWait is what a Request without Wait means.
@@ -118,9 +119,9 @@ var ErrRequest = errors.New("control: unknown request")
 // calls says which fields each one takes.
 var calls = map[string]struct{ wait, id bool }{
 	CallStatus: {}, CallChanges: {}, CallCleanup: {}, CallCheckpoint: {},
-	CallCleanupOn: {}, CallCleanupOff: {}, CallCleanupTake: {}, CallCleanupSeen: {},
+	CallCleanupOn: {}, CallCleanupOff: {}, CallCleanupNow: {}, CallCleanupTake: {},
 	CallSync: {wait: true}, CallStop: {wait: true},
-	CallDiscard: {id: true}, CallClearAlarm: {id: true},
+	CallDiscard: {id: true}, CallClearAlarm: {id: true}, CallCleanupSeen: {id: true},
 }
 
 // ReadRequest reads a Request and refuses all that this build does not know. A newer
@@ -195,7 +196,8 @@ type Cleanup struct {
 	Next      time.Time `json:"next,omitzero"`
 	NextBytes int64     `json:"next_bytes,omitempty"`
 	AtOnce    int64     `json:"at_once_bytes"`
-	Freed     int64     `json:"freed_bytes"` // by this computer so far
+	Freed     int64     `json:"freed_bytes"`               // by this computer so far
+	FreedNow  int64     `json:"freed_now_bytes,omitempty"` // only after CallCleanupNow
 	// Elsewhere is set if another computer does it, at least until then.
 	Elsewhere time.Time `json:"elsewhere_until,omitzero"`
 	// Alarm is the ID of the alarm because of which nothing is deleted, for CallClearAlarm.

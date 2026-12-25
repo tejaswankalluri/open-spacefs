@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
@@ -47,18 +48,23 @@ func (l engineLog) Settled(stream metalog.ID, n uint64) { l.e.log.Settled(stream
 func (d *Drive) openCollector(e *engine) {
 	ns, ok := e.ns.(interface{ Generation() (string, error) })
 	if !ok {
+		e.collErr = ErrNoCollector
 		return
 	}
 	g, err := ns.Generation()
 	if err == nil {
-		e.coll, err = collector.Open(collector.Options{
+		o := collector.Options{
 			Store: checkpoint.Store{Backend: d.cfg.Backend, Space: d.cfg.Space}, Log: engineLog{d, e},
 			File: filepath.Join(d.cfg.Dir, localstate.CollectorFile), Generation: g, Logger: d.cfg.Logger,
 			Checkpoint: func(ctx context.Context) error { return d.checkpointNow(ctx, e) },
-		})
+		}
+		if d.cfg.Collector != nil {
+			d.cfg.Collector(&o)
+		}
+		e.coll, err = collector.Open(o)
 	}
 	if err != nil {
-		e.coll = nil
+		e.coll, e.collErr = nil, err
 		d.cfg.Logger.Error("drive: nothing can be cleaned up until the next mount", "err", err)
 	}
 }
@@ -92,7 +98,10 @@ func (d *Drive) collecting(ctx context.Context, fn func(context.Context, *collec
 	if err := d.halted(); err != nil {
 		return err
 	}
-	if e.coll == nil || !e.caught.Load() {
+	if e.coll == nil {
+		return e.collErr
+	}
+	if !e.caught.Load() {
 		return ErrNoCollector
 	}
 	ctx, done := e.within(ctx)
@@ -101,28 +110,29 @@ func (d *Drive) collecting(ctx context.Context, fn func(context.Context, *collec
 }
 
 // CollectorStatus returns what the Collector knows, and whether it is time for Collect. It
-// asks nobody. While the local state is being opened again, ok is false.
-func (d *Drive) CollectorStatus() (s collector.Status, due, ok bool) {
+// asks nobody. The error says why nothing is known: ErrNoCollector while the local state is
+// being opened again, and otherwise what is wrong until the next mount.
+func (d *Drive) CollectorStatus() (s collector.Status, due bool, err error) {
 	e := d.current()
 	if e == nil {
-		return s, false, false
+		return s, false, ErrNoCollector
 	}
 	defer d.release(e)
 	if e.coll == nil {
-		return s, false, false
+		return s, false, e.collErr
 	}
-	return e.coll.Status(), e.coll.Due() && e.caught.Load(), true
+	return e.coll.Status(), e.coll.Due() && e.caught.Load(), nil
 }
 
-// AcknowledgeNews says that a person has read what the Collector had to say.
-func (d *Drive) AcknowledgeNews() error {
+// AcknowledgeNews says that a person has read what the Collector had to say until then.
+func (d *Drive) AcknowledgeNews(until time.Time) error {
 	e := d.current()
 	if e == nil {
 		return ErrNoCollector
 	}
 	defer d.release(e)
 	if e.coll == nil {
-		return ErrNoCollector
+		return e.collErr
 	}
-	return e.coll.Acknowledge()
+	return e.coll.Acknowledge(until)
 }

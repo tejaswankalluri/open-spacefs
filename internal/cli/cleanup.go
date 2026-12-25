@@ -27,8 +27,10 @@ type CleanupCmd struct {
 
 	On         bool   `name:"on" xor:"do" help:"From now on, delete what is left over after about 16 days, while the drive is mounted here"`
 	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each drive begins"`
+	Now        bool   `name:"now" xor:"do" help:"Once, delete all that is left over for more than 48 hours. The cleanup must be on"`
+	Yes        bool   `name:"yes" short:"y" help:"With --now: do not ask"`
 	Take       bool   `name:"take" xor:"do" help:"Do it on this computer from now on, and not on another one"`
-	Seen       bool   `name:"seen" xor:"do" help:"Do not show the messages of the cleanup in status any more"`
+	Seen       string `name:"seen" xor:"do" placeholder:"ID" help:"Do not show this message of the cleanup in status any more, and none before it"`
 	ClearAlarm string `name:"clear-alarm" xor:"do" placeholder:"ID" help:"Allow the cleanup again that was stopped because something was wrong"`
 }
 
@@ -81,7 +83,10 @@ func (c *CleanupCmd) Run(ctx *Context) (err error) {
 	if err := sanitizeSpace(c.Drive); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}
-	if c.On || c.Off || c.Take || c.Seen || c.ClearAlarm != "" {
+	if c.Yes && !c.Now {
+		return exitf(ExitUsage, "--yes goes only with --now")
+	}
+	if c.On || c.Off || c.Now || c.Take || c.Seen != "" || c.ClearAlarm != "" {
 		return c.change(ctx)
 	}
 	cfg, err := loadEffective(ctx)

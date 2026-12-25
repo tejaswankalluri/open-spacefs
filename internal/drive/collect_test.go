@@ -43,9 +43,9 @@ func TestCollect(t *testing.T) {
 	m := boot(t, cfg)
 	ok(t, m.put("a", strings.Repeat("a", 100_000)))
 	m.flush()
-	s, due, known := m.CollectorStatus()
-	if !known || !due || !s.Last.Time.IsZero() {
-		t.Fatalf("at first: %+v, due %v, known %v", s, due, known)
+	s, due, err := m.CollectorStatus()
+	if err != nil || !due || !s.Last.Time.IsZero() {
+		t.Fatalf("at first: %+v, due %v, %v", s, due, err)
 	}
 	rep, err := m.Collect(bg, collector.Order{Act: true})
 	ok(t, err)
@@ -56,7 +56,7 @@ func TestCollect(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.Dir, localstate.CollectorFile)); err != nil {
 		t.Error(err)
 	}
-	ok(t, m.AcknowledgeNews())
+	ok(t, m.AcknowledgeNews(time.Now()))
 	ok(t, m.ClearAlarm(bg))
 
 	// A repair and Close do not wait for a sweep, and uploads go on during one.
@@ -96,8 +96,8 @@ func TestCollect(t *testing.T) {
 		}
 		return nil
 	})
-	if s, _, known := m.CollectorStatus(); !known || s.Last.Total == 0 {
-		t.Errorf("after the repair: %+v, known %v", s, known)
+	if s, _, err := m.CollectorStatus(); err != nil || s.Last.Total == 0 {
+		t.Errorf("after the repair: %+v, %v", s, err)
 	}
 	eventually(t, "a connection", func() error {
 		if e := m.engine(); e == nil || !e.caught.Load() {
@@ -115,7 +115,7 @@ func TestCollect(t *testing.T) {
 	if _, err := m.Collect(bg, collector.Order{}); !errors.Is(err, ErrClosed) {
 		t.Errorf("after Close: %v", err)
 	}
-	if _, _, known := m.CollectorStatus(); known {
+	if _, _, err := m.CollectorStatus(); !errors.Is(err, ErrNoCollector) {
 		t.Error("a status after Close")
 	}
 }

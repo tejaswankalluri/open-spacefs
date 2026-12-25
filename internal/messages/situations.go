@@ -105,11 +105,20 @@ func CleanupStopped(drive string, since time.Time, id string) Message {
 }
 
 // News is for what the collector has to tell once.
-func News(drive, kind, text string) Message {
+func News(drive, kind, text, id string) Message {
 	return Message{
 		Code: strings.ReplaceAll(kind, " ", "-"), Text: text,
-		Next: fmt.Sprintf("When you have read this: ospacefs cleanup %s --seen", drive),
+		Next: fmt.Sprintf("When you have read this: ospacefs cleanup %s --seen %s", drive, id),
 	}
+}
+
+// OtherNews is for an ID that is none.
+func OtherNews(drive string) *Error {
+	return &Error{Message{
+		Code: "other-news",
+		Text: "There is no such message. Nothing was done.",
+		Next: "Look at: ospacefs status " + drive,
+	}}
 }
 
 // OtherAlarm is for an alarm that is not there, or not any more.

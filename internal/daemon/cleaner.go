@@ -9,6 +9,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
+	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
@@ -127,18 +128,19 @@ func (d *daemon) cleanUp(ctx context.Context) {
 		if on, _ := d.clean.isOn(); !on {
 			continue
 		}
-		if _, due, ok := d.drive.CollectorStatus(); !ok || !due {
+		if _, due, err := d.drive.CollectorStatus(); err != nil || !due {
 			continue
 		}
-		_ = d.collect(ctx, collector.Order{Act: true})
+		_, _ = d.collect(ctx, collector.Order{Act: true})
 	}
 }
 
 // collect makes a sweep now.
-func (d *daemon) collect(ctx context.Context, o collector.Order) error {
+func (d *daemon) collect(ctx context.Context, o collector.Order) (freed int64, err error) {
 	start := time.Now()
-	err := d.clean.run(ctx, func(ctx context.Context) error {
-		_, err := d.drive.Collect(ctx, o)
+	err = d.clean.run(ctx, func(ctx context.Context) error {
+		rep, err := d.drive.Collect(ctx, o)
+		freed = rep.Freed
 		return err
 	})
 	switch lease := (*collector.LeaseError)(nil); {
@@ -146,19 +148,23 @@ func (d *daemon) collect(ctx context.Context, o collector.Order) error {
 	case errors.As(err, &lease):
 		d.Log.Debug("cleanup", "err", err)
 	case err != nil:
-		d.Log.Warn("cleanup", "err", err)
+		d.Log.Warn("cleanup", "err", err, "freed", freed)
 	default:
-		d.Log.Info("cleanup", "took", time.Since(start).Round(time.Millisecond))
+		d.Log.Info("cleanup", "freed", freed, "took", time.Since(start).Round(time.Millisecond))
 	}
-	return err
+	return freed, err
 }
 
 // cleanup says how the cleanup is, and what of it needs the user.
 func (d *daemon) cleanup() (*control.Cleanup, []messages.Message) {
 	on, running := d.clean.isOn()
-	s, _, ok := d.drive.CollectorStatus()
-	if !ok {
-		return &control.Cleanup{On: on, Running: running}, nil
+	s, _, err := d.drive.CollectorStatus()
+	if err != nil {
+		c := &control.Cleanup{On: on, Running: running}
+		if !errors.Is(err, drive.ErrNoCollector) {
+			c.Error = err.Error()
+		}
+		return c, nil
 	}
 	c := &control.Cleanup{
 		On: on, Running: running, Known: true, Last: s.Last.Time, Error: s.Err,
@@ -174,7 +180,7 @@ func (d *daemon) cleanup() (*control.Cleanup, []messages.Message) {
 	}
 	for _, n := range s.News {
 		if n.Kind != collector.AlarmRaised { // the alarm itself says it, for as long as there is one
-			needs = append(needs, messages.News(d.Space, string(n.Kind), n.Text))
+			needs = append(needs, messages.News(d.Space, string(n.Kind), n.Text, strconv.FormatInt(n.Time.UnixNano(), 36)))
 		}
 	}
 	return c, needs
@@ -188,23 +194,39 @@ func alarmID(a *collector.Alarm) string {
 // cleaning answers the calls that change something about the cleanup.
 func (d *daemon) cleaning(ctx context.Context, r *replies, req control.Request) {
 	var do func() error
+	var freed int64
 	switch req.Call {
 	case control.CallCleanupOn:
 		do = func() error { return d.switchCleanup(true) }
 	case control.CallCleanupOff:
 		do = func() error { return d.switchCleanup(false) }
 	case control.CallCleanupTake:
-		do = func() error { return d.collect(ctx, collector.Order{Act: true, TakeLease: true}) }
+		do = func() (err error) {
+			_, err = d.collect(ctx, collector.Order{Act: true, TakeLease: true})
+			return err
+		}
 	case control.CallCleanupSeen:
-		do = d.drive.AcknowledgeNews
+		do = func() error {
+			at, err := strconv.ParseInt(req.ID, 36, 64)
+			if err != nil {
+				return messages.OtherNews(d.Space)
+			}
+			return d.drive.AcknowledgeNews(time.Unix(0, at))
+		}
 	case control.CallClearAlarm:
 		do = func() error {
-			s, _, _ := d.drive.CollectorStatus()
+			s, _, err := d.drive.CollectorStatus()
+			if err != nil {
+				return err
+			}
 			if s.Alarm == nil || alarmID(s.Alarm) != req.ID {
 				return messages.OtherAlarm(d.Space)
 			}
 			return d.drive.ClearAlarm(ctx)
 		}
+	default:
+		_ = r.fail(messages.NotYet(req.Call))
+		return
 	}
 	done := make(chan error, 1)
 	go func() { done <- do() }()
@@ -217,7 +239,9 @@ func (d *daemon) cleaning(ctx context.Context, r *replies, req control.Request) 
 				_ = r.fail(d.noCleanup(err))
 				return
 			}
-			r.end(d.status())
+			st := d.status()
+			st.Cleanup.FreedNow = freed
+			r.end(st)
 			return
 		case <-t.C:
 			r.progress(r.said)
