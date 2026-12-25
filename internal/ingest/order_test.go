@@ -287,23 +287,8 @@ func TestNeedlessWait(t *testing.T) {
 							}
 							m.save(root, "tmp", []byte("anew"))
 						}
-						// A process that did all this without a restart may not have the wait.
-						m.in.mu.Lock()
-						tmp, waits := m.in.steps[0], 0
-						if tmp.kind != stepCreate || len(tmp.seqs) == 0 {
-							t.Fatal("the late file is not the first")
-						}
-						for _, s := range m.in.steps {
-							if s.held == nil && s.node != tmp.node {
-								n := len(s.deps)
-								s.deps = slices.DeleteFunc(s.deps, func(d *step) bool { return d == tmp })
-								waits += n - len(s.deps)
-							}
-						}
-						m.in.mu.Unlock()
-						if waits == 0 {
-							t.Fatal("the test does not reach what it is about")
-						}
+						// All of this is set before the lock is taken, and read after the committer has
+						// had it.
 						refused := false
 						if first == "the rename" {
 							b.onPut = func(key string) {
@@ -320,6 +305,7 @@ func TestNeedlessWait(t *testing.T) {
 						}
 						tries, after := 0, false // of the late one, and whether the last came after the rename
 						in := m.in
+						var tmp *step
 						m.onSubmit = func(q *metalog.Request) {
 							in.mu.Lock()
 							ino := tmp.node.base.logIno
@@ -329,6 +315,27 @@ func TestNeedlessWait(t *testing.T) {
 									tries, after = tries+1, logTree(t, b)["b"] == ""
 								}
 							}
+						}
+						if how == "lost" {
+							b.lostAfter = 1
+						}
+						// A process that did all this without a restart may not have the wait.
+						m.in.mu.Lock()
+						waits := 0
+						tmp = m.in.steps[0]
+						if tmp.kind != stepCreate || len(tmp.seqs) == 0 {
+							t.Fatal("the late file is not the first")
+						}
+						for _, s := range m.in.steps {
+							if s.held == nil && s.node != tmp.node {
+								n := len(s.deps)
+								s.deps = slices.DeleteFunc(s.deps, func(d *step) bool { return d == tmp })
+								waits += n - len(s.deps)
+							}
+						}
+						m.in.mu.Unlock()
+						if waits == 0 {
+							t.Fatal("the test does not reach what it is about")
 						}
 						switch how {
 						case "tmp is taken":
@@ -345,7 +352,6 @@ func TestNeedlessWait(t *testing.T) {
 						b.down.Store(false)
 						switch how {
 						case "lost":
-							b.lostAfter = 1
 							time.Sleep(3 * time.Second)
 						case "dies", "dies often":
 							for i := range 40 {
