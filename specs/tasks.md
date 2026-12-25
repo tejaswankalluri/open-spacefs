@@ -732,7 +732,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D34 Limits seen with npm, for the README: no hard links (EPERM; esbuild falls back to its
   start script); a file watcher does not notice changes of another computer, the files are
   right. Later: can the kernel be told so that inotify reports them?
-- [ ] T6-D35 Two programs and a brand-new conflict copy. **After v0.1, before real files**
+- [x] T6-D35 Two programs and a brand-new conflict copy. **After v0.1, before real files**
   (begun on t6-d35, e377d0a: ingest gives `ErrLanding` and the drive waits; state in
   .git/agent-tools/t6-09-report.md). Found in the review of T6-15 (`TestRVApplyGap`, `TestRVGapNoRepair` in
   .git/review-artifacts/t6-15), fails every time when the gap is forced. Another machine's save
@@ -745,6 +745,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   after that it is a second copy, with an event. Proposal: ingest does not show an entry whose
   version is that of a write in the commit under way, as it does for new files already
   (`Ingest.child`). Does not hold up the merges of T6-09 and T6-15: nobody uses v3 yet.
+  → **Done** (9b83582), reviewed twice. Who changes a brand-new conflict copy waits until ingest has
+  taken over the outcome, mostly milliseconds, at most 10 s (then EBUSY, nothing done; only if the
+  network goes away in the middle of a commit). One machine alone never waits. Known limits: a page
+  of a mapped file does not wait, so the copy can still become two files, with nothing lost; a copy
+  that a third machine has changed again is not recognised. Later: `engine.load` should check its
+  time limit before each repeat, not only while it waits.
 - [x] T6-D36 Reading without a network. **First after v0.1, with T6-D33.** What is uploaded is not
   put into the chunk cache, so a file that was saved here cannot be opened without a network
   until it has been read here once (EIO). Ingest has the chunks in its hands: put them into the
