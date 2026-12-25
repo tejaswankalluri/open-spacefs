@@ -554,11 +554,14 @@ func TestGiveUpRandom(t *testing.T) {
 				if restart {
 					m.crash()
 				}
-				for _, r := range m.mem.Live() {
-					if x := m.mem.recs[r.Seq]; rnd.IntN(6) == 0 && (x.Type == recData || restart && x.Type != recStream && x.Type != recDone) {
+				live := m.mem.Live()
+				m.mem.mu.Lock()
+				for _, r := range live {
+					if x := m.mem.recs[r.Seq]; x != nil && rnd.IntN(6) == 0 && (x.Type == recData || restart && x.Type != recStream && x.Type != recDone) {
 						x.data[0]++
 					}
 				}
+				m.mem.mu.Unlock()
 				b.down.Store(false)
 				if restart {
 					check(t, m.start(&gate{}))

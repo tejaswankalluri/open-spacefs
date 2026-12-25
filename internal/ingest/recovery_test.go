@@ -20,8 +20,11 @@ import (
 func spoil(t *testing.T, m *machine, pick func(*memRec) bool) (undo func()) {
 	t.Helper()
 	var bad []*memRec
-	for _, r := range m.mem.Live() {
-		if x := m.mem.recs[r.Seq]; pick(x) {
+	live := m.mem.Live()
+	m.mem.mu.Lock() // the machine may be running
+	defer m.mem.mu.Unlock()
+	for _, r := range live {
+		if x := m.mem.recs[r.Seq]; x != nil && pick(x) {
 			x.data[0]++
 			bad = append(bad, x)
 		}
@@ -30,6 +33,8 @@ func spoil(t *testing.T, m *machine, pick func(*memRec) bool) (undo func()) {
 		t.Fatal("no such record")
 	}
 	return func() {
+		m.mem.mu.Lock()
+		defer m.mem.mu.Unlock()
 		for _, x := range bad {
 			x.data[0]--
 		}
