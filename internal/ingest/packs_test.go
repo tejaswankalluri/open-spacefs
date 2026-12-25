@@ -337,6 +337,94 @@ func TestDeletedButThere(t *testing.T) {
 	})
 }
 
+// over saves a file that exists as a whole.
+func (m *machine) over(name, text string) {
+	m.t.Helper()
+	f := m.open(root, name)
+	check(m.t, f.Truncate(bg, 0, 5))
+	m.write(f, 0, []byte(text))
+	check(m.t, f.Close())
+}
+
+// TestLaterSaveDamaged: neither a change nor the later save of all of the file can be read.
+// Each is tried once, not one for the other in a circle.
+func TestLaterSaveDamaged(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, "f", []byte("old"))
+		m.flush()
+		b.down.Store(true)
+		mode := uint32(0o600)
+		for _, text := range []string{"one", "two"} {
+			m.over("f", text)
+			check(t, m.in.SetAttr(bg, m.lookup(root, "f").Ino, &mode, nil)) // so that they are two changes
+		}
+		spoil(t, m, isData("one"))
+		spoil(t, m, isData("two"))
+		b.down.Store(false)
+		time.Sleep(10 * time.Minute)
+		if st := m.in.Stats(); st.Parked == 0 || st.Pending == 0 {
+			t.Errorf("%+v", st)
+		}
+		n := 0
+		for _, e := range m.takeEvents() {
+			if e.Kind == Parked {
+				n++
+			}
+		}
+		if n == 0 || n > 2 {
+			t.Errorf("%d events", n)
+		}
+		_, files := logFiles(t, b)
+		for name, text := range files {
+			if string(text) != "old" {
+				t.Errorf("%s is %q in the log", name, text)
+			}
+		}
+		m.over("f", "three")
+		m.flush()
+		_, files = logFiles(t, b)
+		for name, text := range files {
+			if string(text) != "three" {
+				t.Errorf("%s is %q in the log", name, text)
+			}
+		}
+	})
+}
+
+// TestLaterSaveHalf: a save takes the place of a parked change only once it is complete.
+func TestLaterSaveHalf(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, "f", []byte("old"))
+		m.flush()
+		b.down.Store(true)
+		m.over("f", "one")
+		spoil(t, m, isData("one"))
+		b.down.Store(false)
+		time.Sleep(time.Minute)
+		if st := m.in.Stats(); st.Parked != 1 {
+			t.Fatalf("%+v", st)
+		}
+		var sent atomic.Int32
+		m.onSubmit = func(r *metalog.Request) { sent.Add(1) }
+		f := m.open(root, "f")
+		check(t, f.Truncate(bg, 0, 5))
+		m.write(f, 0, []byte("first half, "))
+		time.Sleep(2 * time.Second)
+		if n := sent.Load(); n > 0 {
+			t.Errorf("%d commits with half of the save", n)
+		}
+		m.write(f, 12, []byte("second half"))
+		check(t, f.Close())
+		m.flush()
+		_, files := logFiles(t, b)
+		for name, text := range files {
+			if string(text) != "first half, second half" {
+				t.Errorf("%s is %q in the log", name, text)
+			}
+		}
+	})
+}
+
 // TestLaterSave: a change is parked, as old content that it needs is gone. A later save
 // that has all of the file takes its place. One that has not waits with it.
 func TestLaterSave(t *testing.T) {
