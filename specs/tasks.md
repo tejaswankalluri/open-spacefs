@@ -777,6 +777,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   3. Reading the same cached files again and again raises the limit of 1 GiB for unused data.
   4. Take over the reviewer's tests for the planted mistakes that were not found, and the one with
      overwritten buffers (.git/review-artifacts/t6-d33).
+  5. Each start of the daemon leaves up to 4 small files of the cache behind, all of them open: 81
+     after 60 starts in the soak. They are only removed with the budget; put small ones together.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
