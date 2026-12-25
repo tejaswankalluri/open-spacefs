@@ -9,7 +9,7 @@ import (
 const manySpaces = `{"mounts":[
  {"space":"photos","alive":true,"mountpoint":"/home/me/OpenSpaceFS/photos","status":{"online":true,"pending":0}},
  {"space":"documents","alive":true,"mountpoint":"/home/me/OpenSpaceFS/documents","status":{"online":true,"pending":14}},
- {"space":"notes","alive":true,"mountpoint":"/home/me/OpenSpaceFS/notes","status":{"online":true,"pending":1,"needs_you":[{"code":"cannot-upload","text":"A change of \"Plan.odt\" cannot be uploaded. It is kept on this computer.","next":"Keep a copy of the file somewhere else. Mounting the drive again tries it once more."}]}},
+ {"space":"notes","alive":true,"mountpoint":"/home/me/OpenSpaceFS/notes","status":{"online":true,"pending":1,"needs_you":[{"code":"cannot-upload","text":"A change of \"Plan.odt\" cannot be uploaded. It is kept on this computer.","next":"Keep a copy of the file somewhere else. Mounting the space again tries it once more."}]}},
  {"space":"videos","alive":true,"mountpoint":"/home/me/OpenSpaceFS/videos","status":{"online":false,"pending":3}}]}`
 
 const manySizes = `{"spaces":["archive-2024","documents","music","notes","photos","videos"],"sizes":{
@@ -125,14 +125,14 @@ func TestPageContrast(t *testing.T) {
 
 func TestPageCreate(t *testing.T) {
 	f := newFake(t)
-	f.fails("create", "bad-name", "A name has only a to z.", "")
+	f.fails("create", "bad-name", "\"Bad Name\" cannot be the name of a space.", "Use up to 63 characters: a to z, 0 to 9, and - between them.")
 	a, url := serve(t, f)
 	p := newBrowser(t).tab(url, 1000, 700)
 	p.click("#new-first")
 	p.until(`document.activeElement.id === "name"`)
 	p.write("Bad Name")
 	p.key("Enter", 13)
-	p.has("A name has only a to z.")
+	p.has("cannot be the name of a space. Use up to 63 characters")
 	if p.js(`document.getElementById("name").getAttribute("aria-invalid") + document.getElementById("name").getAttribute("aria-describedby")`) != "truename-help name-wrong" {
 		t.Error("the field does not say what is wrong")
 	}
