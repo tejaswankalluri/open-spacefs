@@ -113,6 +113,7 @@ type Drive struct {
 
 	mu     sync.Mutex
 	eng    *engine       // nil during a repair
+	last   *engine       // what Close still uploads with, see locator
 	ready  chan struct{} // closed when there is an engine again
 	closed bool
 	// halt is why the log cannot be followed. Nothing can be changed then, except
@@ -798,6 +799,11 @@ func (d *Drive) Close(ctx context.Context) error {
 	var err error
 	if e != nil {
 		d.drain(e)
+		// The upload has to find chunks that ingest does not have.
+		e.ctx, e.cancel = context.WithCancel(ctx)
+		d.mu.Lock()
+		d.last = e
+		d.mu.Unlock()
 		d.detach() // so that nothing waits for the end of an open file
 		if !e.caught.Load() {
 			_ = d.connect(ctx, e)
@@ -815,6 +821,10 @@ func (d *Drive) Close(ctx context.Context) error {
 	d.cancel()
 	d.wg.Wait()
 	if e != nil {
+		d.mu.Lock()
+		d.last = nil
+		d.mu.Unlock()
+		d.drain(e)
 		d.shut(e, nil)
 	}
 	return errors.Join(err, d.fetch.Close(), d.cache.Close())

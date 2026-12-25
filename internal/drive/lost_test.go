@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -238,4 +239,29 @@ func TestWriteOverUnseen(t *testing.T) {
 			t.Fatalf("%d files", n)
 		}
 	}
+}
+
+// TestCloseUploads closes the drive right after a small change of a file whose
+// content is only in the store: Close needs the rest of the changed chunk.
+func TestCloseUploads(t *testing.T) {
+	b := newStore()
+	m := boot(t, testConfig(b, t.TempDir()))
+	old := strings.Repeat("0123456789abcdef", 1<<16)
+	ok(t, m.put("f", old))
+	m.flush()
+	m.halt(10 * time.Second)
+	for i := range 5 { // each has another state, in which nothing is cached
+		m = boot(t, testConfig(b, t.TempDir()))
+		h, err := m.open("f", Flags{Write: true})
+		ok(t, err)
+		at := 1000 * (i + 1)
+		_, err = h.WriteAt(context.Background(), []byte("new"), int64(at))
+		ok(t, err)
+		ok(t, h.Close())
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ok(t, m.Close(ctx))
+		cancel()
+		old = old[:at] + "new" + old[at+3:]
+	}
+	eq(t, "f", boot(t, testConfig(b, t.TempDir())).mustGet("f") == old, true)
 }

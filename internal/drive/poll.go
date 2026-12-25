@@ -155,8 +155,20 @@ func (d *Drive) attach(ctx context.Context, e *engine) error {
 // locator lets the read path find chunks that were moved.
 type locator struct{ d *Drive }
 
+// acquire also works while Close waits for the last uploads, which read chunks too.
+func (l locator) acquire(ctx context.Context) (*engine, error) {
+	l.d.mu.Lock()
+	if e := l.d.last; e != nil {
+		e.refs++
+		l.d.mu.Unlock()
+		return e, nil
+	}
+	l.d.mu.Unlock()
+	return l.d.acquire(ctx)
+}
+
 func (l locator) Resolve(ctx context.Context, refs []pack.Ref) error {
-	e, err := l.d.acquire(ctx)
+	e, err := l.acquire(ctx)
 	if err != nil {
 		return err
 	}
@@ -165,7 +177,7 @@ func (l locator) Resolve(ctx context.Context, refs []pack.Ref) error {
 }
 
 func (l locator) CatchUp(ctx context.Context) error {
-	e, err := l.d.acquire(ctx)
+	e, err := l.acquire(ctx)
 	if err != nil {
 		return err
 	}
