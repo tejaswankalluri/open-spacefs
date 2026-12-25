@@ -551,6 +551,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   number of files (N18), which matters for tens of thousands of files, so this one comes first.
   After a restart, new folders wait one commit per level, and after about 20 levels each one
   costs 10 s: 10,000 files in 40 levels took 3.5 minutes (simulated, 8 s with a Flush).
+  Open is slow when many waiting new files get new numbers (8,000 files: 8 to 11 s), because
+  `orderSteps` runs in every `setIno`; once after the loop should do (`TestR09ManyNumbers`).
+  After a damaged record, "gone folder" can still make a sound commit count as unreadable, and
+  unrelated files in it land twice (see T6-D28).
   Then: a type 12 mark keeps Flush failing and no command drops it (N20); a folder that is
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
