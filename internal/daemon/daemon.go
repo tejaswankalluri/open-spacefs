@@ -79,8 +79,11 @@ type daemon struct {
 	mount *fusefs.Mounted
 	gone  chan struct{} // closed when the mount has ended, and the kernel has handed over all
 	id    string        // of the mount, see daemonctl.MountID
+	abort *os.File      // see daemonctl.OpenAbort; nil if it is not known
 	// writeBack is fusefs.FS.WriteBack.
 	writeBack func(ctx context.Context) error
+	// lost is fusefs.FS.Lost.
+	lost func() map[uint64]error
 
 	unclean bool // it is not known that all changes are uploaded
 
@@ -94,6 +97,7 @@ type daemon struct {
 	notices  map[string]messages.Message
 	events   []control.Event
 	fresh    []freshEvent  // the paths are not known yet
+	unsaved  []string      // files that a sync has to name, see messages.NotSaved
 	eventing chan struct{} // to write them
 
 	naming sync.Mutex // so that they stay in order, see named
@@ -197,7 +201,7 @@ func (d *daemon) open(ctx context.Context) error {
 	}
 	host, _ := os.Hostname()
 	kernel := fusefs.New(fusefs.Options{Logger: d.Log})
-	d.writeBack = kernel.WriteBack
+	d.writeBack, d.lost = kernel.WriteBack, kernel.Lost
 	cfg := drive.Config{
 		Backend: d.Backend, Space: d.Space, Host: host, Logger: d.Log,
 		Dir:      d.held.Dir,
@@ -234,6 +238,9 @@ func (d *daemon) open(ctx context.Context) error {
 	}()
 	if d.id, err = daemonctl.MountID(d.MountPoint); err != nil || d.id == "" {
 		d.Log.Error("cannot tell which mount is the own one, so it can only be unmounted from outside", "err", err)
+	} else if d.abort, err = daemonctl.OpenAbort(d.id); err != nil {
+		d.abort = nil
+		d.Log.Warn("cannot end the connection to the kernel if it hangs", "err", err)
 	}
 	return nil
 }
@@ -308,6 +315,11 @@ func (d *daemon) ifOurs(unmount func() error) error {
 	if err != nil {
 		return err
 	}
+	select {
+	case <-d.gone: // another one can have the same numbers now
+		return nil
+	default:
+	}
 	if id == "" || id != d.id {
 		return fmt.Errorf("something else is mounted at %s now", d.MountPoint)
 	}
@@ -367,11 +379,20 @@ func unmountLazily(dir string) error {
 // handOver makes sure that the drive has all that programs have written until now, also
 // through a memory map, see fusefs.FS.WriteBack.
 func (d *daemon) handOver(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	select {
 	case <-d.gone: // the kernel has nothing any more
 		return nil
 	default:
-		return d.writeBack(ctx)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.writeBack(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-d.gone: // nobody answers writeBack
+		return nil
 	}
 }
 
@@ -395,21 +416,29 @@ func (d *daemon) finish(limit time.Duration) {
 		}
 	}()
 	stop := d.watchUploads()
-	all := true // whether the drive knows of all changes
-	get := func() {
-		ctx, cancel := d.hurry(10 * time.Second)
+	all := true // whether the drive has all changes
+	get := func(limit time.Duration) {
+		ctx, cancel := d.hurry(limit)
 		defer cancel()
-		if err := d.handOver(ctx); err != nil {
+		err := d.handOver(ctx)
+		if err != nil {
 			d.Log.Error("get what programs have written through a memory map", "err", err)
-			all = false
 		}
+		all = err == nil // the last one gets everything
 	}
-	get()
+	get(10 * time.Second)
 	err := d.drive.Flush(ctx)
-	get() // programs that still use the drive could go on until now
+	get(10 * time.Second) // programs that still use the drive could go on until now
 	stop()
 	st := d.status()
 	cerr := d.drive.Close(ctx)
+	if all { // what a program has written since the last time is lost, and nobody may say otherwise
+		get(5 * time.Second)
+	}
+	if n := d.notSaved(); len(n) > 0 {
+		d.Log.Error("not everything that programs have written could be saved", "files", n)
+		all = false
+	}
 	switch {
 	case !all:
 		st.Pending = maybe.Int{}
@@ -430,9 +459,26 @@ func (d *daemon) finish(limit time.Duration) {
 			d.Log.Error("note that everything is uploaded", "err", err)
 		}
 	}
+	d.disconnect()
 	d.final = st
 	close(d.ended)
 	d.Log.Info("ended", "everything uploaded", cerr == nil && all)
+}
+
+// disconnect ends the connection to the kernel if programs still use the drive. The end of
+// this process does that too, but not while the kernel waits for one of its answers.
+func (d *daemon) disconnect() {
+	if d.abort == nil {
+		return
+	}
+	defer d.abort.Close()
+	select {
+	case <-d.gone:
+	default:
+		if _, err := d.abort.WriteString("1"); err != nil {
+			d.Log.Warn("end the connection to the kernel", "err", err)
+		}
+	}
 }
 
 // watchUploads keeps d.uploads up to date until stop is called.
@@ -485,7 +531,7 @@ func (d *daemon) serve(ctx context.Context) (stop func(), err error) {
 	end := make(chan struct{})
 	go s.watch(end)
 	// So that a command finds it even if the ospacefs that has started this was killed.
-	if err := daemonctl.Announce(d.Space, path); err != nil {
+	if err := daemonctl.Announce(d.Space, path, d.id); err != nil {
 		d.Log.Warn("enter the socket into the registry", "err", err)
 	}
 	d.Start.send(control.StartEvent{Ready: &control.Ready{MountPoint: d.MountPoint, Socket: path, AdminAddr: d.AdminAddr}})

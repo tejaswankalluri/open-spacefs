@@ -238,6 +238,10 @@ func (d *daemon) sync(ctx context.Context, r *replies, wait time.Duration) {
 	for {
 		select {
 		case err := <-done:
+			if n := d.notSaved(); len(n) > 0 {
+				r.fail(messages.SomeNotSaved(d.Space, n))
+				return
+			}
 			st := d.status()
 			if err == nil {
 				// Somebody may have saved more since. What this is about is uploaded.

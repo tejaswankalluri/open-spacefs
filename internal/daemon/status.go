@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -134,15 +135,44 @@ func (d *daemon) event(e ingest.Event) {
 	defer d.mu.Unlock()
 	d.fresh = append(d.fresh, freshEvent{time.Now(), e})
 	d.fresh = d.fresh[max(0, len(d.fresh)-maxEvents):]
-	select {
-	case d.eventing <- struct{}{}:
-	default:
-	}
+	d.write()
 }
 
 type freshEvent struct {
 	at time.Time
 	ingest.Event
+}
+
+// notSaved returns the files that no sync has named yet.
+func (d *daemon) notSaved() []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d.named(ctx)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := d.unsaved
+	d.unsaved = nil
+	return out
+}
+
+// happened adds an event, unless it is there already: some come twice.
+func (d *daemon) happened(e control.Event) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if n := len(d.events); n > 0 && d.events[n-1].Path == e.Path && d.events[n-1].Message.Code == e.Message.Code && e.At.Sub(d.events[n-1].At) <= time.Minute {
+		return
+	}
+	d.events = append(d.events, e)
+	d.events = slices.Clone(d.events[max(0, len(d.events)-maxEvents):])
+	d.write()
+}
+
+// write makes writeEvents write.
+func (d *daemon) write() {
+	select {
+	case d.eventing <- struct{}{}:
+	default:
+	}
 }
 
 // named moves the new events to those that status shows, with their paths.
@@ -158,13 +188,19 @@ func (d *daemon) named(ctx context.Context) {
 		if path != "" {
 			path = d.drive.PathOf(ctx, e.Parent, e.Name)
 		}
-		m := messages.WentElsewhere(path, e.Kind == ingest.Conflict, e.Err)
+		d.happened(control.Event{At: e.at, Path: path, Message: messages.WentElsewhere(path, e.Kind == ingest.Conflict, e.Err)})
+	}
+	lost := d.lost()
+	for _, id := range slices.Sorted(maps.Keys(lost)) {
+		path := d.drive.PathOfFile(ctx, id)
+		if path == "" {
+			path = "a file"
+		}
+		d.Log.Error("what a program has written through a memory map is not saved", "path", path, "err", lost[id])
+		d.happened(control.Event{At: time.Now(), Path: path, Message: messages.NotSaved(errors.Is(lost[id], drive.ErrClosed), lost[id])})
 		d.mu.Lock()
-		n := len(d.events)
-		// It can come twice.
-		if n == 0 || d.events[n-1].Path != path || d.events[n-1].Message.Code != m.Code || e.at.Sub(d.events[n-1].At) > time.Minute {
-			d.events = append(d.events, control.Event{At: e.at, Path: path, Message: m})
-			d.events = slices.Clone(d.events[max(0, len(d.events)-maxEvents):])
+		if !slices.Contains(d.unsaved, path) {
+			d.unsaved = append(d.unsaved, path)
 		}
 		d.mu.Unlock()
 	}
@@ -173,14 +209,14 @@ func (d *daemon) named(ctx context.Context) {
 // writeEvents keeps them for the next daemon. It returns after d.ended.
 func (d *daemon) writeEvents() {
 	write := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		d.named(ctx)
+		cancel()
 		select {
 		case <-d.eventing:
 		default:
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		d.named(ctx)
-		cancel()
 		d.mu.Lock()
 		events := slices.Clone(d.events)
 		d.mu.Unlock()

@@ -96,6 +96,11 @@ func noDaemon(space string) error {
 		return err
 	case e == nil || !e.Running():
 		return nil
+	}
+	if err := e.Stuck(); err != nil {
+		return err
+	}
+	switch {
 	case !e.wasReady():
 		return messages.NotReady(space, e.PID)
 	case e.Finishing():

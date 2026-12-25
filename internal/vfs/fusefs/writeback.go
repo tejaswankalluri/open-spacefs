@@ -19,6 +19,25 @@ func (fs *FS) writes(h fuseops.HandleID, id fuseops.InodeID, flags uint32) {
 	fs.writers[h] = id
 }
 
+func (fs *FS) lose(id uint64, err error) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.lost[id] == nil {
+		fs.lost[id] = err
+	}
+}
+
+// Lost returns the files, by ID, for which something was not saved that programs have
+// written through a memory map, since the last call. The kernel does not send it again,
+// and tells the program only if that asks, with msync, fsync or close.
+func (fs *FS) Lost() map[uint64]error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	out := fs.lost
+	fs.lost = map[uint64]error{}
+	return out
+}
+
 // WriteBack makes the kernel send what programs have written through a memory map until
 // now. The Drive has it when WriteBack returns nil. It works also after the mount was taken
 // away from its folder while programs still use it.
@@ -28,7 +47,14 @@ func (fs *FS) writes(h fuseops.HandleID, id fuseops.InodeID, flags uint32) {
 // makes it send what has changed there first, and it waits for the answers. syncfs(2) does
 // not wait for them on a FUSE mount.
 //
-// If ctx ends, the kernel may still be at it.
+// WriteBack does not know whether the Drive could save all of it: that says Lost.
+//
+// If ctx ends, the kernel may still be at it. A process must not end then without
+// ending the connection too: its thread would wait for good in the kernel, with all files
+// and locks of the process. The same is true for the notifier.
+//
+// Tested with Linux 7.0. Before about 6.15 the kernel copied such pages before it sent them,
+// and may not wait here for those that it was already sending.
 func (fs *FS) WriteBack(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

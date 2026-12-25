@@ -103,3 +103,31 @@ func Unusable(drive string, reason error) Message {
 		Detail: reason.Error(),
 	}
 }
+
+// NotSaved is for a file that a program has changed through a memory map. The kernel saves
+// that later by itself, so the program does not learn that it has failed.
+func NotSaved(unmounted bool, reason error) Message {
+	m := Message{
+		Code:   "not-saved",
+		Text:   "Not all that a program has changed in it could be saved.",
+		Next:   "Save it again in that program.",
+		Detail: reason.Error(),
+	}
+	if unmounted {
+		m.Text = "A program was still changing it when the drive was unmounted. The last changes were not saved."
+	}
+	return m
+}
+
+// SomeNotSaved is for a sync that has found such files.
+func SomeNotSaved(drive string, paths []string) *Error {
+	names := strings.Join(paths[:min(len(paths), 5)], ", ")
+	if n := len(paths) - 5; n > 0 {
+		names += fmt.Sprintf(" and %d more", n)
+	}
+	return &Error{Message{
+		Code: "some-not-saved",
+		Text: "Not all that programs have changed could be saved: " + names,
+		Next: "Save these files again in their programs, then run the same command again. The reason is in: ospacefs logs " + drive,
+	}}
+}

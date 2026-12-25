@@ -28,6 +28,7 @@ type Entry struct {
 	MountPoint string    `json:"mountpoint"`
 	AdminAddr  string    `json:"admin_addr"`
 	Socket     string    `json:"socket,omitempty"` // only for FormatNew
+	Device     string    `json:"device,omitempty"` // of the mount, see release
 	Folder     string    `json:"folder,omitempty"` // the ID of localstate; two buckets can have drives of one name
 	LogPath    string    `json:"log_path"`
 	StartedAt  time.Time `json:"started_at"`
@@ -243,8 +244,21 @@ func isMountPointIn(abs, mountOutput string) bool {
 	if strings.Contains(mountOutput, " on "+abs+" ") {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil && resolved != abs {
-		return strings.Contains(mountOutput, " on "+resolved+" ")
+	// Not EvalSymlinks: it asks the folder itself, and a dead mount may never answer. What
+	// is not in the list can be asked.
+	for range 10 {
+		abs = resolved(abs)
+		if strings.Contains(mountOutput, " on "+abs+" ") {
+			return true
+		}
+		to, err := os.Readlink(abs)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(to) {
+			to = filepath.Join(filepath.Dir(abs), to)
+		}
+		abs = to
 	}
 	return false
 }

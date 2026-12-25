@@ -65,6 +65,9 @@ func (c *UnmountCmd) unmountNew(ctx *Context, e *daemonctl.Entry) error {
 		return c.unmounted(ctx, e, st)
 	}
 	if e.Running() {
+		if err := e.Stuck(); err != nil {
+			return err
+		}
 		err := e.Call(run, control.Request{Call: control.CallStop, Wait: c.Wait}, ctx.progress(e.Space), &st)
 		if errors.Is(err, daemonctl.ErrNoAnswer) && ended(run, e, 2*time.Second) {
 			err, st = nil, control.Status{}

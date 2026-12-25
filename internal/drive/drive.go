@@ -1083,6 +1083,22 @@ func (d *Drive) PathOf(ctx context.Context, parent uint64, name string) string {
 	return e.path(d.numbered(ctx, e), metalog.Place{Parent: parent, Name: name})
 }
 
+// PathOfFile is like PathOf for the file with an ID, as far as it is known where that is.
+func (d *Drive) PathOfFile(ctx context.Context, id uint64) string {
+	d.mu.Lock()
+	n := d.ids[id]
+	if n == nil {
+		d.mu.Unlock()
+		return ""
+	}
+	p := n.place
+	d.mu.Unlock()
+	if p.Name == "" {
+		return ""
+	}
+	return d.PathOf(ctx, p.Parent, p.Name)
+}
+
 func kick(c chan struct{}) {
 	select {
 	case c <- struct{}{}:

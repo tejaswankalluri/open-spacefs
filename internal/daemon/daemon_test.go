@@ -31,7 +31,8 @@ func TestFinishWithoutHandOver(t *testing.T) {
 		d := &daemon{
 			Options: Options{Space: "photos", Backend: b, Log: slog.New(slog.DiscardHandler)},
 			gone:    make(chan struct{}), term: make(chan struct{}), now: make(chan struct{}), ended: make(chan struct{}),
-			notices: map[string]messages.Message{},
+			notices: map[string]messages.Message{}, eventing: make(chan struct{}, 1),
+			lost: func() map[uint64]error { return nil },
 			writeBack: func(context.Context) error {
 				if slow {
 					return context.DeadlineExceeded

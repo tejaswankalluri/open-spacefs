@@ -295,3 +295,16 @@ const databases = `Programs with a database (mail programs, photo catalogues, ac
 browser profiles, virtual machines): never open them on two computers at once. Close the
 program, run "ospacefs sync {drive}", wait for "Everything is uploaded", and only then open
 it on the other computer. Two open copies can damage the data of the program.`
+
+// Stuck is for a daemon that was killed and cannot end, as the kernel waits for its answer.
+func Stuck(drive string, pid int, abort string) *Error {
+	next := "Restart this computer. Everything that was saved is kept."
+	if abort != "" {
+		next = fmt.Sprintf("Run this, as root if need be: echo 1 > %s. If that does not help, restart this computer. Everything that was saved is kept.", abort)
+	}
+	return &Error{Message{
+		Code: "stuck",
+		Text: fmt.Sprintf("The ospacefsd of %q was killed, but it cannot end (process %d): the system waits for an answer from it. Programs that use the drive may hang too.", drive, pid),
+		Next: next,
+	}}
+}

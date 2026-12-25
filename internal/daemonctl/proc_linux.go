@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -53,4 +54,30 @@ func readProc(pid int, name string) (string, error) {
 		return "", errGone
 	}
 	return string(b), err
+}
+
+// systemProcKilled reports whether the process has been killed, or ends, and still has a
+// thread that did not notice. Nothing can keep it from ending then.
+func systemProcKilled(pid int) bool {
+	threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+	if err != nil {
+		return false
+	}
+	for _, t := range threads {
+		status, err := readProc(pid, "task/"+t.Name()+"/status")
+		if err != nil {
+			continue
+		}
+		for line := range strings.Lines(status) {
+			name, value, _ := strings.Cut(line, ":")
+			if name != "SigPnd" && name != "ShdPnd" {
+				continue
+			}
+			set, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+			if err == nil && set&(1<<(syscall.SIGKILL-1)) != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }

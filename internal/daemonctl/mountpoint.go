@@ -58,6 +58,9 @@ func (e *Entry) CleanUp() error {
 	if ok, err := e.running(); err != nil {
 		return err
 	} else if ok {
+		if err := e.Stuck(); err != nil {
+			return err
+		}
 		return messages.StillRunning(e.Space, e.PID, e.wasReady())
 	}
 	return e.remove(func() error {
@@ -120,7 +123,12 @@ func mountedAt(dir string) (ours, mounted bool, err error) {
 	if err != nil || at == nil {
 		return false, false, err
 	}
-	return from[0] == "fuse.ospacefs" || from[0] == "fuse" && from[1] == "ospacefs", true, nil
+	return isOurs(from), true, nil
+}
+
+// isOurs looks at the type and the source of a mount.
+func isOurs(from []string) bool {
+	return len(from) >= 2 && (from[0] == "fuse.ospacefs" || from[0] == "fuse" && from[1] == "ospacefs")
 }
 
 // MountID names what is mounted at dir now. Another mount there has another name, as
@@ -133,17 +141,23 @@ func MountID(dir string) (string, error) {
 	return at[0] + " " + at[2], nil // the number of the mount and that of its device
 }
 
-// topMount looks for the last mount at dir, which is the one that can be seen. It returns
-// the two parts of its line, or nil.
-func topMount(dir string) (at, from []string, err error) {
+// resolved returns the name of dir in the list of mounts.
+func resolved(dir string) string {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return nil, nil, err
+		return dir
 	}
 	// The folder itself may not answer any more, but the one above it does.
 	if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
 		abs = filepath.Join(parent, filepath.Base(abs))
 	}
+	return abs
+}
+
+// topMount looks for the last mount at dir, which is the one that can be seen. It returns
+// the two parts of its line, or nil.
+func topMount(dir string) (at, from []string, err error) {
+	abs := resolved(dir)
 	data, err := os.ReadFile(mountInfo)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot tell what is mounted at %s: %w", dir, err)
