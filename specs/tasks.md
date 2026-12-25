@@ -416,9 +416,12 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   the look at the fence in the old path. Whoever has an old drive mounts both and copies the
   files. Kept: old programs must refuse a v3 drive, `rescue` and reading out a damaged v3
   drive, the soaks and the live run, now before real files are copied to a v3 drive.
-- [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.** Also
-  `internal/importer` (9,600 lines), unused since the decision against a migration; first check
-  what `internal/messages` and the fence for old programs still need of it.
+- [ ] T6-17 Remove what v3 replaces. **Approved by the owner 2026-12-25.** In two parts:
+  1. Now: `internal/importer` and its texts. The fence, which makes old programs refuse a v3
+     drive, moves into a package of its own first.
+  2. Only when v3 has replaced it in daily use: the v1/v2 write paths and the old cache
+     (`pipeline`, `vfs/writes`, `vfs/nfs`, `fscore`, `cache`, `meta`). Until then it is the
+     version that the owner uses, and macOS has no other.
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
 macOS code must keep compiling. v3 stays off by default there until tested on a real Mac.
