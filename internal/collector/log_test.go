@@ -12,6 +12,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -147,6 +148,47 @@ func TestSleepsWhileTruncating(t *testing.T) {
 		o.Store.Backend = b
 		if _, err := open(t, o).Run(ctx, Order{Act: true}); errors.Is(err, metalog.ErrClock) {
 			t.Errorf("at %d: %v", at, err)
+		}
+		w.wellRead()
+	}
+}
+
+// TestSleepsWhileOthersWork: the machine sleeps before any request of a run that has all
+// kinds of steps to do. Another one takes over, makes checkpoints and deletes what is old.
+// The space is healthy, and no error may sound like damage.
+func TestSleepsWhileOthersWork(t *testing.T) {
+	slept := false
+	for at := 0; at == 0 || slept; at++ {
+		w, m, _ := daily(t, 142, 14)
+		lost := w.lost(pack.KindData)
+		o := m.options(w.b)
+		run(t, open(t, o), Order{Act: true})
+		w.floors[w.storedRoot().LogFloor] = w.now()
+		for range 7 {
+			w.ahead += 2*day + time.Minute
+			i, _ := m.file("removed", 1)
+			m.remove(i)
+			w.write()
+		}
+		slept = false
+		o.Store.Backend = &actor{reader: &reader{w: w, at: at, do: func() {
+			slept = true
+			other := w.machines[1]
+			other.catchUp()
+			for range 6 {
+				w.ahead += day + time.Minute
+				other.file("b", 1)
+				w.write()
+				run(t, open(t, other.options(w.b)), Order{Act: true, TakeLease: true})
+			}
+		}}}
+		o.Checkpoint = func(context.Context) error { return nil }
+		_, err := open(t, o).Run(ctx, Order{Act: true})
+		if err != nil && !isTurnedAway(err) && !errors.Is(err, metalog.ErrRootChanged) && !errors.Is(err, metalog.ErrNeedCheckpoint) {
+			t.Errorf("at %d: %v", at, err)
+		}
+		if !slept && w.state(lost) != metalog.PackBarred {
+			t.Error("this test needs a pack to bar")
 		}
 		w.wellRead()
 	}

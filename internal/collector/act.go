@@ -267,13 +267,22 @@ func (c *Collector) bar(ctx context.Context, p *permit, plan *Plan, steps []Step
 	if len(adds) == 0 {
 		return err
 	}
-	root, herr := c.hold(ctx, plan.LogID, false, true)
-	if herr != nil {
-		return errors.Join(err, herr)
-	}
-	named, lerr := c.named(ctx, root)
-	if lerr != nil {
-		return errors.Join(err, lerr)
+	var named map[pack.ID]bool
+	for n := 1; ; n++ {
+		root, herr := c.hold(ctx, plan.LogID, false, true)
+		if herr != nil {
+			return errors.Join(err, herr)
+		}
+		var lerr error
+		if named, lerr = c.named(ctx, root); lerr == nil {
+			break
+		}
+		// If the machine slept, there is a new checkpoint by now, and the packs of this one
+		// are deleted. Then the next round finds it. If they are missing in the present one,
+		// that is damage.
+		if n == tries || !errors.Is(lerr, checkpoint.ErrGone) {
+			return errors.Join(err, fmt.Errorf("collector: read the lists of the checkpoint: %w", lerr))
+		}
 	}
 	var ops []metalog.Op
 	for _, a := range adds {
