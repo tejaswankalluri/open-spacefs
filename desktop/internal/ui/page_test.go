@@ -9,7 +9,7 @@ import (
 const manySpaces = `{"mounts":[
  {"space":"photos","alive":true,"mountpoint":"/home/me/OpenSpaceFS/photos","status":{"online":true,"pending":0}},
  {"space":"documents","alive":true,"mountpoint":"/home/me/OpenSpaceFS/documents","status":{"online":true,"pending":14}},
- {"space":"notes","alive":true,"mountpoint":"/home/me/OpenSpaceFS/notes","status":{"online":true,"pending":1,"needs_you":[{"code":"cannot-upload","text":"A change of \"Plan.odt\" cannot be uploaded. It is kept on this computer.","next":"Keep a copy of the file somewhere else. Mounting the space again tries it once more."}]}},
+ {"space":"notes","alive":true,"mountpoint":"/home/me/OpenSpaceFS/notes","status":{"online":true,"pending":1,"needs_you":[{"code":"cannot-upload","text":"A change of \"Plan.odt\" cannot be uploaded. It is kept on this computer.","next":"To save a copy or to give it up, see: ospacefs changes list notes"}]}},
  {"space":"videos","alive":true,"mountpoint":"/home/me/OpenSpaceFS/videos","status":{"online":false,"pending":3}}]}`
 
 const manySizes = `{"spaces":["archive-2024","documents","music","notes","photos","videos"],"sizes":{
