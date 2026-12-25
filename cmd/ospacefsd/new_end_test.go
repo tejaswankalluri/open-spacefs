@@ -384,12 +384,14 @@ func TestV3MemoryMap(t *testing.T) {
 		b.SetDown(true)
 		must(t, syscall.Kill(c.entry().PID, syscall.SIGTERM))
 		eventually(t, "the unmount", 10*time.Second, func() bool { return !c.isMounted() })
-		copy(m, "THIRD!")
-		time.Sleep(time.Second)
+		for i := range 40 { // for longer than the daemon needs to ask the kernel once
+			copy(m, fmt.Sprintf("no. %2d", i))
+			time.Sleep(100 * time.Millisecond)
+		}
 		b.SetDown(false)
 		c.wantEnd(25 * time.Second)
 		end()
-		again(t, c, "THIRD!")
+		again(t, c, "no. 39")
 	})
 }
 
