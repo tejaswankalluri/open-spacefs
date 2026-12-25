@@ -543,6 +543,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   stops when the drive becomes held; no `x.Close()` with `d.mu` held; waiting renames and
   removals behind a full write log can be cancelled; tests for the planted mistakes 02, 03, 04,
   05, 16, 17 and 18 of the review.
+- [ ] T6-D23 Follow-ups for `internal/vfs/fusefs` from its review. After T6-15.
+  Reading only the start of many files (previews) fetches far more than it uses: 182 MiB for
+  3 MiB with 24 files; dates outside 1678 to 2262 are stored wrong; new folders don't inherit
+  setgid; one slow read can delay all notifications; `trydrive` leaves a dead mount when its
+  terminal is closed. Not tested yet: other users, retries of the notifier, memory with many
+  open files, 100,000 files after a restart.
 - [ ] T6-D22 Today's version: if the answer of the bucket to a rename or truncate is lost, the
   program hears of a failure although the bucket has changed, and the drive then shows
   something else than the bucket (`internal/vfs/writes`). Look again before giving up. v3 does
