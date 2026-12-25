@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,13 +154,15 @@ func TestDeletedFileGoes(t *testing.T) {
 					t.Fatal(err)
 				}
 				a.flush()
+				was := a.bucket.Keys("spaces/photos/v3/packs/")
+				i := slices.IndexFunc(was, func(k string) bool { o, _, _ := a.bucket.Get(k); return o.Size > size })
 				now, hours := 0, 0
-				for ; a.stored() > size; hours++ {
+				for ; len(a.bucket.Keys(was[i])) > 0; hours++ {
 					if hours > 100*24 {
 						t.Fatal("it does not go")
 					}
 					a.passOn(time.Hour, c.on)
-					if now == 0 && a.status().Cleanup.AtOnce >= size {
+					if s, _, _ := a.drive.CollectorStatus(); now == 0 && s.Last.AtOnce >= size {
 						now = hours + 1
 					}
 				}
