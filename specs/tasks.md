@@ -654,8 +654,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   files, 75 MB: `npm install` 19.3 s on the drive, 17.6 s on the local disk; build 9.4 s and
   7.3 s. On an empty second computer the first build takes 192 s, with about 220 reads one after
   the other, the next one 11 s. `readpath.WarmUp` does it with few requests and is tested, but
-  the drive never calls it. Decide what starts it (a few small files read from one folder) and
-  what stops it (size, cache, free tier).
+  the drive never calls it. Better, by the
+  author of T6-15: after the second miss in the same pack fetch the whole pack (16 MiB at most);
+  its footer lists hash, place and length, and the cache finds chunks by hash. The files of this
+  build lie in at most about 20 packs. It needs a limit for scattered reads, must not push
+  out what is in use, and the file asked for must not wait for the whole pack.
 - [ ] T6-D34 Limits seen with npm, for the README: no hard links (EPERM; esbuild falls back to its
   start script); a file watcher does not notice changes of another computer, the files are
   right. Later: can the kernel be told so that inotify reports them?
