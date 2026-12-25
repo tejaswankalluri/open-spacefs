@@ -26,6 +26,9 @@ type MountOpts struct {
 	// Timeout is how long the daemon may take without a word. The default is
 	// control.Silence.
 	Timeout time.Duration
+	// Careful is for drives of the new format: never unmount anything from the
+	// MountPoint but the remains of a dead daemon.
+	Careful bool
 	// OnEvent, if set, is told what the daemon does and warns about.
 	OnEvent func(control.StartEvent)
 }
@@ -97,7 +100,11 @@ func startNew(ctx context.Context, opts MountOpts) (*starting, error) {
 	if err := deleteEntry(opts.Space); err != nil {
 		return nil, err
 	}
-	if err := PrepareMountPoint(opts.MountPoint); err != nil {
+	prepare := PrepareMountPoint
+	if opts.Careful {
+		prepare = prepareCarefully
+	}
+	if err := prepare(opts.MountPoint); err != nil {
 		return nil, err
 	}
 	c, err := start(opts)
