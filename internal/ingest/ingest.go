@@ -66,6 +66,7 @@ type Ingest struct {
 	unsaved bool
 	// aside counts the inodes that were set aside by Open. asideErr says why.
 	aside     int
+	asides    []*asideFile
 	asideSize demand
 	asideErr  error
 

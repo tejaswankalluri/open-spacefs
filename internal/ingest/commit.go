@@ -1072,6 +1072,12 @@ func (g *Ingest) formGroup() {
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.unsaved {
+		// Something was given up just now (Discard). What comes after it must not be sent
+		// before that is stored: the next process would have it in front of that again.
+		kick(g.commit)
+		return
+	}
 	if g.stream.IsZero() {
 		// It has to be stored before its first use; the group is synced as a whole.
 		id := metalog.NewID()

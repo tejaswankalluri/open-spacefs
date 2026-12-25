@@ -281,6 +281,16 @@
 // was replaced by another machine, and the collector has deleted the old version since.
 // The State says so, once the store does not have the pack (build.gone).
 //
+// # Giving up
+//
+// What is parked or set aside stays until the user decides. Kept lists it, one entry per
+// file. Save writes what is there of a file to somewhere else, and says what is missing.
+// Discard ends the changes, and only those whose IDs it gets: an ID is made of the records,
+// so a change that has grown since the user saw the list has another one. It works as if
+// the log had refused the changes, and writes no new kind of record, only that the old ones
+// are done. Until that is stored nothing is sent, or the next process would have the given
+// up ones before something that is in the log already.
+//
 // # Requests
 //
 // Object storage charges for each request, and all machines of an owner share one

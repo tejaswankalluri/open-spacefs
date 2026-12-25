@@ -223,13 +223,6 @@ func (d *Drive) event(ev ingest.Event) {
 		d.touchPlace(metalog.Place{Parent: ev.Parent, Name: ev.Name}, ev.NewIno)
 		d.changed(d.around(ev.Ino, ev.NewIno))
 	}
-	if ev.Kind == ingest.Parked {
-		d.mu.Lock()
-		if len(d.parked) < maxParked {
-			d.parked[parkedKey{ev.Ino, ev.Name, ev.Op}] = ev
-		}
-		d.mu.Unlock()
-	}
 	kick(d.keep)
 	if ev.Kind == ingest.Conflict && ev.Op == "create" && d.asked(ev) {
 		// It is where it should be. Only it has another number, which for a file means that

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -54,15 +56,18 @@ func (c *collector) delete(ids map[pack.ID]bool, forget bool) {
 	}
 }
 
-// packsOf returns the packs of a file in the top folder.
-func (c *collector) packsOf(name string) map[pack.ID]bool {
+// packsOf returns the packs of a file.
+func (c *collector) packsOf(path string) map[pack.ID]bool {
 	c.t.Helper()
 	ids := map[pack.ID]bool{}
 	ok(c.t, c.log.CatchUp(bg))
 	ok(c.t, c.st.View(bg, func(v metalog.View) error {
-		ino, err := v.Child(metalog.RootIno, name)
-		if err != nil {
-			return err
+		ino := uint64(metalog.RootIno)
+		for _, name := range strings.Split(path, "/") {
+			var err error
+			if ino, err = v.Child(ino, name); err != nil {
+				return err
+			}
 		}
 		x, err := v.Content(ino)
 		if err != nil {
@@ -167,5 +172,112 @@ func TestOldPartsGone(t *testing.T) {
 				return nil
 			})
 		})
+	}
+}
+
+// TestSaveAndDiscard: a change that cannot be uploaded is saved to a local folder and then
+// given up.
+func TestSaveAndDiscard(t *testing.T) {
+	const path = "Taxes/old/2026.ods"
+	b := newStore()
+	f := &flaky{Backend: b}
+	conf := testConfig(f, t.TempDir())
+	m := boot(t, conf)
+	ok(t, m.mkdir("Taxes"))
+	ok(t, m.mkdir("Taxes/old"))
+	ok(t, m.put(path, strings.Repeat("0123456789abcdef", 1<<16)))
+	m.flush()
+	o := boot(t, testConfig(b, t.TempDir()))
+	gc := newCollector(t, b)
+	packs := gc.packsOf(path)
+	m.halt(0)
+	conf.CacheDir = t.TempDir()
+	m = boot(t, conf)
+	f.down.Store(true)
+	h, err := m.open(path, Flags{Write: true})
+	ok(t, err)
+	_, err = h.WriteAt(bg, []byte("changed"), 5000)
+	ok(t, err)
+	ok(t, h.Close())
+	ok(t, o.put(path, "theirs"))
+	o.flush()
+	gc.delete(packs, false)
+	a, err := m.Resolve(bg, path) // a program knows the file from before
+	ok(t, err)
+	f.down.Store(false)
+	eventually(t, "the change to be parked", func() error {
+		if s := m.Status(bg); len(s.Parked) != 1 || s.Parked[0].Path != path {
+			return fmt.Errorf("%+v", s.Parked)
+		}
+		return nil
+	})
+	ok(t, m.rename("Taxes", "Money"))
+	all, err := m.Parked(bg)
+	ok(t, err)
+	if len(all) != 1 || all[0].Path != "Money/old/2026.ods" || !all[0].HasData || all[0].Size != 1<<20 || all[0].New {
+		t.Fatalf("%+v", all)
+	}
+	id := all[0].ID
+
+	dir := t.TempDir()
+	mine := filepath.Join(dir, "2026.ods")
+	ok(t, os.WriteFile(mine, []byte("mine"), 0o600))
+	files := func() (names []string) {
+		es, err := os.ReadDir(dir)
+		ok(t, err)
+		for _, e := range es {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+	for _, x := range [][2]string{{id, filepath.Join(dir, "nowhere")}, {id, mine}, {"", dir}, {"all", dir}} {
+		if s, err := m.SaveParked(bg, x[0], x[1]); err == nil || s.File != "" {
+			t.Errorf("%q: %+v", x, s)
+		}
+	}
+	eq(t, "files", strings.Join(files(), "|"), "2026.ods")
+	s, err := m.SaveParked(bg, id, dir)
+	ok(t, err)
+	eq(t, "files", strings.Join(files(), "|"), "2026 (2).ods|2026 (2).ods missing.txt|2026.ods")
+	got, err := os.ReadFile(s.File)
+	ok(t, err)
+	want := make([]byte, 1<<20)
+	copy(want[5000:], "changed")
+	eq(t, "what was saved", string(got) == string(want), true)
+	text, err := os.ReadFile(s.List)
+	ok(t, err)
+	if len(s.Missing) != 2 || !strings.Contains(string(text), "5000 bytes from byte 0 on: ") || !strings.Contains(string(text), "1043569 bytes from byte 5007 on: ") {
+		t.Errorf("%+v\n%s", s.Missing, text)
+	}
+	was, err := os.ReadFile(mine)
+	ok(t, err)
+	eq(t, "the file that was there", string(was), "mine")
+
+	h, err = m.open("Money/old/2026.ods", Flags{Write: true})
+	ok(t, err)
+	if err := m.DiscardParked(bg, id); !errors.Is(err, ingest.ErrInUse) {
+		t.Errorf("a program has it open: %v", err)
+	}
+	ok(t, h.Close())
+	if err := m.DiscardParked(bg); err == nil {
+		t.Error("given up without a name")
+	}
+	ok(t, m.DiscardParked(bg, id))
+	for range 2 {
+		eq(t, "the file", m.mustGet("Money/old/2026.ods"), "theirs")
+		m.flush()
+		if s := m.Status(bg); len(s.Parked) != 0 || s.Upload.Parked != 0 || s.Upload.Pending != 0 {
+			t.Errorf("%+v", s)
+		}
+		if a.ID != 0 {
+			x, err := m.Stat(bg, a.ID)
+			ok(t, err)
+			eq(t, "the size for who knew it before", x.Size, 6)
+			a.ID = 0
+		}
+		m = m.again()
+	}
+	if err := m.DiscardParked(bg, id); !errors.Is(err, ingest.ErrNoSuchChange) {
+		t.Errorf("%v", err)
 	}
 }

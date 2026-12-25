@@ -303,8 +303,4 @@ func TestSyncDoesNotUpload(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("flush gave up after %v", d)
 	}
-	m.event(ingest.Event{Kind: ingest.Parked, Op: "write", Ino: 7, Name: "bad", Err: errDown})
-	if p := m.Status(bg).Parked; len(p) != 1 || p[0].Name != "bad" {
-		t.Fatalf("parked: %+v", p)
-	}
 }

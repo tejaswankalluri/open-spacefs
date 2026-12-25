@@ -796,7 +796,7 @@ func (r *replayer) report() {
 		}
 		names[e.id] = e.op
 	}
-	told := map[uint64]bool{}
+	told := map[uint64]Event{}
 	for _, e := range r.recs {
 		err := r.aside[e.id]
 		if e.id == 0 || err == nil {
@@ -804,10 +804,9 @@ func (r *replayer) report() {
 		}
 		g.asideSize.bytes += e.Length
 		g.asideSize.recs++
-		if told[e.id] {
+		if _, ok := told[e.id]; ok {
 			continue
 		}
-		told[e.id] = true
 		ev := Event{Kind: Parked, Op: "unreadable", Ino: e.id, NewIno: e.id, Err: err}
 		switch op := names[e.id].(type) {
 		case *info:
@@ -817,11 +816,11 @@ func (r *replayer) report() {
 			ev.Parent, ev.Name = g.callerIno(op.parent), op.name
 		}
 		g.lastErr = err
+		told[e.id] = ev
 		g.tell(ev)
 	}
-	if g.aside = len(told); g.aside > 0 {
-		g.asideErr = fmt.Errorf("ingest: changes of %d files are set aside: %w", g.aside, g.lastErr)
-	}
+	r.noteAsides(told)
+	g.countAside()
 }
 
 // note reports a record that is about no inode.

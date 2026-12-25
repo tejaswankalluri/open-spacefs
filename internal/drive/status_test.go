@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
-	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 )
 
@@ -25,21 +24,10 @@ func TestStatusDetails(t *testing.T) {
 	a, err := m.Resolve(bg, "Taxes/old")
 	ok(t, err)
 	ino := m.ids[a.ID].ino
-	m.event(ingest.Event{Kind: ingest.Parked, Op: "write", Ino: 1007, Parent: ino, Name: "2026.ods", Err: errDown})
-	m.event(ingest.Event{Kind: ingest.Parked, Op: "write", Ino: 1008, Parent: 999_999, Name: "lost", Err: errDown})
-	m.event(ingest.Event{Kind: ingest.Parked, Op: "commit", Err: errDown})
-	paths := func() string {
-		var s []string
-		for _, p := range m.Status(bg).Parked {
-			s = append(s, p.Path)
-		}
-		return strings.Join(s, "|")
-	}
-	eq(t, "paths", paths(), "|.../lost|Taxes/old/2026.ods")
 	eq(t, "the path of an event", m.PathOf(bg, ino, "2026.ods"), "Taxes/old/2026.ods")
 	eq(t, "the path in a folder that is not known", m.PathOf(bg, 999_999, "lost"), ".../lost")
 	ok(t, m.rename("Taxes", "Money"))
-	eq(t, "paths after a rename", paths(), "|.../lost|Money/old/2026.ods")
+	eq(t, "the path after a rename", m.PathOf(bg, ino, "2026.ods"), "Money/old/2026.ods")
 
 	eventually(t, "a check", func() error {
 		if s := m.Status(bg); s.Checked.At.IsZero() || s.Checked.Err != nil {

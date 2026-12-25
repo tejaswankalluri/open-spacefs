@@ -124,6 +124,22 @@ var table = []entry{
 		text: `The history of "{drive}" is damaged in the bucket, so it cannot be opened here.`,
 		next: "Do not delete anything. Copy the files that you can still open to another disk.",
 	}, {
+		code: "no-such-change", errs: []error{ingest.ErrNoSuchChange},
+		text: `No change of "{drive}" that cannot be uploaded has this ID. The file may have been changed or uploaded since.`,
+		next: "Look at the list again: ospacefs status {drive}",
+	}, {
+		code: "change-tied", errs: []error{ingest.ErrTied},
+		text: `Another change of "{drive}" belongs to this one, and would be given up with it.`,
+		next: "Name both of them. If a folder has other new files in it, delete those first. See the list: ospacefs status {drive}",
+	}, {
+		code: "not-stored", errs: []error{ingest.ErrNotStored},
+		text: "The change is given up, but this computer could not store that yet. It tries again. After a restart the change may be in the list once more.",
+		next: "Look at the list after a while: ospacefs status {drive}",
+	}, {
+		code: "change-in-use", errs: []error{ingest.ErrInUse},
+		text: "The file of this change is in use, so the change cannot be given up now.",
+		next: "Close the programs that have the file open, and try again.",
+	}, {
 		// It wraps the reason of the earlier one.
 		code: "change-waits", errs: []error{ingest.ErrWaits},
 		text: `A change in "{drive}" waits on this computer for an earlier one that cannot be uploaded.`, pending: true,
