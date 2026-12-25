@@ -107,12 +107,14 @@ func TestPageContrast(t *testing.T) {
 
 	// The switch goes before the system, and is remembered.
 	p.click("#open-settings")
+	p.has("Like the system")
+	p.picture("settings")
+	p.dark(true)
 	p.click(`#theme input[value="light"]`)
 	p.until(`getComputedStyle(document.body).backgroundColor === "` + day + `"`)
 	p.dark(false)
 	p.click(`#theme input[value="dark"]`)
 	p.until(`getComputedStyle(document.body).backgroundColor === "` + night + `"`)
-	p.picture("settings")
 	p.do("Page.reload", nil, nil)
 	p.has("No spaces yet")
 	if ground() != night {
