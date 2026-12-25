@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,44 @@ import (
 // ErrOtherDrive means that the space was deleted and made again. The local state,
 // with changes that may not be uploaded, belongs to the old one.
 var ErrOtherDrive = errors.New("drive: this is a different drive with the same name")
+
+// ErrNotAdmitted wraps what Config.Admit has returned.
+var ErrNotAdmitted = errors.New("drive: must not be used")
+
+// admit asks Config.Admit. Whatever it returns, nothing is sent; the question is only
+// whether the drive can be read and written until it is asked again.
+func (d *Drive) admit(ctx context.Context, e *engine) error {
+	ctx, cancel := context.WithTimeout(ctx, d.cfg.AdmitLimit)
+	defer cancel()
+	err := d.cfg.Admit(ctx, e.ns)
+	if err == nil {
+		return nil
+	}
+	var ne net.Error
+	var file *fs.PathError // a syscall.Errno is a net.Error too
+	if ctx.Err() != nil || store.IsTransient(err) || errors.As(err, &ne) && !errors.As(err, &file) {
+		return fmt.Errorf("drive: could not ask whether this drive may be used: %v", err)
+	}
+	return fmt.Errorf("%w: %w", ErrNotAdmitted, err)
+}
+
+// offline asks whether the drive may be used although Config.Admit has not agreed.
+func (d *Drive) offline(ctx context.Context, e *engine) error {
+	if d.cfg.Offline == nil {
+		if err := d.halted(); err != nil { // it is not the network
+			return fmt.Errorf("%w: %w", ErrNotAdmitted, err)
+		}
+		return fmt.Errorf("%w: This drive cannot be mounted without a network.", ErrNotAdmitted)
+	}
+	pos, err := e.db.Position(ctx)
+	if err == nil {
+		err = d.cfg.Offline(pos.LogID)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNotAdmitted, err)
+	}
+	return nil
+}
 
 // idFile says of which log Config.Dir is, so above all to which one the changes in
 // the write log belong. The namespace knows it too, but can get lost.
@@ -94,13 +134,17 @@ func isNewer(err error) bool {
 
 // held reports whether nothing may be sent to the store because of err. Other
 // errors for which the drive is halted are found again with each commit.
-func held(err error) bool { return isNewer(err) || errors.Is(err, ErrOtherDrive) }
+func held(err error) bool {
+	return isNewer(err) || errors.Is(err, ErrOtherDrive) || errors.Is(err, ErrNotAdmitted)
+}
 
 // problem describes err for the user. pending is -1 if it is not known.
 func (d *Drive) problem(err error, pending int) string {
 	switch {
 	case err == nil:
 		return ""
+	case errors.Is(err, ErrNotAdmitted): // the text is that of the caller
+		return strings.TrimPrefix(err.Error(), ErrNotAdmitted.Error()+": ")
 	case isNewer(err):
 		s := "This drive was changed by a newer version of ospacefs. Update it on this computer. "
 		switch pending {

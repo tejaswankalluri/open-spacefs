@@ -69,6 +69,7 @@ var actions = []struct {
 	act   Action
 	errno syscall.Errno
 }{
+	{ErrNotAdmitted, Stop, syscall.EROFS}, // first, as it wraps others
 	{ErrHalted, Answer, syscall.EROFS},
 	{ErrRepairing, Retry, syscall.EIO},
 

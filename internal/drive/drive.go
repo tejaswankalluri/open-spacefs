@@ -33,6 +33,25 @@ type Config struct {
 	Dir string
 	// CacheDir has the chunk cache, which can be deleted at any time. Dir/cache.
 	CacheDir string
+	// Admit is asked whether this drive may be used, each time the log has caught up
+	// for the first time after the local state was opened, and before anything that is
+	// pending is sent. v is the namespace, to be read only. After that the log catches
+	// up once more. If it returns an error at the start, Open fails with a StartError.
+	// Later, as after a start without network, the drive can only be read: nothing is
+	// sent, the write log stays, and Admit is asked again from time to time. An error
+	// of the network (store.IsTransient, net.Error) counts as having no network.
+	Admit func(ctx context.Context, v metalog.State) error
+
+	// AdmitLimit is how long Admit may take. 5 minutes.
+	AdmitLimit time.Duration
+
+	// Offline goes with Admit. Open asks it whether the drive may be used although Admit could not
+	// be asked, because the store does not answer. log is the ID of the log that the
+	// local state follows. So Admit can note for which one it has agreed. If Offline
+	// is nil and Admit is not, the answer is no. An error makes Open fail with a
+	// StartError. Admit is still asked as soon as the store answers.
+	Offline func(log metalog.ID) error
+
 	// OnEvent is told about conflicts and changes that were refused. It must not
 	// block, and an event may come twice.
 	OnEvent func(ingest.Event)
@@ -79,6 +98,7 @@ func (c *Config) defaults() {
 	set(&c.RepairWait, 30*time.Second)
 	set(&c.FlushLimit, 5*time.Minute)
 	set(&c.StartWait, 10*time.Second)
+	set(&c.AdmitLimit, 5*time.Minute)
 	set(&c.Upkeep, 15*time.Second)
 	if c.Policy == (checkpoint.Policy{}) {
 		c.Policy = checkpoint.DefaultPolicy
@@ -242,7 +262,16 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		}
 		return nil, err
 	}
-	if why := d.eng.bare; errors.Is(why, ErrOtherDrive) {
+	why := d.eng.bare
+	if h := d.halted(); errors.Is(h, ErrNotAdmitted) {
+		why = h
+	}
+	if cfg.Admit != nil && !d.eng.caught.Load() && !errors.Is(why, ErrOtherDrive) && !errors.Is(why, ErrNotAdmitted) {
+		if err := d.offline(ctx, d.eng); err != nil {
+			why = err
+		}
+	}
+	if errors.Is(why, ErrOtherDrive) || errors.Is(why, ErrNotAdmitted) {
 		n := d.eng.ing.Stats().Pending
 		d.eng.cancel()
 		d.shut(d.eng, nil)
@@ -438,7 +467,8 @@ func (d *Drive) follow(ctx context.Context, e *engine) error {
 }
 
 // connect catches up, for at most limit if that is not 0. The first time it also
-// finds out whether this drive may be used. Only then may ingest send anything.
+// finds out whether this drive may be used. Only then may ingest send anything. The
+// limit does not count for Config.Admit, which has its own.
 func (d *Drive) connect(ctx context.Context, e *engine, limit time.Duration) error {
 	follow := func() error {
 		fctx, cancel := ctx, context.CancelFunc(func() {})
@@ -470,6 +500,19 @@ func (d *Drive) connect(ctx context.Context, e *engine, limit time.Duration) err
 	if err := same(); err != nil {
 		return err
 	}
+	if d.cfg.Admit != nil {
+		if err := d.admit(ctx, e); err != nil {
+			return err
+		}
+		// That may have taken long, or written something.
+		if err := follow(); err != nil {
+			return err
+		}
+		if err := same(); err != nil {
+			return err
+		}
+	}
+	// Not before: a drive that was refused has to stay one that was never shown.
 	if err := os.Remove(filepath.Join(d.cfg.Dir, newMark)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

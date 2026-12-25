@@ -72,7 +72,7 @@ func (d *Drive) poll() {
 	}
 }
 
-// askLimit is for what ask wants from the store.
+// askLimit is for what ask wants from the store, without Config.Admit.
 const askLimit = 90 * time.Second
 
 // ask looks for new segments and whether the engine is all right.
@@ -116,7 +116,9 @@ func (d *Drive) ask() error {
 			return err
 		}
 	}
-	act, err := d.judge(ctx, err)
+	jctx, done := context.WithTimeout(e.ctx, askLimit) // Admit may have used up ctx
+	defer done()
+	act, err := d.judge(jctx, err)
 	if _, ok := e.ns.(Reloader); ok && act == Reload {
 		act = Reopen // which loads the checkpoint
 	}
