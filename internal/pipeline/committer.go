@@ -103,8 +103,14 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 		if err := blocks.Err(); err != nil {
 			return nil, err
 		}
+		stale := func() bool { return claims.stale(remote) }
+		if stale() {
+			continue // the machine has slept; compose uploads them again
+		}
 
-		if err := c.putManifest(ctx, man); err != nil {
+		if err := c.putManifest(ctx, man, stale); errors.Is(err, errStale) {
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 
@@ -124,8 +130,9 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 		c.gc.stored(man)
 		c.gc.Enqueue(s.Space(), sup)
 		for idx, fb := range fv.Blocks {
-			if fb.Key == "" { // was dirty at freeze time
-				if k, ok := keys[idx]; ok {
+			// It was dirty at freeze time, or it is the same, perhaps uploaded again.
+			if k := keys[idx]; fb.Key == "" || fb.Key == k {
+				if claims[k] != nil {
 					// A true return value means the block was rewritten while
 					// we committed; it stays dirty for the next round.
 					_ = s.markUploaded(idx, fb.Gen, claims[k])
@@ -162,11 +169,16 @@ func (c *Committer) compose(ctx context.Context, s *Session, fv *FrozenView,
 		fb, staged := fv.Blocks[idx]
 		if staged && fb.Key != "" && fb.Length == wantLen {
 			if cur := s.uploadedIfGen(idx, fb.Gen); cur != nil {
-				claims.add(cur)
-				out[idx] = cur.Key()
-				continue
+				stored := base != nil && idx < int64(len(base.Blocks)) && base.Blocks[idx].Key == cur.Key()
+				if stored || !cur.stale() {
+					claims.add(cur)
+					out[idx] = cur.Key()
+					continue
+				}
+				cur.Release()
 			}
-			// Rewritten or truncated after upload: treat as dirty data below.
+			// Rewritten or truncated after upload, or uploaded too long ago: treat as
+			// dirty data below.
 		} else if !staged && base != nil && idx < int64(len(base.Blocks)) &&
 			base.Blocks[idx].Len == wantLen {
 			// Untouched block fully covered by the committed version.
@@ -311,13 +323,18 @@ func (c *Committer) fetchManifest(ctx context.Context, s *Session) (*proto.Manif
 	return man, nil
 }
 
-func (c *Committer) putManifest(ctx context.Context, man *proto.Manifest) error {
+// putManifest stores man, but does not begin to once stale says so; nil never does.
+func (c *Committer) putManifest(ctx context.Context, man *proto.Manifest, stale func() bool) error {
 	var buf bytes.Buffer
 	if err := man.Encode(&buf); err != nil {
 		return err
 	}
 	key := proto.ManifestKey(man.Space, man.FileUUID)
-	err := c.b.Put(ctx, key, bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	var body io.Reader = bytes.NewReader(buf.Bytes())
+	if stale != nil {
+		body = &freshBody{bytes.NewReader(buf.Bytes()), stale}
+	}
+	err := c.b.Put(ctx, key, body, int64(buf.Len()))
 	c.gc.maybeStored(man) // after an error it can be there, too
 	if err != nil {
 		return fmt.Errorf("pipeline: put %s: %w", key, err)
