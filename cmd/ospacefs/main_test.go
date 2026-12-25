@@ -510,6 +510,15 @@ func TestCleanup(t *testing.T) {
 	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on. On ", " were left over", "Storage: ")
 	c.run(1, []string{"cleanup", "photos", "--clear-alarm", "x"}, "There is no such alarm")
 	c.run(0, []string{"cleanup", "photos", "--seen", "1"})
+	c.run(2, []string{"cleanup", "photos", "--now"}, "nobody can be asked here")
+	for answer, code := range map[string]int{"n\n": 1, "\n": 1} {
+		x := c.terminal("cleanup", "photos", "--now")
+		x.expect("It cannot be undone.")
+		x.expect("Delete it from photos now? [y/N] ")
+		x.send(answer)
+		x.expect("Nothing was deleted.")
+		x.end(code)
+	}
 	c.run(0, []string{"cleanup", "photos", "--off"}, "is off")
 	c.run(1, []string{"cleanup", "photos", "--take"}, "is switched off")
 	c.run(0, []string{"unmount", "photos"})
