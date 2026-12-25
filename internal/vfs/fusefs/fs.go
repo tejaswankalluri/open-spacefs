@@ -220,7 +220,7 @@ func (fs *FS) serve(octx context.Context, op any) (err error) {
 	defer cancel()
 	defer func() {
 		if r := recover(); r != nil { // one request is lost, not all open files
-			fs.o.Logger.Error("fuse: panic", "op", op, "panic", r)
+			fs.o.Logger.Error("fuse: panic", "op", opName(op), "panic", r)
 			err = syscall.EIO
 		}
 	}()
