@@ -401,7 +401,14 @@ func (s *server) flush(ctx context.Context, id fuseops.HandleID, closed bool) er
 	return fuseErr(s.writes.Flush(ctx, h.ent))
 }
 
+// SyncFile uploads the changes of the file, also those that came through another handle.
 func (s *server) SyncFile(ctx context.Context, op *fuseops.SyncFileOp) error {
+	s.mu.Lock()
+	h := s.files[op.Handle]
+	s.mu.Unlock()
+	if h != nil {
+		s.entryOf(h)
+	}
 	return s.flush(ctx, op.Handle, false)
 }
 

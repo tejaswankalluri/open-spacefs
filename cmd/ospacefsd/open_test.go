@@ -237,6 +237,28 @@ func TestOpenFileStaysTheSame(t *testing.T) {
 	r.wantFile(r.path("a"), []byte("second"))
 }
 
+// fsync means the file, not the handle.
+func TestSyncOfAnotherHandle(t *testing.T) {
+	r := newRig(t)
+	r.mount()
+	must(t, write(r.path("a"), noise(3000), false))
+	r.wantRun(0, []string{"unmount", testSpace}, "unmounted")
+	r.mount()
+	early := open(t, r.path("a"), os.O_RDONLY)
+	f := open(t, r.path("a"), os.O_RDWR)
+	defer f.Close()
+	data := noise(3001)
+	_, err := f.Write(data)
+	must(t, err)
+	r.b.set(true, 0)
+	if early.Sync() == nil {
+		t.Error("fsync reports success without a network")
+	}
+	r.b.set(false, 0)
+	must(t, early.Sync())
+	r.wantStored("a", data)
+}
+
 // rm and mv fail without a network. What another program has written to the file is still
 // there, and it hears the truth from fsync.
 func TestFailedRemoveOfOpenFile(t *testing.T) {
