@@ -51,7 +51,8 @@ type Options struct {
 	News   func(News)
 	Logger *slog.Logger
 
-	clock func() time.Time // of this machine, for tests
+	clock   func() time.Time // of this machine, for tests
+	planned func(*Plan)      // for tests
 }
 
 // Order says what Run may do.
@@ -66,6 +67,9 @@ type Order struct {
 // Report is what Run has done, also if it ends with an error.
 type Report struct {
 	Plan *Plan // the last one, nil if there was none
+
+	Deleted int   // objects
+	Freed   int64 // their bytes
 }
 
 // NewsKind says what a News is about.
@@ -251,6 +255,9 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 		return errors.Join(err, alarm)
 	}
 	rep.Plan = plan
+	if c.o.planned != nil {
+		c.o.planned(plan)
+	}
 	// Before anything is done: the waits are in here.
 	if err := c.update(func(f *file) { f.Memory, f.Last = mem, plan.Summary() }); err != nil {
 		return err
@@ -264,8 +271,10 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 	if !o.Act {
 		return nil
 	}
-	_, err = c.hold(ctx, plan.LogID, o.TakeLease, false)
-	return err
+	if _, err := c.hold(ctx, plan.LogID, o.TakeLease, false); err != nil {
+		return err
+	}
+	return c.act(ctx, plan, rep)
 }
 
 // sweep calls Sweep, and again if something came in between.

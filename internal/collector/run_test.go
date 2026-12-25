@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +18,7 @@ import (
 // options are for a Collector on this machine that works with b.
 func (m *machine) options(b store.Backend) Options {
 	return Options{
-		Store: checkpoint.Store{Backend: b, Space: testSpace}, Log: m.log, File: m.path(), Generation: "one", Rules: m.w.rules, clock: m.w.now,
+		Store: checkpoint.Store{Backend: b, Space: testSpace}, Log: m.log, File: m.path(), Generation: fmt.Sprint("n", m.state), Rules: m.w.rules, clock: m.w.now,
 		Checkpoint: func(ctx context.Context) error {
 			_, _, err := checkpoint.Write(ctx, checkpoint.Store{Backend: b, Space: testSpace}, checkpoint.WriteOptions{})
 			if errors.Is(err, checkpoint.ErrNothingNew) || errors.Is(err, checkpoint.ErrSuperseded) {
@@ -28,9 +29,20 @@ func (m *machine) options(b store.Backend) Options {
 	}
 }
 
+// memDir is a folder in memory if there is such a thing. The random worlds write the file
+// of a Collector many thousand times, which no disk needs to see.
+func memDir(t testing.TB) string {
+	dir, err := os.MkdirTemp("/dev/shm", "collector")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func (m *machine) path() string {
 	if m.dir == "" {
-		m.dir = m.w.t.TempDir()
+		m.dir = memDir(m.w.t)
 	}
 	return filepath.Join(m.dir, "collector.json")
 }
