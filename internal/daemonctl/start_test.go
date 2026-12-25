@@ -65,8 +65,9 @@ var acts = map[string]func(){
 		say(control.StartEvent{Warning: &messages.Message{Code: "old-files"}}, control.StartEvent{},
 			control.StartEvent{Ready: &control.Ready{Socket: "/run/x.sock"}})
 	},
-	"talks, then nothing": func() { say(step("open", 1)) },
-	"stubborn and silent": func() { signal.Ignore(syscall.SIGTERM) },
+	"ready without a socket": func() { say(control.StartEvent{Ready: &control.Ready{}}) },
+	"talks, then nothing":    func() { say(step("open", 1)) },
+	"stubborn and silent":    func() { signal.Ignore(syscall.SIGTERM) },
 }
 
 func TestStartFails(t *testing.T) {
@@ -141,7 +142,7 @@ func TestStartTalks(t *testing.T) {
 	if want := "[open1 check0 check1 check2 check3 old-files]"; fmt.Sprint(got) != want {
 		t.Errorf("events %v, want %s", got, want)
 	}
-	if saved, _ := LoadEntry("photos"); saved == nil || saved.Socket != "/run/x.sock" || *saved != *e {
+	if saved, _ := LoadEntry("photos"); saved == nil || saved.Socket != "/run/x.sock" || saved.Format != FormatNew || *saved != *e {
 		t.Errorf("saved %+v", saved)
 	}
 }
@@ -155,6 +156,9 @@ func TestStartIsCancelled(t *testing.T) {
 	_, err := SpawnAndWait(ctx, MountOpts{Space: "photos", MountPoint: at, OnEvent: func(control.StartEvent) {
 		if e, _ := LoadEntry("photos"); e != nil { // it is known from the beginning
 			pid = e.PID
+			if e.Format != FormatNew {
+				t.Errorf("format %q while it starts", e.Format)
+			}
 		}
 		cancel()
 	}})
@@ -169,5 +173,14 @@ func TestStartIsCancelled(t *testing.T) {
 	}
 	if left, _ := LoadEntry("photos"); left != nil {
 		t.Error("the entry is still there")
+	}
+}
+
+func TestReadyWithoutSocket(t *testing.T) {
+	at := fakeSystem(t)
+	t.Setenv(childEnv, "ready without a socket")
+	if e, err := SpawnAndWait(t.Context(), MountOpts{Space: "photos", MountPoint: at}); err == nil {
+		defer Unmount(e)
+		t.Error("mounted a drive that nobody can reach")
 	}
 }

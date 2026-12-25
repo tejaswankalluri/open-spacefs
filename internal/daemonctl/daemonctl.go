@@ -26,9 +26,33 @@ type Entry struct {
 	ProcStart  string    `json:"proc_start,omitempty"`
 	MountPoint string    `json:"mountpoint"`
 	AdminAddr  string    `json:"admin_addr"`
-	Socket     string    `json:"socket,omitempty"` // only of drives of the new format
+	Socket     string    `json:"socket,omitempty"` // only for FormatNew
 	LogPath    string    `json:"log_path"`
 	StartedAt  time.Time `json:"started_at"`
+	// Format is empty until the daemon has said what it is. Only one with FormatOld
+	// may be killed.
+	Format string `json:"format,omitempty"`
+}
+
+// What a daemon can be.
+const (
+	FormatOld = "old"
+	FormatNew = "v3"
+
+	formatUnknown = "unknown" // only in the file
+)
+
+func (e *Entry) decode(data []byte) error {
+	if err := json.Unmarshal(data, e); err != nil {
+		return err
+	}
+	switch e.Format {
+	case "":
+		e.Format = FormatOld
+	case formatUnknown:
+		e.Format = ""
+	}
+	return nil
 }
 
 // StateDir returns ~/.local/state/open-spacefs (XDG-style).
@@ -93,7 +117,7 @@ func LoadEntry(space string) (*Entry, error) {
 		return nil, err
 	}
 	var e Entry
-	if err := json.Unmarshal(data, &e); err != nil {
+	if err := e.decode(data); err != nil {
 		return nil, err
 	}
 	return &e, nil
@@ -101,6 +125,11 @@ func LoadEntry(space string) (*Entry, error) {
 
 // SaveEntry writes a registry entry.
 func SaveEntry(e *Entry) error {
+	if e.Format == "" { // builds that know only the old format leave it out
+		unknown := *e
+		unknown.Format = formatUnknown
+		e = &unknown
+	}
 	state, err := EnsureDirs()
 	if err != nil {
 		return err
@@ -149,7 +178,7 @@ func ListEntries() ([]Entry, error) {
 			continue
 		}
 		var e Entry
-		if json.Unmarshal(data, &e) != nil {
+		if e.decode(data) != nil {
 			continue
 		}
 		out = append(out, e)

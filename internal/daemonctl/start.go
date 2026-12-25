@@ -3,6 +3,7 @@ package daemonctl
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -73,7 +74,7 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	return nil, err
 }
 
-var errTimeout = fmt.Errorf("the daemon is not ready in time")
+var errTimeout = errors.New("the daemon is not ready in time")
 
 // starting is a daemon that this process has started.
 type starting struct {
@@ -170,9 +171,17 @@ func (c *starting) wait(ctx context.Context, opts MountOpts) error {
 	take := func(ev control.StartEvent) (ready bool, err error) {
 		talks = true
 		silence.Reset(opts.Timeout)
+		if c.entry.Format == "" { // unmount must know it, whatever happens here
+			c.entry.Format = FormatNew
+			if err := SaveEntry(&c.entry); err != nil {
+				return false, err
+			}
+		}
 		switch {
 		case ev.Error != nil:
 			return false, &messages.Error{Message: *ev.Error}
+		case ev.Ready != nil && ev.Ready.Socket == "":
+			return false, errors.New("the daemon is ready, but it does not say how to reach it")
 		case ev.Ready != nil:
 			c.entry.Socket = ev.Ready.Socket
 			if ev.Ready.MountPoint != "" {
@@ -224,6 +233,7 @@ func (c *starting) wait(ctx context.Context, opts MountOpts) error {
 				events = nil
 			case <-time.After(100 * time.Millisecond):
 			}
+			c.entry.Format = FormatOld
 			return nil
 		}
 	}

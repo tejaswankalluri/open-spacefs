@@ -75,6 +75,13 @@ func TestCall(t *testing.T) {
 			t.Errorf("%v", err)
 		}
 	})
+	t.Run("no result", func(t *testing.T) {
+		e := listen(t, func(_ control.Request, out *json.Encoder) { _ = out.Encode(control.Reply{End: true}) })
+		var st control.Status
+		if err := e.Call(t.Context(), control.Request{}, nil, &st); !errors.Is(err, ErrNoAnswer) {
+			t.Errorf("%v", err)
+		}
+	})
 	t.Run("it is stuck", func(t *testing.T) {
 		stuck := make(chan struct{})
 		defer close(stuck)

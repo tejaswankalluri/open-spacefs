@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
 const (
@@ -184,7 +186,7 @@ func TestUnmountStopsDaemon(t *testing.T) {
 				stopWait = 500 * time.Millisecond
 			}
 			p := child(t, c.mode, "/opt/x y/ospacefsd", "-mount", at, "-space", "photos", "-admin-addr", addr, "-config", "/c")
-			e := Entry{Space: "photos", MountPoint: at, AdminAddr: addr, PID: p.pid}
+			e := Entry{Space: "photos", MountPoint: at, AdminAddr: addr, PID: p.pid, Format: FormatOld}
 			if !c.old {
 				e.ProcStart = startOf(t, e.PID)
 			}
@@ -205,6 +207,24 @@ func TestUnmountStopsDaemon(t *testing.T) {
 				t.Error("the entry is still there")
 			}
 		})
+	}
+}
+
+// Only the daemon of an old drive is ever killed. Any other may be uploading.
+func TestUnmountNeverKills(t *testing.T) {
+	defer func(d time.Duration) { stopWait = d }(stopWait)
+	stopWait = 500 * time.Millisecond
+	for _, format := range []string{"", FormatNew, "of the future"} {
+		at := fakeSystem(t)
+		p := child(t, "stubborn", "/opt/ospacefsd")
+		got := saved(t, &Entry{Space: "photos", MountPoint: at, PID: p.pid, ProcStart: startOf(t, p.pid), Format: format})
+		var e *messages.Error
+		if err := Unmount(got); !errors.As(err, &e) || e.Code != "still-running" {
+			t.Errorf("%q: %v", format, err)
+		}
+		if left, _ := LoadEntry("photos"); left == nil || !left.Running() {
+			t.Errorf("%q: killed or forgotten", format)
+		}
 	}
 }
 
@@ -323,5 +343,20 @@ func TestSpawnAndUnmount(t *testing.T) {
 	}
 	if e.Running() {
 		t.Error("the daemon still runs")
+	}
+}
+
+// Entries of builds that knew only the old format do not name it.
+func TestFormatOfOldEntries(t *testing.T) {
+	for data, want := range map[string]string{
+		`{"space":"photos","pid":1}`:            FormatOld,
+		`{"space":"photos","format":"old"}`:     FormatOld,
+		`{"space":"photos","format":"v3"}`:      FormatNew,
+		`{"space":"photos","format":"unknown"}`: "",
+	} {
+		var e Entry
+		if err := e.decode([]byte(data)); err != nil || e.Format != want {
+			t.Errorf("%s: %q, %v", data, e.Format, err)
+		}
 	}
 }

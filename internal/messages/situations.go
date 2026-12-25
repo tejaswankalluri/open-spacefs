@@ -26,11 +26,11 @@ func DaemonDied(drive, last string) *Error {
 	return &Error{m}
 }
 
-// DaemonSilent is for a daemon that runs, but says nothing any more.
-func DaemonSilent(drive string) *Error {
+// StillRunning is for a daemon that was told to stop and did not.
+func StillRunning(drive string) *Error {
 	return &Error{Message{
-		Code: "daemon-silent",
-		Text: fmt.Sprintf("The ospacefsd of %q is running but does not answer. It was not stopped by force, as it may be saving changes.", drive),
+		Code: "still-running",
+		Text: fmt.Sprintf("The ospacefsd of %q was told to stop, but it is still running. It was not killed, as it may be saving changes.", drive),
 		Next: "Wait a few minutes. Then look at: ospacefs logs " + drive,
 	}}
 }

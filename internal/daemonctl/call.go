@@ -19,8 +19,9 @@ var ErrNoAnswer = errors.New("daemonctl: the daemon does not answer")
 var silence = control.Silence
 
 // Call asks the daemon of a drive of the new format to do something, and waits for the
-// end. What the daemon answers is put into result, unless that is nil. An error that
-// the daemon reports is a *messages.Error.
+// end. What the daemon answers is put into result. If that is not nil, an end without
+// an answer counts as ErrNoAnswer. An error that the daemon reports is a
+// *messages.Error.
 func (e *Entry) Call(ctx context.Context, req control.Request, progress func(control.Progress), result any) error {
 	noAnswer := func(err error) error {
 		if ctx.Err() != nil {
@@ -42,6 +43,7 @@ func (e *Entry) Call(ctx context.Context, req control.Request, progress func(con
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return noAnswer(err)
 	}
+	answered := result == nil
 	for in := json.NewDecoder(conn); ; {
 		_ = conn.SetReadDeadline(time.Now().Add(silence))
 		var r control.Reply
@@ -58,6 +60,10 @@ func (e *Entry) Call(ctx context.Context, req control.Request, progress func(con
 			if err := json.Unmarshal(r.Result, result); err != nil {
 				return noAnswer(err)
 			}
+			answered = true
+		}
+		if r.End && !answered {
+			return noAnswer(errors.New("it ended the call without a result"))
 		}
 		if r.End {
 			return nil
