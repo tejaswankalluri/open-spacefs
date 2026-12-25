@@ -17,12 +17,10 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
 	"github.com/tejaswankalluri/open-spacefs/internal/cache"
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
-	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemon"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/logging"
-	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -51,14 +49,7 @@ func run() error {
 	adminAddr := flag.String("admin-addr", "", "loopback admin HTTP listen addr (e.g. 127.0.0.1:9100)")
 	logLevel := flag.String("log-level", "", "override log level (debug|info|warn|error)")
 	logFormat := flag.String("log-format", "", "override log format (text|json)")
-	useFolder := flag.String(strings.TrimPrefix(control.ArgUseFolder, "-"), "", "not possible yet")
-	newFolder := flag.Bool(strings.TrimPrefix(control.ArgNewFolder, "-"), false, "not possible yet")
 	flag.Parse()
-	if *useFolder != "" || *newFolder { // ignoring what the user has decided would be worse
-		no := messages.NotYet("mount --use-folder and --new-folder")
-		start.Fail(no.Message)
-		return no
-	}
 
 	if *showVersion {
 		fmt.Println("ospacefsd", version)

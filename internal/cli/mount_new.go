@@ -16,25 +16,6 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
-// daemonArgs are what the user has decided.
-func (c *MountCmd) daemonArgs() (args []string) {
-	if c.UseFolder != "" {
-		args = append(args, control.ArgUseFolder, c.UseFolder)
-	}
-	if c.NewFolder {
-		args = append(args, control.ArgNewFolder)
-	}
-	return args
-}
-
-// folder is the ID of the folder that the daemon will use, if the drive is new.
-func (c *MountCmd) folder(cfg *config.Config) string {
-	if c.UseFolder != "" {
-		return c.UseFolder
-	}
-	return address(cfg, c.Space).ID()
-}
-
 // careful reports whether what is at the mount point must not simply be unmounted, as is
 // done for drives of the old format. It looks there only if that matters, and asks the
 // bucket only if there is something.

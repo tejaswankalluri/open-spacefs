@@ -115,7 +115,7 @@ func ForKind(info spaces.Info, create bool) *Error {
 		about.NeverUsed = false // there is something on this computer
 		return &Error{Explain(errors.Join(metalog.ErrNoLog, info.Why), about)}
 	case spaces.Damaged:
-		m = Message{Code: "drive-damaged", Text: `Parts of "{drive}" are missing or damaged in the bucket.`, Next: "Do not delete anything. Copy the files that can be read: ospacefs copy-out {drive} FOLDER"}
+		m = Message{Code: "drive-damaged", Text: `Parts of "{drive}" are missing or damaged in the bucket.`, Next: "Do not delete anything there, and ask for help."}
 	default:
 		m = Message{Code: "unknown-drive", Text: `ospacefs cannot tell what "{drive}" is, so it does nothing with it.`, Next: "Check the connection and the settings: ospacefs config verify"}
 	}
@@ -254,7 +254,12 @@ func Unsent(drive string, pending maybe.Int) *Error {
 // Created is what to say after a drive was made.
 func Created(drive string) string {
 	return fill(`"{drive}" is ready. It uses the new storage format.
-This format is new. Keep a copy of your files elsewhere. Macs cannot open it yet.
+
+This format is new. Keep a copy of your files elsewhere. What does not work yet:
+- Macs cannot open the drive. It needs Linux.
+- Files that you delete still take up space in the bucket.
+- Never copy the folder ~/.local/state/open-spacefs to another computer. Each computer
+  makes its own when it mounts the drive.
 
 `+databases+`
 

@@ -64,6 +64,28 @@ var silent = map[string]string{
 
 	"localstate.ErrUnsent": "forget says it with the number of changes, see Unsent",
 
+	"ingest.ErrStopped":   "goes around the reason, which has a text",
+	"ingest.ErrFull":      "an answer for programs that use files: no space left",
+	"ingest.ErrClosed":    "only at the end",
+	"ingest.ErrRemoved":   "an answer for programs that use files",
+	"ingest.ErrNotExist":  "an answer for programs that use files",
+	"ingest.ErrExist":     "an answer for programs that use files",
+	"ingest.ErrNotDir":    "an answer for programs that use files",
+	"ingest.ErrIsDir":     "an answer for programs that use files",
+	"ingest.ErrNotEmpty":  "an answer for programs that use files",
+	"ingest.ErrInvalid":   "an answer for programs that use files",
+	"ingest.ErrNumbers":   "the drive asks again by itself",
+	"ingest.ErrNoNumbers": "a mistake in the program",
+	"ingest.ErrSmallWAL":  "a mistake in the program: the user cannot set the limits",
+
+	"drive.ErrStale":       "an answer for programs that use files",
+	"drive.ErrNotWritable": "an answer for programs that use files",
+	"drive.ErrClosed":      "only at the end",
+	"drive.ErrRepairing":   "an answer for programs that use files; status has the reason, see Unusable",
+	"drive.ErrHalted":      "goes around the reason, which has a text",
+	"drive.ErrNotAdmitted": "goes around the reason, which has a text",
+	"drive.ErrNotUploaded": "unmount and sync say it with the number of changes",
+
 	"wal.ErrClosed":   "only at the end",
 	"wal.ErrReleased": "a mistake in the program",
 
@@ -167,8 +189,8 @@ var known = map[string]string{
 	"rescue-impossible":     "Replace says so of ErrNoExchange",
 }
 
-// Every command that a text names. The later ones do not exist yet, see T6-16.
-var command = regexp.MustCompile(`^ospacefs (?:(?:mount|unmount|logs|status|forget|rescue|create|sync) photos|copy-out photos FOLDER|spaces list|config verify|changes list photos)`)
+// Every command that a text may name.
+var command = regexp.MustCompile(`^ospacefs (?:(?:mount|unmount|logs|status|forget|create|sync) photos|spaces list|config verify)`)
 
 func TestTexts(t *testing.T) {
 	for i, e := range table {

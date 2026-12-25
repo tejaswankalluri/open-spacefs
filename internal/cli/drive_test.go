@@ -77,9 +77,9 @@ func TestNewDrive(t *testing.T) {
 		},
 		Dies: control.CallStop,
 	})
-	w.run(ExitOK, []string{"mount", "photos", "--at", w.at, "--use-folder", "12"},
+	w.run(ExitOK, []string{"mount", "photos", "--at", w.at},
 		"reading what is new in the bucket, 1 of 14", "14 old files.\nCopy them.", "mounted photos", "never open them on two computers")
-	if got := w.noted(); len(got) != 1 || !strings.HasSuffix(got[0], "-use-folder 12") {
+	if got := w.noted(); len(got) != 1 || !strings.Contains(got[0], "-mount "+w.at+" -space photos -admin-addr ") {
 		t.Errorf("arguments %q", got)
 	}
 	w.run(ExitAlreadyMounted, []string{"mount", "photos", "--at", w.at}, "already mounted")
@@ -344,7 +344,6 @@ func TestCreate(t *testing.T) {
 		})
 	}
 	w := newWorld(t)
-	w.run(ExitRuntime, []string{"create", "photos"}, "cannot do this yet")
 	for _, name := range []string{"Photos", "a b", "-a", "a-", "a/b", "..", "ä", strings.Repeat("a", 64)} {
 		w.run(ExitUsage, []string{"create", "--", name}, "cannot be the name")
 	}
@@ -355,7 +354,6 @@ func TestCreate(t *testing.T) {
 
 func TestForget(t *testing.T) {
 	w := newWorld(t)
-	w.run(ExitRuntime, []string{"forget", "photos"}, "cannot do this yet")
 	locked := ""
 	var lockErr error
 	parts.lock = func(dir string) (io.Closer, error) { locked = dir; return io.NopCloser(nil), lockErr }
@@ -439,8 +437,14 @@ func TestCareful(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\necho x >> "+calls+"\necho x on "+w.at+" type fuse\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if c.careful(t.Context(), cfg, w.state, w.at, maybe.No) {
-		t.Error("careful without a way to know the format")
+	if c.careful(t.Context(), cfg, w.state, filepath.Join(t.TempDir(), "free"), maybe.No) {
+		t.Error("careful with a folder that is not there")
+	}
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	if !c.careful(t.Context(), cfg, w.state, w.at, maybe.Yes) {
+		t.Error("not careful with a drive that was used in the new format")
 	}
 	if _, err := os.Stat(calls); err == nil {
 		t.Error("it has looked at the mount point for nothing")

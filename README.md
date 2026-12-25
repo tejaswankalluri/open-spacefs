@@ -49,6 +49,29 @@ This will produce the `ospacefs` CLI binary in the `bin/` directory. You can mov
    ospacefs unmount my-space-name
    ```
 
+## Drives of the new storage format
+
+`ospacefs create NAME` makes a drive of the new storage format (v3). Then `mount`, `status` and `unmount` work as with any other drive. It uploads many small files much faster, and it can be used without a network.
+
+```bash
+ospacefs create trial
+ospacefs mount trial      # at ~/OpenSpaceFS/trial
+ospacefs sync trial       # waits until everything is uploaded
+ospacefs unmount trial    # what is not uploaded yet stays on this computer until the next mount
+```
+
+**This format is new. Keep a copy of your files elsewhere.** What does not work yet:
+
+- It needs Linux. Macs cannot open such a drive.
+- Files that you delete still take up space in the bucket.
+- Files of old drives cannot be moved automatically. Mount both drives and copy them.
+- Never copy the folder `~/.local/state/open-spacefs` to another computer. Each computer makes its own when it mounts the drive.
+- Never open programs with a database (mail programs, photo catalogues, accounting, password files, browser profiles, virtual machines) on two computers at once. Close the program, run `ospacefs sync NAME`, wait for "Everything is uploaded", and only then open it on the other computer.
+
+If two computers change a file at the same time, both versions stay: one of them gets a name with "conflict" in it. `ospacefs status NAME` shows that, and everything else that needs you. With `--details` it also shows how many requests were sent since the mount, in the two groups that Cloudflare R2 has free limits for.
+
+After a restart of the computer nothing mounts a drive by itself. `ospacefs status` says if changes still wait to be uploaded.
+
 ## CLI Usage
 
 The `ospacefs` CLI manages storage configuration, spaces discovery, and drive mounting.
@@ -73,6 +96,9 @@ Commands:
   unmount          Unmount and stop the daemon
   logs             Tail daemon logs
   status           Mounted spaces and cache stats
+  create           Make a drive of the new format
+  sync             Wait until everything is uploaded
+  forget           Remove what this computer knows about a drive
   cache stats      Show cache stats for mounted spaces
   cache clear      Clear on-disk cache (space must be unmounted)
   version          Print version

@@ -86,6 +86,13 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 		if err := os.RemoveAll(dir); err != nil {
 			return fmt.Errorf("clear cache %s: %w", dir, err)
 		}
+		// Of the new format, for each bucket that has a drive with this name.
+		found, _ := filepath.Glob(filepath.Join(cfg.Cache.Dir, "v3", c.Space+"-"+strings.Repeat("[0-9a-f]", 8)))
+		for _, dir := range found {
+			if err := os.RemoveAll(dir); err != nil {
+				return fmt.Errorf("clear cache %s: %w", dir, err)
+			}
+		}
 		return nil
 	})
 	if err != nil {

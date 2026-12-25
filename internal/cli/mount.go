@@ -22,10 +22,6 @@ import (
 type MountCmd struct {
 	Space string `arg:"" help:"Space name to mount"`
 	At    string `name:"at" help:"Mountpoint directory (default: ~/OpenSpaceFS/<space>)" type:"path"`
-
-	// For the new format. Hidden until the daemon can mount it.
-	UseFolder string `name:"use-folder" hidden:"" xor:"folder" help:"The bucket has a new name: go on with this folder"`
-	NewFolder bool   `name:"new-folder" hidden:"" xor:"folder" help:"The bucket is a copy: begin a new folder"`
 }
 
 func (c *MountCmd) Run(ctx *Context) error {
@@ -60,8 +56,7 @@ func (c *MountCmd) Run(ctx *Context) error {
 		Space:      c.Space,
 		MountPoint: mp,
 		ConfigPath: cfgPath,
-		Args:       c.daemonArgs(),
-		Folder:     c.folder(cfg),
+		Folder:     address(cfg, c.Space).ID(),
 		Careful:    func() bool { return c.careful(runCtx, cfg, state, mp, used) },
 		OnEvent: func(ev control.StartEvent) {
 			if ev.Progress != nil {
@@ -110,7 +105,7 @@ type UnmountCmd struct {
 	Target string `arg:"" help:"Space name or mountpoint directory"`
 	Force  bool   `name:"force" help:"Do not wait for uploads. Files that are not uploaded are listed and kept in a folder on this computer. Drives of the new format do not need it"`
 
-	Wait time.Duration `name:"wait" default:"5m" hidden:"" help:"New format: how long the upload may take. What is left stays on this computer"`
+	Wait time.Duration `name:"wait" default:"5m" help:"New format: how long the upload may take. What is left stays on this computer"`
 }
 
 // Help is what "ospacefs unmount --help" shows below the summary.

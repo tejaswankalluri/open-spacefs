@@ -14,7 +14,7 @@ import (
 // StatusCmd shows mounted spaces and live cache stats.
 type StatusCmd struct {
 	Space   string `arg:"" optional:"" help:"Limit to one space"`
-	Details bool   `name:"details" hidden:"" help:"New format: also show technical values"`
+	Details bool   `name:"details" help:"New format: also show technical values"`
 }
 
 type statusRow struct {
