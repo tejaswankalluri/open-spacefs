@@ -169,7 +169,13 @@ type Drive struct {
 	// copies are conflict copies of open files that go on with them, see onLanded.
 	copies map[uint64]*file
 	// renamed has the numbers that onNumber was told of.
-	renamed map[[2]uint64]bool
+	renamed map[uint64]uint64
+	moves   atomic.Uint64 // see numbers.go
+	// told are the versions that onLanded was told last, and before that.
+	told, toldBefore map[uint64]bool
+	// numberRead is for tests: called after the number of a node was looked up that is
+	// going to be used, or with nil when one was found in the namespace or by ingest.
+	numberRead atomic.Pointer[func(context.Context, *node)]
 	// looking is for tests: called by look, after it has read what is known and before
 	// it asks ingest.
 	looking atomic.Pointer[func(open bool)]
@@ -232,7 +238,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, busy: map[uint64]int{}, places: map[metalog.Place]*touch{}, unsure: true,
-		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, renamed: map[[2]uint64]bool{}, times: map[uint64]int64{}, flow: make(chan struct{}),
+		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
 	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -425,7 +431,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 	}
 	// What is pending may be about folders that are not loaded, if the namespace has
 	// just been made from a checkpoint.
-	err = e.load(ctx, func() error { e.ing, err = ingest.Open(c); return err })
+	err = e.load(ctx, func(ctx context.Context) error { e.ing, err = ingest.Open(c); return err })
 	if err != nil {
 		e.ing = nil
 		return nil, err
@@ -675,7 +681,7 @@ func (d *Drive) do(ctx context.Context, fn func(context.Context, *engine) error)
 			return err
 		}
 		ectx, done := e.within(ctx)
-		err = e.load(ectx, func() error { return fn(ectx, e) })
+		err = e.load(ectx, func(ectx context.Context) error { return fn(ectx, e) })
 		done()
 		if errors.Is(err, checkpoint.ErrUnsupported) { // while loading a folder
 			d.setHalt(err)
@@ -695,9 +701,15 @@ func (d *Drive) do(ctx context.Context, fn func(context.Context, *engine) error)
 }
 
 // load calls fn until the namespace lacks nothing that it needs.
-func (e *engine) load(ctx context.Context, fn func() error) error {
+func (e *engine) load(ctx context.Context, fn func(context.Context) error) error {
+	d, moves := e.own.d, 0
 	for loads := 0; ; loads++ {
-		err := fn()
+		err := fn(d.numbered(ctx, e))
+		if errors.Is(err, ingest.ErrNumbers) && moves < maxMoves && ctx.Err() == nil {
+			moves++
+			loads--
+			continue
+		}
 		var need *metalog.NotLoadedError
 		l, ok := e.ns.(metalog.Loader)
 		if !ok || loads >= 100 || !errors.As(err, &need) {
@@ -1021,7 +1033,7 @@ func (d *Drive) Status(ctx context.Context) Status {
 			if p.Name == "" {
 				continue
 			}
-			p.Path = e.path(ctx, metalog.Place{Parent: p.Parent, Name: p.Name})
+			p.Path = e.path(d.numbered(ctx, e), metalog.Place{Parent: p.Parent, Name: p.Name})
 		}
 		slices.SortFunc(s.Parked, func(a, b Parked) int { return cmp.Compare(a.Path, b.Path) })
 		if c, ok := e.ns.(checkpointer); ok {

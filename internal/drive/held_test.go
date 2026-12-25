@@ -185,7 +185,8 @@ func TestMarkAtTheEnd(t *testing.T) {
 	mode, done := uint32(0o600), make(chan error, 1)
 	end := m.begin([]uint64{a.ID})
 	change := func() {
-		err := m.engine().ing.SetAttr(bg, a.ID, &mode, nil)
+		e := m.engine()
+		err := e.ing.SetAttr(m.numbered(bg, e), a.ID, &mode, nil)
 		end()
 		done <- err
 	}
@@ -436,7 +437,7 @@ func TestAppendOnce(t *testing.T) {
 		}()
 		part := false
 		for !part && len(done) == 0 {
-			s, err := e.ing.Stat(bg, ino)
+			s, err := e.ing.Stat(m.numbered(bg, e), ino)
 			part = err == nil && s.Size > 4 && s.Size < 4+size
 		}
 		_ = e.wal.Close()

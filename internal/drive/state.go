@@ -110,19 +110,24 @@ func (d *Drive) applied(s *metalog.Segment) (mine bool) {
 // any more. So nothing here may wait or call ingest, and nobody may call ingest while
 // they hold d.mu.
 //
-// After a repair it can come again. By then the old number can be the file of the other
-// machine, opened here as well, which this is not about.
+// After a repair the outcomes of the last commit can come again. By then the old number
+// can be the file of the other machine, opened here as well, which this is not about.
 func (d *Drive) onLanded(l ingest.Landing) {
 	if l.Ver == 0 { // not content
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if f := d.copies[l.Now]; f != nil && l.Now != l.Ino {
-		if own := f.own.Load(); own != nil && own.ver == l.Ver {
-			return
-		}
+	if d.told[l.Ver] || d.toldBefore[l.Ver] {
+		return
 	}
+	if len(d.told) >= maxTold {
+		d.told, d.toldBefore = nil, d.told
+	}
+	if d.told == nil {
+		d.told = map[uint64]bool{}
+	}
+	d.told[l.Ver] = true
 	var fs [2]*file
 	if n := d.inos[l.Ino]; n != nil {
 		fs[0] = n.file
@@ -141,6 +146,9 @@ func (d *Drive) onLanded(l ingest.Landing) {
 		f.news.Add(1)
 	}
 }
+
+// maxTold is more than what one commit can have.
+const maxTold = 1 << 15
 
 // changes are inodes and places by their numbers in the log.
 type changes struct {

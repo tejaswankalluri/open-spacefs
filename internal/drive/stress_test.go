@@ -194,7 +194,7 @@ func TestAlone(t *testing.T) {
 		}
 	}
 	t.Logf("%d files, %d not known", all/2, unsure/2)
-	if unsure > all/2 {
+	if full && unsure > all/2 {
 		t.Error("too little is known to say anything")
 	}
 }

@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"context"
 	"slices"
 	"time"
 
@@ -138,15 +139,29 @@ func (d *Drive) ino(n *node) uint64 {
 	return n.ino
 }
 
+// number is ino for a call that is going to use it.
+func (d *Drive) number(ctx context.Context, n *node) uint64 {
+	ino := d.ino(n)
+	d.hasRead(ctx, n)
+	return ino
+}
+
+func (d *Drive) hasRead(ctx context.Context, n *node) {
+	if fn := d.numberRead.Load(); fn != nil {
+		(*fn)(ctx, n)
+	}
+}
+
 // folder returns the number in the log of the folder id.
-func (d *Drive) folder(id uint64) (uint64, error) {
+func (d *Drive) folder(ctx context.Context, id uint64) (uint64, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	n := d.ids[id]
-	if n == nil || n.gone {
+	gone := n == nil || n.gone
+	d.mu.Unlock()
+	if gone {
 		return 0, ErrStale
 	}
-	return n.ino, nil
+	return d.number(ctx, n), nil
 }
 
 // touchIno notes that a change of these inodes begins.

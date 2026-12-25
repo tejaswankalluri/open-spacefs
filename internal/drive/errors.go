@@ -72,6 +72,7 @@ var actions = []struct {
 	{ErrNotAdmitted, Stop, syscall.EROFS}, // first, as it wraps others
 	{ErrHalted, Answer, syscall.EROFS},
 	{ErrRepairing, Retry, syscall.EIO},
+	{ingest.ErrNumbers, Answer, syscall.ESTALE},
 
 	{nsdb.ErrBadSegment, Stop, syscall.EIO}, // before ErrDiverged, which it wraps
 	{errAttach, Reopen, syscall.EIO},

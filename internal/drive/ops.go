@@ -50,6 +50,13 @@ func (d *Drive) ofStat(s *ingest.Stat) info {
 	if s.Type == metalog.TypeSymlink {
 		i.size = int64(len(s.Target))
 	}
+	if s.LogIno != s.Ino {
+		d.mu.Lock()
+		if d.renamed[s.Ino] == s.LogIno { // onNumber has come, and ingest is about to forget the old one
+			i.ino = s.LogIno
+		}
+		d.mu.Unlock()
+	}
 	if s.Pending {
 		d.mu.Lock()
 		if d.dirty[s.Ino] == 0 { // from before a restart
@@ -66,7 +73,7 @@ func (d *Drive) ofStat(s *ingest.Stat) info {
 func (d *Drive) find(ctx context.Context, e *engine, dir uint64, name string) (info, error) {
 	at := metalog.Place{Parent: dir, Name: name}
 	if !d.isDirtyPlace(at) && !d.isDirty(dir) {
-		x, err := e.ns.Lookup(ctx, dir, name)
+		x, err := e.names().Lookup(ctx, dir, name)
 		if err != nil {
 			return info{}, err
 		}
@@ -92,7 +99,7 @@ func (e *engine) path(ctx context.Context, p metalog.Place) string {
 		}
 		if s, err := e.ing.Stat(ctx, p.Parent); err == nil {
 			p = metalog.Place{Parent: s.Parent, Name: s.Name}
-		} else if x, err := e.db.Stat(ctx, p.Parent); err == nil {
+		} else if x, err := (names{e.own.d, e.db}).Stat(ctx, p.Parent); err == nil {
 			p = metalog.Place{Parent: x.Parent, Name: x.Name}
 		} else {
 			break
@@ -105,7 +112,7 @@ func (e *engine) path(ctx context.Context, p metalog.Place) string {
 // stat describes an inode.
 func (d *Drive) stat(ctx context.Context, e *engine, ino uint64) (info, error) {
 	if !d.isDirty(ino) {
-		x, err := e.ns.Stat(ctx, ino)
+		x, err := e.names().Stat(ctx, ino)
 		if err != nil {
 			return info{}, err
 		}
@@ -129,9 +136,17 @@ func (d *Drive) attr(n *node, i *info) Attr {
 }
 
 // give returns i with a new reference.
-func (d *Drive) give(i *info) Attr {
+func (d *Drive) give(ctx context.Context, i *info) (Attr, error) {
+	d.hasRead(ctx, nil)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := d.still(ctx); err != nil {
+		return Attr{}, err
+	}
+	return d.giveLocked(i), nil
+}
+
+func (d *Drive) giveLocked(i *info) Attr {
 	n := d.know(i.ino, i.typ, i.place)
 	n.refs++
 	return d.attr(n, i)
@@ -144,13 +159,13 @@ func (d *Drive) Lookup(ctx context.Context, dir uint64, name string) (a Attr, er
 		return a, err
 	}
 	err = d.do(ctx, func(ctx context.Context, e *engine) error {
-		ino, err := d.folder(dir)
+		ino, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
 		}
 		i, err := d.find(ctx, e, ino, name)
 		if err == nil {
-			a = d.give(&i)
+			a, err = d.give(ctx, &i)
 		}
 		return err
 	})
@@ -180,7 +195,7 @@ func (d *Drive) Stat(ctx context.Context, id uint64) (a Attr, err error) {
 	err = d.do(ctx, func(ctx context.Context, e *engine) error {
 		i, ok, err := f.stat(ctx, e)
 		if !ok && err == nil {
-			i, err = d.stat(ctx, e, d.ino(n))
+			i, err = d.stat(ctx, e, d.number(ctx, n))
 		}
 		if isGone(err) {
 			if f != nil {
@@ -247,13 +262,13 @@ func (d *Drive) Readlink(ctx context.Context, id uint64) (target string, err err
 		return "", ingest.ErrInvalid
 	}
 	err = d.do(ctx, func(ctx context.Context, e *engine) error {
-		ino := d.ino(n)
+		ino := d.number(ctx, n)
 		if d.isDirty(ino) {
 			s, err := e.ing.Stat(ctx, ino)
 			target = s.Target
 			return stale(err)
 		}
-		i, err := e.ns.Inode(ctx, ino)
+		i, err := e.names().Inode(ctx, ino)
 		if err != nil {
 			return stale(err)
 		}
@@ -370,7 +385,7 @@ func (l *Listing) Read(ctx context.Context, after string, limit int, give bool, 
 	l.have = l.have && after != ""
 	l.news()
 	err := d.do(ctx, func(ctx context.Context, e *engine) error {
-		ino, err := d.folder(l.dir)
+		ino, err := d.folder(ctx, l.dir)
 		if err != nil {
 			return err
 		}
@@ -378,8 +393,12 @@ func (l *Listing) Read(ctx context.Context, after string, limit int, give bool, 
 		if err != nil {
 			return err
 		}
+		d.hasRead(ctx, nil)
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		if err := d.still(ctx); err != nil {
+			return err
+		}
 		n, l.names, l.have = len(is), names, true
 		if n == 0 {
 			l.names, l.have, l.running, l.added, l.lost = nil, false, false, nil, false
@@ -454,7 +473,7 @@ func (d *Drive) list(ctx context.Context, e *engine, dir uint64, l *Listing, aft
 			}
 			slices.Sort(pending)
 		}
-		es, err := e.ns.ReadDir(ctx, in, after, limit)
+		es, err := e.names().ReadDir(ctx, in, after, limit)
 		if isGone(err) && isNew {
 			err = nil
 		}
@@ -570,7 +589,7 @@ func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(ctx c
 		return a, err
 	}
 	err = d.change(ctx, func(ctx context.Context, e *engine) error {
-		parent, err := d.folder(dir)
+		parent, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
 		}
@@ -583,8 +602,10 @@ func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(ctx c
 		d.touchIno(ino)
 		d.touchPlace(at, ino)
 		d.entered(parent)
-		i.ino, i.place = ino, at
-		a = d.give(&i)
+		d.mu.Lock() // it is done, so this cannot begin again
+		i.ino, i.place = d.now(ino), at
+		a = d.giveLocked(&i)
+		d.mu.Unlock()
 		return nil
 	})
 	kick(d.keep)
@@ -598,7 +619,7 @@ func (d *Drive) Remove(ctx context.Context, dir uint64, name string, rmdir bool)
 	defer d.names.Unlock()
 	defer kick(d.keep)
 	return d.change(ctx, func(ctx context.Context, e *engine) error {
-		parent, err := d.folder(dir)
+		parent, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
 		}
@@ -659,11 +680,11 @@ func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint
 	defer d.names.Unlock()
 	defer kick(d.keep)
 	return d.change(ctx, func(ctx context.Context, e *engine) error {
-		from, err := d.folder(dir)
+		from, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
 		}
-		to, err := d.folder(newDir)
+		to, err := d.folder(ctx, newDir)
 		if err != nil {
 			return err
 		}
@@ -752,7 +773,8 @@ func (d *Drive) setAttr(ctx context.Context, n *node, s *SetAttr) error {
 	f.mu.RUnlock()
 	if !kept {
 		err := d.change(ctx, func(ctx context.Context, e *engine) error {
-			ino := d.ino(n)
+			d.ownCopy(n, f)
+			ino := d.number(ctx, n)
 			defer d.begin([]uint64{ino})()
 			err := e.ing.SetAttr(ctx, ino, s.Mode, s.Mtime)
 			if err == nil && s.Mtime != nil {

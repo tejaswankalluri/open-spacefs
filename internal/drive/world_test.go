@@ -292,6 +292,12 @@ func (m *machine) walk() (map[string]string, error) {
 					if err := walk(e.ID, p+"/"); err != nil {
 						return err
 					}
+				} else if e.Type == metalog.TypeSymlink {
+					to, err := m.Readlink(bg, e.ID)
+					if err != nil {
+						return fmt.Errorf("read link %q: %w", p, err)
+					}
+					out[p] = "link " + to
 				} else {
 					h, err := m.OpenFile(bg, e.ID, Flags{})
 					if err != nil {

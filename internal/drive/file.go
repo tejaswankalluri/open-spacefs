@@ -248,7 +248,7 @@ func (f *file) look(ctx context.Context, e *engine, open func(*view) error) (vie
 	d := f.d
 	for {
 		news := f.news.Load()
-		v := view{own: f.own.Load(), ino: d.ino(f.n)}
+		v := view{own: f.own.Load(), ino: d.number(ctx, f.n)}
 		if fn := d.looking.Load(); fn != nil {
 			(*fn)(open != nil)
 		}
@@ -307,7 +307,7 @@ func (f *file) ask(ctx context.Context, e *engine, v *view, open func(*view) err
 			ino = s.LogIno
 		}
 	}
-	i, err := e.ns.Inode(ctx, ino)
+	i, err := e.names().Inode(ctx, ino)
 	if isGone(err) {
 		return nil
 	} else if err != nil {
@@ -356,7 +356,7 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) (bool, error) {
 	// have asked again and got the old answer.
 	f.stale.Store(false)
 	ino := d.ino(f.n)
-	if i, err := e.ns.Inode(ctx, ino); err == nil {
+	if i, err := e.names().Inode(ctx, ino); err == nil {
 		same := sameContent(&i.Content, &below)
 		if !same || i.Mode != st.Mode || i.Mtime != st.Mtime {
 			var c changes
@@ -513,7 +513,7 @@ func (f *file) openBase(ctx context.Context, e *engine, ino uint64, v *version, 
 	if !base {
 		return e.ing.Open(ctx, ino)
 	}
-	i, err := e.ns.Inode(ctx, ino)
+	i, err := e.names().Inode(ctx, ino)
 	switch {
 	case isGone(err) && v == nil: // it is only here, or was removed
 		return e.ing.Open(ctx, ino)
@@ -644,7 +644,7 @@ func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32
 	}
 	flags.Write = true
 	err = d.change(ctx, func(ctx context.Context, e *engine) error {
-		parent, err := d.folder(dir)
+		parent, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
 		}
@@ -655,11 +655,14 @@ func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32
 		if err != nil {
 			return err
 		}
-		ino := x.Ino()
+		d.mu.Lock()
+		ino := d.now(x.Ino())
+		d.mu.Unlock()
 		d.touchIno(ino)
 		d.touchPlace(at, ino)
 		d.entered(parent)
 		d.mu.Lock()
+		ino = d.now(ino)
 		n := d.know(ino, metalog.TypeFile, at)
 		n.refs++
 		a = d.attr(n, &info{ino: ino, mode: mode, mtime: now})

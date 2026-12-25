@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
@@ -221,9 +222,31 @@ func (d *Drive) event(ev ingest.Event) {
 		d.mu.Unlock()
 	}
 	kick(d.keep)
+	if ev.Kind == ingest.Conflict && ev.Op == "create" && ev.NewIno != ev.Ino && d.asked(ev) {
+		// It is where it should be, and only has another number. For a file that means
+		// that the state folder was copied at some time.
+		d.cfg.Logger.Info("drive: something new got another number in the log", "ino", ev.Ino, "now", ev.NewIno)
+		return
+	}
 	if d.cfg.OnEvent != nil {
 		d.cfg.OnEvent(ev)
 	}
+}
+
+// asked reports whether the inode of ev was to be where it is now.
+func (d *Drive) asked(ev ingest.Event) bool {
+	at := metalog.Place{Parent: ev.Parent, Name: ev.Name}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, i := range []uint64{ev.Ino, ev.NewIno} {
+		if n := d.inos[i]; n != nil && n.place == at {
+			return true
+		}
+		if t := d.places[at]; t != nil && slices.Contains(t.inos, i) {
+			return true
+		}
+	}
+	return false
 }
 
 // around returns these inodes and all places that touched changes had put them.
@@ -298,7 +321,7 @@ func (d *Drive) settle(ctx context.Context, e *engine) {
 	d.mu.Unlock()
 	for _, i := range inos {
 		done := false
-		_ = e.load(ctx, func() (err error) { done, err = d.settled(ctx, e, i.ino); return err })
+		_ = e.load(ctx, func(ctx context.Context) (err error) { done, err = d.settled(ctx, e, i.ino); return err })
 		if ctx.Err() != nil {
 			return
 		}
@@ -362,33 +385,12 @@ func (d *Drive) settled(ctx context.Context, e *engine, ino uint64) (bool, error
 	s, err := e.ing.Stat(ctx, ino)
 	switch {
 	case isGone(err):
-		_, err := e.db.Stat(ctx, ino)
+		_, err := names{d, e.db}.Stat(ctx, ino)
 		return isGone(err), err // else the removal is pending
 	case err != nil || s.Pending:
 		return false, err
 	}
 	return s.Ino == s.LogIno, nil // else onNumber comes soon
-}
-
-// onNumber is told by ingest that something that was made here has another number in the
-// log. It may be told the same again, when the old number is somebody else's.
-func (d *Drive) onNumber(from, to uint64) {
-	d.mu.Lock()
-	again := d.renamed[[2]uint64{from, to}]
-	d.renamed[[2]uint64{from, to}] = true
-	n := d.inos[from]
-	d.mu.Unlock()
-	if again {
-		return
-	}
-	d.touchIno(to)
-	if n != nil {
-		d.renumber(n, to)
-		return
-	}
-	d.mu.Lock()
-	d.newParent(from, to)
-	d.mu.Unlock()
 }
 
 // renumber moves n to another number, and tells the caller.

@@ -635,7 +635,7 @@ func TestLookAgain(t *testing.T) {
 		}
 	}
 	m.looking.Store(&fn)
-	v, err := h.f.look(bg, e, nil)
+	v, err := h.f.look(m.numbered(bg, e), e, nil)
 	m.looking.Store(nil)
 	ok(t, err)
 	eq(t, "looks", looks, 2)
