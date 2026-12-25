@@ -58,6 +58,10 @@ const (
 // not before GoBackReport.CleanUp, deletes what is left of the new drive, and then a
 // new import can start. GoBack touches nothing else of the old drive.
 //
+// If nothing is left of a new drive, GoBack removes a fence that is there. So after
+// the later call was interrupted at its very end, repeating it can remove a fence
+// that was written for the next import. That import then refuses with ErrNotLocked.
+//
 // It refuses with ErrInUse if anything but an import ever wrote to the new drive,
 // and with ErrOldEmpty if only that still has a list of files. It refuses with
 // ErrForeign if somebody wrote while an import was unfinished, or wrote something
@@ -132,10 +136,20 @@ func (r *goBack) run(ctx context.Context) error {
 				return r.unlock(ctx)
 			}
 			if err := r.judge(ctx, root, s); err != nil {
-				if s.stopper != nil && !r.g.CheckOnly && (errors.Is(err, ErrInUse) || errors.Is(err, ErrOldEmpty)) {
-					err = errors.Join(err, r.release(ctx, root, s))
+				if s.stopper == nil || r.g.CheckOnly || !errors.Is(err, ErrInUse) && !errors.Is(err, ErrOldEmpty) {
+					return err
 				}
-				return err
+				if errors.Is(err, ErrOldEmpty) { // a release is for good, so look twice
+					if err := sleep(ctx, 4*r.o.retryDelay); err != nil {
+						return err
+					}
+					if list, err := r.o.old(r.b).list(ctx); err != nil {
+						return err
+					} else if len(list.objs) > 0 {
+						continue
+					}
+				}
+				return errors.Join(err, r.release(ctx, root, s))
 			}
 			if r.g.CheckOnly {
 				return nil

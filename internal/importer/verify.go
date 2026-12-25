@@ -79,7 +79,7 @@ func Verify(ctx context.Context, o Options, v VerifyOptions) (rep *VerifyReport,
 	}
 	sortProblems(rep.Notices)
 
-	if err := st.loadPages(ctx, b, o.Space, o.Parallel, func(path string, err error) {
+	if err := st.loadPages(ctx, old, func(path string, err error) {
 		rep.Differences = append(rep.Differences, fmt.Sprintf("%q: block list: %v", path, err))
 	}); err != nil {
 		return rep, err
@@ -106,8 +106,8 @@ func Verify(ctx context.Context, o Options, v VerifyOptions) (rep *VerifyReport,
 }
 
 // loadPages reads the block lists that are stored in packs and replaces their
-// sums by those of the lists. bad is told which cannot be read.
-func (s *state) loadPages(ctx context.Context, b *counted, space string, parallel int, bad func(string, error)) error {
+// sums by those of the lists. bad is told which are damaged.
+func (s *state) loadPages(ctx context.Context, old *oldDrive, bad func(string, error)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for ino, n := range s.nodes {
@@ -116,16 +116,19 @@ func (s *state) loadPages(ctx context.Context, b *counted, space string, paralle
 		}
 		pages := make([][]metalog.Chunk, len(n.paged.Pages))
 		g, gctx := errgroup.WithContext(ctx)
-		g.SetLimit(parallel)
+		g.SetLimit(old.parallel)
 		for i, p := range n.paged.Pages {
 			g.Go(func() (err error) {
-				pages[i], err = readPage(gctx, b, space, p)
+				pages[i], err = readPage(gctx, old, p)
 				return err
 			})
 		}
 		if err := g.Wait(); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if !isDamage(err) {
+				return fmt.Errorf("importer: read the block list of %q: %w", s.path(ino), err)
 			}
 			bad(s.path(ino), err)
 			continue
@@ -141,14 +144,24 @@ func (s *state) loadPages(ctx context.Context, b *counted, space string, paralle
 	return nil
 }
 
-func readPage(ctx context.Context, b store.Backend, space string, p metalog.Page) ([]metalog.Chunk, error) {
-	rc, err := b.Get(ctx, pack.Key(space, p.Ref.Pack), p.Ref.Off, p.Ref.StoredLen)
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
+// isDamage tells what is wrong in the bucket from a connection that failed, which
+// says nothing about the drive.
+func isDamage(err error) bool {
+	return store.IsNotFound(err) || errors.Is(err, readpath.ErrMissing) || errors.Is(err, readpath.ErrInvalid) ||
+		errors.Is(err, pack.ErrCorrupt) || errors.Is(err, pack.ErrUnsupported) || errors.Is(err, metalog.ErrCorrupt)
+}
+
+func readPage(ctx context.Context, old *oldDrive, p metalog.Page) ([]metalog.Chunk, error) {
 	data := make([]byte, p.Ref.StoredLen)
-	if _, err := io.ReadFull(rc, data); err != nil {
+	if err := old.retry(ctx, func(ctx context.Context) error {
+		rc, err := old.b.Get(ctx, pack.Key(old.space, p.Ref.Pack), p.Ref.Off, p.Ref.StoredLen)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		_, err = io.ReadFull(rc, data)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	if err := p.Ref.Check(data); err != nil {
@@ -211,6 +224,9 @@ func (r *VerifyReport) sample(ctx context.Context, o *Options, b *counted, st *s
 		h.Close()
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if err != nil && !isDamage(err) {
+			return fmt.Errorf("importer: read %q: %w", file.path, err)
 		}
 		if err != nil {
 			r.Differences = append(r.Differences, fmt.Sprintf("%q: read: %v", file.path, err))

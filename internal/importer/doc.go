@@ -108,8 +108,11 @@
 // the rest:
 //
 //  5. It changes the tombstone to "deleting", with its own ID.
-//  6. It deletes everything below v3/, ROOT last. It does not touch the fence, which
-//     may be that of a second move already.
+//  6. It deletes everything below v3/, ROOT last. It leaves the fence alone, which
+//     may be that of a second move already. There is one exception: if the answer to
+//     the DELETE of ROOT is lost and the call is repeated, it finds a space that
+//     seems to be only locked, and removes the fence. The next import then refuses
+//     with ErrNotLocked, so nothing is at risk.
 //
 // Each step ends with a conditional PUT, so after a crash the next call goes on with
 // the step that was interrupted. Two calls at once do not disturb each other: before

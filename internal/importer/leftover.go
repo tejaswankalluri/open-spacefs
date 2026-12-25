@@ -47,16 +47,11 @@ func (o *oldDrive) leftovers(ctx context.Context, c *comparison) (map[pack.Hash]
 		}
 		chunks := slices.Clone(content.Chunks)
 		for _, p := range content.Pages {
-			err := o.retry(ctx, func(ctx context.Context) error {
-				page, err := readPage(ctx, o.b, o.space, p)
-				if err == nil {
-					chunks = append(chunks, page...)
-				}
-				return err
-			})
+			page, err := readPage(ctx, o, p)
 			if err != nil {
 				return nil, nil, fmt.Errorf("importer: block list of %q: %w", c.problems[i].Path, err)
 			}
+			chunks = append(chunks, page...)
 		}
 		lists[i] = chunks
 		for _, k := range chunks {

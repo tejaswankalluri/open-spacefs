@@ -1352,6 +1352,8 @@ func userSegment(t testing.TB) []byte {
 func strayAt(t testing.TB, mem store.Backend, seq uint64) string {
 	seg := must[*metalog.Segment](t)(metalog.DecodeSegment(userSegment(t), 1))
 	seg.Seq = seq
+	// It was made before its writer slept through the two hours of the removal.
+	seg.Created = time.Now().Add(-metalog.RootMaxAge).UnixMilli()
 	put(t, mem, metalog.SegmentKey(space, seq), must[[]byte](t)(seg.Encode()))
 	return metalog.SegmentKey(space, seq)
 }
@@ -1822,4 +1824,141 @@ func TestLostIDCoversVersions(t *testing.T) {
 	if len(ids) != 2 {
 		t.Error("the same ID for another version")
 	}
+}
+
+// A drive that people have used loses a segment, or one is damaged. It stays in use,
+// also if a clock was wrong and only one change is left.
+func TestUsedDriveWithLostSegment(t *testing.T) {
+	const off = metalog.MaxClockError - time.Second
+	for changes := 1; changes <= 3; changes++ {
+		used := store.NewMemory()
+		smallDrive(t, used)
+		must[*Report](t)(Import(context.Background(), serial(t, used)))
+		imported := lastSeq(t, used)
+		for i := range changes {
+			commitForeign(t, used, userFile(fmt.Sprint("work ", i)))
+		}
+		for _, skewed := range []bool{false, true} {
+			for seq := uint64(1); seq < lastSeq(t, used); seq++ {
+				for _, damaged := range []bool{false, true} {
+					mem := copyOf(t, used)
+					if skewed { // the clock of the import is fast, that of the users slow
+						skew(t, mem, 1, imported, off)
+						skew(t, mem, imported+1, lastSeq(t, used), -off)
+					}
+					if damaged {
+						put(t, mem, metalog.SegmentKey(space, seq), []byte("x"))
+					} else {
+						check(t, mem.Delete(context.Background(), metalog.SegmentKey(space, seq)))
+					}
+					before := all(t, mem)
+					rep, err := GoBack(context.Background(), backOptions(t, mem), GoBackOptions{})
+					if !errors.Is(err, ErrInUse) || rep.LostID != "" {
+						t.Errorf("%d changes, segment %d of %d, skewed %v, damaged %v: %v", changes, seq, imported, skewed, damaged, err)
+					}
+					wantSame(t, before, all(t, mem))
+				}
+			}
+		}
+		if changes == 1 {
+			continue
+		}
+		// The start of its log was truncated, and ROOT is lost.
+		for seq := uint64(1); seq <= imported; seq++ {
+			check(t, used.Delete(context.Background(), metalog.SegmentKey(space, seq)))
+		}
+		check(t, used.Delete(context.Background(), metalog.RootKey(space)))
+		_, err := GoBack(context.Background(), backOptions(t, used), GoBackOptions{})
+		wantErr(t, err, ErrInUse)
+	}
+}
+
+// skew changes when segments seem to have been made. Their nonces stay, so the log
+// is whole.
+func skew(t testing.TB, mem store.Backend, from, to uint64, d time.Duration) {
+	t.Helper()
+	for seq := from; seq <= to; seq++ {
+		key := metalog.SegmentKey(space, seq)
+		seg := must[*metalog.Segment](t)(metalog.DecodeSegment(get(t, mem, key), seq))
+		seg.Created += d.Milliseconds()
+		put(t, mem, key, must[[]byte](t)(seg.Encode()))
+	}
+}
+
+// A stray segment is told from work even if both clocks are wrong, the import's slow
+// and the other one fast.
+func TestStraySegmentClocks(t *testing.T) {
+	mem := store.NewMemory()
+	smallDrive(t, mem)
+	must[*Report](t)(Import(context.Background(), serial(t, mem)))
+	last := lastSeq(t, mem)
+	const off = metalog.MaxClockError - time.Second
+	skew(t, mem, 1, last, -off)
+	key := strayAt(t, mem, last+1)
+	skew(t, mem, last+1, last+1, off)
+	wayOut(t, mem, ErrForeign, key)
+}
+
+// cutShort ends each transfer from packs early, as a lost connection does.
+type cutShort struct{ store.Backend }
+
+type cutBody struct{ io.ReadCloser }
+
+func (c cutBody) Read(p []byte) (int, error) {
+	n, _ := c.ReadCloser.Read(p[:min(len(p), 3)])
+	return n, io.ErrUnexpectedEOF
+}
+
+func (c cutShort) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
+	rc, err := c.Backend.Get(ctx, key, off, n)
+	if err == nil && strings.HasPrefix(key, pack.KeyPrefix(space)) {
+		rc = cutBody{rc}
+	}
+	return rc, err
+}
+
+// A connection that breaks says nothing about the drive.
+func TestCutTransfer(t *testing.T) {
+	mem := stoppedDrive(t)
+	blockListDebris(t, mem)
+	before := all(t, mem)
+	_, err := GoBack(context.Background(), backOptions(t, cutShort{mem}), GoBackOptions{})
+	wantErr(t, err, io.ErrUnexpectedEOF)
+	wantSame(t, before, all(t, mem))
+	goBackNow(t, mem)
+
+	smallPages(t)
+	mem = store.NewMemory()
+	longFile(t, mem, 100)
+	must[*Report](t)(Import(context.Background(), options(t, mem)))
+	rep, err := Verify(context.Background(), options(t, cutShort{mem}), VerifyOptions{})
+	wantErr(t, err, io.ErrUnexpectedEOF)
+	if len(rep.Differences) > 0 {
+		t.Errorf("differences %q", rep.Differences)
+	}
+}
+
+// The list of the old drive is empty once, by mistake, after a crash.
+func TestGoBackEmptyListOnce(t *testing.T) {
+	mem := stoppedDrive(t)
+	rep := must[*GoBackReport](t)(GoBack(context.Background(), backOptions(t, &emptyList{Backend: mem}), GoBackOptions{}))
+	if !rep.Reopened {
+		t.Errorf("%+v", rep)
+	}
+}
+
+type emptyList struct {
+	store.Backend
+	once sync.Once
+}
+
+func (e *emptyList) ListAfter(ctx context.Context, p, a string, n int) (objs []store.ObjectInfo, err error) {
+	first := false
+	if p == filesPrefix(space) {
+		e.once.Do(func() { first = true })
+	}
+	if first {
+		return nil, nil
+	}
+	return e.Backend.ListAfter(ctx, p, a, n)
 }

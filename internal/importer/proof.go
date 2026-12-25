@@ -35,6 +35,24 @@ type found struct {
 	stopper *object            // at next, nil if there is none
 	foreign []object           // written by something else than an import
 	loose   []object           // segments that do not continue the log, whoever wrote them
+
+	// When segments were made, in milliseconds by the clocks of their writers.
+	firstImport int64   // the earliest of an import that is left, 0 if there is none
+	others      []int64 // those among loose that no import wrote
+}
+
+// used reports whether people have worked with this drive, although the log does not
+// show it any more because segments are lost or damaged. Work begins after the
+// import. A stray segment, though, was made while its writer still trusted the ROOT
+// of an earlier drive, for at most RootMaxAge after the tombstone, and this import
+// began at least 2*RootMaxAge after it. S3 refuses requests from clocks that are
+// further off than MaxClockError. So with twice that as a margin, wrong clocks
+// cannot make work look like a stray, and an hour is enough for real strays. Two
+// strays at once are too unlikely to be believed.
+func (s *found) used() bool {
+	const margin = 2 * metalog.MaxClockError
+	return len(s.others) > 1 || len(s.others) == 1 && s.firstImport != 0 &&
+		s.others[0] >= s.firstImport-margin.Milliseconds()
 }
 
 // last is what the header of segment next has to name as the one before.
@@ -114,6 +132,9 @@ func scan(ctx context.Context, o *Options, b *counted) (*found, error) {
 				}
 			}
 		}
+		if byImport && (s.firstImport == 0 || seg.Created < s.firstImport) {
+			s.firstImport = seg.Created
+		}
 		if seq == startSeq {
 			logID = seg.Prev
 			if err := s.state.Init(ctx, logID); err != nil {
@@ -134,6 +155,7 @@ func scan(ctx context.Context, o *Options, b *counted) (*found, error) {
 			who := "an import"
 			if !byImport {
 				who = "something else"
+				s.others = append(s.others, seg.Created)
 			}
 			s.loose = append(s.loose, object{obj.Key, obj.ETag, what + " by " + who + ", which does not continue the log"})
 		}
@@ -219,10 +241,14 @@ func (r *goBack) judge(ctx context.Context, root storedRoot, s *found) error {
 	// The import was the first to write, and nobody but imports can have mounted the
 	// drive, as it was never finished.
 	unfinished := st.started && !st.finished
-	// Without ROOT and a first segment there is no drive that anybody could have used,
-	// but only what arrived after one was removed.
+	// Without ROOT and a first segment nobody can open a drive. This is most likely
+	// what arrived after one was removed. It can also be what is left of one that was
+	// used, if the start of its log was truncated and ROOT is lost: see used, and all
+	// that is there is named.
 	remains := root.etag == "" && s.next == startSeq && manifests > 0
 	switch {
+	case s.used():
+		return fmt.Errorf("%w: its log has lost a segment, and later changes are there", ErrInUse)
 	case root.used:
 		return fmt.Errorf("%w: its ROOT was changed", ErrInUse)
 	case len(s.foreign) > 0 && !unfinished && !remains:
@@ -297,9 +323,5 @@ func (o objectReader) ReadAt(ctx context.Context, p []byte, off int64) (int, err
 		return 0, err
 	}
 	defer rc.Close()
-	n, err := io.ReadFull(rc, p)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		err = io.EOF
-	}
-	return n, err
+	return io.ReadFull(rc, p) // to pack a bare io.EOF would mean that the object is damaged
 }

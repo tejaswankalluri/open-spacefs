@@ -82,11 +82,12 @@ var (
 	// ErrDebris means that there are parts of a new drive, but not its beginning.
 	// GoBack names them and can remove them.
 	ErrDebris = errors.New("importer: there are parts of a removed new drive, go back to the old one first")
-	// ErrStray means that the log of the new drive has a segment that does not belong
-	// to it, for instance from a computer that slept while an earlier new drive was
-	// removed. Nobody can use this drive. GoBack names the segment and can remove it
-	// together with the drive.
-	ErrStray = errors.New("importer: the new drive has a log segment that does not belong to it, go back and move again")
+	// ErrStray means that the log of the new drive is broken. Either it has a segment
+	// that does not belong to it, for instance from a computer that slept while an
+	// earlier new drive was removed. Then GoBack names it and can remove it together
+	// with the drive. Or a segment is lost. If people have used the drive, GoBack
+	// refuses with ErrInUse.
+	ErrStray = errors.New("importer: the log of the new drive is broken. Do not use it. Going back ({go-back}) says whether you can move again")
 	// ErrOnlyCopy means that the old drive has lost, damaged or changed files which the
 	// new one still has as they were. CopyOut saves them.
 	ErrOnlyCopy = errors.New("importer: the old drive does not have some files as the new one has them")

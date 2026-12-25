@@ -31,8 +31,9 @@ Move
     it again on the same computer. If it lists problems, it does not finish. Read
     them, save what you need with the old files on your computer, and then either
     accept exactly these problems as the report explains, or go back.
- 9. Check the result: {verify}. If it does not say OK, do not mount the new
-    drive. Keep the report and go back (see below).
+ 9. Check the result: {verify}. It also reads a sample of your files. If it does
+    not say OK, do not mount the new drive. Keep the report and go back (see
+    below).
 10. Install the new version on every computer. Then mount the new drive.
 
 Going back
@@ -41,12 +42,14 @@ Going back
     every computer. Then: {go-back}. Use only this command. If it is interrupted,
     repeat it until it says that you can use the old version. You can do so at once.
 12. If {go-back} refuses, it changes nothing that you can lose. It names the files
-    that the old drive does not have. Copy them to a folder on your computer with
-    {copy-out}, and only then give them up as the message explains. If it says that
-    the new drive is in use, keep the new drive.
+    that the old drive does not have, also those that you deleted yourself after
+    the move. Copy what you need to a folder on your computer with {copy-out}, and
+    only then give them up as the message explains. If it says that the new drive
+    is in use, keep the new drive.
 13. To move again: wait until the time that {go-back} has named, about two hours.
     Quit ospacefs everywhere, run {go-back} once more until it says that all is
-    removed, and begin again with step 5.
+    removed, and begin again with step 5. If it says that the clocks do not agree,
+    set the clock of your computer and try again.
 14. Once any computer has mounted the new drive, never go back, not even with the
     command. Old versions would delete data that the new drive needs, and you
     would lose your new changes.

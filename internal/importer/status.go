@@ -64,8 +64,9 @@ func StatusOf(v metalog.View) (Status, error) {
 // commands in braces are those of Checklist.
 const NoFenceAdvice = `The files of the old version are still there, but nothing locks old versions out of
 this drive any more. Stop old versions on every computer now.
-If nobody has used an old version since the move: {lock}, then {verify}. If that
-says OK, mount the drive.
+If nobody has started an old version since the move:
+  - The new drive is already in use: {lock}, then mount it.
+  - It was never mounted: {lock}, then {verify}. If that says OK, mount it.
 Otherwise do not mount it: it may be outdated, and files may have lost their data.
 If no computer has ever mounted the new drive, go back: {go-back}.
 `
