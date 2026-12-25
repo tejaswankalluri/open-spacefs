@@ -18,9 +18,11 @@ import (
 // The part of cleanup that changes something. The daemon does it, as only that deletes.
 
 // notFreed is what no step of the collector frees so far. README.md says the same. A pack
-// stays while anything in it is used, and small files share one.
+// stays while anything in it is used, and small files share one. So do the
+// parts of a large file.
 const notFreed = `Files that were uploaded together with others that you keep stay for now, and small files
-often are: this version cannot free their room yet.
+often are. So do the old parts of a large file of which you changed only a part. This version cannot
+free their room yet.
 `
 
 const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the space is mounted.
