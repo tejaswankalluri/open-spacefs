@@ -386,6 +386,11 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
   The grace period before a pack is deleted must outlast any running fetch, and remaps must
   outlive every open file handle that still holds old content.
+  Done 2026-12-25: a paused checkpoint writer publishes no deleted packs; the planner
+  (`internal/collector/`), which reads only. Open: lease, the step that carries out a plan,
+  a way out of `ErrHistory`, an alarm that all machines obey, compaction. **Off by default**;
+  the conditions are B1-B5, T6-D17, a 21-day test drive with 3 machines and a dry run on the
+  real drive.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
   100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
@@ -448,6 +453,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+  Merged 2026-12-25: a checksum for every page, checked at every read, schema version 5
+  (1,028 random damages, none unnoticed but lost writes). Open: the list of written
+  checksums, which finds those.
 - [ ] T6-D14 Save one round trip when mounting (`internal/checkpoint/mount.go`): give the Log
   the ROOT read first if it is at most 10 s old, with its server time and that of each
   fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
