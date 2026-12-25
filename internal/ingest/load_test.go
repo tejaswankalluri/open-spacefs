@@ -231,8 +231,11 @@ func TestCreditStuck(t *testing.T) {
 			m.save(root, fmt.Sprint(i), []byte("x"))
 			time.Sleep(time.Second)
 		}
-		if n := b.commits.Load() + b.packs.Load() - before; n < 50 || n > 82 {
-			t.Errorf("%d requests in 10 minutes", n)
+		// The log can write a commit as several segments, more of them on a busy machine.
+		// What that takes beyond the credit is paid back later.
+		debt := int64(m.in.credit.wait(time.Now()) / m.in.credit.every)
+		if n := b.commits.Load() + b.packs.Load() - before; n < 50 || n-debt > 82 {
+			t.Errorf("%d requests in 10 minutes, and %d are not paid back yet", n, debt)
 		}
 		for _, e := range m.takeEvents() {
 			if e.Kind != Parked && e.Kind != Delayed {
