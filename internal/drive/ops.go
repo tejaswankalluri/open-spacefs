@@ -90,6 +90,25 @@ func (d *Drive) find(ctx context.Context, e *engine, dir uint64, name string) (i
 	return i, err
 }
 
+// path returns the path of p, see Parked.
+func (e *engine) path(ctx context.Context, p metalog.Place) string {
+	path := p.Name
+	for range 1000 {
+		if p.Parent == metalog.RootIno {
+			return path
+		}
+		if s, err := e.ing.Stat(ctx, p.Parent); err == nil {
+			p = metalog.Place{Parent: s.Parent, Name: s.Name}
+		} else if x, err := e.db.Stat(ctx, p.Parent); err == nil {
+			p = metalog.Place{Parent: x.Parent, Name: x.Name}
+		} else {
+			break
+		}
+		path = p.Name + "/" + path
+	}
+	return ".../" + path
+}
+
 // stat describes an inode.
 func (d *Drive) stat(ctx context.Context, e *engine, ino uint64) (info, error) {
 	if !d.isDirty(ino) {

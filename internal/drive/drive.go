@@ -1,12 +1,14 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -930,7 +932,7 @@ type Status struct {
 	Newer error
 	// Parked names changes that cannot be uploaded and stay in the write log. There
 	// may be more, see Upload.Parked. The next Open tries them again.
-	Parked []ingest.Event
+	Parked []Parked
 	// Repairing is why the local state is being opened again, or nil.
 	Repairing error
 	// Connected is false until the log was read once since the start.
@@ -947,6 +949,15 @@ type Status struct {
 	Cache    chunkcache.Stats
 }
 
+// Parked is a change that cannot be uploaded.
+type Parked struct {
+	ingest.Event
+	// Path is where the file is, from the top folder and without a slash at the
+	// start. It begins with ".../" if a folder above is not known here, and is empty
+	// if it is not about one file.
+	Path string
+}
+
 // Checked is the outcome of a check. At is zero if there was none yet.
 type Checked struct {
 	At  time.Time
@@ -958,7 +969,11 @@ func (d *Drive) Status(ctx context.Context) Status {
 	d.mu.Lock()
 	s := Status{Repairing: d.repairing, NoCheckpoints: d.noCheckpoints, Checked: d.checked}
 	for _, ev := range d.parked {
-		s.Parked = append(s.Parked, ev)
+		p := Parked{Event: ev}
+		if ev.Name != "" {
+			p.Path = ".../" + ev.Name
+		}
+		s.Parked = append(s.Parked, p)
 	}
 	why := d.halt
 	if isNewer(why) {
@@ -975,6 +990,14 @@ func (d *Drive) Status(ctx context.Context) Status {
 		s.Connected = e.caught.Load()
 		s.Upload = e.ing.Stats()
 		s.Position, _ = e.db.Position(ctx)
+		for i := range s.Parked {
+			p := &s.Parked[i]
+			if p.Name == "" {
+				continue
+			}
+			p.Path = e.path(ctx, metalog.Place{Parent: p.Parent, Name: p.Name})
+		}
+		slices.SortFunc(s.Parked, func(a, b Parked) int { return cmp.Compare(a.Path, b.Path) })
 		if c, ok := e.ns.(checkpointer); ok {
 			s.Checkpoint = c.Status()
 		}
