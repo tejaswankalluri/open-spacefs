@@ -321,14 +321,14 @@ func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration
 	if err == nil && pos == (metalog.Position{}) {
 		err = os.WriteFile(mark, nil, 0o600)
 	}
-	if err == nil && pos != (metalog.Position{}) && d.logID.IsZero() {
-		err = d.sameDrive(pos.LogID) // a folder of the first build
+	_, merr := os.Stat(mark)
+	isNew = merr == nil
+	if err == nil && pos != (metalog.Position{}) && d.logID.IsZero() && !isNew {
+		err = d.noteID(pos.LogID) // a folder of the first build
 	}
 	if err = errors.Join(err, db.Close()); err != nil {
 		return false, err
 	}
-	_, err = os.Stat(mark)
-	isNew = err == nil
 
 	open := d.cfg.Namespace
 	if open == nil {
@@ -539,7 +539,15 @@ func (d *Drive) connect(ctx context.Context, e *engine, limit time.Duration) err
 			return err
 		}
 	}
-	// Not before: a drive that was refused has to stay one that was never shown.
+	// Not before: a folder of a drive that was refused has to stay one that was never
+	// used, and belongs to no drive.
+	pos, err := e.db.Position(ctx)
+	if err == nil {
+		err = d.noteID(pos.LogID)
+	}
+	if err != nil {
+		return err
+	}
 	if err := os.Remove(filepath.Join(d.cfg.Dir, newMark)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

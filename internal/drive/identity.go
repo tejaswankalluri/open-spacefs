@@ -77,17 +77,27 @@ func (d *Drive) loadID() error {
 	return nil
 }
 
-// sameDrive compares id with the log of the local state, and notes it if there was
-// none yet.
+// sameDrive compares id with the log of the local state, if that is of one.
 func (d *Drive) sameDrive(id metalog.ID) error {
+	d.mu.Lock()
+	have := d.logID
+	d.mu.Unlock()
+	if id != have && !have.IsZero() {
+		return fmt.Errorf("%w: the space has log %s, the local state is of %s", ErrOtherDrive, id, have)
+	}
+	return nil
+}
+
+// noteID says that the local state is of the log id from now on.
+func (d *Drive) noteID(id metalog.ID) error {
+	if err := d.sameDrive(id); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	have := d.logID
 	d.mu.Unlock()
 	if id == have {
 		return nil
-	}
-	if !have.IsZero() {
-		return fmt.Errorf("%w: the space has log %s, the local state is of %s", ErrOtherDrive, id, have)
 	}
 	if err := writeFile(filepath.Join(d.cfg.Dir, idFile), id.String()+"\n"); err != nil {
 		return err
@@ -132,10 +142,28 @@ func isNewer(err error) bool {
 	return errors.Is(err, metalog.ErrUnsupported) || errors.Is(err, checkpoint.ErrUnsupported)
 }
 
-// held reports whether nothing may be sent to the store because of err. Other
-// errors for which the drive is halted are found again with each commit.
+// notOurs reports whether err says that the space is not, or not any more, one that
+// this drive may write to.
+func notOurs(err error) bool {
+	return isNewer(err) || errors.Is(err, ErrOtherDrive) || errors.Is(err, ErrNotAdmitted) || errors.Is(err, metalog.ErrNoLog)
+}
+
+// harmless are the reasons for a halt that do not keep anything from being sent: the
+// space is ours, and only something in it is damaged. Commits find that again.
+var harmless = []error{metalog.ErrCorrupt, checkpoint.ErrCorrupt, checkpoint.ErrGone}
+
+// held reports whether nothing may be sent to the store while the drive is halted
+// because of err. That is so for every reason that is not known to be harmless.
 func held(err error) bool {
-	return isNewer(err) || errors.Is(err, ErrOtherDrive) || errors.Is(err, ErrNotAdmitted)
+	if err == nil {
+		return false
+	}
+	for _, h := range harmless {
+		if errors.Is(err, h) {
+			return notOurs(err)
+		}
+	}
+	return true
 }
 
 // problem describes err for the user. pending is -1 if it is not known.
@@ -154,8 +182,11 @@ func (d *Drive) problem(err error, pending int) string {
 			return s + "1 change is saved here and not uploaded yet."
 		}
 		return s + fmt.Sprintf("%d changes are saved here and not uploaded yet.", pending)
-	case errors.Is(err, ErrOtherDrive):
+	case errors.Is(err, ErrOtherDrive), errors.Is(err, metalog.ErrNoLog):
 		s := "This is a different drive with the same name. "
+		if !errors.Is(err, ErrOtherDrive) {
+			s = "This drive is not in the storage any more. "
+		}
 		switch pending {
 		case -1:
 			return s + "Changes that were not uploaded are kept in " + d.cfg.Dir + "."

@@ -146,7 +146,7 @@ func (d *Drive) tend(e *engine, u *upkeep) {
 	}
 	if over(u.advanced, advanceEvery) {
 		u.advanced = time.Now()
-		if _, err := st.Advance(e.ctx); held(err) {
+		if _, err := st.Advance(e.ctx); notOurs(err) {
 			d.setHalt(err)
 			return
 		} else if err != nil {
