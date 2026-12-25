@@ -65,7 +65,13 @@ var acts = map[string]func(){
 		say(control.StartEvent{Warning: &messages.Message{Code: "old-files"}}, control.StartEvent{},
 			control.StartEvent{Ready: &control.Ready{Socket: "/run/x.sock"}})
 	},
+	"ready and dead": func() {
+		say(control.StartEvent{Ready: &control.Ready{Socket: "/run/x.sock"}})
+		fmt.Fprintln(os.Stderr, "ospacefsd: too early")
+		os.Exit(1)
+	},
 	"ready without a socket": func() { say(control.StartEvent{Ready: &control.Ready{}}) },
+	"stubborn talker":        func() { signal.Ignore(syscall.SIGTERM); say(step("open", 1)) },
 	"talks, then nothing":    func() { say(step("open", 1)) },
 	"stubborn and silent":    func() { signal.Ignore(syscall.SIGTERM) },
 }
@@ -80,13 +86,17 @@ func TestStartFails(t *testing.T) {
 		{"dies", "daemon-died", "message: the disk is on fire", 10 * time.Second, false},
 		{"dies without a word", "daemon-died", "", 10 * time.Second, false},
 		{"says why and dies", "newer", "Update it.", 10 * time.Second, false},
+		{"ready and dead", "daemon-died", "too early", 10 * time.Second, false},
 		{"dies with a child", "daemon-died", "gone", 10 * time.Second, false},
 		{"talks, then nothing", "start-timeout", "It was stopped", 20 * time.Second, false},
-		{"stubborn and silent", "start-timeout", "still running", 20 * time.Second, true},
+		{"stubborn and silent", "start-not-stopped", "still running", 20 * time.Second, true},
 	} {
 		t.Run(c.mode, func(t *testing.T) {
 			at := fakeSystem(t)
 			t.Setenv(childEnv, c.mode)
+			if c.mode == "ready and dead" {
+				slowMount(t, at) // it is dead before anybody has looked
+			}
 			opts := MountOpts{Space: "photos", MountPoint: at}
 			stopWait = 10 * time.Second
 			if strings.HasPrefix(c.code, "start-") {
@@ -115,6 +125,13 @@ func TestStartFails(t *testing.T) {
 			left, _ := LoadEntry("photos")
 			if left != nil {
 				defer syscall.Kill(left.PID, syscall.SIGKILL)
+				_, err := SpawnAndWait(t.Context(), opts)
+				if !errors.As(err, &e) || e.Code != "not-ready" || !strings.Contains(e.Text, fmt.Sprint(left.PID)) {
+					t.Errorf("mount again: %v", err)
+				}
+				if err := Unmount(left); !errors.As(err, &e) || !strings.Contains(e.Next, fmt.Sprint("kill -9 ", left.PID)) {
+					t.Errorf("unmount: %v", err)
+				}
 			}
 			if (left != nil && left.Running()) != c.left || !c.left && left != nil {
 				t.Errorf("entry %+v, want one: %v", left, c.left)
@@ -182,5 +199,41 @@ func TestReadyWithoutSocket(t *testing.T) {
 	if e, err := SpawnAndWait(t.Context(), MountOpts{Space: "photos", MountPoint: at}); err == nil {
 		defer Unmount(e)
 		t.Error("mounted a drive that nobody can reach")
+	}
+}
+
+// slowMount makes each look at what is mounted take a while.
+func slowMount(t *testing.T, at string) {
+	t.Helper()
+	bin, _, _ := strings.Cut(os.Getenv("PATH"), ":")
+	if err := os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\nsleep 0.5\necho x on "+at+" type fuse\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Whoever presses Ctrl-C must read that the daemon goes on.
+func TestCancelledButStillRunning(t *testing.T) {
+	defer func(d time.Duration) { stopWait = d }(stopWait)
+	stopWait = 300 * time.Millisecond
+	at := fakeSystem(t)
+	t.Setenv(childEnv, "stubborn talker")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var phases []string
+	_, err := SpawnAndWait(ctx, MountOpts{Space: "photos", MountPoint: at, OnEvent: func(ev control.StartEvent) {
+		phases = append(phases, ev.Progress.Phase)
+		cancel()
+	}})
+	left, _ := LoadEntry("photos")
+	if left == nil || !left.Running() {
+		t.Fatalf("entry %+v", left)
+	}
+	defer syscall.Kill(left.PID, syscall.SIGKILL)
+	var e *messages.Error
+	if !errors.As(err, &e) || e.Code != "start-not-stopped" || !strings.Contains(e.Next, fmt.Sprint("kill -9 ", left.PID)) {
+		t.Errorf("%v", err)
+	}
+	if fmt.Sprint(phases) != "[open stop]" {
+		t.Errorf("phases %v", phases)
 	}
 }

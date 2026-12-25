@@ -48,18 +48,30 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 		err = fmt.Errorf("daemon ready but %s is not a mountpoint", c.entry.MountPoint)
 	}
 	if err == nil {
+		// It can have died right after it was ready, and its mount can still be there. The
+		// end of a process takes a moment.
+		select {
+		case <-c.ended:
+			err = c.died()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err == nil {
 		err = c.entry.update()
 	}
 	if err == nil {
 		return &c.entry, nil
 	}
-	stopped := c.stop()
-	if stopped {
-		_ = c.entry.remove(nil)
+	if opts.OnEvent != nil {
+		opts.OnEvent(control.StartEvent{Progress: &control.Progress{Phase: control.PhaseStop}})
 	}
-	if err == errTimeout {
-		return nil, messages.StartTimeout(opts.Space, stopped)
+	switch stopped := c.stop(); {
+	case !stopped: // the most important thing now, and err may be why
+		return nil, messages.StartNotStopped(opts.Space, c.entry.PID, err)
+	case err == errTimeout:
+		err = messages.StartTimeout(opts.Space)
 	}
+	_ = c.entry.remove(nil)
 	return nil, err
 }
 
@@ -74,6 +86,9 @@ func startNew(opts MountOpts) (*starting, error) {
 	existing, err := LoadEntry(opts.Space)
 	if err != nil {
 		return nil, err
+	}
+	if existing != nil && existing.Running() && !existing.wasReady() {
+		return nil, messages.NotReady(opts.Space, existing.PID)
 	}
 	if existing != nil && existing.Running() {
 		return nil, fmt.Errorf("already mounted: space %q (pid %d at %s)",
@@ -92,7 +107,7 @@ func startNew(opts MountOpts) (*starting, error) {
 	if err := SaveEntry(&c.entry); err != nil {
 		unlock() // stopping can take a while
 		if !c.stop() {
-			err = errors.Join(err, messages.StillRunning(opts.Space))
+			err = messages.StartNotStopped(opts.Space, c.entry.PID, err)
 		}
 		return nil, err
 	}

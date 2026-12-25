@@ -17,11 +17,7 @@ func TestMountsAtOnce(t *testing.T) {
 	at := fakeSystem(t)
 	t.Setenv(childEnv, "serve")
 	// Between the look at the entry and the start of the daemon there is time for others.
-	slow := "#!/bin/sh\nsleep 0.1\necho x on " + at + " type fuse\n"
-	bin, _, _ := strings.Cut(os.Getenv("PATH"), ":")
-	if err := os.WriteFile(filepath.Join(bin, "mount"), []byte(slow), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	slowMount(t, at)
 	type result struct {
 		e   *Entry
 		err error
@@ -39,7 +35,8 @@ func TestMountsAtOnce(t *testing.T) {
 		r := <-results
 		switch {
 		case r.err != nil:
-			if !strings.Contains(r.err.Error(), "already mounted") { // it has started a daemon, too
+			var e *messages.Error // anything else means that it has started a daemon, too
+			if !strings.Contains(r.err.Error(), "already mounted") && !(errors.As(r.err, &e) && e.Code == "not-ready") {
 				t.Error(r.err)
 			}
 		case mounted != nil:

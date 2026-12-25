@@ -26,27 +26,52 @@ func DaemonDied(drive, last string) *Error {
 	return &Error{m}
 }
 
-// StillRunning is for a daemon that was told to stop and did not.
-func StillRunning(drive string) *Error {
-	return &Error{Message{
+// StillRunning is for a daemon that was told to stop and did not. If it was never ready,
+// nobody can have saved anything with it, so there is a way out.
+func StillRunning(drive string, pid int, wasReady bool) *Error {
+	m := Message{
 		Code: "still-running",
-		Text: fmt.Sprintf("The ospacefsd of %q was told to stop, but it is still running. It was not killed, as it may be saving changes.", drive),
+		Text: fmt.Sprintf("The ospacefsd of %q was told to stop, but it is still running (process %d). It was not killed, as it may be saving changes.", drive, pid),
 		Next: "Wait a few minutes. Then look at: ospacefs logs " + drive,
+	}
+	if !wasReady {
+		m.Text = fmt.Sprintf("The ospacefsd of %q was told to stop, but it is still running (process %d).", drive, pid)
+		m.Next = wayOut(drive, pid)
+	}
+	return &Error{m}
+}
+
+func wayOut(drive string, pid int) string {
+	return fmt.Sprintf("Look whether anything new comes into its log: ospacefs logs %s. If there is nothing for some minutes, end it: kill -9 %d", drive, pid)
+}
+
+// NotReady is for a drive with a daemon that is running but has not mounted it yet.
+func NotReady(drive string, pid int) *Error {
+	return &Error{Message{
+		Code: "not-ready",
+		Text: fmt.Sprintf("An ospacefsd is already running for %q (process %d), but it has not mounted the drive yet.", drive, pid),
+		Next: fmt.Sprintf("If it has just been started, wait. Otherwise stop it: ospacefs unmount %s", drive),
 	}}
 }
 
-// StartTimeout is for a daemon that did not get ready. It was told to stop.
-func StartTimeout(drive string, stopped bool) *Error {
-	m := Message{
+// StartTimeout is for a daemon that did not get ready in time. It was told to stop, and
+// did.
+func StartTimeout(drive string) *Error {
+	return &Error{Message{
 		Code: "start-timeout",
 		Text: fmt.Sprintf("%q could not be mounted: ospacefsd did not get ready in time. It was stopped.", drive),
 		Next: "Look for the reason in: ospacefs logs " + drive,
-	}
-	if !stopped {
-		m.Text = fmt.Sprintf("%q could not be mounted: ospacefsd did not get ready in time. It was told to stop, but it is still running.", drive)
-		m.Next = "Stop it with: ospacefs unmount " + drive
-	}
-	return &Error{m}
+	}}
+}
+
+// StartNotStopped is for a mount that failed or was given up, and whose daemon was told
+// to stop and did not.
+func StartNotStopped(drive string, pid int, reason error) *Error {
+	return &Error{Message{
+		Code: "start-not-stopped",
+		Text: fmt.Sprintf("%q was not mounted. Its ospacefsd was told to stop, but it is still running (process %d).", drive, pid),
+		Next: wayOut(drive, pid), Detail: reason.Error(),
+	}}
 }
 
 // OtherVersion is the answer to a request that this daemon does not understand.

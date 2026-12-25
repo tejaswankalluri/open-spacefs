@@ -51,7 +51,8 @@ func (c *MountCmd) Run(ctx *Context) error {
 		ConfigPath: cfgPath,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "already mounted") {
+		var said *messages.Error
+		if strings.Contains(err.Error(), "already mounted") || errors.As(err, &said) && said.Code == "not-ready" {
 			return exitf(ExitAlreadyMounted, "%v", err)
 		}
 		return exitf(ExitDaemonFailed, "%v", err)

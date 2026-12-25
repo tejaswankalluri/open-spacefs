@@ -66,6 +66,9 @@ func (e *Entry) Running() bool {
 	return ok || err != nil
 }
 
+// wasReady reports whether the daemon has ever said that the drive is mounted.
+func (e *Entry) wasReady() bool { return e.Format == FormatOld || e.Socket != "" }
+
 // stopWait is how long a daemon may take to end. That of an old drive is killed then.
 var stopWait = 15 * time.Second
 
@@ -102,7 +105,7 @@ func (e *Entry) stop() error {
 			return err
 		}
 		if e.Format != FormatOld {
-			return messages.StillRunning(e.Space)
+			return messages.StillRunning(e.Space, e.PID, e.wasReady())
 		}
 		_ = p.Signal(syscall.SIGKILL)
 		time.Sleep(200 * time.Millisecond)

@@ -41,6 +41,9 @@ const (
 	Silence   = 60 * time.Second
 )
 
+// PhaseStop is what ospacefs tells its user while it waits for a daemon that is to end.
+const PhaseStop = "stop"
+
 // StartEvent is what a daemon says while it starts.
 type StartEvent struct {
 	Progress *Progress         `json:"progress,omitempty"`
