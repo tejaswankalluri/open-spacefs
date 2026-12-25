@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/cache"
+	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 )
 
 // Snapshot is the JSON body of GET /v1/status.
@@ -27,6 +28,8 @@ type Snapshot struct {
 	Mode       string      `json:"mode"`
 	Ready      bool        `json:"ready"`
 	Cache      cache.Stats `json:"cache"`
+	// Pending is nil from a daemon that is older than this field.
+	Pending *pipeline.Pending `json:"pending,omitempty"`
 }
 
 // StatsFunc returns the current cache stats (may be nil until cache is ready).
@@ -42,6 +45,7 @@ type Server struct {
 	mode      string
 	started   time.Time
 	stats     StatsFunc
+	pending   func() pipeline.Pending
 
 	mu         sync.RWMutex
 	ready      atomic.Bool
@@ -124,6 +128,13 @@ func (s *Server) SetStats(fn StatsFunc) {
 	s.stats = fn
 }
 
+// SetPending sets who knows what is not uploaded yet.
+func (s *Server) SetPending(fn func() pipeline.Pending) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = fn
+}
+
 // Close shuts down the server.
 func (s *Server) Close(ctx context.Context) error {
 	if s.httpServer == nil {
@@ -161,8 +172,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		Mode:       s.mode,
 		Ready:      s.ready.Load(),
 	}
-	fn := s.stats
+	fn, pending := s.stats, s.pending
 	s.mu.RUnlock()
+	if pending != nil {
+		p := pending()
+		snap.Pending = &p
+	}
 	if fn != nil {
 		snap.Cache = fn()
 	}

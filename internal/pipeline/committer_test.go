@@ -487,10 +487,9 @@ func TestGCRetainsReferencedBlocks(t *testing.T) {
 	waitGone(t, mem, "sp", zkey)
 }
 
-// TestGCCollectsAfterStaleSpaceRefs is the Finder-unlink regression: a warm
-// SpaceRefs snapshot still lists the deleted file's blocks, grace is short
-// (so due fires before the TTL would expire), and GC must still delete after
-// Enqueue invalidates the cache — previously candidates were dropped forever.
+// TestGCCollectsAfterStaleSpaceRefs is the Finder-unlink regression: the list of
+// SpaceRefs still has the deleted file's blocks when they are due. They must wait for the
+// next list — previously candidates were dropped forever.
 func TestGCCollectsAfterStaleSpaceRefs(t *testing.T) {
 	payload := blockPayload(t, 7, int(cbs))
 	sum := sha256.Sum256(payload)
@@ -499,8 +498,9 @@ func TestGCCollectsAfterStaleSpaceRefs(t *testing.T) {
 	mem := store.NewMemory()
 	seedRemote(t, mem, "sp", "victim", "media/victim.bin", [][]byte{payload})
 
-	refs := NewSpaceRefs(mem, "sp", time.Hour) // long TTL ⇒ stale without Invalidate
-	if !refs.Referenced(key) {
+	refs := NewSpaceRefs(mem, "sp", 100*time.Millisecond)
+	refs.read(t.Context())
+	if !refs.known[key] {
 		t.Fatal("expected key referenced before unlink")
 	}
 
@@ -598,4 +598,52 @@ func TestCommitEmptyNewFile(t *testing.T) {
 			res.Manifest.Version, res.Manifest.Size, len(res.Manifest.Blocks))
 	}
 	_ = fetchRemote(t, mem, "sp", "empty1") // decodes + validates remotely stored doc
+}
+
+// A file is emptied and written anew while a block of the old content is being uploaded.
+// The upload must not count for the new bytes.
+func TestOldUploadIsNotTheNewBlock(t *testing.T) {
+	rec := newRecording(store.NewMemory())
+	rec.gate = make(chan struct{})
+	rec.gateArmed.Store(true)
+	f, err := NewFlusher(rec, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gc := NewGC(rec, time.Hour, nil)
+	defer gc.Close()
+	c, err := NewCommitter(rec, f, gc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := newTestStaging(t, 1<<22).Open("sp", "again", testPath, cbs, 0)
+	if _, err := s.WriteAt(blockPayload(t, 1, int(cbs)), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Submit(s, 0); err != nil {
+		t.Fatal(err)
+	}
+	for f.Stats().InFlightMax == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // it has the old bytes now
+	if err := s.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	want := blockPayload(t, 2, int(cbs))
+	if _, err := s.WriteAt(want, 0); err != nil {
+		t.Fatal(err)
+	}
+	rec.gateArmed.Store(false)
+	close(rec.gate)
+	if err := f.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Commit(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	if got := readAllBlocks(t, rec, "sp", fetchRemote(t, rec, "sp", "again")); !bytes.Equal(got, want) {
+		t.Error("the bucket has the old content")
+	}
 }

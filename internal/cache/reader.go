@@ -88,6 +88,9 @@ func NewCachedReader(c *Cache, src BlockSource, space, uuid string, version int6
 // Size returns the file size per its manifest.
 func (cr *CachedReader) Size() int64 { return cr.src.Size() }
 
+// Version returns the version of the file that it reads.
+func (cr *CachedReader) Version() int64 { return cr.version }
+
 // BlockSize returns the manifest block size.
 func (cr *CachedReader) BlockSize() int64 { return cr.src.BlockSize() }
 

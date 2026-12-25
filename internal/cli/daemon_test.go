@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -26,7 +25,9 @@ import (
 // scenario is what the fake daemon does. It is this test binary under the name
 // ospacefsd, and gets the scenario from its environment.
 type scenario struct {
-	Old     bool // answers only on its address
+	Old     bool   // answers only on its address
+	Status  string // of an old one: the file with the answer. Nothing in it: an error; "end": it ends
+	Keeps   string // an old one puts a file there when it is told to end
 	Start   []control.StartEvent
 	Socket  string
 	Log     string // where it notes its arguments and requests
@@ -77,7 +78,28 @@ func (sc *scenario) run() {
 	sc.note("args " + strings.Join(os.Args[1:], " "))
 	if sc.Old {
 		addr := os.Args[slices.Index(os.Args, "-admin-addr")+1]
-		panic(http.ListenAndServe(addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "{}") })))
+		if sc.Keeps != "" {
+			told := make(chan os.Signal, 1)
+			signal.Notify(told, syscall.SIGTERM, syscall.SIGINT)
+			go func() {
+				<-told
+				_ = os.MkdirAll(filepath.Dir(sc.Keeps), 0o700)
+				_ = os.WriteFile(sc.Keeps, []byte("changes"), 0o600)
+				os.Exit(0)
+			}()
+		}
+		panic(http.ListenAndServe(addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			answer, err := os.ReadFile(sc.Status)
+			switch {
+			case err != nil:
+				answer = []byte("{}")
+			case len(answer) == 0:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case string(answer) == "end":
+				os.Exit(0)
+			}
+			_, _ = w.Write(answer)
+		})))
 	}
 	l, err := net.Listen("unix", sc.Socket)
 	if err != nil {

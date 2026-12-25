@@ -518,7 +518,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Later, all rare: a folder name that is not valid UTF-8 in an entry of an older build; a
   "cannot tell" that lasts because of another user's process; one state folder shared by a
   container and its host.
-- [ ] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
+- [x] T6-D19 In the current version, `ospacefs unmount` can lose the last changes
   (`internal/vfs/mount.go`, `internal/vfs/writes`, `internal/daemonctl`): the daemon uploads
   for at most 15 s and is killed then, `unmount` reports success, and the next mount
   deletes the files that wait for upload. Show how much is left, wait for it, and say so
@@ -527,6 +527,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Also in this task, found 2026-12-25 while building it: a save during the background upload
   of the same file can be replaced by the older state; a change in the middle of a file whose
   stored version cannot be read right then stores zeros around it. Both without an error.
+  → **Done 2026-12-25**, after three reviews: `unmount` waits as long as uploads get on, keeps
+  what could not be uploaded in `unsaved/` and says so; the kernel's write-back cache is off;
+  `rm` and `mv` change the bucket first. Follow-ups: T6-D22, T6-D25, T6-D27. T6-D26 is older.
 - [x] T6-D20 A machine never publishes an inode number that it has not judged
   (`internal/metalog`). Today a number that the partly loaded state does not know counts as
   free, so a copied or restored state folder can create one that is taken, and then no
@@ -546,10 +549,72 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews (N15 to N21). After T6-09; check
   first what its last commits have closed. `spread` and `Adopt` get slow with the square of the
   number of files (N18), which matters for tens of thousands of files, so this one comes first.
+  After a restart, new folders wait one commit per level, and after about 20 levels each one
+  costs 10 s: 10,000 files in 40 levels took 3.5 minutes (simulated, 8 s with a Flush).
+  Open is slow when many waiting new files get new numbers (8,000 files: 8 to 11 s), because
+  `orderSteps` runs in every `setIno`; once after the loop should do (`TestR09ManyNumbers`).
+  After a damaged record, "gone folder" can still make a sound commit count as unreadable, and
+  unrelated files in it land twice (see T6-D28).
   Then: a type 12 mark keeps Flush failing and no command drops it (N20); a folder that is
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
   and the speed comparison that were postponed.
+- [x] T6-D26 **Loses data in today's version.** Blocks of a deleted or changed file are deleted from
+  the bucket although a new file uses them. A delete queues the blocks for 5 s (an edit for
+  300 s); `ensureChunk` finds such a block still there and doesn't upload it; the GC then asks
+  `SpaceRefs`, whose list of manifests is up to 30 s old, or the new file has no manifest yet.
+  `close` has reported success. Seen: 60 small files deleted, 10 copied back after 1 s, all 10
+  without blocks (`TestRV9SomeFilesComeBack`, `TestRV8DeleteAndCopyAgain` in
+  .git/review-artifacts/t6-d19). Fix within one daemon: a commit takes the key off the GC's list
+  before it skips or uploads a block, and waits if it is just being deleted, in `ensureChunk`
+  and `Flusher.PutBlock`; also for the forced clean-up at the end. Two machines: see T6-D11.
+  → **Done 2026-12-25**: claims in `internal/pipeline/claims.go`, a list of manifests that is begun
+  after the key was queued; 1,000 deletes cost about 6,000 requests instead of 242,000. An upload
+  of old content could count for a file that was emptied and written anew; fixed as well.
+- [ ] T6-D30 Follow-ups of T6-D26 (tests in .git/review-artifacts/t6-d26):
+  1. **Before drives are moved to v3:** a block can be longer than its manifest says (write 100
+     bytes, longer by truncate, sync, shorter again). Reading is right, but the importer leaves
+     the file out with `WrongBlockSize` (`TestRV14LongerAndShorter`).
+  2. A DELETE without an answer that arrives after the block was uploaded again loses the block.
+     Use the client without repeats (`once`) for blocks, and look again after the manifest.
+  3. Tests for planted mistakes that lose content and that nothing catches: "no list" counts as
+     "not in use"; a list counts for longer than 30 s; a write only raises the block's own number.
+  4. A block that nobody needs can stay until the next mount if the list gets too old in between.
+- [ ] T6-D27 Follow-ups of T6-D19 (tests in .git/review-artifacts/t6-d19):
+  1. Soon: a program that reads a file while it is deleted or replaced can get an I/O error
+     (`TestRV8ReaderSlowManifest`); for `rm` this is new since T6-D19.
+  2. `unmount --force` can report success if the daemon is killed while it stores the last files
+     (`TestRV7KilledDuringForce`). The daemon should write down at its end which files are
+     neither uploaded nor kept; without that note `unmount` reports an error.
+  3. A failed truncate stays pending if the time of the file is set just then (from reading).
+  4. A waiting `mv` holds up all others, and `ls` of the same folder; two files of one name
+     after a kill between the steps of `mv`; a manifest upload that was given up can arrive
+     after `rm` and bring the file back.
+     Soon: if the delete of the replaced file fails, its changes were uploaded after the new
+     file, and the daemon ends before it has deleted it, the old content wins at the next mount
+     and hides the new one, which is still in the bucket.
+  5. Tests for planted mistakes that nothing catches (mut3-result.txt): readers keep the old
+     version after an upload (take over `TestRV2Holes`); a read behind the stored end doesn't
+     clear the buffer; a write while the daemon stops is accepted; the old name is not uploaded
+     again when `mv` fails here after its upload; a write in the middle of a file during an
+     upload counts as an append. Not tried yet: a full disk, 90 s shutdown with large files.
+- [ ] T6-D28 Safety net in `internal/ingest` for commit records that are whole but don't fit what
+  replay has worked out. **Before real files go on a v3 drive.** Today one such record makes all
+  open commits count as unreadable, and everything is sent again (B14, B17, B18: second copies).
+  The record holds the transaction's ID, all its operations and the numbers of the write log
+  records it covers, so no format changes. Instead: only this commit is treated apart; the first
+  commit after Open sends it exactly as recorded under the same ID, which finds the old outcome
+  or lands it now, and nothing else goes before it. Landed: the changes it covers are finished.
+  Refused: they go on as new ones. A counter in Stats, a line in LastErr and the log, and tests
+  fail on any count above 0. Not covered: a file that replay has dropped with its deletion can
+  come back once; missing or damaged records; two commits that create one number.
+- [ ] T6-D29 Today's version: fewer requests for the clean-up. A single change or delete still costs
+  one GET per file in the space, because the GC reads all manifests before it deletes blocks.
+  With 10,000 files, about 1,000 separate changes a month use up R2's 10 million free reads.
+  Wait longer after changes, so that one reading serves many of them (for example once an hour,
+  and at the end), and ask the list for what has changed instead of reading every manifest.
+  v3 has no manifest per file and doesn't need this. Also: the GC section of
+  specs/architecture.md after T6-D26.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
@@ -563,6 +628,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   setgid; one slow read can delay all notifications; `trydrive` leaves a dead mount when its
   terminal is closed. Not tested yet: other users, retries of the notifier, memory with many
   open files, 100,000 files after a restart.
+  From the last review: the sentence on `syncfs` in the package doc (it starts sending mapped
+  changes, but returns before they have arrived); TestAppendStaleEnd fails now and then on a
+  busy machine; TestLateAnswer and TestLateListing should skip on kernels whose listings carry
+  no attributes (6.8), before CI runs them.
 - [ ] T6-D22 Today's version: if the answer of the bucket to a rename or truncate is lost, the
   program hears of a failure although the bucket has changed, and the drive then shows
   something else than the bucket (`internal/vfs/writes`). Look again before giving up. v3 does

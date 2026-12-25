@@ -25,6 +25,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/vfs"
 	vfsnfs "github.com/tejaswankalluri/open-spacefs/internal/vfs/nfs"
+	"github.com/tejaswankalluri/open-spacefs/internal/vfs/writes"
 )
 
 var version = "dev"
@@ -92,7 +93,17 @@ func run() error {
 	if t == "" {
 		t = "fuse"
 	}
-	return runMount(runCtx, cancel, cfg, logger, mountOptions(*mountPoint, *space, cfg), t, *nfsSoft, *adminAddr)
+	// The first signal ends the mount. A second one says that there is no time to upload
+	// what is left.
+	giveUp := make(chan struct{})
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-signals
+		<-signals
+		close(giveUp)
+	}()
+	return runMount(runCtx, cancel, giveUp, cfg, logger, mountOptions(*mountPoint, *space, cfg), t, *nfsSoft, *adminAddr)
 }
 
 func serveIdle(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
@@ -119,7 +130,14 @@ func mountOptions(point, space string, cfg *config.Config) vfs.Options {
 	}
 }
 
-func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config, logger *slog.Logger,
+// stopPatience is how long the uploads may make no progress before the daemon ends
+// without them. What is left is in a folder then.
+const stopPatience = 15 * time.Second
+
+// handOverTime is how long the kernel may take to hand over changes of open files.
+const handOverTime = 5 * time.Second
+
+func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan struct{}, cfg *config.Config, logger *slog.Logger,
 	opts vfs.Options, transport string, nfsSoft bool, adminAddr string,
 ) error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
@@ -175,7 +193,9 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 
 	stagingDir := filepath.Join(cfg.Cache.Dir, "staging")
 	if _, rerr := pipeline.Recover(ctx, backend, db, opts.Space, stagingDir,
-		pipeline.RecoverOpts{Log: logger}); rerr != nil {
+		pipeline.RecoverOpts{Log: logger}); errors.Is(rerr, pipeline.ErrStaged) {
+		return rerr
+	} else if rerr != nil {
 		logger.Warn("recovery sweep incomplete; continuing",
 			"space", opts.Space, "err", rerr)
 	}
@@ -188,6 +208,8 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 
 	var mountDir string
 	var unmount func() error
+	var handOver func(context.Context)
+	var written *writes.Registry
 	mode := "read-only"
 
 	switch transport {
@@ -245,7 +267,7 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 			"flush_workers", cfg.Cache.FlushConcurrency)
 
 		if transport == "nfs" {
-			port, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend,
+			port, reg, stopSrv, err := vfsnfs.Export(opts.Space, tree, backend,
 				blockCache, cfg.Cache.Readahead, deps)
 			if err != nil {
 				return err
@@ -254,7 +276,7 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 			if err := vfsnfs.MountAt(port, opts.MountPoint, nfsSoft); err != nil {
 				return err
 			}
-			mountDir = opts.MountPoint
+			mountDir, written = opts.MountPoint, reg
 			unmount = func() error { return vfsnfs.UnmountAt(opts.MountPoint) }
 
 			go func() {
@@ -284,8 +306,8 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 			if err != nil {
 				return err
 			}
-			mountDir = mounted.Dir()
-			unmount = mounted.Unmount
+			mountDir, written = mounted.Dir(), mounted.Writes()
+			unmount, handOver = mounted.Unmount, mounted.HandOver
 			go func() {
 				_ = mounted.Join(ctx)
 				logger.Info("mount detached, exiting")
@@ -299,6 +321,7 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 
 	if adm != nil {
 		adm.SetMount(mountDir, transport, mode)
+		adm.SetPending(written.Pending)
 		adm.MarkReady()
 	}
 
@@ -312,9 +335,32 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 
 	<-ctx.Done()
 	logger.Info("unmounting", "at", mountDir)
-	if err := unmount(); err != nil {
+	// First, since the kernel hands over what programs have written. It fails if a file is
+	// open, and then the programs get errors from here on.
+	err = unmount()
+	if err != nil && handOver != nil {
+		limit, done := context.WithTimeout(context.Background(), handOverTime)
+		go func() {
+			select {
+			case <-giveUp:
+				done()
+			case <-limit.Done():
+			}
+		}()
+		handOver(limit)
+		done()
+	}
+	written.Stop(writes.StopOptions{
+		Dir:      pipeline.UnsavedDir(cfg.Cache.Dir, opts.Space),
+		Patience: stopPatience,
+		GiveUp:   giveUp,
+	})
+	if err != nil {
+		err = unmount()
+	}
+	if err != nil {
 		logger.Error("unmount failed", "err", err)
 	}
 	logger.Info("ospacefsd stopped")
-	return db.Close()
+	return nil
 }

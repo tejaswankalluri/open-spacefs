@@ -202,30 +202,26 @@ func (h *registryHost) Tree() *fscore.Tree    { return h.tree }
 func (h *registryHost) Store() store.Backend  { return h.b }
 func (h *registryHost) Clean(p string) string { return path.Clean("/" + p) }
 
-func (h *registryHost) InvalidateReaders(p string) {
-	if r := h.readers[p]; r != nil {
+func (h *registryHost) InvalidateReaders(uuid string) {
+	if r := h.readers[uuid]; r != nil {
 		_ = r.Release()
-		delete(h.readers, p)
+		delete(h.readers, uuid)
 	}
 }
 
-func (h *registryHost) CommittedReader(p string) *cache.CachedReader {
-	if r := h.readers[p]; r != nil {
+func (h *registryHost) CommittedReader(f *fscore.FileEntry) *cache.CachedReader {
+	if r := h.readers[f.UUID]; r != nil {
 		return r
 	}
-	node, err := h.tree.Resolve(p)
-	if err != nil || node.File == nil {
-		return nil
-	}
-	src, err := fscore.OpenReader(context.Background(), h.b, node.File)
+	src, err := fscore.OpenReader(context.Background(), h.b, f)
 	if err != nil {
 		return nil
 	}
-	r, err := cache.NewCachedReader(h.cache, src, node.File.Space, node.File.UUID, node.File.Version, cache.ReaderOpts{})
+	r, err := cache.NewCachedReader(h.cache, src, f.Space, f.UUID, src.Version(), cache.ReaderOpts{})
 	if err != nil {
 		return nil
 	}
-	h.readers[p] = r
+	h.readers[f.UUID] = r
 	return r
 }
 
@@ -251,7 +247,6 @@ func TestBaselineRegistry(t *testing.T) {
 		DB: db, Staging: r.staging, Flusher: r.flusher, Committer: r.commits, BlockSize: v1Block,
 		CommitIdle: time.Hour, SweepEvery: time.Hour, // only explicit flushes commit
 	})
-	t.Cleanup(func() { reg.Shutdown(context.Background()) })
 
 	for i := range fs.Count {
 		ent, err := reg.Create("/" + fs.Path(i))
@@ -268,9 +263,9 @@ func TestBaselineRegistry(t *testing.T) {
 	n := int64(fs.Count)
 	written := r.b.Snapshot()
 	t.Logf("%d files: %s", n, written)
-	AssertOps(t, "create, write, flush", written, map[Op]int64{OpPut: 2 * n, OpGet: 4 * n})
-	reg.Shutdown(t.Context())
-	AssertOps(t, "shutdown", r.b.Snapshot().Diff(written), map[Op]int64{OpGet: 2 * n})
+	AssertOps(t, "create, write, flush", written, map[Op]int64{OpPut: 2 * n, OpGet: 3 * n})
+	reg.Stop(writes.StopOptions{Dir: t.TempDir(), Patience: time.Minute})
+	AssertOps(t, "stop", r.b.Snapshot().Diff(written), nil)
 }
 
 // A mount reads every manifest twice: Recover, then LoadSpace. A cold and a
@@ -307,29 +302,34 @@ func TestBaselineMount(t *testing.T) {
 	}
 }
 
-// One GC check reads every manifest of the space, and so does the next one
-// after anything else was deleted.
+// To delete a block, the GC reads every manifest of the space. The next blocks wait until
+// it may do that again, or until the end.
 func TestBaselineGCRefCheck(t *testing.T) {
 	fs := FileSet{Seed: 3, Count: pick(100, 5000), Size: 1 << 10}
 	r := newV1Rig(t)
 	r.commitFiles(t, fs)
-	refs := pipeline.NewSpaceRefs(r.b, space, time.Hour)
-	full := map[Op]int64{OpList: ListPages(fs.Count), OpGet: int64(fs.Count)}
+	gc := pipeline.NewGC(r.b, 0, pipeline.NewSpaceRefs(r.b, space, time.Hour))
+	defer gc.Close()
+	full := map[Op]int64{OpList: ListPages(fs.Count), OpGet: int64(fs.Count), OpDelete: 1}
 
 	for _, step := range []struct {
 		name string
+		do   func()
 		want map[Op]int64
 	}{
-		{"first check", full},
-		{"check within the TTL", nil},
-		{"check after Invalidate", full},
+		{"first block", func() { gc.Enqueue(space, []string{"a"}) }, full},
+		{"block within the interval", func() { gc.Enqueue(space, []string{"b"}) }, nil},
+		{"end", gc.Close, full},
 	} {
-		if step.name == "check after Invalidate" {
-			refs.Invalidate()
-		}
 		r.b.Reset()
-		if refs.Referenced("no such key") {
-			t.Errorf("%s: unknown key is referenced", step.name)
+		step.do()
+		for end := time.Now().Add(20 * time.Second); r.b.Snapshot().Of(OpDelete) < step.want[OpDelete]; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: not deleted", step.name)
+			}
+		}
+		if step.want == nil {
+			time.Sleep(50 * time.Millisecond)
 		}
 		s := r.b.Snapshot()
 		t.Logf("%s, %d files: %s", step.name, fs.Count, s)
