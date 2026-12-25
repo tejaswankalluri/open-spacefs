@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -67,6 +68,9 @@ func (x *unreadModel) run(seed uint64) {
 	defer func() { x.m.stop() }()
 	onlyOneTxn(x.t, x.m.mem, func(s string) { x.log.add("  %s", s) })
 	for i := range 150 {
+		if r.IntN(6) == 0 {
+			x.m.mem.flaky.Store(r.Int32N(2) * r.Int32N(80))
+		}
 		x.step(i)
 		if r.IntN(12) == 0 {
 			x.reboot(r.IntN(4) > 0)
@@ -247,8 +251,22 @@ func (x *unreadModel) reboot(some bool) {
 		id, other := parseIDs(rec.Header)
 		x.log.add("    has %d type %d id %d %d", rec.Seq, rec.Type, id, other)
 	}
-	check(x.t, m.start(&gate{}))
-	x.log.add("restart, power loss %v", power)
+	m.mem.flaky.Store(r.Int32N(2) * r.Int32N(60))
+	for {
+		err := m.start(&gate{})
+		x.log.add("restart, power loss %v: %v", power, err)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errDisk) && !errors.Is(err, context.DeadlineExceeded) {
+			x.fail("start: %v", err)
+		}
+		m.crash()
+		m.mem.flaky.Store(r.Int32N(2) * r.Int32N(60))
+	}
+	if !some || r.IntN(3) > 0 {
+		m.mem.flaky.Store(0)
+	}
 }
 
 var recordTypes = [][]uint16{nil, nil, nil, {recDone}, {recIntent}, {recDone, recIntent}, {recBase, recNext, recCreate}, {recRename, recRemove, recAttr}, {recData, recTruncate}, {recStream}}

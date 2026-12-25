@@ -117,9 +117,12 @@ func (g *gate) isDead() bool {
 }
 
 // memWAL is a WAL in memory that can lose power.
+var errDisk = errors.New("test: the disk does not take it")
+
 type memWAL struct {
 	id         uint64
-	noDone     atomic.Bool // no room for a done record
+	noDone     atomic.Bool  // no room for a done record
+	flaky      atomic.Int32 // of 100 appends so many fail
 	mu         sync.Mutex
 	recs       map[uint64]*memRec
 	last       uint64
@@ -164,6 +167,13 @@ func (w *memWAL) Append(ctx context.Context, h wal.Header, parts ...[]byte) (wal
 	defer w.mu.Unlock()
 	if w.syncErr != nil {
 		return wal.Location{}, wal.ErrSyncFailed
+	}
+	if n := w.flaky.Load(); n > 0 && rand.Int32N(100) < n {
+		// A change that finds no room waits for the upload, see below.
+		if slices.Contains([]uint16{recDone, recNext, recIntent, recStream}, h.Type) && rand.IntN(3) == 0 {
+			return wal.Location{}, context.DeadlineExceeded
+		}
+		return wal.Location{}, errDisk
 	}
 	if w.noDone.Load() && h.Type == recDone || w.used+n > w.maxBytes || len(w.recs) >= w.maxRecords {
 		// The real one waits. Here that would be forever: the caller has a lock that
@@ -1180,4 +1190,36 @@ func noise(seed uint64, n int) []byte {
 	binary.LittleEndian.PutUint64(key[:], seed)
 	_, _ = rand.NewChaCha8(key).Read(p)
 	return p
+}
+
+// records describes what the write log has.
+func (m *machine) records(say func(string)) {
+	m.mem.mu.Lock()
+	defer m.mem.mu.Unlock()
+	m.mem.describe(say)
+}
+
+func (w *memWAL) describe(say func(string)) {
+	for _, seq := range slices.Sorted(maps.Keys(w.recs)) {
+		rec := w.recs[seq]
+		id, other := parseIDs(rec.Header)
+		var x any = ""
+		switch b := rec.data; rec.Type {
+		case recBase, recNext:
+			if i, err := decodeBase(b); err == nil {
+				x = fmt.Sprintf("v%d of %d, content %v, %d bytes, %d/%s", i.ver, i.logIno, i.hasContent, i.size, i.parent, i.name)
+			}
+		case recDone:
+			if d, err := decodeDone(b); err == nil {
+				x = fmt.Sprintf("sent %d, live %v, late %v", d.sent, d.live, d.late)
+			}
+		case recIntent:
+			if i, err := decodeIntent(b); err == nil {
+				x = fmt.Sprintf("%.4s/%d for %v", i.id.Stream, i.id.N, i.covers)
+			}
+		case recData, recTruncate:
+			x = fmt.Sprintf("at %d, %d bytes", rec.Header.Offset, len(b)-1)
+		}
+		say(fmt.Sprintf("%d type %d of %d (%d) %v", rec.Seq, rec.Type, id, other, x))
+	}
 }

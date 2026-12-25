@@ -90,7 +90,8 @@
 //     change a file while the user looks at it.
 //  3. If something is set aside, or a commit (type 9) cannot be used, no commit that
 //     is open is submitted again. All changes up to there are sent as new ones, new
-//     files with new inode numbers. What had landed is there twice.
+//     files with new inode numbers. What had landed is there twice, and the user is
+//     told only where the second one went.
 //
 // Rules 2 and 3 are stored in a done record (late, sent) before anything is
 // changed or sent. If a done record itself cannot be read, nobody knows which older
@@ -236,6 +237,12 @@
 // solve, such as metalog.ErrNeedCheckpoint, the upload stops and says so in Stats
 // and Flush. Everything stays pending, and saving goes on until the WAL is full.
 // See Resume. A failed disk sync stops everything until the WAL is opened again.
+//
+// Many editors save by replacing the file with a new one. The rename replaces what
+// the file has at that moment. If a content that nobody here has seen arrived after
+// the editor had read the file, from another machine or as a late change of this
+// one, it is replaced too, and no event says so. A file system cannot know which
+// content a program has read before it makes another file.
 //
 // # Records
 //

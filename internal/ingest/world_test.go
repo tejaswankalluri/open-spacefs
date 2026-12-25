@@ -1,12 +1,15 @@
 package ingest
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -19,6 +22,38 @@ type citizen struct {
 	files   []*File
 	r       *rand.Rand // of the hook, which runs in a goroutine of the machine
 	unsaved []string   // tokens since the last Sync
+	bad     []uint64   // records that the running build cannot read
+}
+
+// saysFirst reports whether what Open found has to be told or stored first.
+func (g *Ingest) saysFirst() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.unsaved || len(g.notices) > 0
+}
+
+// spoil decides, while m does not run, which records the next build cannot read. If
+// some is not set, it can read all. TestUnreadableModel does this to data too.
+func (m *citizen) spoil(r *rand.Rand, some bool) {
+	m.bad = slices.DeleteFunc(m.bad, func(seq uint64) bool {
+		rec := m.mem.recs[seq]
+		if rec != nil && some && r.IntN(2) == 0 {
+			return false
+		}
+		if rec != nil {
+			rec.data[0]--
+		}
+		return true
+	})
+	if !some {
+		return
+	}
+	for _, rec := range m.mem.Live() {
+		if rec.Type != recData && !slices.Contains(m.bad, rec.Seq) && (r.IntN(15) == 0 || rec.Type == recDone && r.IntN(3) == 0) {
+			m.mem.recs[rec.Seq].data[0]++
+			m.bad = append(m.bad, rec.Seq)
+		}
+	}
 }
 
 // TestWorld has three machines on one small tree. File contents are lists of
@@ -26,6 +61,8 @@ type citizen struct {
 //   - each file has exactly a content some user had before him at some moment,
 //   - a line is gone only if somebody who had it before him replaced or removed it,
 //   - each conflict name was reported.
+//
+// Now and then one runs a build that cannot read some records, and its user goes on.
 func TestWorld(t *testing.T) {
 	t.Parallel()
 	eachSeed(t, *modelRuns/5, func(t *testing.T, seed uint64) {
@@ -42,6 +79,7 @@ func TestWorld(t *testing.T) {
 		tokens, seen, maybe := map[string]bool{}, map[string]bool{}, map[string]bool{}
 		reported := map[string]bool{}
 		ends, settledTrick := seed%4 == 2, false
+		resent := map[string]bool{} // by whom. Of what lands twice, only one is reported
 		var ms []*citizen
 		done := false
 		var hook func(*citizen, Event) // runs between an outcome and its done record
@@ -72,7 +110,7 @@ func TestWorld(t *testing.T) {
 			for _, e := range m.takeEvents() {
 				log.add("  %s: event %v %s %d->%d %d/%s %v", m.host, e.Kind, e.Op, e.Ino, e.NewIno, e.Parent, e.Name, e.Err)
 				reported[e.Name] = true
-				if e.Kind == Parked {
+				if e.Kind == Parked && len(m.bad) == 0 {
 					fail("parked: %+v", e)
 				}
 			}
@@ -120,11 +158,8 @@ func TestWorld(t *testing.T) {
 			r := m.r
 			world <- struct{}{}
 			defer func() { <-world }()
-			if done {
-				return
-			}
-			if r.IntN(2) == 0 {
-				return
+			if done || r.IntN(2) == 0 || m.in.saysFirst() {
+				return // a change would wait for a done record, and that for this function
 			}
 			for range 1 + r.IntN(3) {
 				tok := token(r, m)
@@ -183,9 +218,15 @@ func TestWorld(t *testing.T) {
 			// Now and then no outcome was stored since the last turn. Whoever tries to
 			// has doneMu.
 			stuck := m.mem.noDone.Load()
-			held := in.doneMu.TryLock()
-			for ; !held && !stuck && !m.gate.isDead(); held = in.doneMu.TryLock() {
-				time.Sleep(time.Millisecond)
+			held := false
+			for !held && !stuck && !m.gate.isDead() {
+				if held = in.doneMu.TryLock(); held && in.saysFirst() {
+					in.doneMu.Unlock() // changes wait for a done record
+					held = false
+				}
+				if !held {
+					time.Sleep(time.Millisecond)
+				}
 			}
 			world <- struct{}{}
 			m.st.freeze.Lock()
@@ -403,6 +444,7 @@ func TestWorld(t *testing.T) {
 			if m.gate.isDead() || r.IntN(30) == 0 {
 				m.crash()
 				m.mem.noDone.Store(false)
+				m.mem.flaky.Store(r.Int32N(2) * r.Int32N(50))
 				m.files = nil
 				note(m)
 				power := r.IntN(2) == 0
@@ -439,25 +481,41 @@ func TestWorld(t *testing.T) {
 					if r.IntN(3) > 0 {
 						killAt = 1 + r.IntN(1+r.IntN(300))
 					}
+					m.spoil(r, r.IntN(3) == 0)
+					if len(m.bad) > 0 {
+						resent["(conflict "+m.host] = true
+						log.add("%s: cannot read %v", m.host, m.bad)
+					}
+					m.records(func(s string) { log.add("  %s has %s", m.host, s) })
 					err := m.start(&gate{killAt: killAt, after: r.IntN(2) == 0})
 					if err == nil {
+						// Nobody may wait for doneMu while a change waits for the upload: the
+						// time of the test would stand still. See also saysFirst.
+						synctest.Wait()
 						break
 					}
-					if !m.gate.isDead() { // before crash, which kills it
+					flaky := m.mem.flaky.Swap(0) > 0 && (errors.Is(err, errDisk) || errors.Is(err, context.DeadlineExceeded))
+					if !flaky && !m.gate.isDead() { // before crash, which kills it
 						fail("start %s: %v", m.host, err)
 					}
 					m.crash()
+					note(m)
 				}
 			}
 			note(m)
 			m.mem.noDone.Store(r.IntN(8) == 0)
+			m.mem.flaky.Store(r.Int32N(3) / 2 * r.Int32N(80))
 		}
 		world <- struct{}{}
 		done = true
 		<-world
 		for _, m := range ms {
 			m.mem.noDone.Store(false)
-			m.restart()
+			m.mem.flaky.Store(0)
+			m.crash()
+			note(m)
+			m.spoil(r, false)
+			check(t, m.start(&gate{}))
 			m.flush()
 			note(m)
 		}
@@ -472,7 +530,9 @@ func TestWorld(t *testing.T) {
 				all[l] = path
 			}
 			if j := strings.LastIndex(path, "/") + 1; strings.Contains(path[j:], "(conflict") && !reported[path[j:]] && !settledTrick {
-				fail("HIDDEN: nobody was told of %s", path)
+				if by := path[strings.LastIndex(path, "(conflict"):]; !resent[by[:len("(conflict ann")]] {
+					fail("HIDDEN: nobody was told of %s", path)
+				}
 			}
 		}
 		for tok := range tokens {
