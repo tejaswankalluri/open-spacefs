@@ -159,6 +159,27 @@ func readerDigest(t testing.TB, r *Reader) [sha256.Size]byte {
 	return d.Sum()
 }
 
+// damageRows changes rows of an open database as an error in our own code would: past
+// the checksums of the rows, while the pages stay valid. So it goes through the file
+// system functions of nsdb, which has registered them. With SQLite's own ones, or on a
+// closed database, nsdb would notice the pages before anybody looks at a row. The next
+// Close leaves an intact file with these rows. It returns how many it changed.
+func damageRows(t testing.TB, dir, query string, args ...any) int64 {
+	t.Helper()
+	q := must[*sql.DB](t)(sql.Open("sqlite", "file:"+filepath.Join(dir, "live", "ns.db")+
+		"?vfs=nsdb-sum&_pragma=busy_timeout(5000)&_pragma=wal_autocheckpoint(0)"))
+	defer q.Close()
+	return must[int64](t)(must[sql.Result](t)(q.Exec(query, args...)).RowsAffected())
+}
+
+// rowDamage fails if an error is about a page and not about what a row says.
+func rowDamage(t testing.TB, err error) {
+	t.Helper()
+	if strings.Contains(err.Error(), "malformed") {
+		t.Errorf("the pages are damaged as well: %v", err)
+	}
+}
+
 // dbDigest is the same for a database that has all inodes loaded. The keys come
 // straight from the tables, so it also has what should not be there.
 func dbDigest(t testing.TB, db *nsdb.DB, dir string) [sha256.Size]byte {
