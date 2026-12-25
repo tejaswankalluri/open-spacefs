@@ -203,19 +203,33 @@
 //
 //   - While a commit stores segment n, the Log asks for n+1 at the same time. If
 //     that exists and does not continue our segment, there is a gap. It was there
-//     before the PUT, so the answer need not wait for the PUT.
+//     before the PUT, so the answer need not wait for the PUT. Without an answer
+//     the commit is not done, and if another was faster, its segment is not
+//     applied.
 //   - Catching up applies a segment only when it knows that the next one continues
 //     it or does not exist. So it does not follow a segment written into a gap.
+//     Only if the next one is too damaged to say, the segment is applied, and the
+//     Log stops at the damaged one.
 //   - A segment that is missing before one that exists is looked into at once.
 //
 // The result is ErrGap, together with ErrOutcomeUnknown if a segment was sent. All
 // commits are refused from then on, see ErrGap.
 //
-// If k segments in a row were lost, a commit sees only the last of them, so up to
-// k-1 commits can be reported as done before it. A listing sees any gap. CatchUp
-// lists the first time, every RootMaxAge, and when more than a few segments are
-// new. So call it before the first commit and regularly after that. Then such
-// commits can only happen in the hour after the loss.
+// If k segments in a row were lost and there are later ones, a commit sees only the
+// last of the k, so up to k-1 commits can be reported as done before it. A listing
+// sees any such gap. CatchUp lists the first time, every RootMaxAge, and when more
+// than a few segments are new. So call it before the first commit and regularly
+// after that. Then such commits can only happen in the hour after the loss.
+//
+// If the newest segments were lost, there is no later one to show it. Neither a
+// commit nor a listing notices, however often: the log just looks shorter, and
+// commits go on from its new end and are reported as done. Only a machine that had
+// read further can tell, and only once the new segments reach beyond what it knows:
+// then it gets ErrForked. If it commits before that, its segment leaves a gap for
+// the others. A machine that reported commits as done in a gap also gets ErrForked
+// if it meets the real history after a repair. In both cases the state holds
+// changes that are not in the log, and must be built again from the log or a
+// checkpoint.
 //
 // Usually a missing segment is taken for the end of the log. That is safe against
 // truncation with a ROOT that is new enough, since the floor rises long before a

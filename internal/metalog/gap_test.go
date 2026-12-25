@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,6 +189,22 @@ func TestLookAhead(t *testing.T) {
 		_, err := m.l.Commit(t.Context(), req)
 		wantErr(t, err, ErrOutcomeUnknown)
 		x.fail(0)
+		if r := must[Result](t)(m.l.Commit(t.Context(), req)); r.Seq != 1 {
+			t.Errorf("%+v", r)
+		}
+	})
+	t.Run("no answer about the next one only", func(t *testing.T) {
+		x := &noAnswer{Backend: newSpace(t), seq: 2}
+		m := newMachine(t, x, "A")
+		x.left.Store(1 << 30)
+		req := Request{ID: m.id(), Ops: []Op{newFile(RootIno, "a", "x")}}
+		_, err := m.l.Commit(t.Context(), req)
+		wantErr(t, err, ErrOutcomeUnknown) // it is in the log
+		if m.l.pending == nil || m.pos().Seq != 0 {
+			t.Errorf("pending %v, at %d", m.l.pending, m.pos().Seq)
+		}
+		x.left.Store(0)
+		req.Resubmit = true
 		if r := must[Result](t)(m.l.Commit(t.Context(), req)); r.Seq != 1 {
 			t.Errorf("%+v", r)
 		}
@@ -405,4 +423,177 @@ func TestHalfRepairedGap(t *testing.T) {
 	if m.pos().Seq != 2 {
 		t.Errorf("at %d", m.pos().Seq)
 	}
+}
+
+// noAnswer is a Backend on which the first reads of one segment fail.
+type noAnswer struct {
+	store.Backend
+	seq  uint64
+	left atomic.Int64
+}
+
+func (n *noAnswer) GetWithInfo(ctx context.Context, key string, off, size int64) (io.ReadCloser, store.ObjectInfo, error) {
+	if key == SegmentKey(testSpace, n.seq) && n.left.Add(-1) >= 0 {
+		return nil, store.ObjectInfo{}, errors.New("no network")
+	}
+	return n.Backend.GetWithInfo(ctx, key, off, size)
+}
+
+// TestLoserLooksAhead: whoever loses the race for a number applies the segment that
+// won, but not without knowing the one after it either.
+func TestLoserLooksAhead(t *testing.T) {
+	// The winner is our own segment in a gap, from before a restart. Taking it for
+	// the history would answer the resubmission with "done".
+	for _, fail := range []int64{0, 1, 2, 1 << 30} {
+		t.Run(fmt.Sprintf("resubmitted, %d reads fail", fail), func(t *testing.T) {
+			f, w, m := gapWorld(t)
+			restore := lose(t, f, 2)
+			disk := m.st.Clone()
+			req := Request{ID: m.id(), Ops: []Op{newFile(RootIno, "mine", "x")}}
+			_, err := m.l.Commit(t.Context(), req)
+			wantErr(t, err, ErrGap)
+			wantErr(t, err, ErrOutcomeUnknown)
+			m.kill()
+
+			x := &noAnswer{Backend: f, seq: 3}
+			x.left.Store(fail)
+			again := openMachine(t, x, "B", disk)
+			req.Resubmit = true
+			_, err = again.l.Commit(t.Context(), req)
+			wantErr(t, err, ErrOutcomeUnknown)
+			if fail < 1<<30 {
+				wantErr(t, err, ErrGap)
+			}
+			if again.pos().Seq != 1 {
+				t.Errorf("at %d", again.pos().Seq)
+			}
+			x.left.Store(0)
+			_, err = again.l.Commit(t.Context(), req)
+			wantErr(t, err, ErrGap)
+			restore()
+			if r := must[Result](t)(again.l.Commit(t.Context(), req)); r.Duplicate || r.Seq != 6 {
+				t.Errorf("after the repair: %+v", r)
+			}
+			w.sync()
+			if w.st.Digest() != again.st.Digest() {
+				t.Error("states differ")
+			}
+		})
+	}
+	// Without a gap it costs one more read, or the commit fails for certain.
+	setup := func(t *testing.T, fail int64) (f *faulty, m *machine) {
+		f = &faulty{Backend: newSpace(t)}
+		x := &noAnswer{Backend: f, seq: 3}
+		w, m := newMachine(t, f.Backend, "A"), newMachine(t, x, "B")
+		w.do(newFile(RootIno, "a", "x"))
+		m.sync()
+		w.do(newFile(RootIno, "b", "x"))
+		x.left.Store(fail)
+		f.puts.Store(0)
+		return f, m
+	}
+	t.Run("one read fails", func(t *testing.T) {
+		f, m := setup(t, 1)
+		if r := m.do(newFile(RootIno, "c", "x")); r.Seq != 3 || f.puts.Load() != 2 {
+			t.Errorf("landed at %d after %d PUTs", r.Seq, f.puts.Load())
+		}
+	})
+	t.Run("all reads fail", func(t *testing.T) {
+		_, m := setup(t, 1<<30)
+		_, err := m.try(newFile(RootIno, "c", "x"))
+		if err == nil || errors.Is(err, ErrOutcomeUnknown) || m.l.pending != nil {
+			t.Errorf("another has the number, but %v, pending %v", err, m.l.pending)
+		}
+		if m.pos().Seq != 1 {
+			t.Errorf("at %d", m.pos().Seq)
+		}
+	})
+}
+
+// TestLateLook: the PUT into a gap is answered in time. Then the machine is paused,
+// and when it looks at the next segment, that was truncated.
+func TestLateLook(t *testing.T) {
+	b := newSpace(t)
+	days := newCalendar(b)
+	still := now()
+	a := &around{Backend: b}
+	w := newMachine(t, b, "A")
+	m := newMachine(t, a, "B", func(l *Log) { l.clock = func() stamp { return still } })
+	w.do(newFile(RootIno, "a", "x"))
+	m.sync()
+	for i := range 5 {
+		w.do(newFile(RootIno, fmt.Sprint(i), "x"))
+	}
+	lose(t, b, 2)
+	var once sync.Once
+	a.before = func(seq uint64) {
+		if seq != 3 {
+			return
+		}
+		once.Do(func() {
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+				if _, err := b.Stat(context.Background(), SegmentKey(testSpace, 2)); err == nil {
+					break
+				}
+			}
+			days.pass(72 * time.Hour)
+			truncate(t, b, w.st, 5, true)
+		})
+	}
+	_, err := m.try(newFile(RootIno, "mine", "x"))
+	wantErr(t, err, ErrNeedCheckpoint)
+	wantErr(t, err, ErrOutcomeUnknown)
+	if m.pos().Seq != 1 {
+		t.Errorf("at %d", m.pos().Seq)
+	}
+}
+
+// blind is a Backend whose listings miss one segment.
+type blind struct {
+	store.Backend
+	key string
+}
+
+func (b *blind) ListAfter(ctx context.Context, prefix, after string, limit int) ([]store.ObjectInfo, error) {
+	objs, err := b.Backend.ListAfter(ctx, prefix, after, limit)
+	return slices.DeleteFunc(objs, func(o store.ObjectInfo) bool { return o.Key == b.key }), err
+}
+
+// TestMissedByListing: the listing shows later segments but not the next one, which
+// is there. It is read by itself, and checked like any other.
+func TestMissedByListing(t *testing.T) {
+	setup := func(t *testing.T) (*faulty, *noAnswer, *machine, *machine) {
+		f, w, m := gapWorld(t)
+		x := &noAnswer{Backend: &blind{f, SegmentKey(testSpace, 2)}, seq: 3}
+		m.l.b = x
+		m.l.listed = stamp{}
+		return f, x, w, m
+	}
+	t.Run("in place", func(t *testing.T) {
+		_, _, w, m := setup(t)
+		m.sync()
+		if w.st.Digest() != m.st.Digest() {
+			t.Error("states differ")
+		}
+	})
+	t.Run("a stranger in a gap", func(t *testing.T) {
+		f, _, _, m := setup(t)
+		lose(t, f, 2)
+		link(t, f, 2, m.pos().Nonce)
+		wantErr(t, m.l.CatchUp(t.Context()), ErrGap)
+		if m.pos().Seq != 1 {
+			t.Errorf("at %d", m.pos().Seq)
+		}
+	})
+	t.Run("the one after it gives no answer", func(t *testing.T) {
+		_, x, _, m := setup(t)
+		x.left.Store(1)
+		if err := m.l.CatchUp(t.Context()); err == nil || errors.Is(err, ErrGap) {
+			t.Errorf("got %v", err)
+		}
+		if m.pos().Seq != 1 {
+			t.Errorf("at %d", m.pos().Seq)
+		}
+		m.sync()
+	})
 }

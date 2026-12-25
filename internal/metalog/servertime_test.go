@@ -250,21 +250,29 @@ func TestFrozenClock(t *testing.T) {
 		_, err := w.m.try(newFile(RootIno, "g", "x"))
 		refused(t, w, err)
 	})
+	without := func(what string) func(string, time.Time) time.Time {
+		return func(kind string, at time.Time) time.Time {
+			if kind == what {
+				return time.Time{}
+			}
+			return at
+		}
+	}
+	t.Run("no date for put", func(t *testing.T) { // but for the look at the next one
+		w := setup(t, without("put"))
+		w.pauseAndTrim()
+		_, err := w.m.try(newFile(RootIno, "g", "x"))
+		refused(t, w, err)
+		wantErr(t, err, ErrOutcomeUnknown)
+	})
 	// Without the server's time only the local clocks are left. This is the case
 	// that the package doc admits.
-	for _, what := range []string{"put", "root"} {
-		t.Run("no date for "+what, func(t *testing.T) {
-			w := setup(t, func(kind string, at time.Time) time.Time {
-				if kind == what {
-					return time.Time{}
-				}
-				return at
-			})
-			w.pauseAndTrim()
-			_, err := w.m.try(newFile(RootIno, "g", "x"))
-			check(t, err)
-		})
-	}
+	t.Run("no date for root", func(t *testing.T) {
+		w := setup(t, without("root"))
+		w.pauseAndTrim()
+		_, err := w.m.try(newFile(RootIno, "g", "x"))
+		check(t, err)
+	})
 }
 
 // TestAbsurdDates: a server whose time makes no sense costs a few requests, but

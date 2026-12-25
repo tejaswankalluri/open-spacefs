@@ -118,6 +118,7 @@ func TestResendAfterRemoval(t *testing.T) {
 				if !inside {
 					back()
 				}
+				req.Resubmit = true
 				sent := must[[]store.ObjectInfo](t)(x.mem.List(t.Context(), LogPrefix(testSpace)))
 				for range 3 {
 					_, err = x.m.l.Commit(t.Context(), req)
@@ -149,6 +150,7 @@ func TestResendOffline(t *testing.T) {
 	x.f.noPut, x.f.noRoot = true, true
 	_, err := x.m.l.Commit(t.Context(), req)
 	wantErr(t, err, ErrOutcomeUnknown)
+	req.Resubmit = true
 	p := x.m.l.pending
 	x.clock.off.Add(int64(3 * time.Hour))
 
@@ -187,6 +189,7 @@ func TestResendCost(t *testing.T) {
 	x.f.roots.Store(0)
 	_, err := x.m.l.Commit(t.Context(), req)
 	wantErr(t, err, ErrOutcomeUnknown)
+	req.Resubmit = true
 	x.f.noPut = false
 	x.clock.off.Add(int64(RootMaxAge - time.Minute))
 	must[Result](t)(x.m.l.Commit(t.Context(), req))

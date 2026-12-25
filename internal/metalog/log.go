@@ -984,9 +984,7 @@ func (l *Log) settle(ctx context.Context) (won bool, err error) {
 		switch {
 		case err == nil:
 			l.turns.put(time.Since(sent))
-			if after = <-ahead; after.err != nil && !after.exists() && !store.IsNotFound(after.err) {
-				after = l.fetchRaw(ctx, p.seg.Seq+1, nil)
-			}
+			after = <-ahead
 		case store.IsPreconditionFailed(err):
 			// Something is there. It may be ours: from an attempt whose answer
 			// was lost, or from a request that was repeated on the way.
@@ -1023,6 +1021,9 @@ func (l *Log) settle(ctx context.Context) (won bool, err error) {
 			}
 			return false, err
 		}
+		if !after.exists() && !store.IsNotFound(after.err) {
+			after = l.fetchRaw(ctx, p.seg.Seq+1, nil)
+		}
 		seg := f.seg
 		won := seg.Nonce == p.seg.Nonce && seg.Writer == p.seg.Writer
 		p.open = p.open || won
@@ -1033,12 +1034,20 @@ func (l *Log) settle(ctx context.Context) (won bool, err error) {
 			}
 			return false, err
 		}
-		if won && after.head.Nonce == (ID{}) && !store.IsNotFound(after.err) {
+		if after.head.Nonce == (ID{}) && !store.IsNotFound(after.err) && (won || !after.exists()) {
 			// Not known, so this is not done. Ask again as after a lost answer.
+			// Another's segment is not applied either: it may be in a gap, and it may
+			// be ours from before a restart, which would then count as done.
 			if !after.exists() && l.retry.wait(ctx, n) {
 				continue
 			}
+			if !p.open {
+				l.setPending(nil)
+			}
 			return false, after.err
+		}
+		if !l.fresh(l.root, l.rootAt, after.at) {
+			f.at = after.at // there may be none because it was truncated since
 		}
 		if err := l.advance(ctx, f); err != nil {
 			return won, err
