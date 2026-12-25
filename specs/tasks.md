@@ -779,7 +779,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      overwritten buffers (.git/review-artifacts/t6-d33).
   5. Each start of the daemon leaves up to 4 small files of the cache behind, all of them open: 81
      after 60 starts in the soak. They are only removed with the budget; put small ones together.
-- [ ] T6-D39 A conflict copy that cannot be opened. **In v0.1; being fixed on t6-d39.** If a program
+- [x] T6-D39 A conflict copy that cannot be opened. **Done 2026-12-25** (d2be53e), reviewed. If a program
   closes a file just when the drive finds out that it became a conflict copy, the forgotten node
   gets the number of the copy, and each open says "file no longer exists" until the daemon starts
   again. The content is safe. Needs a second machine. Found in the review of T6-D35
