@@ -1,0 +1,331 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/store/s3test"
+)
+
+const secret = "Zq7-very/secret+9x"
+
+// terminal is a pseudo terminal with ospacefs in it.
+type terminal struct {
+	t      *testing.T
+	master *os.File
+	cmd    *exec.Cmd
+	ended  chan struct{}
+
+	mu   sync.Mutex
+	text bytes.Buffer // all that it has shown
+	seen int          // what expect has found already
+}
+
+func (c *computer) terminal(args ...string) *terminal {
+	c.t.Helper()
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	must(c.t, err)
+	must(c.t, unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0))
+	n, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
+	must(c.t, err)
+	slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|syscall.O_NOCTTY, 0)
+	must(c.t, err)
+	defer slave.Close()
+	x := &terminal{t: c.t, master: master, cmd: c.cmd(args...), ended: make(chan struct{})}
+	x.cmd.Stdin, x.cmd.Stdout, x.cmd.Stderr = slave, slave, slave
+	x.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	must(c.t, x.cmd.Start())
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := master.Read(buf)
+			x.mu.Lock()
+			x.text.Write(buf[:n])
+			x.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() { _ = x.cmd.Wait(); close(x.ended) }()
+	c.t.Cleanup(func() {
+		_ = x.cmd.Process.Kill()
+		<-x.ended
+		master.Close()
+	})
+	return x
+}
+
+func (x *terminal) all() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.text.String()
+}
+
+// expect waits until the terminal shows text, after what was expected before.
+func (x *terminal) expect(text string) {
+	x.t.Helper()
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		all := x.all()
+		if i := strings.Index(all[x.seen:], text); i >= 0 {
+			x.seen += i + len(text)
+			return
+		}
+		if time.Now().After(end) {
+			x.t.Fatalf("the terminal does not show %q:\n%s", text, all)
+		}
+	}
+}
+
+func (x *terminal) send(text string) {
+	x.t.Helper()
+	_, err := x.master.WriteString(text)
+	must(x.t, err)
+}
+
+// shows reports whether the terminal shows what is typed.
+func (x *terminal) shows() bool {
+	x.t.Helper()
+	is, err := unix.IoctlGetTermios(int(x.master.Fd()), unix.TCGETS)
+	must(x.t, err)
+	return is.Lflag&unix.ECHO != 0
+}
+
+// secret answers the question for the secret.
+func (x *terminal) secret(text string) {
+	x.t.Helper()
+	x.expect("not shown while you type: ")
+	if x.shows() {
+		x.t.Error("the terminal shows the secret")
+	}
+	args, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", x.cmd.Process.Pid))
+	if err != nil || strings.Contains(string(args), secret) {
+		x.t.Errorf("arguments %q, %v", args, err)
+	}
+	x.send(text)
+}
+
+func (x *terminal) end(code int) {
+	x.t.Helper()
+	select {
+	case <-x.ended:
+	case <-time.After(60 * time.Second):
+		x.t.Fatalf("it does not end:\n%s", x.all())
+	}
+	time.Sleep(50 * time.Millisecond) // for the last words
+	if got := x.cmd.ProcessState.ExitCode(); got != code {
+		x.t.Errorf("code %d, want %d:\n%s", got, code, x.all())
+	}
+	if !x.shows() {
+		x.t.Error("the terminal does not show again what is typed")
+	}
+	if strings.Contains(x.all(), secret) {
+		x.t.Errorf("the secret is shown:\n%s", x.all())
+	}
+}
+
+func (c *computer) saved() config.Storage {
+	c.t.Helper()
+	cfg, err := config.Load(c.config())
+	must(c.t, err)
+	if st, err := os.Stat(c.config()); err != nil || st.Mode().Perm() != 0o600 {
+		c.t.Errorf("mode %v, %v", st.Mode(), err)
+	}
+	return cfg.Storage
+}
+
+func TestSetup(t *testing.T) {
+	c := newComputer(t)
+	want := config.Storage{Endpoint: c.b.HTTP.URL, Bucket: s3test.Bucket, AccessKeyID: s3test.AccessKey, SecretAccessKey: secret}
+
+	x := c.terminal("setup")
+	x.expect("Endpoint, like")
+	x.send("ftp://what\n")
+	x.expect("not the address of a server")
+	x.send(c.b.HTTP.URL + "/" + s3test.Bucket + "/\n") // as some pages show it
+	x.expect("has a bucket in it, bkt. The endpoint is only " + c.b.HTTP.URL)
+	x.expect("Bucket [bkt]: ")
+	x.send("\n")
+	x.expect("Access key ID: ")
+	x.send("\n") // it needs one
+	x.expect("Access key ID: ")
+	x.send(s3test.AccessKey + "\n")
+	x.secret("\n")
+	x.secret(secret + " and more\n")
+	x.expect("special character")
+	x.secret("  " + secret + "\n")
+	x.expect(c.config())
+	x.expect(`The bucket "bkt" can be used.`)
+	x.expect("ospacefs create NAME")
+	x.end(0)
+	if got := c.saved(); got != want {
+		t.Errorf("saved %+v", got)
+	}
+
+	// Enter keeps everything. All but the secret is shown. The file gets its mode again.
+	must(t, os.Chmod(c.config(), 0o644))
+	x = c.terminal("setup")
+	for _, question := range []string{"[" + c.b.HTTP.URL + "]: ", "[bkt]: ", "[test]: "} {
+		x.expect(question)
+		x.send("\n")
+	}
+	x.expect("[the saved one]")
+	x.secret("\n")
+	x.end(0)
+	if got := c.saved(); got != want {
+		t.Errorf("saved %+v", got)
+	}
+	c.run(0, []string{"config", "verify"}, "OK")
+
+	// A wrong value is saved, but that is no success.
+	x = c.terminal("setup")
+	for _, text := range []string{"\n", "\n", "wrong\n"} {
+		x.expect("]: ")
+		x.send(text)
+	}
+	x.secret("\n")
+	x.expect("The access key is refused")
+	x.end(1)
+
+	// Stopped in the middle: nothing is saved, and the terminal is as before.
+	for name, stop := range map[string]func(x *terminal){
+		"Ctrl-C":  func(x *terminal) { x.send("\x03") },
+		"SIGTERM": func(x *terminal) { must(t, x.cmd.Process.Signal(syscall.SIGTERM)) },
+		"Ctrl-D":  func(x *terminal) { x.send("\x04") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := c.saved()
+			x := c.terminal("setup")
+			for _, text := range []string{"\n", "other\n", "\n"} {
+				x.expect("]: ")
+				x.send(text)
+			}
+			x.secret("")
+			stop(x)
+			x.expect("nothing was saved")
+			x.end(130)
+			if got := c.saved(); got != before {
+				t.Errorf("saved %+v", got)
+			}
+		})
+	}
+
+	// Other commands use the variables. Their values are not shown.
+	c.env = append(c.env, "SPACEFS_SECRET_ACCESS_KEY="+secret, "SPACEFS_BUCKET=elsewhere")
+	x = c.terminal("setup")
+	for _, text := range []string{"\n", "\n", s3test.AccessKey + "\n"} {
+		x.expect("]: ")
+		x.send(text)
+	}
+	x.secret("another\n")
+	x.expect("the variable SPACEFS_BUCKET is set")
+	x.expect("the variable SPACEFS_SECRET_ACCESS_KEY is set")
+	x.expect("can be used")
+	x.end(0)
+	if got := c.saved(); got.SecretAccessKey != "another" || got.Bucket != s3test.Bucket {
+		t.Errorf("saved %+v", got)
+	}
+}
+
+func TestSetupNeedsTerminal(t *testing.T) {
+	c := newComputer(t)
+	cmd := c.cmd("setup")
+	cmd.Stdin = strings.NewReader("a\nb\nc\nd\n")
+	c.check(cmd, 2, "config set", "SPACEFS_SECRET_ACCESS_KEY")
+	if _, err := os.Stat(c.config()); err == nil {
+		t.Error("something was saved")
+	}
+}
+
+// The secret is in the file of the settings, and nowhere else: not in what the commands say,
+// with and without errors, nor in a log, an argument or another file.
+func TestSecretStaysSecret(t *testing.T) {
+	needFUSE(t)
+	c := newComputer(t)
+	var said strings.Builder
+	for _, kv := range []string{"bucket " + s3test.Bucket, "access_key_id " + s3test.AccessKey, "secret_access_key " + secret, "endpoint " + c.b.HTTP.URL} {
+		said.WriteString(c.run(0, append([]string{"--json", "config", "set"}, strings.Fields("storage."+kv)...)))
+	}
+	said.WriteString(c.run(0, []string{"config", "set", "log.level", "debug"}))
+	said.WriteString(c.run(0, []string{"config", "get"}))
+	said.WriteString(c.run(0, []string{"config", "verify"}))
+	for _, old := range []bool{false, true} {
+		name := fmt.Sprint("drive-", old)
+		c.makeDrive(name, old)
+		said.WriteString(c.run(0, []string{"--json", "mount", name, "--at", c.mnt}))
+		c.write("a", "one")
+		said.WriteString(c.proc(c.entry(name), "cmdline"))
+		said.WriteString(c.run(0, []string{"--json", "status", "--details"}))
+		said.WriteString(c.run(0, []string{"unmount", name}))
+	}
+	c.b.SetDown(true)
+	for _, args := range []string{"config verify", "spaces list", "create other", "--json create other"} {
+		out, err := c.cmd(strings.Fields(args)...).CombinedOutput()
+		if err == nil {
+			t.Errorf("%s: no error", args)
+		}
+		said.Write(out)
+	}
+	if strings.Contains(said.String(), secret) {
+		t.Errorf("a command says it:\n%s", said.String())
+	}
+	must(t, filepath.WalkDir(c.dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() || path == c.config() || filepath.Dir(path) == filepath.Join(c.dir, "bin") {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if bytes.Contains(data, []byte(secret)) {
+			t.Errorf("it is in %s", path)
+		}
+		return err
+	}))
+}
+
+// What the environment or a .env says is used, but not written down: it can be a secret for
+// this one shell.
+func TestMountSavesNoSettings(t *testing.T) {
+	needFUSE(t)
+	c := newComputer(t)
+	c.configure()
+	c.makeDrive("photos", false)
+	file := "log: {level: info}\nstorage: {endpoint: \"" + c.b.HTTP.URL + "\"} # not complete by itself\n"
+	c.env = append(c.env, "SPACEFS_SECRET_ACCESS_KEY="+secret, "SPACEFS_ENDPOINT="+c.b.HTTP.URL)
+	must(t, os.WriteFile(filepath.Join(c.dir, ".env"), []byte("SPACEFS_BUCKET=bkt\nSPACEFS_ACCESS_KEY_ID=test\nSPACEFS_CACHE_DIR="+c.dir+"/cache\n"), 0o600))
+	for _, before := range []string{file, ""} {
+		must(t, os.Remove(c.config()))
+		if before != "" {
+			must(t, os.WriteFile(c.config(), []byte(before), 0o600))
+		}
+		c.run(0, []string{"mount", "photos", "--at", c.mnt})
+		c.write("a", "one")
+		c.run(0, []string{"unmount", "photos"}, "Everything is uploaded.")
+		if after, err := os.ReadFile(c.config()); string(after) != before || (err == nil) != (before != "") {
+			t.Errorf("the file was %q, now %q, %v", before, after, err)
+		}
+	}
+}
+
+func TestNotConfigured(t *testing.T) {
+	c := newComputer(t)
+	c.env = append(c.env, "PATH=/usr/bin:/bin")
+	for _, args := range []string{"create photos", "spaces list", "config verify"} {
+		c.run(3, strings.Fields(args), "ospacefs setup")
+	}
+	if _, err := exec.LookPath("fusermount3"); err == nil {
+		c.run(3, []string{"mount", "photos"}, "ospacefs setup")
+	}
+}

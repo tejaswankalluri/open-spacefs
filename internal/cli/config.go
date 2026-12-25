@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -92,7 +94,8 @@ func (c *ConfigSetCmd) Run(ctx *Context) error {
 		return err
 	}
 	if ctx.JSON {
-		return ctx.printJSON(map[string]string{"path": path, "key": c.Key, "value": c.Value})
+		value, _ := cfg.GetField(c.Key, false) // not the secret
+		return ctx.printJSON(map[string]string{"path": path, "key": c.Key, "value": value})
 	}
 	ctx.println("set %s (saved %s)", c.Key, path)
 	return nil
@@ -105,16 +108,13 @@ func (c *ConfigVerifyCmd) Run(ctx *Context) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
-		return exitf(ExitNotConfigured, "storage not configured: set storage.endpoint/bucket (ospacefs config set) or SPACEFS_* env")
-	}
-	b, err := store.OpenS3(cfg.Storage)
-	if err != nil {
+	if err := requireStorage(cfg); err != nil {
 		return err
 	}
-	defer b.Close()
-	if err := b.Probe(context.Background()); err != nil {
-		return fmt.Errorf("probe %s: %w", cfg.Storage.Bucket, err)
+	run, stop := interruptible()
+	defer stop()
+	if err := verify(run, cfg.Storage); err != nil {
+		return err
 	}
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{
@@ -124,6 +124,24 @@ func (c *ConfigVerifyCmd) Run(ctx *Context) error {
 		})
 	}
 	ctx.println("OK: bucket %q reachable at %s", cfg.Storage.Bucket, cfg.Storage.Endpoint)
+	return nil
+}
+
+// verifyWait is for a network that swallows everything.
+const verifyWait = 45 * time.Second
+
+// verify asks the bucket whether it is there and takes the key.
+func verify(ctx context.Context, s config.Storage) error {
+	b, err := store.OpenS3(s)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	ctx, cancel := context.WithTimeout(ctx, verifyWait)
+	defer cancel()
+	if err := b.Probe(ctx); err != nil {
+		return fmt.Errorf("probe %s: %w", s.Bucket, err)
+	}
 	return nil
 }
 
@@ -168,11 +186,8 @@ func loadEffective(ctx *Context) (*config.Config, error) {
 
 // requireStorage ensures endpoint/bucket/creds exist.
 func requireStorage(cfg *config.Config) error {
-	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
-		return exitf(ExitNotConfigured, "storage not configured")
-	}
-	if cfg.Storage.AccessKeyID == "" {
-		return exitf(ExitNotConfigured, "missing storage credentials")
+	if s := cfg.Storage; s.Endpoint == "" || s.Bucket == "" || s.AccessKeyID == "" {
+		return &ExitError{ExitNotConfigured, messages.NotConfigured()}
 	}
 	return nil
 }

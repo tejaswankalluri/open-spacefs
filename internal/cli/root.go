@@ -54,6 +54,7 @@ type Root struct {
 
 	ShowVersion kong.VersionFlag `name:"version" help:"Print version"`
 
+	Setup   SetupCmd   `cmd:"" help:"Ask for the bucket and its access key, and save them"`
 	Config  ConfigCmd  `cmd:"" help:"Get/set persisted configuration"`
 	Spaces  SpacesCmd  `cmd:"" help:"Discover spaces in the configured bucket"`
 	Mount   MountCmd   `cmd:"" help:"Mount a space"`

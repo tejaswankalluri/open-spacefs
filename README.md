@@ -43,7 +43,7 @@ This will produce the `ospacefs` CLI binary in the `bin/` directory. You can mov
    ospacefs spaces list
    ospacefs mount my-space-name  # Mounts to ~/OpenSpaceFS/my-space-name
    ```
-   A name that is not in the bucket yet becomes a new drive of the old format. On Linux, run `ospacefs create NAME` first to get the [new one](#drives-of-the-new-storage-format).
+   On Linux, a new drive is made with `ospacefs create NAME` first, see [below](#drives-of-the-new-storage-format).
 4. **Check Status & Unmount**:
    ```bash
    ospacefs status
@@ -91,14 +91,16 @@ Flags:
   -h, --help             Show context-sensitive help.
       --json             Machine-readable JSON output
       --config=STRING    Path to config.yaml (default: user config)
+      --version          Print version
 
 Commands:
+  setup            Ask for the bucket and its access key, and save them
   config path      Print the user config file path
   config get       Get a config value
   config set       Set a config value and persist
   config verify    Probe object-storage connectivity
   spaces list      List spaces in the configured bucket
-  mount            Mount a space (supervises ospacefsd)
+  mount            Mount a space
   unmount          Unmount and stop the daemon
   logs             Tail daemon logs
   status           Mounted spaces and cache stats
@@ -126,9 +128,7 @@ On Linux, each write goes to `ospacefsd` at once, so that it knows of all change
 
 ## How it works
 
-Open-SpaceFS consists of two main components:
-- `ospacefs`: The user-facing CLI for managing mounts and configuration.
-- `ospacefsd`: The background daemon spawned by the CLI. It handles the FUSE (Linux) or loopback NFS (macOS) filesystem logic, caching, and object-storage interactions.
+Open-SpaceFS is one program, `ospacefs`. For each mounted drive it starts itself once more in the background, under the name `ospacefsd`. That process handles the FUSE (Linux) or loopback NFS (macOS) filesystem logic, caching, and object-storage interactions.
 
 ## Configuration
 
@@ -136,13 +136,13 @@ Configuration is persistent and managed via the CLI, saving to `~/.config/open-s
 
 ### 1. Using the CLI (Recommended)
 
-Set your S3-compatible credentials (like Cloudflare R2, AWS S3, etc.) using the `config set` command:
+`ospacefs setup` asks for the values and checks them. In a script, set them one by one, in this order:
 
 ```bash
-ospacefs config set storage.endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+ospacefs config set storage.bucket open-spacefs
 ospacefs config set storage.access_key_id your_access_key
 ospacefs config set storage.secret_access_key your_secret_key
-ospacefs config set storage.bucket open-spacefs
+ospacefs config set storage.endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 ospacefs config verify
 ```
 
