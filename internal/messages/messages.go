@@ -34,21 +34,8 @@ func (e *Error) Error() string { return e.String() }
 type About struct {
 	Drive string
 	// NeverUsed says that this computer has never mounted the drive in the new format.
-	// Only then a text may advise to go back to the old one.
+	// Then it has no changes of its own.
 	NeverUsed bool
 	// Pending is the number of changes that are only on this computer.
 	Pending maybe.Int
-}
-
-// Commands replaces the names in braces that package importer uses by commands for
-// this drive.
-func Commands(text, drive string) string {
-	return strings.NewReplacer(
-		"{test-run}", "ospacefs move check "+drive,
-		"{lock}", "ospacefs move lock "+drive,
-		"{import}", "ospacefs move start "+drive,
-		"{verify}", "ospacefs move verify "+drive,
-		"{go-back}", "ospacefs move back "+drive,
-		"{copy-out}", "ospacefs move copy-out "+drive+" FOLDER",
-	).Replace(text)
 }

@@ -1,8 +1,7 @@
 // Package collector finds the packs of a drive that nobody needs any more (T6-13).
 //
 // So far it only looks: Sweep reads the drive and says what it would do. It sends no
-// write of any kind, not even for a lease, as any write would close the way back to
-// v1/v2 (see internal/importer).
+// write of any kind, not even for a lease.
 //
 // # What is garbage
 //
