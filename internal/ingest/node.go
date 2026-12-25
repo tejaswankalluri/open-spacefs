@@ -774,6 +774,12 @@ func (g *Ingest) settled(s *step) {
 	}
 	if g.lastDirMove == s {
 		g.lastDirMove = nil
+		for _, x := range slices.Backward(g.steps) { // those before it can still be pending, if s was dropped
+			if x.kind == stepRename && x.state != stepSettled && x.node.base.typ == metalog.TypeDir {
+				g.lastDirMove = x
+				break
+			}
+		}
 	}
 }
 
