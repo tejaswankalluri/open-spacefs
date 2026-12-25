@@ -392,33 +392,33 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   the conditions are B1-B5, T6-D17, a 21-day test drive with 3 machines and a dry run on the
   real drive.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
-  → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
-  100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
-  problems or with exactly those accepted. Going back to the old version in two steps, never
-  once the new drive is in use. Old clients must be stopped on every machine first. For
-  T6-16: the commands of `importer.Checklist`; when mounting, open, CatchUp, then `Ready`;
-  on ErrUnsupported or ErrGap ask `importer.Removed`; new v3 spaces get the fence too.
+  → Done 2026-12-25 and removed again the same day (T6-17): the owner decided that old drives
+  are not migrated. The code is in the history, last in 99ef54b (`internal/importer/`).
 
 **Wave 4 — switch over**
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
 - [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
   Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
-  `mount`, with status, sync and forget. Before the import of the real drive: `move`,
+  `mount`, with status, sync and forget. Before real files are copied to a v3 drive:
   `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
-  are. The first mount of an imported drive ends the way back, so it must be asked for.
+  are.
   **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
   daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
   `cache clear` no longer deletes waiting files if the entry of a drive is damaged.
   **Commands merged 2026-12-25** (create, mount, unmount, status, sync, forget), hidden until
   the daemon of v3 exists; tested against a fake one. Open: the daemon.
   **Owner's decision 2026-12-25: no migration of old drives.** Dropped: `move`, `copy-out` for old
-  drives, the import (T6-14 stays unused), the way back, the daily look at old manifests and
+  drives, the import (T6-14), the way back, the daily look at old manifests and
   the look at the fence in the old path. Whoever has an old drive mounts both and copies the
   files. Kept: old programs must refuse a v3 drive, `rescue` and reading out a damaged v3
   drive, the soaks and the live run, now before real files are copied to a v3 drive.
 - [ ] T6-17 Remove what v3 replaces. **Approved by the owner 2026-12-25.** In two parts:
-  1. Now: `internal/importer` and its texts. The fence, which makes old programs refuse a v3
-     drive, moves into a package of its own first.
+  1. → **Done 2026-12-25:** `internal/importer` and its texts, 10,000 lines. The fence, which
+     makes old programs refuse a v3 drive, is now `internal/fence`, tested with the old code and
+     with the released one (5d96ff5, 252853e). Until the daemon of T6-16 is merged nothing on
+     m6-scale notices a missing fence; nothing there mounts v3 either.
+     Look at again when v3 is stable: `LegacyChunk`/`ChunkLegacy` and reading v1/v2 blocks, which
+     nothing makes any more; `pack.Open`, which only `rescue` may need.
   2. Only when v3 has replaced it in daily use: the v1/v2 write paths and the old cache
      (`pipeline`, `vfs/writes`, `vfs/nfs`, `fscore`, `cache`, `meta`). Until then it is the
      version that the owner uses, and macOS has no other.
@@ -584,7 +584,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D30 Follow-ups of T6-D26 (tests in .git/review-artifacts/t6-d26):
   1. Only the import cared, which is dropped, so low priority: a block can be longer than its manifest says (write 100
      bytes, longer by truncate, sync, shorter again). Reading is right, but the importer leaves
-     the file out with `WrongBlockSize` (`TestRV14LongerAndShorter`).
+     the file out. The importer is gone since T6-17.
   2. A DELETE without an answer that arrives after the block was uploaded again loses the block.
      Use the client without repeats (`once`) for blocks, and look again after the manifest.
   3. Tests for planted mistakes that lose content and that nothing catches: "no list" counts as
