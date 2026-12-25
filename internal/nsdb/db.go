@@ -90,7 +90,7 @@ type DB struct {
 	checking chan struct{} // full while one runs
 	checked  atomic.Int64  // how many found nothing wrong
 	awaited  atomic.Int32  // how many callers want one
-	due      atomic.Bool   // the database was not closed, and what it says is too old
+	due      atomic.Bool   // a Check is, as the database was not closed; see closedMark
 
 	stop    context.CancelFunc // ends watch
 	watched chan struct{}      // watch has ended
@@ -136,10 +136,10 @@ func Open(dir string) (*DB, error) {
 	if d.lock, err = lockFile(filepath.Join(dir, "lock")); err != nil {
 		return nil, err
 	}
-	c, clean, err := d.openLive()
+	c, err := d.openLive()
 	if errors.Is(err, ErrDamaged) {
 		if err = d.moveAside(err); err == nil {
-			c, clean, err = d.openLive()
+			c, err = d.openLive()
 		}
 	}
 	if err != nil {
@@ -149,7 +149,6 @@ func Open(dir string) (*DB, error) {
 	d.writer <- c
 	ctx, stop := context.WithCancel(context.Background())
 	d.stop = stop
-	d.due.Store(!clean)
 	go d.watch(ctx, checkDelay, checkEvery, checkRetry)
 	return d, nil
 }
@@ -159,45 +158,46 @@ func (d *DB) live() string { return filepath.Join(d.dir, "live") }
 func (d *DB) path() string { return filepath.Join(d.live(), dbFile) }
 
 // openLive opens the database for writing, after creating it if there is none.
-// clean is false if it was not closed.
-func (d *DB) openLive() (c *conn, clean bool, err error) {
+func (d *DB) openLive() (c *conn, err error) {
 	if _, err := os.Lstat(d.live()); errors.Is(err, fs.ErrNotExist) {
 		if err := d.create(); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	} else if err != nil {
-		return nil, false, fmt.Errorf("nsdb: %w", err)
+		return nil, fmt.Errorf("nsdb: %w", err)
 	}
 	reason, err := os.ReadFile(filepath.Join(d.live(), condemnedFile))
 	if err == nil {
 		d.suspect, reason = cutSuspect(reason)
-		return nil, false, damaged("%s", reason)
+		return nil, damaged("%s", reason)
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
-		return nil, false, fmt.Errorf("nsdb: %w", err)
+		return nil, fmt.Errorf("nsdb: %w", err)
 	}
 	// Look before SQLite does, as opening a foreign database can change it.
 	if err := checkHeader(d.path()); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	if clean, err = checkWAL(d.live()); err != nil {
-		return nil, false, err
+	clean, err := checkWAL(d.live())
+	if err != nil {
+		return nil, err
 	}
+	d.due.Store(!clean) // before anything can write another mark
 	if c, err = openConn(d.path(), writerPragmas...); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	err = c.checkSchema()
 	if errors.Is(err, ErrDamaged) {
 		c.close()
-		return nil, false, err
+		return nil, err
 	}
 	if err == nil {
 		d.anchor, err = d.openWriter()
 	}
 	if err != nil {
-		return nil, false, errors.Join(err, d.closeWriter(c))
+		return nil, errors.Join(err, d.closeWriter(c))
 	}
-	return c, clean, nil
+	return c, nil
 }
 
 // openWriter opens a connection for writing that takes part in the WAL from now on.

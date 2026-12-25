@@ -35,10 +35,11 @@ const (
 //
 //	magic, 8 bytes | salts of the WAL, 8 | frames that may have been copied, 8 | CRC-32C, 4
 //
-// Zero frames mean that the file is whole on its own. The mark is synced before
-// frames are copied. A WAL that started anew has other salts, and SQLite does that
-// only once all frames of the old one are in the database and synced. So the mark
-// does not have to be taken back then.
+// Zero frames mean that the file is whole on its own. The salts then say whether a
+// Check is still due, see closedMark. The mark is synced before frames are copied. A
+// WAL that started anew has other salts, and SQLite does that only once all frames of
+// the old one are in the database and synced. So the mark does not have to be taken
+// back then.
 const markFile = "ns.db-mark"
 
 const markMagic = "nsdbwal1"
@@ -46,6 +47,19 @@ const markMagic = "nsdbwal1"
 type walMark struct {
 	salts  [8]byte
 	frames uint64
+}
+
+// markDue is the mark of a database that was closed while a Check was due, so that the
+// next Open knows. Storing it earlier would take a transaction, for which Open would
+// have to wait, or which could come too late.
+var markDue = walMark{salts: [8]byte([]byte("checkdue"))}
+
+// closedMark is that of a database that is closed.
+func (d *DB) closedMark() walMark {
+	if d.due.Load() {
+		return markDue
+	}
+	return walMark{}
 }
 
 func (d *DB) writeMark(dir string, m walMark) error {
@@ -82,9 +96,10 @@ func readMark(dir string) (m walMark, err error) {
 }
 
 // checkWAL returns ErrDamaged if the database file needs frames that the WAL does
-// not have. clean is false if the last user did not close the database. It reads
-// only as much of the WAL as may have been copied. SQLite does the same again,
-// but does not know how far the WAL has to go.
+// not have. clean is false if a Check is due: the last user did not close the
+// database, or did not get to the Check that was due then. It reads only as much of
+// the WAL as may have been copied. SQLite does the same again, but does not know how
+// far the WAL has to go.
 func checkWAL(dir string) (clean bool, err error) {
 	m, err := readMark(dir)
 	if err != nil {
@@ -105,7 +120,7 @@ func checkWAL(dir string) (clean bool, err error) {
 		return false, fmt.Errorf("nsdb: %w", err)
 	}
 	if m.frames == 0 {
-		return n == 0, nil
+		return n == 0 && m != markDue, nil
 	}
 	if n < len(h) {
 		return false, damaged("the WAL is missing")
@@ -251,14 +266,14 @@ func (d *DB) closeWriter(c *conn) error {
 		var copied int64
 		busy, frames, copied, err = c.wal(sWalCopyAll)
 		if whole = err == nil && !busy && frames == copied; whole {
-			err = d.writeMark(d.live(), walMark{})
+			err = d.writeMark(d.live(), d.closedMark())
 		}
 	}
 	err = errors.Join(err, wrap(c.close()))
 	if !whole {
 		// If SQLite could do it after all, the WAL is gone.
 		if _, serr := os.Stat(d.path() + "-wal"); errors.Is(serr, fs.ErrNotExist) {
-			err = errors.Join(err, d.writeMark(d.live(), walMark{}))
+			err = errors.Join(err, d.writeMark(d.live(), d.closedMark()))
 		}
 	}
 	return err

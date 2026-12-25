@@ -498,6 +498,25 @@ func TestLastCheck(t *testing.T) {
 		return at
 	}
 	is(d, false)
+	for range 2 { // closed, but not checked
+		check(t, d.Close())
+		d = openDB(t, dir)
+		is(d, false)
+	}
+	check(t, d.Close())
+	c := must[*conn](t)(d.openLive()) // an Open that fails after this closes both again
+	check(t, errors.Join(d.anchor.close(), d.closeWriter(c)))
+	d = openDB(t, dir)
+	is(d, false)
+	d.writer <- func() *conn { // killed again, before anything was written
+		c := <-d.writer
+		dir = t.TempDir()
+		check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+		return c
+	}()
+	check(t, d.Close())
+	d = openDB(t, dir)
+	is(d, false)
 	check(t, d.Check(ctx))
 	at := is(d, true)
 	check(t, d.Close())

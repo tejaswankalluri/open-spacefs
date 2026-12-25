@@ -34,17 +34,6 @@ func (p *pacer) rest() {
 // time. If that finds damage, the database is condemned, as always.
 func (d *DB) watch(ctx context.Context, delay, every, retry time.Duration) {
 	defer close(d.watched)
-	if d.due.Load() {
-		// Remember it, in case the check does not happen this time.
-		select {
-		case d.checking <- struct{}{}: // or else it could undo what a Check has noted
-			if d.due.Load() {
-				_ = d.setChecked(ctx, time.Time{})
-			}
-			<-d.checking
-		case <-ctx.Done():
-		}
-	}
 	for wait := delay; ; {
 		ended := d.checked.Load()
 		last, err := d.LastCheck(ctx)
@@ -76,12 +65,7 @@ func (d *DB) watch(ctx context.Context, delay, every, retry time.Duration) {
 }
 
 func (d *DB) setChecked(ctx context.Context, at time.Time) error {
-	return d.update(ctx, func(t *tx) error {
-		if at.IsZero() {
-			return t.setMeta(metaChecked, nil)
-		}
-		return t.setNumber(metaChecked, uint64(at.Unix()))
-	})
+	return d.update(ctx, func(t *tx) error { return t.setNumber(metaChecked, uint64(at.Unix())) })
 }
 
 func (d *DB) checkNow(ctx context.Context, ended int64) error {
