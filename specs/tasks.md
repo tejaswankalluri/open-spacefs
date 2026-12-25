@@ -649,6 +649,16 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   to somebody else's symlink replaces that symlink. **Before real files go on a v3 drive**: this
   rule decides how each machine replays the log, so machines with different builds would come
   to different trees. Needs a note in ADR-023 and a test with an old and a new log.
+- [ ] T6-D33 Load the small files of a folder together. **First after T6-15.**
+  Measured on R2 2026-12-25 (577efe7, one run, laptop busy) with a React/Vite project of 4,377
+  files, 75 MB: `npm install` 19.3 s on the drive, 17.6 s on the local disk; build 9.4 s and
+  7.3 s. On an empty second computer the first build takes 192 s, with about 220 reads one after
+  the other, the next one 11 s. `readpath.WarmUp` does it with few requests and is tested, but
+  the drive never calls it. Decide what starts it (a few small files read from one folder) and
+  what stops it (size, cache, free tier).
+- [ ] T6-D34 Limits seen with npm, for the README: no hard links (EPERM; esbuild falls back to its
+  start script); a file watcher does not notice changes of another computer, the files are
+  right. Later: can the kernel be told so that inotify reports them?
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
