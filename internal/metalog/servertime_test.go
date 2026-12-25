@@ -97,7 +97,7 @@ func TestRootServerTime(t *testing.T) {
 const oldestTrust = time.Hour
 
 // TestRootSettled: whoever deletes waits until no build in use can still have the
-// ROOT of before. TestRemovalWait in the importer is the same for its own wait.
+// ROOT of before.
 func TestRootSettled(t *testing.T) {
 	if longest := max(oldestTrust, RootMaxAge); rootSettled < 2*longest {
 		t.Errorf("deletes after %v, but a ROOT is trusted for up to %v", rootSettled, longest)

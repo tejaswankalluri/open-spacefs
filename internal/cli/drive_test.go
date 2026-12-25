@@ -61,7 +61,7 @@ func TestNewDrive(t *testing.T) {
 	w := newWorld(t)
 	w.daemon(scenario{
 		Start: []control.StartEvent{
-			{Progress: &control.Progress{Phase: control.PhaseVerify, Done: 1, Total: 14}},
+			{Progress: &control.Progress{Phase: control.PhaseCatchUp, Done: 1, Total: 14}},
 			{Warning: &messages.Message{Code: "old-files", Text: "14 old files.", Next: "Copy them."}},
 		},
 		Replies: map[string][]control.Reply{
@@ -77,9 +77,9 @@ func TestNewDrive(t *testing.T) {
 		},
 		Dies: control.CallStop,
 	})
-	w.run(ExitOK, []string{"mount", "photos", "--at", w.at, "--no-way-back", "--accept", "1f3a", "--use-folder", "12"},
-		"comparing with the old files, 1 of 14", "14 old files.\nCopy them.", "mounted photos", "never open them on two computers")
-	if got := w.noted(); len(got) != 1 || !strings.HasSuffix(got[0], "-no-way-back -accept 1f3a -use-folder 12") {
+	w.run(ExitOK, []string{"mount", "photos", "--at", w.at, "--use-folder", "12"},
+		"reading what is new in the bucket, 1 of 14", "14 old files.\nCopy them.", "mounted photos", "never open them on two computers")
+	if got := w.noted(); len(got) != 1 || !strings.HasSuffix(got[0], "-use-folder 12") {
 		t.Errorf("arguments %q", got)
 	}
 	w.run(ExitAlreadyMounted, []string{"mount", "photos", "--at", w.at}, "already mounted")
@@ -326,7 +326,7 @@ func TestCreate(t *testing.T) {
 		{name: "unknown", code: ExitRuntime, says: "cannot tell"},
 		{name: "no network", detectErr: context.DeadlineExceeded, code: ExitRuntime, says: "cannot be reached"},
 		{name: "a check fails", before: spaces.Info{Kind: spaces.None}, createErr: store.ErrConditionalWritesUnsupported, made: true, code: ExitRuntime, says: "ignores a safety check"},
-		{name: "an old client was faster", before: spaces.Info{Kind: spaces.None}, after: spaces.Info{Name: "photos", Kind: spaces.OldLocked}, made: true, code: ExitRuntime, says: "move back photos"},
+		{name: "an old client was faster", before: spaces.Info{Kind: spaces.None}, after: spaces.Info{Name: "photos", Kind: spaces.OldLocked}, made: true, code: ExitRuntime, says: "Choose another name"},
 		{name: "nothing came of it", before: spaces.Info{Kind: spaces.None}, after: spaces.Info{Name: "photos", Kind: spaces.None}, made: true, code: ExitRuntime, says: "not finished"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
