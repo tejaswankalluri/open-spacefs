@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -409,7 +410,7 @@ func TestFullOfSmall(t *testing.T) {
 			m := diskMachine(t, b, t.TempDir(), wal.Options{SegmentSize: 256 << 10, MaxBytes: 1 << 20}, &gate{})
 			defer m.stop()
 			m.in.mu.Lock()
-			m.in.cfg.FullWait = -1
+			m.in.cfg.FullWait = time.Second // the disk may be slow
 			m.in.mu.Unlock()
 			run(t, b, m, fill)
 		})
@@ -769,43 +770,137 @@ func TestOpenBase(t *testing.T) {
 		_, err := m.in.OpenBase(bg, ino, ver, metalog.Content{Size: was.Size})
 		wantErr(t, err, ErrInvalid)
 	})
+}
 
-	// The old content is in a pack that is deleted before it is needed.
-	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
-		ino := m.save(root, "f", noise(1, 3<<20))
-		m.flush()
-		ver, was := m.content(ino)
-		o := newOther(t, b)
-		defer o.log.Close(bg)
-		o.edit(o.at("f"), "VERSION 2")
-		packs := map[pack.ID]bool{}
-		for _, c := range was.Chunks {
-			ref, _ := c.Ref()
-			packs[ref.Pack] = true
+// TestOldPackGone: the old content is in a pack that is deleted before it is needed.
+func TestOldPackGone(t *testing.T) {
+	for _, how := range []string{"deleted", "forgotten", "deleted, but not known", "forgotten, but not known"} {
+		t.Run(how, func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				ino := m.save(root, "f", noise(1, 3<<20))
+				m.flush()
+				ver, was := m.content(ino)
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				o.edit(o.at("f"), "VERSION 2")
+				packs := map[pack.ID]bool{}
+				for _, c := range was.Chunks {
+					ref, _ := c.Ref()
+					packs[ref.Pack] = true
+				}
+				for id := range packs {
+					o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+					o.do(&metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
+					check(t, b.Backend.Delete(bg, pack.Key(space, id)))
+					if strings.HasPrefix(how, "forgotten") {
+						o.do(&metalog.ForgetPack{Pack: id})
+					}
+				}
+				known := !strings.HasSuffix(how, "not known")
+				if known {
+					check(t, m.log.CatchUp(bg))
+				}
+				f, err := m.in.OpenBase(bg, ino, ver, was)
+				check(t, err)
+				m.write(f, 5, []byte("a part"))
+				check(t, f.Close())
+				if !known { // the State says that the pack is there, so it is tried again
+					time.Sleep(10 * time.Second)
+					m.noEvents()
+					check(t, m.log.CatchUp(bg))
+				}
+				time.Sleep(time.Minute)
+				if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Parked || e[0].Op != "write" || !errors.Is(e[0].Err, errDamaged) {
+					t.Errorf("%+v", e)
+				}
+				n := m.reader.bytes.Load()
+				if err := m.in.Flush(bg); err == nil {
+					t.Error("Flush says that all is uploaded")
+				}
+				m.save(root, "other", []byte("x"))
+				time.Sleep(time.Hour)
+				m.noEvents()
+				if m.reader.bytes.Load() != n || m.in.Stats().Pending != 1 {
+					t.Errorf("%+v", m.in.Stats())
+				}
+			})
+		})
+	}
+}
+
+// TestOldPackNotGone: the old content cannot be read for a while, and the State
+// does not know its pack, or the store is wrong about one that is there. That must
+// not park the change.
+func TestOldPackNotGone(t *testing.T) {
+	for _, how := range []string{"newer base", "newer base, log away", "state lost", "wrong answer"} {
+		for _, notFound := range []bool{false, true} { // what the store says
+			if (how == "wrong answer" || how == "newer base, log away") && !notFound {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, not found %v", how, notFound), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					ino := m.save(root, "f", noise(1, 3<<20))
+					m.flush()
+					ver, was := m.content(ino)
+					fail := func() {
+						if notFound {
+							m.reader.lie.Store(1)                       // the State knows better after CatchUp
+							b.down.Store(how == "newer base, log away") // but that fails too
+						} else {
+							m.reader.fail.Store(true)
+							b.down.Store(true)
+						}
+					}
+					switch how {
+					case "newer base", "newer base, log away":
+						// Another machine has saved f again, and this one has read that, but its
+						// State has not heard of it.
+						o := newMachine(t, b, nil)
+						f := o.open(root, "f")
+						o.write(f, 0, noise(2, 3<<20))
+						check(t, f.Close())
+						o.flush()
+						ver, was = o.content(ino)
+						o.stop()
+						fail()
+					case "state lost":
+						b.down.Store(true)
+						f := m.open(root, "f")
+						m.write(f, 5, []byte("a part"))
+						check(t, f.Close())
+						check(t, m.in.Sync(bg))
+						m.crash()
+						m.st, m.behind = b.newState(t), true
+						b.down.Store(false)
+						m.tune = func(c *Config) { c.Reader.(*chunkReader).lie.Store(1) }
+						if !notFound {
+							m.tune = func(c *Config) { c.Reader.(*chunkReader).fail.Store(true) }
+							b.down.Store(true)
+						}
+						check(t, m.start(&gate{}))
+					default:
+						fail()
+					}
+					if how != "state lost" {
+						f, err := m.in.OpenBase(bg, ino, ver, was)
+						check(t, err)
+						m.write(f, 5, []byte("a part"))
+						check(t, f.Close())
+					}
+					time.Sleep(10 * time.Second)
+					b.down.Store(false)
+					m.reader.fail.Store(false)
+					time.Sleep(3 * time.Minute)
+					if n := m.reader.lie.Load(); n != 0 {
+						t.Error("nothing was read")
+					}
+					m.noEvents()
+					if st := m.in.Stats(); st.Pending != 0 {
+						t.Errorf("%+v", st)
+					}
+					m.flush()
+				})
+			})
 		}
-		for id := range packs {
-			o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
-			o.do(&metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
-			check(t, b.Backend.Delete(bg, pack.Key(space, id)))
-		}
-		check(t, m.log.CatchUp(bg))
-		f, err := m.in.OpenBase(bg, ino, ver, was)
-		check(t, err)
-		m.write(f, 5, []byte("a part"))
-		check(t, f.Close())
-		time.Sleep(time.Minute)
-		if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Parked || e[0].Op != "write" || !errors.Is(e[0].Err, errDamaged) {
-			t.Errorf("%+v", e)
-		}
-		n := m.reader.bytes.Load()
-		if err := m.in.Flush(bg); err == nil {
-			t.Error("Flush says that all is uploaded")
-		}
-		m.save(root, "other", []byte("x"))
-		time.Sleep(time.Hour)
-		m.noEvents()
-		if m.reader.bytes.Load() != n || m.in.Stats().Pending != 1 {
-			t.Errorf("%+v", m.in.Stats())
-		}
-	})
+	}
 }

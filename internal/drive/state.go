@@ -133,6 +133,7 @@ type ownLog struct {
 type submitter interface {
 	Submit(metalog.Request) *metalog.Ticket
 	Settled(stream metalog.ID, n uint64)
+	CatchUp(ctx context.Context) error
 }
 
 func newOwnLog(d *Drive) *ownLog {
@@ -174,6 +175,18 @@ func (o *ownLog) Settled(stream metalog.ID, n uint64) {
 		return
 	}
 	o.log.Settled(stream, n)
+}
+
+// CatchUp waits until there is a log, as only the right one can say what is known.
+func (o *ownLog) CatchUp(ctx context.Context) error {
+	select {
+	case <-o.ready:
+		return o.log.CatchUp(ctx)
+	case <-o.end:
+		return metalog.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // wait waits for c, and returns false if the ownLog was closed before.

@@ -55,7 +55,7 @@ func TestWorld(t *testing.T) {
 				old := c.OnEvent
 				c.OnEvent = func(e Event) {
 					old(e)
-					if self != nil && hook != nil && self.in != nil && !self.gate.isDead() {
+					if self != nil && hook != nil && self.running.Load() && !self.gate.isDead() {
 						hook(self, e)
 					}
 				}
@@ -131,8 +131,17 @@ func TestWorld(t *testing.T) {
 				line := []byte(tok + "\n")
 				var err error
 				what := "nothing"
-				if len(m.files) > 0 && r.IntN(2) == 0 {
-					f := m.files[r.IntN(len(m.files))]
+				var f *File
+				if r.IntN(2) == 0 { // the one that has just landed
+					if x, err := m.in.Open(bg, e.NewIno); err == nil {
+						defer x.Close()
+						f = x
+					}
+				}
+				if f == nil && len(m.files) > 0 && r.IntN(2) == 0 {
+					f = m.files[r.IntN(len(m.files))]
+				}
+				if f != nil {
 					m.in.mu.Lock()
 					gone := f.n.gone
 					m.in.mu.Unlock()
@@ -151,7 +160,6 @@ func TestWorld(t *testing.T) {
 					}
 					name := fmt.Sprint("ev", n)
 					what = fmt.Sprintf("create %d/%s", d, name)
-					var f *File
 					if f, err = m.in.Create(bg, d, name, 0o644, 1); err == nil {
 						tokens[tok] = true
 						contents[string(line)] = true

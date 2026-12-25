@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
 // spoil makes live records unreadable, as if a newer build had written them, and
@@ -59,6 +61,7 @@ func TestIntentOfCreate(t *testing.T) {
 					time.Sleep(time.Millisecond)
 				}
 				if landed { // but the answer does not arrive
+					synctest.Wait()
 					m.gate.kill()
 					time.Sleep(10 * time.Second)
 				}
@@ -94,7 +97,7 @@ func TestIntentOfCreate(t *testing.T) {
 // not do to the new content what was meant for the old one.
 func TestSetAside(t *testing.T) {
 	for _, typ := range []uint16{recCreate, recData, recRename, recRemove} {
-		for _, then := range []string{"offline", "uploaded", "rename", "chmod"} {
+		for _, then := range []string{"offline", "uploaded", "rename", "chmod", "only rename"} {
 			t.Run(fmt.Sprintf("type %d, %s", typ, then), func(t *testing.T) {
 				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 					m.save(root, "doc", []byte("v1"))
@@ -127,12 +130,16 @@ func TestSetAside(t *testing.T) {
 					if s := m.readFile(f); string(s) != "v1" {
 						t.Fatalf("doc has %q", s)
 					}
-					m.write(f, 2, []byte(", hours of work"))
-					check(t, m.in.Sync(bg))
+					want1 := "v1"
+					if then != "only rename" {
+						want1 = "v1, hours of work"
+						m.write(f, 2, []byte(", hours of work"))
+						check(t, m.in.Sync(bg))
+					}
 					time.Sleep(time.Minute)
 					b.down.Store(true)
 					switch then {
-					case "rename":
+					case "rename", "only rename":
 						check(t, m.in.Rename(bg, root, "doc", root, "report"))
 					case "chmod":
 						mode := uint32(0o600)
@@ -147,11 +154,11 @@ func TestSetAside(t *testing.T) {
 					m.flush()
 					synctest.Wait()
 					have := contents(t, b)
-					if !slices.Contains(have, "v1, hours of work") || typ != recRemove && !slices.Contains(have, "v2") {
+					if !slices.Contains(have, want1) || typ != recRemove && !slices.Contains(have, "v2") {
 						t.Errorf("the log has %q", have)
 					}
 					ev := m.takeEvents()
-					if len(ev) == 0 && (then != "rename" || typ == recRemove) || slices.ContainsFunc(ev, func(e Event) bool { return e.Kind == Parked }) {
+					if len(ev) == 0 && (!strings.HasSuffix(then, "rename") || typ == recRemove) || slices.ContainsFunc(ev, func(e Event) bool { return e.Kind == Parked }) {
 						t.Errorf("events %+v", ev)
 					}
 					m.restart()
@@ -194,6 +201,10 @@ func TestSetAsideNew(t *testing.T) {
 				have := contents(t, b)
 				if !slices.Contains(have, "mine") || slices.Contains(have, "v2") != (typ != recRemove) {
 					t.Errorf("the log has %q", have)
+				}
+				// Nobody has seen it meanwhile, so all else that was done to it holds.
+				if _, files := logFiles(t, b); files["tmp"] != nil || typ == recRemove && len(files) != 1 {
+					t.Errorf("the log has %q", files)
 				}
 			})
 		})
@@ -310,6 +321,9 @@ func TestFolderTwice(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 		m.save(dir, "f", []byte("x"))
+		mode := uint32(0o700)
+		check(t, m.in.SetAttr(bg, dir, &mode, nil))
+		synctest.Wait() // until it is on its way
 		m.gate.kill()
 		time.Sleep(10 * time.Second)
 		m.crash()
@@ -317,6 +331,13 @@ func TestFolderTwice(t *testing.T) {
 		o.do(&metalog.Rename{Ino: dir, SeenInLog: true, Parent: root, Name: "theirs"})
 		check(t, o.log.Close(bg))
 		spoil(t, m, ofType(recIntent))
+		b.down.Store(true)
+		check(t, m.start(&gate{}))
+		m.crash()
+		if x, err := decodeBase(lastOf(t, m, recNext).data); err != nil || x.id != dir || x.name != "theirs" {
+			t.Errorf("%+v, %v: it is not stored that the folder has landed", x, err)
+		}
+		b.down.Store(false)
 		check(t, m.start(&gate{}))
 		m.flush()
 		want := logTree(t, b)
@@ -443,4 +464,305 @@ func TestWhereIsCreate(t *testing.T) {
 		m.in.mu.Unlock()
 		m.gate.kill()
 	})
+}
+
+// TestRemoveDecidedTwice: a removal is refused, so the user has the file again and
+// writes more. The process dies before the outcome is stored. By then another
+// machine has deleted the file, so the log decides in another way when it gets the
+// removal again. That must not take the new text with it.
+func TestRemoveDecidedTwice(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		ino := m.save(root, "doc", []byte("v1"))
+		m.flush()
+		m.stop()
+		m.tune = func(c *Config) {
+			c.OnEvent = func(e Event) {
+				if e.Kind != Conflict && e.Kind != Refused {
+					t.Errorf("%+v", e)
+				}
+				f, err := m.in.Open(bg, ino)
+				check(t, err)
+				m.write(f, 2, []byte(", v3"))
+				m.gate.kill()
+			}
+		}
+		check(t, m.start(&gate{}))
+		f := m.open(root, "doc")
+		m.write(f, 0, []byte("v2"))
+		check(t, f.Close())
+		check(t, m.in.Remove(bg, root, "doc", false))
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		o.edit(o.at("doc"), "theirs")
+		for !m.gate.isDead() {
+			time.Sleep(time.Second)
+		}
+		m.crash()
+		n := o.at("doc")
+		o.do(&metalog.Remove{Ino: n.Ino, Seen: n.Ver})
+		m.tune = nil
+		check(t, m.start(&gate{}))
+		m.flush()
+		if all := contents(t, b); !slices.Contains(all, "v2, v3") {
+			t.Errorf("the log has %q", all)
+		}
+		if s := diff(m.seen(), logTree(t, b)); s != "" {
+			t.Error(s)
+		}
+	})
+}
+
+// TestMisfits has records that can be read, but do not fit the others. The inode
+// they are about is set aside, or the transaction is not submitted again, and all
+// else goes on.
+func TestMisfits(t *testing.T) {
+	add := func(m *machine, typ uint16, id uint64, b []byte) {
+		_, err := m.mem.Append(bg, recHeader(typ, id, 0), b)
+		check(m.t, err)
+	}
+	for _, c := range []struct {
+		name  string
+		spoil func(m *machine, f, dir uint64)
+		op    string // of the event
+	}{
+		{"created twice", func(m *machine, f, dir uint64) {
+			x := createRec{id: f, typ: metalog.TypeFile, parent: root, name: "again"}
+			add(m, recCreate, f, x.encode())
+		}, "unreadable"},
+		{"content of a folder", func(m *machine, f, dir uint64) {
+			add(m, recTruncate, dir, []byte{recVersion})
+		}, "unreadable"},
+		{"intent of another log", func(m *machine, f, dir uint64) {
+			for _, r := range m.mem.Live() {
+				if x := m.mem.recs[r.Seq]; x.Type == recIntent {
+					i, err := decodeIntent(x.data)
+					check(m.t, err)
+					i.wal++
+					x.data, err = i.encode()
+					check(m.t, err)
+				}
+			}
+		}, "commit"},
+		{"intent of a change that is not there", func(m *machine, f, dir uint64) {
+			for _, r := range m.mem.Live() {
+				if x := m.mem.recs[r.Seq]; x.Type == recIntent {
+					i, err := decodeIntent(x.data)
+					check(m.t, err)
+					i.covers = append(i.covers, x.Seq+1000)
+					x.data, err = i.encode()
+					check(m.t, err)
+				}
+			}
+		}, "commit"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				b.down.Store(true)
+				f, dir := m.save(root, "f", []byte("text")), m.mkdir(root, "dir")
+				for !m.in.isOpen() {
+					time.Sleep(time.Millisecond)
+				}
+				m.save(root, "other", []byte("x"))
+				want := m.seen()
+				m.crash()
+				c.spoil(m, f, dir)
+				b.down.Store(false)
+				check(t, m.start(&gate{}))
+				synctest.Wait()
+				if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Parked || e[0].Op != c.op {
+					t.Errorf("%+v", e)
+				}
+				if c.op == "commit" {
+					m.flush()
+					if s := diff(logTree(t, b), want); s != "" {
+						t.Error(s)
+					}
+					return
+				}
+				time.Sleep(time.Minute)
+				tree := logTree(t, b)
+				if _, ok := tree["other"]; !ok || len(tree) != 2 {
+					t.Errorf("the log has %q", tree)
+				}
+				if m.in.Stats().Parked != 1 {
+					t.Errorf("%+v", m.in.Stats())
+				}
+			})
+		})
+	}
+}
+
+// TestSetAsideStops: if something is set aside, no commit that was open is sent
+// again, and that is stored, whatever type of record it was.
+func TestSetAsideStops(t *testing.T) {
+	for _, typ := range []uint16{recCreate, recDone} {
+		t.Run(fmt.Sprint("type ", typ), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "old", []byte("x"))
+				m.flush()
+				synctest.Wait()
+				b.down.Store(true)
+				m.save(root, "sent", []byte("x"))
+				for !m.in.isOpen() {
+					time.Sleep(time.Millisecond)
+				}
+				id := m.save(root, "f", []byte("x"))
+				m.crash()
+				last := m.mem.last
+				spoil(t, m, func(r *memRec) bool {
+					i, _ := parseIDs(r.Header)
+					return r.Type == typ && (typ == recDone || i == id)
+				})
+				check(t, m.start(&gate{}))
+				if len(m.in.open) > 0 {
+					t.Error("a commit is sent again")
+				}
+				m.crash()
+				if d, err := decodeDone(lastOf(t, m, recDone).data); err != nil || d.sent != last {
+					t.Errorf("%+v, %v, want sent %d", d, err, last)
+				}
+			})
+		})
+	}
+}
+
+// TestTimeIsNoInode: the header of data has a time where others have an inode.
+func TestTimeIsNoInode(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		b.down.Store(true)
+		bad := m.save(root, "bad", []byte("x"))
+		f := m.create(root, "f")
+		_, err := f.WriteAt(bg, []byte("x"), 0, int64(bad))
+		check(t, err)
+		check(t, f.Close())
+		m.crash()
+		spoil(t, m, func(r *memRec) bool {
+			i, _ := parseIDs(r.Header)
+			return r.Type == recCreate && i == bad
+		})
+		check(t, m.start(&gate{}))
+		if st := m.in.Stats(); st.Parked != 1 {
+			t.Errorf("%+v", st)
+		}
+		m.lookup(root, "f")
+	})
+}
+
+// TestWrittenBeforeDone: a new file has landed, and more is written to it before
+// that is stored. Then the process dies. The WAL has the create record of the file
+// and a base. It is replayed from the first, and the other must not become content.
+func TestWrittenBeforeDone(t *testing.T) {
+	first, more := noise(1, 200), noise(2, 50)
+	want := append(bytes.Clone(first), more...)
+	var f *File
+	var self *machine
+	bubble(t, func(c *Config) {
+		c.OnEvent = func(e Event) { // between the outcome and the done record
+			if f != nil {
+				self.write(f, 200, more)
+				f = nil
+				self.gate.kill()
+			}
+		}
+	}, func(t *testing.T, b *netStore, m *machine) {
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		b.down.Store(true)
+		self, f = m, m.create(root, "f")
+		ino := f.Ino()
+		m.write(f, 0, first)
+		o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "f", Type: metalog.TypeFile, Ver: 5}})
+		b.down.Store(false)
+		time.Sleep(time.Minute)
+		m.crash()
+		var types []uint16
+		for _, r := range m.mem.Live() {
+			if id, _ := parseIDs(r.Header); id != 0 {
+				types = append(types, r.Type)
+			}
+		}
+		if !slices.Equal(types, []uint16{recCreate, recData, recBase, recData}) {
+			t.Fatalf("the write log has records of types %d", types)
+		}
+		b.down.Store(true)
+		check(t, m.start(&gate{}))
+		g, err := m.in.Open(bg, ino)
+		check(t, err)
+		if !bytes.Equal(m.readFile(g), want) {
+			t.Error("the file has another content after the restart")
+		}
+		check(t, g.Close())
+		b.down.Store(false)
+		m.flush() // for ever, if the base is released and still needed
+		if have := contents(t, b); !slices.Contains(have, string(want)) {
+			t.Errorf("the log has %.60q", have)
+		}
+	})
+}
+
+// TestReadReleased: a record that is needed is not there any more, which can only
+// be a mistake here. To read the file fails, and the upload is parked. Neither
+// tries for ever.
+func TestReadReleased(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		b.down.Store(true)
+		m.save(root, "f", []byte("text"))
+		f := m.open(root, "f")
+		seq := lastOf(t, m, recData).Seq
+		m.mem.set(func() { delete(m.mem.recs, seq) })
+		n, _, _, err := f.ReadAt(make([]byte, 4), 0)
+		wantErr(t, err, wal.ErrReleased)
+		if n != 0 || !strings.Contains(err.Error(), `"f"`) {
+			t.Errorf("%d bytes, %v", n, err)
+		}
+		check(t, f.Close())
+		b.down.Store(false)
+		time.Sleep(time.Hour)
+		if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Parked || e[0].Name != "f" {
+			t.Errorf("%+v", e)
+		}
+		if err := m.in.Flush(bg); err == nil {
+			t.Error("Flush says that all is uploaded")
+		}
+	})
+}
+
+// TestWrongRecord: a change refers to a record that is intact, but not data of its
+// file. That can only be a mistake here. It must not be uploaded as content.
+func TestWrongRecord(t *testing.T) {
+	for _, typ := range []uint16{recData, recBase, recCreate} {
+		for _, size := range []int{4, 300 << 10} { // built by commitLoop, and on its own
+			t.Run(fmt.Sprintf("type %d, %d bytes", typ, size), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.broken = true
+					m.save(root, "old", noise(1, size))
+					m.flush()
+					m.save(root, "f", noise(2, size))
+					ino := m.lookup(root, "f").Ino
+					old := m.open(root, "old")
+					m.write(old, 0, noise(3, size))
+					check(t, old.Close())
+					wrong := lastOf(t, m, typ).Location // of old, or its own create record
+					m.in.mu.Lock()
+					for _, s := range m.in.steps {
+						if s.node.base.logIno == ino && s.w != nil {
+							if s.w.building || s.w.prep != nil {
+								t.Error("it is too late")
+							}
+							s.w.ext[0].loc = wrong
+						}
+					}
+					m.in.mu.Unlock()
+					time.Sleep(time.Hour)
+					e := m.takeEvents()
+					if len(e) != 1 || e[0].Kind != Parked || e[0].Name != "f" || !strings.Contains(e[0].Err.Error(), fmt.Sprintf("has type %d", typ)) {
+						t.Errorf("%+v", e)
+					}
+					if have := contents(t, b); len(have) != 1 || have[0] != string(noise(3, size)) {
+						t.Errorf("%d files", len(have))
+					}
+				})
+			})
+		}
+	}
 }

@@ -201,6 +201,11 @@ func (w *memWAL) Sync(ctx context.Context) error {
 }
 
 func (w *memWAL) Read(loc wal.Location) ([]byte, error) {
+	_, b, err := w.ReadRecord(loc)
+	return b, err
+}
+
+func (w *memWAL) ReadRecord(loc wal.Location) (wal.Header, []byte, error) {
 	w.mu.Lock()
 	if fn := w.onRead; fn != nil {
 		w.onRead = nil
@@ -211,9 +216,9 @@ func (w *memWAL) Read(loc wal.Location) ([]byte, error) {
 	defer w.mu.Unlock()
 	r := w.recs[loc.Seq]
 	if r == nil {
-		return nil, wal.ErrReleased
+		return wal.Header{}, nil, wal.ErrReleased
 	}
-	return slices.Clone(r.data), nil
+	return r.Header, slices.Clone(r.data), nil
 }
 
 func (w *memWAL) ReadAt(loc wal.Location, p []byte, off int64) (int, error) {
@@ -317,6 +322,7 @@ func (w *memWAL) losePower(r *rand.Rand) {
 type gatedWAL struct {
 	WAL
 	g *gate
+	m *machine
 }
 
 func (w gatedWAL) Append(ctx context.Context, h wal.Header, p ...[]byte) (loc wal.Location, err error) {
@@ -329,6 +335,9 @@ func (w gatedWAL) Sync(ctx context.Context) error {
 }
 
 func (w gatedWAL) Release(seqs ...uint64) error {
+	if w.m.running.Load() {
+		w.m.checkNeeded(seqs)
+	}
 	return w.g.run("release", func() error { return w.WAL.Release(seqs...) })
 }
 
@@ -711,11 +720,16 @@ type chunkReader struct {
 	st    *testState
 	bytes atomic.Int64
 	fail  atomic.Bool
+	lie   atomic.Int32 // so many times, say that there is no such object
 }
 
 func (r *chunkReader) ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, error) {
 	if r.fail.Load() {
 		return nil, errDown
+	}
+	if r.lie.Load() > 0 {
+		r.lie.Add(-1)
+		return nil, store.ErrNotFound
 	}
 	if c.Kind == metalog.ChunkInline {
 		return c.Data, nil
@@ -737,17 +751,21 @@ func (r *chunkReader) ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, e
 
 // machine is one computer.
 type machine struct {
-	t      testing.TB
-	b      *netStore
-	wal    WAL
-	mem    *memWAL // wal, if it is one
-	st     *testState
-	gate   *gate
-	log    *metalog.Log
-	in     *Ingest
-	reader *chunkReader
-	tune   func(*Config)
-	host   string
+	t    testing.TB
+	b    *netStore
+	wal  WAL
+	mem  *memWAL // wal, if it is one
+	st   *testState
+	gate *gate
+	log  *metalog.Log
+	in   *Ingest
+	// running is for OnEvent, which may be called before start has set in.
+	running atomic.Bool
+	reader  *chunkReader
+	tune    func(*Config)
+	host    string
+	behind  bool // start without CatchUp
+	broken  bool // checkNeeded finds nothing
 	// onSubmit may change what the log gets, or let time pass.
 	onSubmit func(*metalog.Request)
 
@@ -781,7 +799,9 @@ func (m *machine) start(g *gate) error {
 	l, err := metalog.Open(bg, metalog.Config{Backend: b, Space: space, Host: m.host, State: m.st})
 	if err == nil {
 		m.log = l
-		err = l.CatchUp(bg)
+		if !m.behind {
+			err = l.CatchUp(bg)
+		}
 	}
 	m.b.down.Store(down)
 	if err != nil {
@@ -799,7 +819,7 @@ func (m *machine) start(g *gate) error {
 		}
 	}
 	cfg := Config{
-		WAL: gatedWAL{m.wal, g}, Log: checked, State: m.st, Index: m.st, Reader: m.reader, Backend: b, Space: space,
+		WAL: gatedWAL{m.wal, g, m}, Log: checked, State: m.st, Index: m.st, Reader: m.reader, Backend: b, Space: space,
 		Logger: quiet(), smallWAL: true,
 		OnEvent: func(e Event) {
 			m.mu.Lock()
@@ -811,12 +831,58 @@ func (m *machine) start(g *gate) error {
 		m.tune(&cfg)
 	}
 	m.in, err = Open(cfg)
+	m.running.Store(err == nil)
+	if err == nil {
+		m.checkNeeded(nil)
+	}
 	return err
+}
+
+// checkNeeded makes sure that the pending changes still have all their records if
+// some are released now, and that what they take for data is data of their file.
+func (m *machine) checkNeeded(released []uint64) {
+	m.in.mu.Lock()
+	defer m.in.mu.Unlock()
+	if m.mem == nil || m.broken {
+		return
+	}
+	m.mem.mu.Lock()
+	defer m.mem.mu.Unlock()
+	need := func(what string, n *node, seq uint64) *memRec {
+		r := m.mem.recs[seq]
+		if r == nil || slices.Contains(released, seq) {
+			m.t.Errorf("%s of %q needs record %d, which is released", what, n.view.name, seq)
+			return nil
+		}
+		return r
+	}
+	for _, s := range m.in.steps {
+		if s.state == stepSettled {
+			continue
+		}
+		for _, seq := range s.seqs {
+			need(s.kind.String(), s.node, seq)
+		}
+		if s.node.intro != 0 {
+			need("the base", s.node, s.node.intro)
+		}
+		if s.w == nil {
+			continue
+		}
+		for _, x := range s.w.ext {
+			if r := need("the content", s.node, x.loc.Seq); r != nil {
+				if id, _ := parseIDs(r.Header); r.Type != recData || id != s.node.base.id || r.Length != x.loc.Length {
+					m.t.Errorf("%q takes record %d of type %d for its content", s.node.view.name, r.Seq, r.Type)
+				}
+			}
+		}
+	}
 }
 
 // stop ends the process, in whatever state it is.
 func (m *machine) stop() {
 	if m.in != nil {
+		m.running.Store(false)
 		_ = m.in.Close()
 		m.in = nil
 	}

@@ -37,9 +37,9 @@ var (
 	ErrRemoved = errors.New("ingest: file was removed")
 	// ErrStopped wraps the error that stopped the upload, see Ingest.Resume.
 	ErrStopped = errors.New("ingest: upload stopped")
-	// ErrSmallWAL means that the caps in wal.Options are below what the WAL holds,
-	// so not even the upload could store what it needs to make room. Open the WAL
-	// with larger ones; Config.MaxBytes can be as small as you like.
+	// ErrSmallWAL means that the caps in wal.Options are below what the WAL holds, or
+	// so little above that the upload could not store what it needs to make room.
+	// Open the WAL with larger ones; Config.MaxBytes can be as small as you like.
 	ErrSmallWAL = errors.New("ingest: write log is above its own limits")
 
 	ErrNotExist = fmt.Errorf("ingest: %w", fs.ErrNotExist)
@@ -57,6 +57,7 @@ type WAL interface {
 	Append(ctx context.Context, h wal.Header, payload ...[]byte) (wal.Location, error)
 	Sync(ctx context.Context) error
 	Read(loc wal.Location) ([]byte, error)
+	ReadRecord(loc wal.Location) (wal.Header, []byte, error)
 	ReadAt(loc wal.Location, p []byte, off int64) (int, error)
 	Live() []wal.Record
 	Release(seqs ...uint64) error
@@ -69,6 +70,7 @@ type WAL interface {
 type Log interface {
 	Submit(metalog.Request) *metalog.Ticket
 	Settled(stream metalog.ID, n uint64)
+	CatchUp(ctx context.Context) error
 }
 
 // Index finds chunks that are stored already, as *nsdb.DB does.
@@ -78,7 +80,8 @@ type Index interface {
 }
 
 // Reader reads committed chunks. The read path provides it. It has to follow
-// remaps (metalog.ResolveRef) for a chunk whose pack was retired.
+// remaps (metalog.ResolveRef) for a chunk whose pack was retired. If the store says
+// that the pack does not exist, the error must be a store.ErrNotFound.
 type Reader interface {
 	ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, error)
 }
@@ -110,9 +113,9 @@ type Config struct {
 	Interval time.Duration
 	// Credit is how many commits and packs that are not full can go out one after
 	// the other. After that there is one for each CreditEvery. It bounds the
-	// requests of a slow trickle of changes, which object storage charges for. Flush
-	// and a nearly full WAL do not wait for it, and neither do full packs. 20, and
-	// 10 s. A negative CreditEvery means no limit.
+	// requests of a slow trickle of changes, which object storage charges for. What
+	// Flush waits for does not wait for it, and neither do full packs, and nothing
+	// does if the WAL is nearly full. 20, and 10 s. A negative CreditEvery means no limit.
 	Credit      int
 	CreditEvery time.Duration
 	// Linger is how long a commit waits for changes that belong together, such as

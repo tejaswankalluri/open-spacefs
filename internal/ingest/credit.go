@@ -28,6 +28,7 @@ func (c *credit) wait(now time.Time) time.Duration {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.set(c.full, now) // the clock may have been set back
 	return max(0, c.full.Add(-time.Duration(c.size-1)*c.every).Sub(now))
 }
 

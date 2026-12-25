@@ -148,6 +148,86 @@ func TestCredit(t *testing.T) {
 		if d := c.wait(now); d > 20*time.Second {
 			t.Errorf("a clock that was wrong costs %v", d)
 		}
+
+		// It is set back while the process runs.
+		for range 30 {
+			c.take(now.Add(time.Hour))
+		}
+		if d := c.wait(now); d != 20*time.Second {
+			t.Errorf("wait %v", d)
+		}
+		c.take(now)
+		if d := c.wait(now); d != 20*time.Second {
+			t.Errorf("wait %v", d)
+		}
+	})
+}
+
+// TestCreditStuck: something never gets to the log. Everything else must not use
+// more requests than usual because of that.
+func TestCreditStuck(t *testing.T) {
+	// trickle saves a small file every second, for 10 minutes.
+	trickle := func(t *testing.T, b *netStore, m *machine) {
+		t.Helper()
+		before := b.commits.Load() + b.packs.Load()
+		for i := range 600 {
+			m.save(root, fmt.Sprint(i), []byte("x"))
+			time.Sleep(time.Second)
+		}
+		if n := b.commits.Load() + b.packs.Load() - before; n < 50 || n > 82 {
+			t.Errorf("%d requests in 10 minutes", n)
+		}
+		for _, e := range m.takeEvents() {
+			if e.Kind != Parked && e.Kind != Delayed {
+				t.Errorf("%+v", e)
+			}
+		}
+	}
+	block := func(m *machine, size int) {
+		m.save(root, "bad", noise(1, 300<<10))
+		m.flush()
+		m.reader.fail.Store(true)
+		f := m.open(root, "bad")
+		m.write(f, 100, []byte("x")) // needs the old content
+		m.write(f, 400<<10, noise(2, size))
+		check(m.t, f.Close())
+	}
+	t.Run("flush", func(t *testing.T) {
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			block(m, 1)
+			done := make(chan error, 1)
+			go func() { done <- m.in.Flush(bg) }()
+			trickle(t, b, m)
+			m.reader.fail.Store(false)
+			check(t, <-done)
+		})
+	})
+	t.Run("nearly full", func(t *testing.T) {
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			m.mem.set(func() { m.mem.maxPayload, m.mem.maxBytes = 1<<20, 16<<20 })
+			m.restart()
+			block(m, 11<<20)
+			if st := m.in.Stats().WAL; st.LiveBytes < 14<<20/4*3 {
+				t.Fatalf("%+v", st)
+			}
+			time.Sleep(10 * time.Minute) // until it is reported
+			trickle(t, b, m)
+			m.reader.fail.Store(false)
+			m.flush()
+		})
+	})
+	t.Run("set aside", func(t *testing.T) {
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			m.mem.set(func() { m.mem.maxPayload, m.mem.maxBytes = 1<<20, 16<<20 })
+			m.restart()
+			b.down.Store(true)
+			m.save(root, "bad", noise(1, 11<<20))
+			m.crash()
+			b.down.Store(false)
+			spoil(t, m, func(r *memRec) bool { return r.Type == recCreate })
+			check(t, m.start(&gate{}))
+			trickle(t, b, m)
+		})
 	})
 }
 
@@ -441,7 +521,7 @@ func TestBoundaries(t *testing.T) {
 			}
 			for range 5 {
 				before := bytes.Clone(l.want)
-				p, err := m.in.prepare(bg, &old, &l.layer)
+				p, err := m.in.prepare(bg, 1, &old, &l.layer)
 				check(t, err)
 				if p.isRaw {
 					if !bytes.Equal(p.raw, before) {
@@ -505,4 +585,130 @@ func TestBoundaries(t *testing.T) {
 			m.stop()
 		}
 	})
+}
+
+// TestJustAbove makes the limits of the WAL smaller, but not below what it holds.
+// What Open accepts must get to the log.
+func TestJustAbove(t *testing.T) {
+	refused, sent := 0, 0
+	try := func(t *testing.T, files, size int, limit func(w *memWAL, live wal.Stats)) {
+		t.Helper()
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			m.mem.set(func() { m.mem.maxPayload, m.mem.maxBytes = 1<<20, 64<<20 })
+			m.restart()
+			b.down.Store(true)
+			for i := range files {
+				m.save(root, fmt.Sprint(i), noise(uint64(i), size))
+			}
+			want := m.seen()
+			m.crash()
+			live := m.mem.Stats()
+			m.mem.set(func() { limit(m.mem, live) })
+			b.down.Store(false)
+			if err := m.start(&gate{}); err != nil {
+				wantErr(t, err, ErrSmallWAL)
+				refused++
+				return
+			}
+			sent++
+			if m.mem.maxBytes-live.LiveBytes < m.mem.maxPayload {
+				t.Error("there is no room for the largest intent")
+			}
+			time.Sleep(time.Hour)
+			if st := m.in.Stats(); st.Pending > 0 {
+				t.Errorf("after an hour: %+v", st)
+			} else if s := diff(logTree(t, b), want); s != "" {
+				t.Error(s)
+			}
+		})
+	}
+	for _, size := range []int{30_000, 1 << 19} {
+		for _, percent := range []int64{100, 101, 110, 150} {
+			t.Run(fmt.Sprintf("files of %d, %d percent", size, percent), func(t *testing.T) {
+				try(t, 6<<20/size, size, func(w *memWAL, live wal.Stats) { w.maxBytes = live.LiveBytes * percent / 100 })
+			})
+		}
+	}
+	for _, more := range []int{0, 1, 3, 7, 8, 9, 12, 50} {
+		t.Run(fmt.Sprint(more, " more records"), func(t *testing.T) {
+			try(t, 100, 1, func(w *memWAL, live wal.Stats) { w.maxRecords = live.LiveRecords + more })
+		})
+	}
+	for _, percent := range []int64{101, 105, 110, 140} {
+		t.Run(fmt.Sprintf("on disk, %d percent", percent), func(t *testing.T) {
+			b := newStore(t)
+			dir, opts := t.TempDir(), wal.Options{SegmentSize: 1 << 20, MaxBytes: 64 << 20}
+			m := diskMachine(t, b, dir, opts, &gate{})
+			b.down.Store(true)
+			for i := range 20 {
+				m.save(root, fmt.Sprint(i), noise(uint64(i), 1<<19))
+			}
+			want, live := m.seen(), m.wal.Stats().LiveBytes
+			m.crash()
+			check(t, m.wal.(*wal.Log).Close())
+			opts.MaxBytes = live * percent / 100
+			w, err := wal.Open(dir, opts)
+			check(t, err)
+			defer w.Close()
+			m.wal = w
+			b.down.Store(false)
+			if err := m.start(&gate{}); err != nil {
+				wantErr(t, err, ErrSmallWAL)
+				return
+			}
+			defer m.stop()
+			ctx, cancel := context.WithTimeout(bg, 20*time.Second)
+			defer cancel()
+			if err := m.in.Flush(ctx); err != nil {
+				t.Errorf("%v: %+v", err, m.in.Stats())
+			} else if s := diff(logTree(t, b), want); s != "" {
+				t.Error(s)
+			}
+		})
+	}
+	if refused < 4 || sent < 4 {
+		t.Errorf("%d refused, %d sent", refused, sent)
+	}
+}
+
+// TestRoomForOutcome: an intent is stored only if there is room for its outcome
+// too. Or else the WAL could be full of things that nothing can finish.
+func TestRoomForOutcome(t *testing.T) {
+	stored, waits := 0, 0
+	try := func(limit func(w *memWAL, st wal.Stats), free func(st wal.Stats, files int) bool) {
+		bubble(t, func(c *Config) { c.Linger = time.Second }, func(t *testing.T, b *netStore, m *machine) {
+			b.down.Store(true)
+			for i := range 5 {
+				m.save(root, fmt.Sprint(i), []byte("x"))
+			}
+			st := m.mem.Stats()
+			m.mem.set(func() { limit(m.mem, st) })
+			time.Sleep(10 * time.Second)
+			if !m.in.isOpen() {
+				waits++
+				return
+			}
+			stored++
+			sent := map[*node]bool{} // each may get a new base
+			m.in.mu.Lock()
+			for _, x := range m.in.open {
+				for _, s := range x.steps {
+					sent[s.node] = true
+				}
+			}
+			m.in.mu.Unlock()
+			if st := m.mem.Stats(); !free(st, len(sent)) {
+				t.Errorf("an intent is stored, and there is no room for the outcome: %+v", st)
+			}
+		})
+	}
+	for more := range 24 {
+		try(func(w *memWAL, st wal.Stats) { w.maxRecords = st.LiveRecords + more },
+			func(st wal.Stats, files int) bool { return st.LiveRecords+files+1 <= st.MaxRecords })
+		try(func(w *memWAL, st wal.Stats) { w.maxBytes = st.UsedBytes + int64(more)*400 },
+			func(st wal.Stats, files int) bool { return st.UsedBytes+int64(files)*250+100 <= st.MaxBytes })
+	}
+	if stored < 10 || waits < 10 {
+		t.Errorf("%d stored, %d not", stored, waits)
+	}
 }

@@ -186,7 +186,9 @@
 //
 // If the content of a file cannot be made, for example because a committed chunk
 // cannot be read, others go on. It is tried again after 1 s to 1 min, and the user
-// is told once (Delayed). Damaged data in the WAL parks the change.
+// is told once (Delayed). Damaged data in the WAL parks the change. So does a record
+// that is intact but not data of this file, which would be a mistake here: each is
+// read with the header that is on the disk, before its bytes go into a pack.
 //
 // # Requests
 //
@@ -196,8 +198,11 @@
 // credit, a change goes out after Linger, at most one commit per Interval. Without
 // it the next one waits, and takes along all that was saved meanwhile: a file saved
 // every second for ten minutes takes 80 commits. Full packs do not wait, and
-// neither does anything while Flush is called or the WAL is over three quarters
-// full. Every intent and done record has the state of the credit, so a process that
+// neither does what a Flush waits for, or anything if the WAL is over three
+// quarters full. But changes that cannot go, such as parked ones, never let others
+// pass: not if a Flush waits for them, and not if they are what fills the WAL.
+//
+// Every intent and done record has the state of the credit, so a process that
 // crashes again and again does not get a new one each time. Only packs that were
 // uploaded without a later intent are forgotten.
 //

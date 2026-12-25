@@ -36,6 +36,35 @@ func (l *Log) Read(loc Location) ([]byte, error) {
 	return r.read()
 }
 
+// ReadRecord is Read for a caller that has to be sure that it is the right record.
+// The header is the one on disk, next to the payload, and is verified with it. If
+// it is damaged, or not that of loc, the error is a *CorruptError.
+func (l *Log) ReadRecord(loc Location) (Header, []byte, error) {
+	r, err := l.pin(loc.Seq)
+	if err != nil {
+		return Header{}, nil, err
+	}
+	defer l.unref(r.seg)
+	b := make([]byte, r.frameSize())
+	if n, err := r.seg.f.ReadAt(b, r.off-frameHeaderSize); n < len(b) {
+		if err == io.EOF {
+			err = r.corrupt("segment is shorter than the record")
+		}
+		return Header{}, nil, err
+	}
+	h, ok := decodeFrameHeader(b)
+	switch payload := b[frameHeaderSize:]; {
+	case !ok:
+		return Header{}, nil, r.corrupt("frame header is damaged")
+	case h.seq != r.seq || h.logID != l.logID || h.length != r.len:
+		return Header{}, nil, r.corrupt("frame of another record")
+	case h.payloadCRC != crc32.Checksum(payload, castagnoli):
+		return Header{}, nil, r.corrupt("payload checksum mismatch")
+	default:
+		return h.hdr, payload, nil
+	}
+}
+
 // pin looks up a live record and keeps its segment file open until unref. The
 // result is a copy, since relocation changes the original.
 func (l *Log) pin(seq uint64) (record, error) {

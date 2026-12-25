@@ -452,7 +452,7 @@ func (r *replayer) apply() {
 		}
 	}
 	for _, e := range r.recs {
-		if e.id == 0 || r.aside[e.id] != nil {
+		if e.id == 0 || r.aside[e.id] != nil || e.Type == recBase || e.Type == recNext {
 			continue
 		}
 		g.replayIntent = covers[e.Seq]
@@ -553,7 +553,12 @@ func (r *replayer) report() {
 	told := map[uint64]bool{}
 	for _, e := range r.recs {
 		err := r.aside[e.id]
-		if e.id == 0 || err == nil || told[e.id] {
+		if e.id == 0 || err == nil {
+			continue
+		}
+		g.asideSize.bytes += e.Length
+		g.asideSize.recs++
+		if told[e.id] {
 			continue
 		}
 		told[e.id] = true
@@ -625,8 +630,6 @@ func (r *replayer) op(e entry) error {
 	g := r.g
 	n := r.ids[e.id]
 	switch op := e.op.(type) {
-	case *info:
-		return nil
 	case *createRec:
 		if i := r.landed[e.id]; i != nil && g.replayIntent == voidIntent {
 			// A second one would hide this one, as both have the same number here.
@@ -664,12 +667,16 @@ func (r *replayer) op(e entry) error {
 	case *removeRec:
 		g.applyRemove(n, op.from, e.Seq)
 	default:
-		if n.base.typ != metalog.TypeFile {
+		// Anything but data that comes here has not been decoded, and must never
+		// become content.
+		switch {
+		case e.Type != recData && e.Type != recTruncate:
+			return fmt.Errorf("%w: type %d is not a change", errRecord, e.Type)
+		case n.base.typ != metalog.TypeFile:
 			return fmt.Errorf("%w: content for inode %d, which is not a file", errRecord, e.id)
-		}
-		if e.Type == recTruncate {
+		case e.Type == recTruncate:
 			g.applyTruncate(n, e.Seq, e.Header.Offset, mtime)
-		} else {
+		default:
 			g.applyData(n, e.Location, e.Header.Offset, mtime)
 		}
 	}
