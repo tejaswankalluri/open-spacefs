@@ -386,7 +386,7 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 		// Only before the first of a commit. A delay between them could make two segments
 		// of it, and the tests of the credit count these.
 		if in := l.m.in; in.mu.TryLock() {
-			if len(in.steps) < 500 && len(in.open) > 0 && in.open[0].id == r.ID {
+			if len(in.open) > 0 && in.open[0].id == r.ID {
 				checkReplay(in)
 			}
 			in.mu.Unlock()

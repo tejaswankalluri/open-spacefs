@@ -449,7 +449,7 @@ func (g *Ingest) wrote(n *node, s *step, seq uint64, mtime int64) {
 }
 
 func (g *Ingest) applyAttr(n *node, r *attrRec, seq uint64) {
-	if s := n.last(); s != nil && s.kind == stepAttr && g.joins(s) {
+	if s := n.last(); s != nil && s.kind == stepAttr && g.joins(s) && g.replayFold != foldNot {
 		if r.mode != nil {
 			s.attr.mode = r.mode
 		}
@@ -488,7 +488,8 @@ func (g *Ingest) applyRename(n, old *node, r *renameRec, seq uint64) {
 	g.addStep(s)
 }
 
-// fold says whether a rename is a part of the creation of its file, see renameUnsent.
+// fold says whether a rename is a part of the creation of its file, see renameUnsent, or
+// a change of attributes one of the change before it.
 // That depends on what else was pending, and on what was known of the numbers of
 // folders. After a restart both can look different. So what was sent is read as it was
 // sent, and only the rest is decided anew.

@@ -182,8 +182,8 @@ func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLo
 			if t.err == nil && t.res.Duplicate || errors.Is(t.err, metalog.ErrTxnSettled) {
 				t.effects = make([]metalog.Effect, len(t.ops))
 				t.shows = make([]bool, len(t.ops))
-				for i, op := range t.ops {
-					if t.effects[i], t.shows[i], err = whereIs(v, op, renamedAfter(g.open, at, i), need); err != nil {
+				for i := range t.ops {
+					if t.effects[i], t.shows[i], err = whereIs(v, withoutLater(g.open, at, i), renamedAfter(g.open, at, i), need); err != nil {
 						return err
 					}
 				}
@@ -240,6 +240,29 @@ func renamedAfter(group []*txn, txn, op int) bool {
 		}
 	}
 	return false
+}
+
+// withoutLater returns operation op of transaction txn. Of a change of attributes it
+// leaves out what a later one of the group sets again, of which there is no trace.
+func withoutLater(group []*txn, txn, op int) metalog.Op {
+	a, ok := group[txn].ops[op].(*metalog.SetAttr)
+	if !ok {
+		return group[txn].ops[op]
+	}
+	c := *a
+	for i, t := range group[txn:] {
+		for j, o := range t.ops {
+			if x, ok := o.(*metalog.SetAttr); ok && x.Ino == c.Ino && (i > 0 || j > op) {
+				if x.Mode != nil {
+					c.Mode = nil
+				}
+				if x.Mtime != nil {
+					c.Mtime = nil
+				}
+			}
+		}
+	}
+	return &c
 }
 
 // whereIs finds out what became of op, which may have landed long ago. shows says

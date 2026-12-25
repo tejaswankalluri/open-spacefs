@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,7 +19,9 @@ import (
 var (
 	modelRuns = flag.Int("model.runs", 30/slow, "random histories per model test")
 	modelNsdb = flag.Bool("model.nsdb", false, "all model tests use the real nsdb, instead of every fifth history")
-	modelSeed = flag.Uint64("model.seed", 1, "the first of them")
+	// For long runs. Else only some of the steps are checked, and only with small logs.
+	modelCheck = flag.Bool("model.check", false, "compare what a restart would find with the state of the process after every step")
+	modelSeed  = flag.Uint64("model.seed", 1, "the first of them")
 )
 
 // mnode is an inode of the model.
@@ -84,6 +87,8 @@ type model struct {
 	files []*mfile
 	log   journal
 	many  bool // several chunks per file
+	// more is the path of what gets another mode in the next step.
+	more func() (dir, name string)
 }
 
 type mfile struct {
@@ -133,11 +138,19 @@ func (x *model) step() bool {
 	name, name2 := names[r.IntN(4)], names[r.IntN(4)]
 	dirs := x.root.dirs("")
 	p, p2 := dirs[r.IntN(len(dirs))], dirs[r.IntN(len(dirs))]
+	k := r.IntN(100)
+	if x.more != nil {
+		p2, name2 := x.more()
+		x.more = nil
+		if slices.Contains(dirs, p2) {
+			k, p, name = 77, p2, name2
+		}
+	}
 	d, d2 := x.root.at(p), x.root.at(p2)
 	var err, want error
 	next := func() {} // what a success does to the model
 	what := ""
-	switch k := r.IntN(100); {
+	switch {
 	case k < 15:
 		what = fmt.Sprintf("create %s%s", p, name)
 		if d.kids[name] != nil {
@@ -254,6 +267,10 @@ func (x *model) step() bool {
 		}
 		err = in.SetAttr(bg, s.Ino, &mode, nil)
 		next = func() { n.mode = mode }
+		if r.IntN(2) == 0 { // once more, while a commit has this one or the content before it
+			x.more = func() (string, string) { return p, name }
+			time.Sleep(time.Duration(r.IntN(300)) * time.Millisecond)
+		}
 	case k < 88:
 		n, old := d.kids[name], d2.kids[name2]
 		what = fmt.Sprintf("rename %s%s to %s%s", p, name, p2, name2)
@@ -399,6 +416,29 @@ func retire(t testing.TB, r *rand.Rand, b *netStore) {
 	}
 }
 
+// barPacks lets another machine retire every third pack before the commit that uses it.
+// That is refused, and by then the user has often gone on.
+func barPacks(t testing.TB, r *rand.Rand, b *netStore) {
+	o := newOther(t, b)
+	t.Cleanup(func() { o.log.Close(bg) })
+	turn := make(chan struct{}, 1) // not a mutex, or the fake time stands still
+	seen := map[string]bool{}
+	b.onPut = func(key string) {
+		if !strings.Contains(key, "/packs/") {
+			return
+		}
+		turn <- struct{}{}
+		defer func() { <-turn }()
+		if seen[key] || b.down.Load() {
+			return
+		}
+		seen[key] = true
+		if id, err := pack.ParseID(key[len(key)-32:]); err == nil && r.IntN(3) == 0 {
+			o.do(&metalog.AddPack{Pack: id, Size: 100, Kind: pack.KindData}, &metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+		}
+	}
+}
+
 func eachSeed(t *testing.T, runs int, fn func(t *testing.T, seed uint64)) {
 	from := *modelSeed
 	for i := range uint64(runs) {
@@ -430,6 +470,9 @@ func TestModel(t *testing.T) {
 		onlyOneTxn(t, m.mem, func(s string) { x.log.add("%s", s) })
 		x.past = []*mnode{x.root.clone()}
 		killAt := func() int { return 1 + r.IntN(1+r.IntN(200)) }
+		if seed%2 == 1 {
+			barPacks(t, rand.New(rand.NewPCG(seed, 9)), b)
+		}
 		m.gate.mu.Lock()
 		m.gate.killAt, m.gate.after = 10+r.IntN(100), r.IntN(2) == 0
 		m.gate.mu.Unlock()

@@ -27,7 +27,8 @@ import (
 //   - What was sent, or was being sent, while the user went on, and came back without
 //     an outcome that ends it, is folded less here than after a restart: a running
 //     commit must not change, and later nobody looks again. The same goes for what is
-//     parked. No commit has these, or they would be compared again with that.
+//     parked. When a later commit has them, replay reads there how they were sent, and
+//     they are compared again.
 //     So nodes with such a step, and those they are tied to, are only compared by their
 //     records (loose).
 //   - A late rename that spares a file is not repeated by the next process: it is
@@ -71,7 +72,7 @@ func checkReplay(g *Ingest) {
 		return
 	}
 	mem.mu.Lock()
-	if len(mem.recs) > 2000 { // the load tests
+	if most := 200; !*modelCheck && len(mem.recs) > most || len(mem.recs) > 10*most {
 		mem.mu.Unlock()
 		return
 	}

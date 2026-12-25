@@ -483,28 +483,64 @@ func (r *replayer) apply() {
 	// pending here too, before the first of those records.
 	// foldOf counts the renames of a commit: those that it has no operation for were a
 	// part of the creation, and these are the first ones.
-	type renames struct{ recs, ops int }
-	folds := map[uint64]*renames{}
+	// Several changes of attributes can be one operation too, or not, if one of them came
+	// while the other was on its way and the commit was refused. So they are counted as
+	// well, those between two renames for themselves. Which of them were together makes
+	// no difference, as they take effect at once and only the last ones count.
+	type count struct{ recs, ops int }
+	type sent struct {
+		renames count
+		attrs   map[int]*count // by how many operations of the commit that are renames come after
+	}
+	sents := map[uint64]*sent{}
+	attrs := func(n *sent) *count {
+		after := min(n.renames.recs, n.renames.ops)
+		if n.attrs[after] == nil {
+			n.attrs[after] = &count{}
+		}
+		return n.attrs[after]
+	}
 	for _, t := range r.txns {
-		n := &renames{}
-		for _, op := range t.ops {
-			if _, ok := op.(*metalog.Rename); ok {
-				n.ops++
+		n := &sent{attrs: map[int]*count{}}
+		for _, op := range slices.Backward(t.ops) {
+			switch op.(type) {
+			case *metalog.Rename:
+				n.renames.ops++
+				n.renames.recs++ // for attrs, set to 0 below
+			case *metalog.SetAttr:
+				attrs(n).ops++
 			}
 		}
-		folds[t.seq] = n
+		n.renames.recs = 0
+		sents[t.seq] = n
 	}
-	for _, e := range r.recs {
-		if n := folds[covers[e.Seq]]; n != nil && e.Type == recRename {
-			n.recs++
+	for _, e := range slices.Backward(r.recs) {
+		switch n := sents[covers[e.Seq]]; {
+		case n == nil:
+		case e.Type == recRename:
+			n.renames.recs++
+		case e.Type == recAttr:
+			attrs(n).recs++
 		}
 	}
 	foldOf := func(e entry) fold {
-		n := folds[covers[e.Seq]]
-		if n == nil || e.Type != recRename {
+		n := sents[covers[e.Seq]]
+		if n == nil {
 			return foldOpen
 		}
-		if n.recs--; n.recs >= n.ops {
+		fold := false
+		switch e.Type {
+		case recRename:
+			n.renames.recs--
+			fold = n.renames.recs >= n.renames.ops
+		case recAttr:
+			c := attrs(n)
+			c.recs--
+			fold = c.recs >= c.ops-1 // the first one is an operation itself
+		default:
+			return foldOpen
+		}
+		if fold {
 			return foldDone
 		}
 		return foldNot
