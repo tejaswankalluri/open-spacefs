@@ -25,7 +25,7 @@ import (
 type CleanupCmd struct {
 	Drive string `arg:"" help:"Space name"`
 
-	On         bool   `name:"on" xor:"do" help:"From now on, delete large files from the bucket about 16 days after you delete them, while the space is mounted here"`
+	On         bool   `name:"on" xor:"do" help:"From now on, delete files from the bucket about 16 days after you delete them, while the space is mounted here"`
 	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each space begins"`
 	Now        bool   `name:"now" xor:"do" help:"Once, delete now what has been left over for about 4 days or longer. The cleanup must be on"`
 	Yes        bool   `name:"yes" short:"y" help:"With --now: do not ask"`
@@ -62,6 +62,9 @@ type room struct {
 	// of one that is still going on.
 	Unknown int64 `json:"unknown_bytes"`
 	Lists   int64 `json:"lists_bytes"` // which files there are; the content of small ones can be in them
+	// OldLists is what no list needs of the packs that the lists are in. A later checkpoint
+	// makes it go, but only once there is more than that of the lists and 8 MiB.
+	OldLists int64 `json:"old_lists_bytes"`
 	// Log is the log of changes, with the content of small files in it. OldLog is the part
 	// of it that the last checkpoint has made superfluous.
 	Log    int64 `json:"log_bytes"`
@@ -267,7 +270,8 @@ func roomOf(p *collector.Plan) *room {
 			r.Used += x.Live
 			r.HalfEmpty += x.Size - x.Live
 		case x.Reason == collector.Own:
-			r.Lists += x.Size
+			r.Lists += x.Live
+			r.OldLists += x.Size - x.Live
 		case x.Reason == collector.Unnamed:
 			r.Unknown += x.Size
 		default:
@@ -278,10 +282,14 @@ func roomOf(p *collector.Plan) *room {
 }
 
 func (r *room) print(ctx *Context) {
-	used, half := r.Used, r.HalfEmpty
+	used, half, lists, oldLists := r.Used, r.HalfEmpty, r.Lists, r.OldLists
 	// Each pack has a few bytes more than its files.
-	if half < max(1e6, r.Total/100) {
+	few := max(1e6, r.Total/100)
+	if half < few {
 		used, half = used+half, 0
+	}
+	if oldLists < few {
+		lists, oldLists = lists+oldLists, 0
 	}
 	if r.Total == 0 {
 		ctx.println("%s is empty and takes nothing in the bucket. What is not uploaded yet is not counted.", r.Drive)
@@ -307,7 +315,8 @@ func (r *room) print(ctx *Context) {
 	line(r.Unknown, "from uploads that were interrupted, or that are still going on")
 	line(r.OldLog, "left over from the log of changes, which has earlier versions of small files in it")
 	line(r.Log, "log of the latest changes, with small files in it")
-	line(r.Lists, "lists of files, with some small files in them")
+	line(oldLists, "left over in the lists of files. It goes once there is more of it")
+	line(lists, "lists of files, with some small files in them")
 	ctx.println("")
 	if r.Late {
 		if since == "" {

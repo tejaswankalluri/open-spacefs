@@ -17,20 +17,19 @@ import (
 
 // The part of cleanup that changes something. The daemon does it, as only that deletes.
 
-// notFreed is what no step of the collector frees so far. README.md says the same. A small
-// file is in the log, whose old parts go. But once there was a checkpoint, it is also in a
-// pack with others and in one of the checkpoint, and those stay while anything in them is
-// used.
-const notFreed = `Small files, and files that were uploaded together with others that you keep, stay
-for now, or a part of them: this version cannot free all of their room yet.
+// notFreed is what no step of the collector frees so far. README.md says the same. A pack
+// stays while anything in it is used, and small files share one.
+const notFreed = `Files that were uploaded together with others that you keep stay for now, and small files
+often are: this version cannot free their room yet.
 `
 
 const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the space is mounted.
 
-Large files that you delete, and earlier versions of large files that you change, now leave the bucket
-after about 16 days, and old parts of the log of changes after about 2 weeks. ` + notFreed + `
+Files that you delete, and earlier versions of files that you change, now leave the bucket
+after about 16 days.
+` + notFreed + `
 If the space takes more than 8 GB, the oldest goes earlier, after about 9 days.
-It takes longer if the space is not mounted here every day: about 19 days with every other day, and
+It takes longer if the space is not mounted here every day: about 20 days with every other day, and
 about 5 weeks with one day a week.
 There is no command to get such files back, also not before that.
 
@@ -146,7 +145,7 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 
 const cleanupNow = `This deletes what has been left over in the bucket for some days, and does not wait for the rest of the
 16 days. It cannot be undone. What was deleted less than about 4 days ago stays for now, and for longer if
-the space is not mounted every day.
+the space is not mounted every day. Small files that were saved in the last two weeks can stay longer too.
 ` + notFreed + `
 If a computer was offline for longer than 48 hours and has changed a part of a large file, and
 somebody has replaced this file meanwhile, it may not be able to upload this change.

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -72,7 +73,7 @@ func (w *world) room() (r room) {
 	if err := json.Unmarshal([]byte(w.run(ExitOK, []string{"--json", "cleanup", "photos"})), &r); err != nil {
 		w.t.Fatal(err)
 	}
-	if sum := r.Used + r.Unneeded + r.HalfEmpty + r.Unknown + r.Lists + r.Log + r.OldLog; sum != r.Total {
+	if sum := r.Used + r.Unneeded + r.HalfEmpty + r.Unknown + r.Lists + r.OldLists + r.Log + r.OldLog; sum != r.Total {
 		w.t.Errorf("the parts are %d together, not %d: %+v", sum, r.Total, r)
 	}
 	var all int64
@@ -88,6 +89,29 @@ func (w *world) room() (r room) {
 }
 
 func about(n, want int64) bool { return n >= want && n < want+want/50+2000 }
+
+// What nothing needs in the packs of the lists is left over, but a little is not worth a line.
+func TestOldLists(t *testing.T) {
+	for _, c := range []struct {
+		live       int64
+		want, none string
+	}{
+		{3e6, "7.0 MB  left over in the lists of files", "10.0 MB"},
+		{9_500_000, "10.0 MB  lists of files", "left over in the lists"},
+	} {
+		r := roomOf(&collector.Plan{Space: "photos", Total: 10e6, Packs: []collector.Pack{{Object: true, Size: 10e6, Live: c.live, Reason: collector.Own}}})
+		r.Cleanup = new(control.Cleanup)
+		if r.Lists != c.live || r.Lists+r.OldLists != r.Total {
+			t.Errorf("%+v", r)
+		}
+		var out bytes.Buffer
+		r.print(&Context{Stdout: &out})
+		_, text, _ := strings.Cut(out.String(), "in the bucket:")
+		if !strings.Contains(text, c.want) || strings.Contains(text, c.none) {
+			t.Errorf("%d in use: %s", c.live, text)
+		}
+	}
+}
 
 func TestCleanup(t *testing.T) {
 	w := newWorld(t)

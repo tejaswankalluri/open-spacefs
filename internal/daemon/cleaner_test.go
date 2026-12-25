@@ -138,7 +138,7 @@ func TestDeletedFileGoes(t *testing.T) {
 		{"always on", always, 0, 14, 16.1, 4, []int{1, 6, 23}},
 		{"too full", always, 1000, 7, 9.1, 4, []int{6}},
 		{"8 hours a day", func(h int) bool { return h%24 < 8 }, 0, 14, 16.1, 4, []int{6}},
-		{"every other day", func(h int) bool { return h%48 < 10 }, 0, 14, 19.1, 7, []int{1}},
+		{"every other day", func(h int) bool { return h%48 < 10 }, 0, 14, 20.1, 7, []int{1}},
 		{"one day a week", func(h int) bool { return h%168 < 10 }, 0, 14, 35.1, 21, []int{1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
