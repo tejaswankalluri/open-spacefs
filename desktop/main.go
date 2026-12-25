@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -37,11 +38,13 @@ func main() {
 	}
 	spaces := ui.New(program.Places(), filepath.Join(dir, "open-spacefs"))
 	handler := spaces.Handler()
-	var window *application.WebviewWindow
+	var shown atomic.Pointer[application.WebviewWindow]
 	show := func() {
-		window.Show()
-		window.UnMinimise()
-		window.Focus()
+		if window := shown.Load(); window != nil { // else it is about to come
+			window.Show()
+			window.UnMinimise()
+			window.Focus()
+		}
 	}
 	app := application.New(application.Options{
 		Name:   "Open-SpaceFS",
@@ -58,7 +61,8 @@ func main() {
 			DisableLogging: true,
 		},
 	})
-	window = app.Window.NewWithOptions(application.WebviewWindowOptions{Title: "Open-SpaceFS", Width: 1000, Height: 700, MinWidth: 420, MinHeight: 400, URL: "/"})
+	window := app.Window.NewWithOptions(application.WebviewWindowOptions{Title: "Open-SpaceFS", Width: 1000, Height: 700, MinWidth: 420, MinHeight: 400, URL: "/"})
+	shown.Store(window)
 	window.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if iconIsShown() { // else the app would be running where nobody can find it
 			e.Cancel()

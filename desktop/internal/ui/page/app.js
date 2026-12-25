@@ -70,7 +70,7 @@ function render() {
     inSettings = false;
     if (!dialog.open) openCreate();
   }
-  asked = s.newAsked;
+  asked = Math.max(asked ?? 0, s.newAsked); // an older answer can come later
   if (inSettings) {
     $("back").hidden = s.setup;
     return show("settings");
