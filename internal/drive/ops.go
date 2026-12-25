@@ -379,7 +379,10 @@ func (l *Listing) news() {
 //
 // If give is set, emit gets a reference to each ID and the attributes, unless it
 // returns false: then the caller has not taken the entry. They are right at that
-// moment, so they must not be kept for a later answer. emit must not call the Drive.
+// moment, so they must not be kept for a later answer.
+//
+// emit must not call the Drive, nor wait for anything that does: d.mu is held, so that
+// would hang for ever. TestNothingUnderLock can not see what emit does.
 func (l *Listing) Read(ctx context.Context, after string, limit int, give bool, emit func(*Entry) bool) (int, error) {
 	n, d := 0, l.d
 	l.have = l.have && after != ""
@@ -412,7 +415,7 @@ func (l *Listing) Read(ctx context.Context, after string, limit int, give bool, 
 	return n, nil
 }
 
-// ReadDir is Read of a new Listing.
+// ReadDir is Read of a new Listing. What is said there about emit holds here too.
 func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int, give bool, emit func(*Entry) bool) (int, error) {
 	l := d.List(dir)
 	defer l.Close()
