@@ -42,6 +42,7 @@ type world struct {
 	refs     []pack.Ref // of data chunks that were committed, wherever they are now
 	inos     []uint64
 	stored   map[pack.ID]time.Time // when a job uploaded it
+	unnamed  map[pack.ID]time.Time // when the end of the log was lost that had its name
 	owned    []owned               // packs of checkpoints that were in ROOT
 	root     uint64                // checkpoint in ROOT
 	floors   map[uint64]time.Time  // when each log floor was first in ROOT
@@ -55,7 +56,7 @@ type world struct {
 		during, changed, behind, lost, ahead, history                                        int
 		gone, off, leased, lateDelete, latePut                                               int
 		segments, below                                                                      int
-		emptied, relocated                                                                   int
+		emptied, relocated, lostNames                                                        int
 	}
 }
 
@@ -84,7 +85,7 @@ func newWorld(t testing.TB, seed uint64, machines int) *world {
 	t.Helper()
 	w := &world{
 		t: t, r: rand.New(rand.NewPCG(seed, 13)), b: store.NewMemory(), h: newHistory(), inos: []uint64{metalog.RootIno},
-		builder: map[pack.Kind]*pack.Builder{}, data: map[pack.Hash][]byte{}, stored: map[pack.ID]time.Time{}, floors: map[uint64]time.Time{},
+		builder: map[pack.Kind]*pack.Builder{}, data: map[pack.Hash][]byte{}, stored: map[pack.ID]time.Time{}, unnamed: map[pack.ID]time.Time{}, floors: map[uint64]time.Time{},
 	}
 	w.b.SetClock(w.now)
 	for _, k := range []pack.Kind{pack.KindData, pack.KindMeta} {
@@ -735,17 +736,23 @@ func (w *world) loseEnd() {
 	w.t.Helper()
 	w.h.catchUp(w.t, w.b, w.now())
 	root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
-	end := uint64(len(w.h.segs))
 	n := uint64(1 + w.r.IntN(3))
-	if root.Checkpoint == nil || root.Checkpoint.Seq+n > end {
+	if root.Checkpoint == nil || root.Checkpoint.Seq+n > uint64(len(w.h.segs)) {
 		return
 	}
+	w.lose(n)
+}
+
+// lose takes away the last n segments.
+func (w *world) lose(n uint64) {
+	w.t.Helper()
+	end := uint64(len(w.h.segs))
 	w.n.lost++
 	for seq := end; seq > end-n; seq-- {
 		check(w.t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, seq)))
 	}
 	// What was in a file until now has to stay readable for a while.
-	past, pages, old := w.h.past, w.h.pages, w.h.old
+	past, pages, old, states := w.h.past, w.h.pages, w.h.old, w.h.states
 	for _, c := range w.h.files {
 		past = append(past, replaced{w.h.refs(c), w.now()})
 	}
@@ -753,6 +760,11 @@ func (w *world) loseEnd() {
 	w.h.pages, w.h.old = pages, old
 	w.h.catchUp(w.t, w.b, w.now())
 	w.h.past = past
+	for id := range states {
+		if _, ok := w.h.states[id]; !ok {
+			w.unnamed[id] = w.now()
+		}
+	}
 
 	for i, m := range w.machines {
 		pos := must[metalog.Position](w.t)(m.log.Position(ctx))
@@ -1043,7 +1055,8 @@ func (w *world) delete(id pack.ID) {
 			w.t.Fatalf("delete %s, a pack of a checkpoint that was in use until %v", id, o.until)
 		}
 	}
-	existed := w.exists(id)
+	info, serr := w.b.Stat(ctx, pack.Key(testSpace, id))
+	existed := serr == nil
 	check(w.t, w.b.Delete(ctx, pack.Key(testSpace, id)))
 	switch st, logged := w.h.states[id]; {
 	case existed && logged && st >= metalog.PackDeleted:
@@ -1051,16 +1064,27 @@ func (w *world) delete(id pack.ID) {
 	case existed && !logged:
 		w.n.droppedDeleted++
 	}
-	// Who is no further behind than the least wait can still read all it knows.
+	// Who is no further behind than the least wait can still read all it knows. But a pack
+	// whose name was lost with the end of the log is one that nobody has named, and its 14
+	// days are over that long after the upload. What was saved with it is lost anyway.
+	stored := w.stored[id]
+	if stored.IsZero() {
+		stored = info.ModTime
+	}
 	least := must[Rules](w.t)(w.rules.withDefaults()).FullWait - time.Minute
 	for _, p := range w.h.past {
 		if now.Sub(p.until) >= least {
 			continue
 		}
 		for _, ref := range p.refs {
-			if ref.Pack == id && !w.readable(ref) {
-				w.t.Fatalf("delete %s, which a file used until %v ago", id, now.Sub(p.until))
+			if ref.Pack != id || w.readable(ref) {
+				continue
 			}
+			if at, ok := w.unnamed[id]; ok && w.h.states[id] == metalog.PackBarred && !p.until.After(at) && now.Sub(stored) >= unnamedWait-time.Minute {
+				w.n.lostNames++
+				continue
+			}
+			w.t.Fatalf("delete %s, which a file used until %v ago. It has state %d, was stored %v ago, and its name was lost at %v", id, now.Sub(p.until), w.h.states[id], now.Sub(stored), w.unnamed[id])
 		}
 	}
 }
@@ -1242,7 +1266,7 @@ func TestRandomWorlds(t *testing.T) {
 				&sum.lateWriter, w.n.lateWriter, &sum.crashed, w.n.crashed, &sum.moved, w.n.moved, &sum.paged, w.n.paged,
 				&sum.during, w.n.during, &sum.changed, w.n.changed, &sum.behind, w.n.behind, &sum.lost, w.n.lost, &sum.ahead, w.n.ahead, &sum.history, w.n.history,
 				&sum.gone, w.n.gone, &sum.off, w.n.off, &sum.leased, w.n.leased, &sum.lateDelete, w.n.lateDelete, &sum.latePut, w.n.latePut, &sum.segments, w.n.segments, &sum.below, w.n.below,
-				&sum.emptied, w.n.emptied, &sum.relocated, w.n.relocated)
+				&sum.emptied, w.n.emptied, &sum.relocated, w.n.relocated, &sum.lostNames, w.n.lostNames)
 		})
 		if !ok {
 			return

@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -264,5 +265,50 @@ func TestAtTheSameTime(t *testing.T) {
 	}
 	if b.roots < 4 {
 		t.Errorf("b.roots ROOT %d times", b.roots)
+	}
+}
+
+// TestLostName: a pack gets its name in the log 13 days after the upload, and then the
+// end of the log is lost with the name and the file. No sweep has seen it, so the pack
+// has had no name since the upload, and goes 14 days after that. The world knows this, as
+// it can happen in TestRandomWorlds too.
+func TestLostName(t *testing.T) {
+	w := newWorld(t, 95, 2)
+	m, other := w.machines[0], w.machines[1]
+	m.file("a", 1)
+	w.write()
+	b := w.builder[pack.KindData]
+	data := []byte("some content")
+	ref := must[pack.Ref](t)(b.Add(data))
+	w.data[ref.Hash] = data
+	p := &upload{b.ID(), pack.KindData, bytes.Clone(must[[]byte](t)(b.Seal()))}
+	b.Reset()
+	m.upload(p)
+	begun := w.now()
+	sweep := func() {
+		o := m.options(&actor{reader: &reader{w: w}, stop: func() {}})
+		o.Checkpoint = m.options(w.b).Checkpoint
+		run(t, open(t, o), Order{Act: true})
+	}
+	for range 13 {
+		w.ahead += day
+		sweep()
+	}
+	other.catchUp()
+	must[metalog.Result](t)(other.commit(&metalog.AddPack{Pack: p.id, Size: int64(len(p.body)), Kind: p.kind},
+		&metalog.Create{ParentName: "p", Inode: metalog.Inode{
+			Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: "x", Type: metalog.TypeFile, Ver: metalog.NewVersion(), Content: metalog.NewContent(metalog.PackedChunk(ref)),
+		}}))
+	w.lose(1)
+	for w.exists(p.id) {
+		w.ahead += day
+		other.create(metalog.Inode{Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: "n", Type: metalog.TypeDir})
+		sweep()
+		if w.now().Sub(begun) > 20*day {
+			t.Fatal("it stays")
+		}
+	}
+	if d := w.now().Sub(begun); d < unnamedWait || w.n.lostNames != 1 {
+		t.Errorf("deleted after %v, counted %d times", d, w.n.lostNames)
 	}
 }
