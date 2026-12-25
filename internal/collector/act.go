@@ -27,7 +27,7 @@ func (p *permit) check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	now := p.c.o.clock()
+	now := p.c.o.Clock()
 	if !p.at.IsZero() && !over(p.at, now, permitFor) {
 		return nil
 	}

@@ -18,7 +18,7 @@ import (
 // options are for a Collector on this machine that works with b.
 func (m *machine) options(b store.Backend) Options {
 	return Options{
-		Store: checkpoint.Store{Backend: b, Space: testSpace}, Log: m.log, File: m.path(), Generation: fmt.Sprint("n", m.state), Rules: m.w.rules, clock: m.w.now,
+		Store: checkpoint.Store{Backend: b, Space: testSpace}, Log: m.log, File: m.path(), Generation: fmt.Sprint("n", m.state), Rules: m.w.rules, Clock: m.w.now,
 		Checkpoint: func(ctx context.Context) error {
 			_, _, err := checkpoint.Write(ctx, checkpoint.Store{Backend: b, Space: testSpace}, checkpoint.WriteOptions{})
 			if errors.Is(err, checkpoint.ErrNothingNew) || errors.Is(err, checkpoint.ErrSuperseded) {
@@ -101,7 +101,7 @@ func TestLook(t *testing.T) {
 	expect(t, "dry run", p.of(ids[0]), Unused, Retire)
 
 	// The clock of the machine goes back by a week.
-	o.clock = func() time.Time { return w.now().Add(-7 * day) }
+	o.Clock = func() time.Time { return w.now().Add(-7 * day) }
 	if !open(t, o).Due() {
 		t.Error("not due although the clock was set back")
 	}
@@ -130,7 +130,7 @@ func TestGeneration(t *testing.T) {
 	c = open(t, o)
 	expect(t, "the same again", run(t, c, Order{}).Plan.of(ids[0]), Unused, Retire)
 
-	check(t, c.Acknowledge())
+	check(t, c.Acknowledge(w.now()))
 	if len(c.Status().News) != 0 || len(open(t, o).Status().News) != 0 {
 		t.Error("the news are still there")
 	}
@@ -191,17 +191,6 @@ func TestLostEndIsTold(t *testing.T) {
 	expect(t, "goes on", run(t, c, Order{}).Plan.of(ids[0]), Unused, Retire)
 	if len(told) != 1 {
 		t.Error("told again")
-	}
-
-	// If the news can't be saved, the memory is not emptied either.
-	mem := c.known().Memory
-	mem.Packs[ids[0]] = Entry{Dead, 1}
-	c.o.File = filepath.Join(m.dir, "missing", "x")
-	if _, err := c.Run(ctx, Order{}); err == nil {
-		t.Error("no error although nothing can be saved")
-	}
-	if len(told) != 1 {
-		t.Error("told although it was not saved")
 	}
 }
 

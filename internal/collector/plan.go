@@ -91,6 +91,7 @@ type Plan struct {
 	AlarmFiles []string
 
 	checked bool // there was a Config.Local
+	found   int  // how many of Alarm are new
 }
 
 // Steps is what may be done now, in the order of the ids. If nobody has compared the
