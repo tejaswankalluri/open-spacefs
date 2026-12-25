@@ -47,6 +47,8 @@ type State struct {
 	Creating  string           `json:"creating,omitempty"`
 	Warning   *program.Message `json:"warning,omitempty"` // of the settings
 
+	NewAsked int `json:"newAsked"` // goes up when the menu of the icon wants the form for a new space
+
 	Theme string `json:"theme"`
 	Hint  bool   `json:"hint"` // say once that spaces stay mounted without the app
 }
@@ -76,17 +78,19 @@ type App struct {
 	stale    bool // something was uploaded since the list
 	creating string
 	warning  *program.Message
-	acts     map[string]*act
+	newAsked int
+	acts     map[string]*action
 	prefs    prefs
 	seen     time.Time // when the page has asked last
 	changed  func()
 }
 
-// act is the last action with a space.
-type act struct {
-	busy  string
-	err   *program.Message
-	about string
+// action is the last one with a space.
+type action struct {
+	busy   string
+	err    *program.Message
+	about  string
+	failed func() // called if it fails
 }
 
 type prefs struct {
@@ -99,7 +103,7 @@ func New(places []string, dir string) *App {
 	a := &App{
 		places: places, dir: dir, open: openFolder,
 		wake: make(chan struct{}, 1), relist: make(chan struct{}, 1),
-		sizes: map[string]int64{}, acts: map[string]*act{}, changed: func() {},
+		sizes: map[string]int64{}, acts: map[string]*action{}, changed: func() {},
 	}
 	if data, err := os.ReadFile(a.prefsFile()); err == nil {
 		_ = json.Unmarshal(data, &a.prefs) // else the defaults
@@ -278,7 +282,7 @@ func (a *App) State() State {
 		// Whether it must be set up is known at the latest after the first list.
 		Ready:   a.ready && (a.problem != nil || a.setup || a.settings.Endpoint+a.settings.Account != "" || a.listErr != nil || !a.listed.IsZero()),
 		Problem: a.problem, Setup: a.setup, Bucket: a.settings.Bucket,
-		Spaces: merge(a.names, a.sizes, a.status), Listing: a.listing, Listed: a.listed, ListError: a.listErr, Creating: a.creating, Warning: a.warning,
+		Spaces: merge(a.names, a.sizes, a.status), Listing: a.listing, Listed: a.listed, ListError: a.listErr, Creating: a.creating, Warning: a.warning, NewAsked: a.newAsked,
 		Theme: a.prefs.Theme,
 	}
 	if s.Theme == "" {
@@ -347,7 +351,7 @@ func (a *App) start(name, busy string, do func(context.Context, *program.Program
 		a.mu.Unlock()
 		return &program.Message{Code: "busy", Text: "Something is being done with this space already.", Next: "Wait until that has ended."}
 	}
-	a.acts[name] = &act{busy: busy}
+	a.acts[name] = &action{busy: busy}
 	a.mu.Unlock()
 	a.changed()
 	go func() {
@@ -355,7 +359,15 @@ func (a *App) start(name, busy string, do func(context.Context, *program.Program
 		defer cancel()
 		about, err := do(ctx, p)
 		a.lookNow(p)
-		a.update(func() { a.acts[name] = &act{err: message(err), about: about} })
+		m := message(err)
+		var failed func()
+		a.update(func() {
+			failed = a.acts[name].failed
+			a.acts[name] = &action{err: m, about: about}
+		})
+		if m != nil && failed != nil {
+			failed()
+		}
 	}()
 	return nil
 }
@@ -468,7 +480,7 @@ func (a *App) Create(name string) error {
 			if !slices.Contains(a.names, name) {
 				a.names = append(a.names, name)
 			}
-			a.acts[name] = &act{about: out.About}
+			a.acts[name] = &action{about: out.About}
 		}
 	})
 	if err == nil {

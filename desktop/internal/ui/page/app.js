@@ -49,6 +49,7 @@ function bytes(n) {
 
 let state = null;
 let inSettings = false;
+let asked = null; // how often the menu wanted a new space
 let createWrong = null; // of a space whose dialog is closed
 
 function show(view) {
@@ -65,6 +66,11 @@ function render() {
     return show("problem");
   }
   if (s.setup && !inSettings) openSettings();
+  if (asked !== null && s.newAsked > asked && !s.setup) { // from the menu of the icon
+    inSettings = false;
+    if (!dialog.open) openCreate();
+  }
+  asked = s.newAsked;
   if (inSettings) {
     $("back").hidden = s.setup;
     return show("settings");
@@ -249,8 +255,10 @@ async function save(anyway) {
   $("save").disabled = false;
   setText($("save"), "Check and save");
   if (!wrong) {
+    const first = state.setup;
     await look(); // before the form closes, or it would open again
     closeSettings();
+    if (first) ($("new").hidden ? $("new-first") : $("new")).focus();
     return say(anyway ? "The settings are saved." : "The bucket can be used.");
   }
   $("save-anyway").hidden = !wrong.code.startsWith("check-");
@@ -319,4 +327,5 @@ async function look() {
   if (!document.hidden) timer = setTimeout(look, 1000);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) look(); });
+window.addEventListener("focus", () => look());
 look();
