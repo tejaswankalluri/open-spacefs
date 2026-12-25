@@ -543,6 +543,13 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   stops when the drive becomes held; no `x.Close()` with `d.mu` held; waiting renames and
   removals behind a full write log can be cancelled; tests for the planted mistakes 02, 03, 04,
   05, 16, 17 and 18 of the review.
+- [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews (N15 to N21). After T6-09; check
+  first what its last commits have closed. `spread` and `Adopt` get slow with the square of the
+  number of files (N18), which matters for tens of thousands of files, so this one comes first.
+  Then: a type 12 mark keeps Flush failing and no command drops it (N20); a folder that is
+  behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
+  Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
+  and the speed comparison that were postponed.
 - [ ] T6-D23 Follow-ups for `internal/vfs/fusefs` from its review. After T6-15.
   Reading only the start of many files (previews) fetches far more than it uses: 182 MiB for
   3 MiB with 24 files; dates outside 1678 to 2262 are stored wrong; new folders don't inherit
