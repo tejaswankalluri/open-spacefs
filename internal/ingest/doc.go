@@ -142,6 +142,9 @@
 // unsent file it replaces is dropped. That is safe because a Create always lands,
 // at worst under a conflict name.
 //
+// Changes must never wait for each other in a circle. If they ever do, Stats.LastErr
+// and one line in the log say so (Ingest.checkCircle).
+//
 // A rename that replaces a file, and a removal, can be refused. So the pending
 // changes of the file that goes are only held: they stay in the WAL and are not
 // sent. Once the rename or removal has landed they are dropped, and if it was
@@ -169,17 +172,33 @@
 // else may have used the number of an unsent file. If Open sees that, or the log
 // refuses it, the file is created under another number, with an event, and all that
 // was to follow follows it. Then there is a second copy, as nobody can say that it is
-// the same file. Until it has landed, nothing that depends on a number of an earlier
-// process goes into the same commit: it could happen to the file of the other. If the
-// copy was made while this process runs, it also ends the stream of this one, which
-// goes on in a new one.
+// the same file. If the copy was made while this process runs, it also ends the stream
+// of this one, which goes on in a new one.
+//
+// So nothing that names a new inode by its number may take effect unless its creation is
+// known to have landed as ours (Ingest.makers). Otherwise a file could end up in the
+// folder of somebody else, or a rename or removal could hit theirs. A change either goes
+// into the same transaction as the creation, and is refused with it, or waits for the
+// outcome. New folders go into one transaction with the new folders that they are in, and
+// a new file with its content, last name and attributes; what is put into a new folder
+// takes a second commit. Packs are uploaded meanwhile.
+//
+// There is one exception. A rename does not wait for the creation of a file that it
+// replaces, as each of many saves by an editor replaces the one before it. The log only
+// replaces a file that has the version that ours has (metalog.Rename.ReplaceSeen).
+// Versions are random, so a file of somebody else has another one even if the bytes are
+// the same: theirs stays, and ours gets a conflict name. Folders and symlinks have no
+// version, so there the rename waits.
 //
 // If the part of the checkpoint that would say whether a number is free is damaged
 // (Config.Damaged), what was not sent gets another number as well.
 //
 // The caller is told of each change (Config.OnNumber) when it is stored, and before
 // anything is submitted under the new number. Until then the old number leads to the
-// inode (Ingest.moved). From then on it can be that of somebody else's file. Records
+// inode (Ingest.moved), and an entry of somebody else that has this number in the State
+// is not shown yet (Ingest.child): it would lead to ours. Stat.New tells the caller not
+// to list a folder from the State for the same reason. From then on the number can be
+// that of somebody else's file. Records
 // keep the old number of a folder until a done record has the new one, so that all
 // from before it have one number, and all after it the other.
 //

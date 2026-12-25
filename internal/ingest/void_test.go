@@ -3,10 +3,12 @@ package ingest
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
 // TestAfterVoid: a commit could not be read, so what it may have covered is sent again.
@@ -277,5 +279,123 @@ func TestHeldInTheWay(t *testing.T) {
 				t.Log(d.seqs)
 			}
 		}
+	}
+}
+
+// TestTwoModes: a commit with the content and the mode of a file is refused, as another
+// machine has retired the pack. Meanwhile the user has changed the mode once more. The
+// next commit has both changes, and the next process must see that they are two.
+func TestTwoModes(t *testing.T) {
+	for _, act := range []string{"mode", "mode, mode", "rename, mode", "mode, rename, mode, mode"} {
+		t.Run(act, func(t *testing.T) {
+			bubble(t, func(c *Config) { c.InlineBytes = 1; c.MaxAge = time.Second }, func(t *testing.T, b *netStore, m *machine) {
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				m.save(root, "f", []byte("old"))
+				m.flush()
+				retired := false
+				b.onPut = func(key string) {
+					i := strings.Index(key, "/packs/")
+					if retired || i < 0 {
+						return
+					}
+					retired = true
+					id, err := pack.ParseID(key[len(key)-32:])
+					check(t, err)
+					o.do(&metalog.AddPack{Pack: id, Size: 100, Kind: pack.KindData}, &metalog.SetPackState{Pack: id, State: metalog.PackRetiring},
+						&metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
+				}
+				name, mode := "f", uint32(0o600)
+				chmod := func() {
+					now := mode
+					check(t, m.in.SetAttr(bg, m.lookup(root, name).Ino, &now, nil))
+					mode++
+				}
+				acted, modes := false, 0
+				m.onSubmit = func(r *metalog.Request) {
+					for _, op := range r.Ops {
+						if _, ok := op.(*metalog.SetAttr); ok {
+							modes++
+						}
+					}
+					if modes == 0 {
+						return
+					}
+					if !acted {
+						acted = true
+						for _, a := range strings.Split(act, ", ") {
+							if a == "mode" {
+								chmod()
+							} else {
+								check(t, m.in.Rename(bg, root, "f", root, "g"))
+								name = "g"
+							}
+						}
+						m.save(root, "unrelated", []byte("unrelated"))
+						return
+					}
+					m.mem.noDone.Store(true)
+				}
+				f := m.open(root, "f")
+				m.write(f, 0, []byte("NEW"))
+				check(t, f.Close())
+				chmod()
+				time.Sleep(time.Minute)
+				if !retired || modes < 3 {
+					t.Fatalf("retired %v, %d changes of mode were sent", retired, modes)
+				}
+				m.crash()
+				m.mem.noDone.Store(false)
+				check(t, m.start(&gate{}))
+				m.flush()
+				m.noEvents()
+				want := tree{name: describe(metalog.TypeFile, mode-1, []byte("NEW"), ""), "unrelated": describe(metalog.TypeFile, 0o644, []byte("unrelated"), "")}
+				if s := diff(logTree(t, b), want); s != "" {
+					t.Error(s)
+				}
+			})
+		})
+	}
+}
+
+// TestLastMode: a commit has two changes of the mode, and the process ends before it
+// hears that it has landed. The log shows only the later one. That must not look as if
+// the first one had not landed, or it would be sent again and win.
+func TestLastMode(t *testing.T) {
+	for _, ended := range []bool{false, true} { // the stream, so that nobody can say whether it landed
+		t.Run(fmt.Sprint("stream ended ", ended), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				m.save(root, "f", []byte("text"))
+				m.flush()
+				b.down.Store(true)
+				ino := m.lookup(root, "f").Ino
+				first, last, mtime := uint32(0o600), uint32(0o640), int64(77)
+				check(t, m.in.SetAttr(bg, ino, &first, &mtime))
+				check(t, m.in.Rename(bg, root, "f", root, "g"))
+				check(t, m.in.SetAttr(bg, ino, &last, nil))
+				m.mem.noDone.Store(true)
+				b.down.Store(false)
+				time.Sleep(time.Minute)
+				if o.at("g").Mode != last {
+					t.Fatal("has not landed")
+				}
+				m.crash()
+				if ended {
+					for id := range m.mem.intents {
+						o.log.Settled(id.Stream, lastN)
+					}
+					o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "other", Type: metalog.TypeDir}})
+				}
+				m.mem.noDone.Store(false)
+				check(t, m.start(&gate{}))
+				m.flush()
+				if n := o.at("g"); n.Mode != last || n.Mtime != mtime {
+					t.Errorf("mode %o, time %d, want %o and %d", n.Mode, n.Mtime, last, mtime)
+				}
+				m.noEvents()
+			})
+		})
 	}
 }

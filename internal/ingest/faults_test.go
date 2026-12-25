@@ -864,7 +864,7 @@ func TestSolo(t *testing.T) {
 		check(t, m.in.Rename(bg, root, "f", root, "g"))
 		want := m.seen()
 		m.flush()
-		if s := diff(logTree(t, b), want); s != "" || n != 1 {
+		if s := diff(logTree(t, b), want); s != "" || n != 2 { // the new file with its content, and the change
 			t.Errorf("%d refused: %s", n, s)
 		}
 		m.noEvents()

@@ -179,11 +179,16 @@ func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLo
 		seen := map[*outPack]bool{}
 		for at, t := range g.open {
 			t.effects = t.res.Effects
+			if errors.Is(t.err, metalog.ErrInodeExists) {
+				if err := t.findTaken(v, need); err != nil {
+					return err
+				}
+			}
 			if t.err == nil && t.res.Duplicate || errors.Is(t.err, metalog.ErrTxnSettled) {
 				t.effects = make([]metalog.Effect, len(t.ops))
 				t.shows = make([]bool, len(t.ops))
-				for i, op := range t.ops {
-					if t.effects[i], t.shows[i], err = whereIs(v, op, renamedAfter(g.open, at, i), need); err != nil {
+				for i := range t.ops {
+					if t.effects[i], t.shows[i], err = whereIs(v, withoutLater(g.open, at, i), renamedAfter(g.open, at, i), need); err != nil {
 						return err
 					}
 				}
@@ -222,6 +227,33 @@ func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLo
 	return dead, err
 }
 
+// findTaken finds out which of the numbers in t have made the log refuse it. The other
+// ones are not in use. If none is any more, all count as taken.
+func (t *txn) findTaken(v metalog.View, need *[]*metalog.NotLoadedError) error {
+	t.taken = map[uint64]bool{}
+	for _, op := range t.ops {
+		c, ok := op.(*metalog.Create)
+		if !ok {
+			continue
+		}
+		n, err := v.Inode(c.Inode.Ino)
+		if m := (*metalog.NotLoadedError)(nil); errors.As(err, &m) {
+			*need, err = append(*need, m), nil
+		}
+		if err != nil {
+			return err
+		}
+		to, err := v.Alias(c.Inode.Ino)
+		if err != nil {
+			return err
+		}
+		if n != nil || to != 0 {
+			t.taken[c.Inode.Ino] = true
+		}
+	}
+	return nil
+}
+
 // renamedAfter reports whether a later operation of the group moves the inode
 // that operation op of transaction txn is about.
 func renamedAfter(group []*txn, txn, op int) bool {
@@ -240,6 +272,29 @@ func renamedAfter(group []*txn, txn, op int) bool {
 		}
 	}
 	return false
+}
+
+// withoutLater returns operation op of transaction txn. Of a change of attributes it
+// leaves out what a later one of the group sets again, of which there is no trace.
+func withoutLater(group []*txn, txn, op int) metalog.Op {
+	a, ok := group[txn].ops[op].(*metalog.SetAttr)
+	if !ok {
+		return group[txn].ops[op]
+	}
+	c := *a
+	for i, t := range group[txn:] {
+		for j, o := range t.ops {
+			if x, ok := o.(*metalog.SetAttr); ok && x.Ino == c.Ino && (i > 0 || j > op) {
+				if x.Mode != nil {
+					c.Mode = nil
+				}
+				if x.Mtime != nil {
+					c.Mtime = nil
+				}
+			}
+		}
+	}
+	return &c
 }
 
 // whereIs finds out what became of op, which may have landed long ago. shows says
@@ -366,7 +421,11 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 			g.rebuild(s)
 		}
 	case errors.Is(t.err, metalog.ErrInodeExists):
-		events = append(events, g.noteTaken(s))
+		for _, s := range t.steps {
+			if s.kind == stepCreate && (len(t.taken) == 0 || t.taken[s.node.base.logIno]) {
+				events = append(events, g.noteTaken(s))
+			}
+		}
 		for _, s := range t.steps {
 			again(s)
 		}
@@ -375,10 +434,11 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 		for _, s := range t.steps {
 			again(s)
 		}
-	case s.kind == stepWrite && len(t.steps) > 1:
-		// It was not the content that was refused. Send it without the rest.
-		s.node.solo = true
+	case (s.kind == stepWrite || s.kind == stepCreate) && len(t.ops) > 1:
+		// It was not the content, or the new file, that was refused. Send it without the
+		// rest.
 		for _, s := range t.steps {
+			s.node.solo = true
 			again(s)
 		}
 	case s.kind == stepCreate || s.kind == stepWrite:

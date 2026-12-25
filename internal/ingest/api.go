@@ -25,6 +25,10 @@ type Stat struct {
 	Target string // of a symlink
 	// Pending is set while something about it is not in the log yet.
 	Pending bool
+	// New is set while it is not known to be in the log. What the State has under LogIno
+	// is not this one then, but of somebody else who has taken the number, or it is this
+	// one that has just landed. So do not list a new directory from the State.
+	New bool
 	// Written is set while a write or a new size is not in the log yet.
 	Written bool
 	// Ver is the version that the content is based on, 0 if the log does not have
@@ -86,7 +90,7 @@ func (g *Ingest) stat(v metalog.View, n *node) (Stat, error) {
 	i := &n.view
 	s := Stat{
 		Ino: g.callerIno(i.logIno), Parent: g.callerIno(i.parent), Name: i.name, Type: i.typ,
-		Mode: i.mode, Mtime: i.mtime, Size: i.size, Pending: len(n.steps) > 0, Written: n.firstWrite() != nil, LogIno: i.logIno,
+		Mode: i.mode, Mtime: i.mtime, Size: i.size, Pending: len(n.steps) > 0, New: n.created(), Written: n.firstWrite() != nil, LogIno: i.logIno,
 	}
 	if i.inLog && !n.created() {
 		s.Ver = n.base.ver

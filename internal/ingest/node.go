@@ -449,7 +449,7 @@ func (g *Ingest) wrote(n *node, s *step, seq uint64, mtime int64) {
 }
 
 func (g *Ingest) applyAttr(n *node, r *attrRec, seq uint64) {
-	if s := n.last(); s != nil && s.kind == stepAttr && g.joins(s) {
+	if s := n.last(); s != nil && s.kind == stepAttr && g.joins(s) && g.replayFold != foldNot {
 		if r.mode != nil {
 			s.attr.mode = r.mode
 		}
@@ -488,7 +488,8 @@ func (g *Ingest) applyRename(n, old *node, r *renameRec, seq uint64) {
 	g.addStep(s)
 }
 
-// fold says whether a rename is a part of the creation of its file, see renameUnsent.
+// fold says whether a rename is a part of the creation of its file, see renameUnsent, or
+// a change of attributes one of the change before it.
 // That depends on what else was pending, and on what was known of the numbers of
 // folders. After a restart both can look different. So what was sent is read as it was
 // sent, and only the rest is decided anew.
@@ -839,6 +840,9 @@ func (g *Ingest) setIno(n *node, to uint64, same bool) {
 	g.untold[known], g.callers[to] = true, known
 	link(g.moved, from, to)
 	link(g.inside, from, to)
+	if n.base.typ != metalog.TypeDir {
+		return // nothing is in it; there can be very many
+	}
 	if names := g.names[from]; names != nil {
 		delete(g.names, from)
 		if g.names[to] == nil {
@@ -1170,6 +1174,12 @@ func (g *Ingest) named(edits []nameEdit) *node {
 }
 
 // child returns the node of an entry, nil if there is none.
+//
+// An entry in the State can have the number of something new from here. Then somebody
+// else has taken that number, and here it still means ours, until the caller was told of
+// another one. So their entry is not there yet, as if the State had not heard of it. Or
+// else the user would open theirs, and write to ours. (If it is ours after all, as it has
+// just landed, it is among the pending changes until the outcome is known.)
 func (g *Ingest) child(v metalog.View, dir uint64, name string) (*node, error) {
 	if edits := g.names[g.logIno(dir)][name]; len(edits) > 0 {
 		return g.named(edits), nil
@@ -1177,6 +1187,9 @@ func (g *Ingest) child(v metalog.View, dir uint64, name string) (*node, error) {
 	ino, err := g.childInLog(v, dir, name)
 	if err != nil || ino == 0 {
 		return nil, err
+	}
+	if n := g.nodes[ino]; n != nil && n.created() || g.logIno(ino) != ino {
+		return nil, nil
 	}
 	return g.load(v, ino)
 }

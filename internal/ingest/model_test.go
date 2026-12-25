@@ -1,11 +1,14 @@
 package ingest
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,7 +21,9 @@ import (
 var (
 	modelRuns = flag.Int("model.runs", 30/slow, "random histories per model test")
 	modelNsdb = flag.Bool("model.nsdb", false, "all model tests use the real nsdb, instead of every fifth history")
-	modelSeed = flag.Uint64("model.seed", 1, "the first of them")
+	// For long runs. Else only some of the steps are checked, and only with small logs.
+	modelCheck = flag.Bool("model.check", false, "compare what a restart would find with the state of the process after every step")
+	modelSeed  = flag.Uint64("model.seed", 1, "the first of them")
 )
 
 // mnode is an inode of the model.
@@ -84,6 +89,9 @@ type model struct {
 	files []*mfile
 	log   journal
 	many  bool // several chunks per file
+	ctx   context.Context
+	// more is the path of what gets another mode in the next step.
+	more func() (dir, name string)
 }
 
 type mfile struct {
@@ -98,12 +106,19 @@ func (x *model) fail(format string, args ...any) {
 	x.t.Fatalf(format, args...)
 }
 
+// call repeats fn while numbers change on the way. fn passes x.ctx.
+func (x *model) call(fn func() error) error {
+	return x.m.call(func(ctx context.Context) error { x.ctx = ctx; return fn() })
+}
+
 func (x *model) ino(path string) uint64 {
 	ino := uint64(root)
 	for path != "" {
 		i := slices.Index([]byte(path), '/')
-		s, err := x.m.in.Lookup(bg, ino, path[:i])
-		if err != nil {
+		s, err := x.m.in.Lookup(x.ctx, ino, path[:i])
+		if errors.Is(err, ErrNumbers) {
+			return 0 // the call that gets it says so too
+		} else if err != nil {
 			x.fail("lookup %s: %v", path, err)
 		}
 		ino, path = s.Ino, path[i+1:]
@@ -133,18 +148,26 @@ func (x *model) step() bool {
 	name, name2 := names[r.IntN(4)], names[r.IntN(4)]
 	dirs := x.root.dirs("")
 	p, p2 := dirs[r.IntN(len(dirs))], dirs[r.IntN(len(dirs))]
+	k := r.IntN(100)
+	if x.more != nil {
+		p2, name2 := x.more()
+		x.more = nil
+		if slices.Contains(dirs, p2) {
+			k, p, name = 77, p2, name2
+		}
+	}
 	d, d2 := x.root.at(p), x.root.at(p2)
 	var err, want error
 	next := func() {} // what a success does to the model
 	what := ""
-	switch k := r.IntN(100); {
+	switch {
 	case k < 15:
 		what = fmt.Sprintf("create %s%s", p, name)
 		if d.kids[name] != nil {
 			want = ErrExist
 		}
 		var f *File
-		f, err = in.Create(bg, x.ino(p), name, 0o644, 1)
+		err = x.call(func() error { f, err = in.Create(x.ctx, x.ino(p), name, 0o644, 1); return err })
 		next = func() {
 			n := &mnode{typ: metalog.TypeFile, mode: 0o644}
 			d.kids[name] = n
@@ -157,14 +180,14 @@ func (x *model) step() bool {
 		if d.kids[name] != nil {
 			want = ErrExist
 		}
-		_, err = in.Mkdir(bg, x.ino(p), name, 0o755, 1)
+		err = x.call(func() error { _, err := in.Mkdir(x.ctx, x.ino(p), name, 0o755, 1); return err })
 		next = func() { d.kids[name] = &mnode{typ: metalog.TypeDir, mode: 0o755, kids: map[string]*mnode{}} }
 	case k < 22:
 		what = fmt.Sprintf("symlink %s%s", p, name)
 		if d.kids[name] != nil {
 			want = ErrExist
 		}
-		_, err = in.Symlink(bg, x.ino(p), name, "to", 1)
+		err = x.call(func() error { _, err := in.Symlink(x.ctx, x.ino(p), name, "to", 1); return err })
 		next = func() { d.kids[name] = &mnode{typ: metalog.TypeSymlink, mode: 0o777, target: "to"} }
 	case k < 32:
 		n := d.kids[name]
@@ -172,11 +195,14 @@ func (x *model) step() bool {
 			return true
 		}
 		what = fmt.Sprintf("open %s%s", p, name)
-		s, e := in.Lookup(bg, x.ino(p), name)
-		if e != nil {
-			x.fail("%s: %v", what, e)
-		}
-		f, e := in.Open(bg, s.Ino)
+		var f *File
+		e := x.call(func() error {
+			s, err := in.Lookup(x.ctx, x.ino(p), name)
+			if err == nil {
+				f, err = in.Open(x.ctx, s.Ino)
+			}
+			return err
+		})
 		if e != nil {
 			x.fail("%s: %v", what, e)
 		}
@@ -248,12 +274,20 @@ func (x *model) step() bool {
 		}
 		mode := uint32(r.IntN(0o777))
 		what = fmt.Sprintf("chmod %s%s %o", p, name, mode)
-		s, e := in.Lookup(bg, x.ino(p), name)
-		if e != nil {
-			x.fail("%s: %v", what, e)
-		}
-		err = in.SetAttr(bg, s.Ino, &mode, nil)
+		err = x.call(func() error {
+			s, err := in.Lookup(x.ctx, x.ino(p), name)
+			if err == nil {
+				err = in.SetAttr(x.ctx, s.Ino, &mode, nil)
+			} else if !errors.Is(err, ErrNumbers) {
+				x.fail("%s: %v", what, err)
+			}
+			return err
+		})
 		next = func() { n.mode = mode }
+		if r.IntN(2) == 0 { // once more, while a commit has this one or the content before it
+			x.more = func() (string, string) { return p, name }
+			time.Sleep(time.Duration(r.IntN(300)) * time.Millisecond)
+		}
 	case k < 88:
 		n, old := d.kids[name], d2.kids[name2]
 		what = fmt.Sprintf("rename %s%s to %s%s", p, name, p2, name2)
@@ -271,7 +305,7 @@ func (x *model) step() bool {
 		case len(old.kids) > 0:
 			want = ErrNotEmpty
 		}
-		err = in.Rename(bg, x.ino(p), name, x.ino(p2), name2)
+		err = x.call(func() error { return in.Rename(x.ctx, x.ino(p), name, x.ino(p2), name2) })
 		next = func() {
 			if n != old {
 				delete(d.kids, name)
@@ -286,7 +320,7 @@ func (x *model) step() bool {
 		} else if len(n.kids) > 0 {
 			want = ErrNotEmpty
 		}
-		err = in.Remove(bg, x.ino(p), name, n != nil && n.typ == metalog.TypeDir)
+		err = x.call(func() error { return in.Remove(x.ctx, x.ino(p), name, n != nil && n.typ == metalog.TypeDir) })
 		next = func() { delete(d.kids, name) }
 	case k < 97:
 		what = "sync"
@@ -354,7 +388,7 @@ func (x *model) reboot(killAt func() int) {
 		}
 		x.m.crash()
 	}
-	got := x.m.seen()
+	got := ours(x.m.seen())
 	lo := max(0, len(x.past)-2) // the operation it died in may be missing
 	if power {
 		lo = 0
@@ -399,6 +433,99 @@ func retire(t testing.TB, r *rand.Rand, b *netStore) {
 	}
 }
 
+// barPacks lets another machine retire every third pack before the commit that uses it.
+// That is refused, and by then the user has often gone on.
+func barPacks(t testing.TB, r *rand.Rand, b *netStore) {
+	o := newOther(t, b)
+	t.Cleanup(func() { o.log.Close(bg) })
+	turn := make(chan struct{}, 1) // not a mutex, or the fake time stands still
+	seen := map[string]bool{}
+	b.onPut = func(key string) {
+		if !strings.Contains(key, "/packs/") {
+			return
+		}
+		turn <- struct{}{}
+		defer func() { <-turn }()
+		if seen[key] || b.down.Load() {
+			return
+		}
+		seen[key] = true
+		if id, err := pack.ParseID(key[len(key)-32:]); err == nil && r.IntN(3) == 0 {
+			o.do(&metalog.AddPack{Pack: id, Size: 100, Kind: pack.KindData}, &metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+		}
+	}
+}
+
+// takeNumbers lets another machine use some of the numbers of new files and folders just
+// before their creations are sent, and puts delays between the transactions of a commit.
+// What it creates has names like "theirs 7" in the top directory. Nothing else may ever
+// be there under that name, or in it.
+//
+// The returned function checks that all of it is as it was made.
+func takeNumbers(t testing.TB, r *rand.Rand, b *netStore, m *machine, log func(string)) (intact func() error) {
+	o := newOther(t, b)
+	t.Cleanup(func() { o.log.Close(bg) })
+	n := 0
+	made := map[uint64]metalog.Inode{}
+	take := func(ino uint64) {
+		n++
+		i := metalog.Inode{Ino: ino, Parent: root, Name: fmt.Sprint("theirs ", n), Type: []metalog.FileType{metalog.TypeFile, metalog.TypeDir, metalog.TypeSymlink}[r.IntN(3)], Mode: 0o700}
+		switch i.Type {
+		case metalog.TypeFile:
+			i.Ver = metalog.NewVersion()
+		case metalog.TypeSymlink:
+			i.Target = "theirs"
+		}
+		o.n++
+		_, err := o.log.Commit(bg, metalog.Request{ID: metalog.TxnID{Stream: o.id, N: o.n}, Ops: []metalog.Op{&metalog.Create{Inode: i}}})
+		if errors.Is(err, metalog.ErrInodeExists) { // ours was first
+			err = nil
+		} else if err == nil {
+			made[ino] = i
+			log(fmt.Sprintf("  %d is taken by a new one of type %d, %q", ino, i.Type, i.Name))
+		}
+		check(t, err)
+	}
+	m.onSubmit = func(q *metalog.Request) {
+		if r.IntN(3) == 0 {
+			time.Sleep(time.Duration(r.IntN(200)) * time.Millisecond)
+		}
+		for _, op := range q.Ops {
+			if c, ok := op.(*metalog.Create); ok && r.IntN(6) == 0 && !b.down.Load() {
+				take(c.Inode.Ino)
+			}
+		}
+	}
+	return func() error {
+		check(t, o.log.CatchUp(bg))
+		return o.st.View(bg, func(v metalog.View) error {
+			for ino, want := range made {
+				i, err := v.Inode(ino)
+				if err != nil {
+					return err
+				}
+				if i == nil || i.Parent != want.Parent || i.Name != want.Name || i.Type != want.Type || i.Mode != want.Mode || i.Mtime != want.Mtime || i.Ver != want.Ver || i.Target != want.Target || i.Content.Size != 0 {
+					return fmt.Errorf("theirs was %+v, is %+v", want, i)
+				}
+				if c, err := v.ChildCount(ino); err != nil || i.Type == metalog.TypeDir && c != 0 {
+					return fmt.Errorf("%d entries in %q, %v", c, i.Name, err)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+// ours leaves out what takeNumbers has made.
+func ours(all tree) tree {
+	maps.DeleteFunc(all, func(name, _ string) bool {
+		n := 0
+		_, err := fmt.Sscanf(name, "theirs %d", &n)
+		return err == nil && name == fmt.Sprint("theirs ", n)
+	})
+	return all
+}
+
 func eachSeed(t *testing.T, runs int, fn func(t *testing.T, seed uint64)) {
 	from := *modelSeed
 	for i := range uint64(runs) {
@@ -430,6 +557,12 @@ func TestModel(t *testing.T) {
 		onlyOneTxn(t, m.mem, func(s string) { x.log.add("%s", s) })
 		x.past = []*mnode{x.root.clone()}
 		killAt := func() int { return 1 + r.IntN(1+r.IntN(200)) }
+		intact := func() error { return nil }
+		if seed%2 == 1 {
+			barPacks(t, rand.New(rand.NewPCG(seed, 9)), b)
+		} else if seed%4 == 2 {
+			intact = takeNumbers(t, rand.New(rand.NewPCG(seed, 9)), b, m, func(s string) { x.log.add("%s", s) })
+		}
 		m.gate.mu.Lock()
 		m.gate.killAt, m.gate.after = 10+r.IntN(100), r.IntN(2) == 0
 		m.gate.mu.Unlock()
@@ -444,14 +577,19 @@ func TestModel(t *testing.T) {
 		x.reboot(func() int { return 0 })
 		m.flush()
 		b.late_.Wait()
-		if s := diff(m.seen(), x.root.tree("", tree{})); s != "" {
+		if s := diff(ours(m.seen()), x.root.tree("", tree{})); s != "" {
 			x.fail("the machine sees\n%s", s)
 		}
-		if s := diff(logTree(t, b), x.root.tree("", tree{})); s != "" {
+		if s := diff(ours(logTree(t, b)), x.root.tree("", tree{})); s != "" {
 			x.fail("in the log\n%s", s)
 		}
-		if e := m.takeEvents(); len(e) > 0 {
-			x.fail("events: %+v", e)
+		if err := intact(); err != nil {
+			x.fail("%v", err)
+		}
+		for _, e := range m.takeEvents() {
+			if seed%4 != 2 || e.Kind != Conflict || e.Op != "create" || e.Ino == e.NewIno {
+				x.fail("events: %+v", e)
+			}
 		}
 		time.Sleep(5 * time.Second)
 		if st := m.in.Stats(); st.Pending > 0 || len(m.mem.Live()) > 2+len(m.in.oldStreams()) {

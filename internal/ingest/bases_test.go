@@ -17,7 +17,7 @@ import (
 func init() {
 	afterStep = func(g *Ingest) {
 		checkBases(g)
-		if len(g.steps) < 200 && stepsMade.Add(1)%8 == 0 {
+		if *modelCheck || len(g.steps) < 50 && stepsMade.Add(1)%32 == 0 {
 			checkReplay(g)
 		}
 	}

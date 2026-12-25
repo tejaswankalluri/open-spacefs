@@ -309,7 +309,7 @@ func TestMemory(t *testing.T) {
 		b.down.Store(false)
 		m.flush()
 	}
-	const files, writes = 10_000, 40_000
+	files, writes := 10_000/scale(), 40_000/scale()
 	measure(files, 2100, func(m *machine) {
 		for i := range files {
 			m.save(root, fmt.Sprint(i), []byte("tiny"))
@@ -537,7 +537,7 @@ func TestReadWhileCommitting(t *testing.T) {
 func TestBoundaries(t *testing.T) {
 	heavy(t)
 	synctest.Test(t, func(t *testing.T) {
-		for seed := range uint64(4 / slow) {
+		for seed := range uint64(4 / scale()) {
 			r := rand.New(rand.NewPCG(seed, 99))
 			m := newMachine(t, newStore(t), nil)
 			m.mem.set(func() { m.mem.maxPayload = 64 << 20 })

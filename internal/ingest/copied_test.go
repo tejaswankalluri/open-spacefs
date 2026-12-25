@@ -42,6 +42,9 @@ func TestCopiedFolder(t *testing.T) {
 				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 					m.save(root, "old", []byte("old"))
 					m.mkdir(root, "far")
+					if sent { // or else what is in it waits for the folder
+						m.mkdir(root, "dir")
+					}
 					m.flush()
 					over := func(text string) {
 						f := m.open(root, "old")
@@ -57,7 +60,10 @@ func TestCopiedFolder(t *testing.T) {
 						}
 					}
 					m.save(root, "file", []byte("FILE"))
-					m.save(m.mkdir(root, "dir"), "in", []byte("IN"))
+					if !sent {
+						m.mkdir(root, "dir")
+					}
+					m.save(m.lookup(root, "dir").Ino, "in", []byte("IN"))
 					mode := uint32(0o700)
 					check(t, m.in.SetAttr(bg, m.lookup(root, "file").Ino, &mode, nil))
 					time.Sleep(time.Minute)
@@ -120,6 +126,9 @@ func TestCopiedFolder(t *testing.T) {
 						_, last, _ := strings.Cut(name, "/")
 						if last == "" {
 							last = name
+						}
+						if then == "removed" && sent && strings.HasPrefix(last, "dir (") {
+							continue // the event is about the file that has come back in it
 						}
 						if conflict(last) && !slices.ContainsFunc(slices.Concat(events, m.takeEvents()), func(e Event) bool { return e.Name == last }) {
 							t.Errorf("nobody was told of %q", name)

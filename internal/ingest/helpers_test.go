@@ -56,6 +56,15 @@ func heavy(t *testing.T) {
 	t.Cleanup(func() { <-heavySlots })
 }
 
+// scale divides the sizes of load tests, so that the default suite does not take long.
+// -large runs them in full size.
+func scale() int {
+	if *large || slow > 1 {
+		return slow
+	}
+	return 4
+}
+
 // journal is what a test did, to print when it fails.
 type journal struct {
 	mu    sync.Mutex
@@ -364,6 +373,8 @@ type checkedLog struct {
 	// packs have been announced by this process.
 	packs map[pack.ID]bool
 	inos  map[uint64]bool // that this process has sent a Create for
+	// makers has the transactions that create the numbers.
+	makers map[uint64]metalog.TxnID
 }
 
 func (l *checkedLog) created(ino uint64) bool {
@@ -386,7 +397,7 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 		// Only before the first of a commit. A delay between them could make two segments
 		// of it, and the tests of the credit count these.
 		if in := l.m.in; in.mu.TryLock() {
-			if len(in.steps) < 500 && len(in.open) > 0 && in.open[0].id == r.ID {
+			if len(in.open) > 0 && in.open[0].id == r.ID {
 				checkReplay(in)
 			}
 			in.mu.Unlock()
@@ -400,9 +411,7 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 	l.m.mu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if isCreate(r.Ops[0]) && len(r.Ops) > 1 {
-		l.m.t.Errorf("%s does more than create a file, see txn.fits", r.ID)
-	}
+	l.checkMakers(r)
 	for _, op := range r.Ops {
 		var seen uint64
 		switch o := op.(type) {
@@ -450,6 +459,42 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 		l.m.onSubmit(&r)
 	}
 	return l.Log.Submit(r)
+}
+
+// checkMakers makes sure that nothing is on its way that names something by its number,
+// while it is not known whether that was created as ours (see makers).
+func (l *checkedLog) checkMakers(r metalog.Request) {
+	if l.m.mem == nil {
+		return
+	}
+	for _, op := range r.Ops {
+		if c, ok := op.(*metalog.Create); ok {
+			l.makers[c.Inode.Ino] = r.ID
+		}
+	}
+	for _, op := range r.Ops {
+		var uses []uint64
+		switch o := op.(type) {
+		case *metalog.Create:
+			uses = []uint64{o.Inode.Parent}
+		case *metalog.Write:
+			uses = []uint64{o.Ino, o.Parent}
+		case *metalog.SetAttr:
+			uses = []uint64{o.Ino}
+		case *metalog.Rename:
+			uses = []uint64{o.Ino, o.Parent}
+			if o.ReplaceSeen == 0 { // or else only a file with that content is replaced
+				uses = append(uses, o.Replace)
+			}
+		case *metalog.Remove:
+			uses = []uint64{o.Ino}
+		}
+		for _, ino := range uses {
+			if by, ok := l.makers[ino]; ok && by != r.ID && !l.known(by) {
+				l.m.t.Errorf("%s has %T of %d, but %s, which creates %d, has no outcome yet", r.ID, op, uses[0], by, ino)
+			}
+		}
+	}
 }
 
 // known reports whether the outcome of id is stored.
@@ -860,7 +905,7 @@ func (m *machine) start(g *gate) error {
 		return err
 	}
 	m.reader = &chunkReader{b: m.b.Backend, st: m.st}
-	checked := &checkedLog{Log: l, m: m, sent: map[metalog.TxnID]bool{}, made: map[uint64]metalog.TxnID{}, packs: map[pack.ID]bool{}, inos: map[uint64]bool{}}
+	checked := &checkedLog{Log: l, m: m, sent: map[metalog.TxnID]bool{}, made: map[uint64]metalog.TxnID{}, packs: map[pack.ID]bool{}, inos: map[uint64]bool{}, makers: map[uint64]metalog.TxnID{}}
 	for _, r := range m.wal.Live() {
 		if r.Type == recIntent { // whatever is known of them
 			b, err := m.wal.Read(r.Location)
@@ -1238,6 +1283,15 @@ func (m *machine) walk(same func() bool) tree {
 			s, err := m.in.Lookup(bg, dir, name)
 			if !same() {
 				return
+			}
+			if _, pending := over[name]; !pending && errors.Is(err, ErrNotExist) {
+				m.in.mu.Lock()
+				n := m.in.nodes[ino]
+				isOurs := n != nil && n.created() || m.in.logIno(ino) != ino
+				m.in.mu.Unlock()
+				if isOurs { // it has a number that still leads to ours, which may be deleted already, see child
+					continue
+				}
 			}
 			if err != nil || s.Name != name || s.Ino != m.in.callerIno(ino) {
 				m.t.Fatalf("lookup %q: %+v, %v; listed as %d", name, s, err, ino)
