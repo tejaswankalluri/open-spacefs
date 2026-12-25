@@ -395,6 +395,22 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   a way out of `ErrHistory`, an alarm that all machines obey, compaction. **Off by default**;
   the conditions are B1-B5, T6-D17, a 21-day test drive with 3 machines and a dry run on the
   real drive.
+  Step 1, done 2026-12-26 (8f6b478), reviewed: `ospacefs cleanup NAME` shows what a drive takes
+  and what is left over; a mounted drive makes a checkpoint for it first. Tried on R2.
+  Step 2 (t6-13-delete, t6-13-cmd), not merged: lease, alarm, deletion of all kinds of packs, the
+  switch per drive. Measured with a moved clock for a drive that is mounted every day: a deleted
+  file is gone after 15 to 16 days, 8 to 9 above the size limit, `--now` can free it after 3 to 4.
+  **Small files (in the log) and packs shared with files that are kept are not freed by that.**
+  So also in this task: old log segments (the Truncator) behind the same switch, and compaction of
+  half-empty packs (t6-13-compact).
+  Small things of `cleanup`, later: no time limit for the whole sweep; leftover v1/v2 blocks are not
+  in the total; if ROOT can't be written it takes 86 s and gives an unfitting reason; it doesn't
+  say that it waits for a checkpoint; `--seen` accepts an ID that doesn't exist.
+- [ ] T6-42 Desktop app with Wails v3. **Wanted by the owner 2026-12-26.** For people who don't use a
+  terminal; it wraps the CLI. One repository, two projects: `desktop/` has a go.mod of its own, so
+  that who installs the CLI gets nothing of Wails (a test checks it). First version: setup screen
+  for R2 or S3, home page with the drives and their size, new drive, mount, unmount, open folder,
+  sync, menu in the top bar, dark and light. Clean, minimal, modern. Branch t6-desktop.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → Done 2026-12-25 and removed again the same day (T6-17): the owner decided that old drives
   are not migrated. The code is in the history, last in 99ef54b (`internal/importer/`).
@@ -833,6 +849,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   tests found three that depended on timing or order, all with Go 1.26 too: `TestDiskFaultsPassThrough`
   and `TestReadReleased` are repaired; `twoFolders` (`TestFoldAsSent`)
   as well (0daa698).
+- [ ] T6-D42 `unmount` once said that the daemon was still running (exit code 1), although it had
+  uploaded everything and ended (TestV3CrashCreate/after_24, 1 of 4 runs, 2026-12-26). Perhaps two
+  looks at /proc in `internal/daemonctl` that disagree while the process ends. Nothing is lost.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
