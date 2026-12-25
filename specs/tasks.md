@@ -408,7 +408,7 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [x] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
   Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
   `mount`, with status, sync and forget. Before real files are copied to a v3 drive:
-  `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
+  `rescue`, `changes`, `cleanup`, a 1-hour soak and the live run. Old drives go on as they
   are.
   **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
   daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
@@ -427,7 +427,7 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   copied bucket needs `forget` first.
   → **Daemon merged 2026-12-25** (e8d3fcd), reviewed: the first version of v3 to try, on Linux, with
   files that also exist elsewhere. Soak: 20 minutes, two computers, 53 kills, network cuts, no wrong
-  file. Follow-ups in T6-D37. Still to come before real files: 12-hour soak, `rescue`,
+  file. Follow-ups in T6-D37. Still to come before real files: 1-hour soak, `rescue`,
   `changes`, `cleanup`, T6-D35.
 - [ ] T6-17 Remove what v3 replaces. **Approved by the owner 2026-12-25.** In two parts:
   1. → **Done 2026-12-25:** `internal/importer` and its texts, 10,000 lines. The fence, which
@@ -780,8 +780,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      kernels before 6.15. Delete trydrive when nothing uses it.
   7. The review findings under T6-16 that can wait.
   8. → **Done 2026-12-25** (f126c61, db682b8): the bucket is on disk, about 4 GB in 12 hours. From
-     3 hours on it compares the memory of one daemon in the last hour with the second. First 12-hour
-     run: begun 2026-12-25 23:45. It does not see a leak below about 8 MB an hour, and only logs the
+     3 hours on it compares the memory of one daemon in the last hour with the second.
+     **Owner, 2026-12-25: no 12-hour runs, to spare the SSD; one hour at most.** So the memory over many
+     hours stays untested; look at it in daily use. The run begun at 23:45 was stopped after 13 minutes
+     without a failure. It does not see a leak below about 8 MB an hour, and only logs the
      open cache files, 2 to 3 more with each start (T6-D38).
 - [ ] T6-D38 Follow-ups for the fast reading (T6-D33) from its review, none loses data:
   1. The short last chunk of a large file counts as a small file: reading the start and end of
