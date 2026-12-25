@@ -53,7 +53,7 @@ func TestCommitIntoGap(t *testing.T) {
 		"at once":                func(*testing.T, *faulty, *machine) {},
 		"after a cheap catch-up": func(t *testing.T, _ *faulty, m *machine) { m.sync() },
 		"after ErrGap": func(t *testing.T, _ *faulty, m *machine) {
-			clock.off.Add(int64(RootMaxAge))
+			clock.off.Add(int64(listMaxAge))
 			wantErr(t, m.l.CatchUp(t.Context()), ErrGap)
 		},
 		"after reading ahead": func(t *testing.T, _ *faulty, m *machine) {
@@ -266,7 +266,7 @@ func TestStuckIsCheap(t *testing.T) {
 			w.do(newFile(RootIno, "f", "x"))
 			m.sync()
 			stick(t, f, w)
-			clock.off.Add(int64(RootMaxAge))
+			clock.off.Add(int64(listMaxAge))
 			f.lists.Store(0)
 			f.gets.Store(0)
 			const polls = 100

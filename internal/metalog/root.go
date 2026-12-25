@@ -28,6 +28,11 @@ const (
 	// ServerTime trusts neither. S3 servers usually refuse requests that were
 	// signed with a clock that is further off.
 	MaxClockError = 15 * time.Minute
+	// rootSettled is how long ROOT must have said something before all Logs know it,
+	// for what cannot be undone. That is twice the longest time that any build in use
+	// trusts a ROOT. The first ones did so for an hour, so this does not become less
+	// with RootMaxAge.
+	rootSettled = 2 * time.Hour
 	// backwards is how much earlier an answer may seem than the one before it.
 	// Not all servers behind one address have the same time.
 	backwards = time.Minute
@@ -137,14 +142,15 @@ func (r *StoredRoot) MayTruncate(earlier *StoredRoot, local time.Time) error {
 	if seen.IsZero() {
 		return fmt.Errorf("%w: the server did not say when it stored root", ErrClock)
 	}
-	if now.Sub(seen) < 2*RootMaxAge {
+	if now.Sub(seen) < rootSettled {
 		return fmt.Errorf("%w: the floor %d is only known to be in root since %v, it is %v", ErrTooEarly, r.LogFloor, seen, now)
 	}
 	return nil
 }
 
 // rootFile is the stored document. The checksum covers the format number and
-// the exact bytes of Body, and every later format keeps these four fields.
+// the exact bytes of Body. Every later format keeps these four fields as they are,
+// so that a build can tell a newer ROOT, where it has to stop, from a damaged one.
 type rootFile struct {
 	Magic  string          `json:"magic"`
 	Format int             `json:"format"`
