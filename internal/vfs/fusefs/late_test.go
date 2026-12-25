@@ -79,30 +79,44 @@ func TestLateAnswer(t *testing.T) {
 	ok(t, os.Mkdir(m.path("d"), 0o755))
 	d, err := m.d.Resolve(context.Background(), "d")
 	ok(t, err)
+	folder := fuseops.InodeID(d.ID)
+	// match looks at what is asked about as well, as other programs may ask for something
+	// at the same time.
 	asks := map[string]struct {
-		match func(op any) bool
+		match func(op any, id fuseops.InodeID, name string) bool
 		ask   func(name string) error
 	}{
 		"listing": {
-			func(op any) bool { _, ok := op.(*fuseops.ReadDirPlusOp); return ok },
+			func(op any, _ fuseops.InodeID, _ string) bool {
+				o, ok := op.(*fuseops.ReadDirPlusOp)
+				return ok && o.Inode == folder
+			},
 			func(string) error { _, err := list(m.path("d")); return err },
 		},
 		"lookup": {
-			func(op any) bool { _, ok := op.(*fuseops.LookUpInodeOp); return ok },
+			func(op any, _ fuseops.InodeID, name string) bool {
+				o, ok := op.(*fuseops.LookUpInodeOp)
+				return ok && o.Parent == folder && o.Name == name
+			},
 			func(name string) error { _, err := os.Lstat(m.path(name)); return err },
 		},
 		"attributes": {
-			func(op any) bool {
-				switch op.(type) {
-				case *fuseops.GetInodeAttributesOp, *fuseops.LookUpInodeOp: // it can ask in either way
-					return true
+			func(op any, id fuseops.InodeID, name string) bool {
+				switch o := op.(type) { // it can ask in either way
+				case *fuseops.GetInodeAttributesOp:
+					return o.Inode == id
+				case *fuseops.LookUpInodeOp:
+					return o.Parent == folder && o.Name == name
 				}
 				return false
 			},
 			func(name string) error { _, err := os.Lstat(m.path(name)); return err },
 		},
 		"create": { // for a name of which the kernel believes that it is free
-			func(op any) bool { _, ok := op.(*fuseops.CreateFileOp); return ok },
+			func(op any, _ fuseops.InodeID, name string) bool {
+				o, ok := op.(*fuseops.CreateFileOp)
+				return ok && o.Parent == folder && o.Name == name
+			},
 			func(name string) error {
 				f, err := os.OpenFile(m.path(name), os.O_CREATE|os.O_RDWR, 0o644)
 				if err == nil {
@@ -141,7 +155,8 @@ func TestLateAnswer(t *testing.T) {
 					default: // so that only the open file knows the inode
 						ok(t, m.fs.inval.kernel.InvalidateEntry(fuseops.InodeID(d.ID), path.Base(name)))
 					}
-					wait, release := h.next(t, a.match)
+					base := path.Base(name)
+					wait, release := h.next(t, func(op any) bool { return a.match(op, fuseops.InodeID(id.ID), base) })
 					done := make(chan error, 1)
 					go func() { done <- a.ask(name) }()
 					wait()
