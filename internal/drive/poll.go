@@ -293,7 +293,7 @@ func (d *Drive) keeper() {
 	const least = 250 * time.Millisecond
 	for {
 		d.mu.Lock()
-		busy := len(d.dirty) > 0 || d.places.n > 0 || d.unsure
+		busy := len(d.dirty) > 0 || d.places.n > 0 || d.unsure || len(d.leftover) > 0
 		d.mu.Unlock()
 		if !busy {
 			select {
@@ -303,6 +303,7 @@ func (d *Drive) keeper() {
 			}
 		}
 		start := time.Now()
+		d.closeLeftover()
 		if e := d.current(); e != nil {
 			ctx, cancel := context.WithTimeout(e.ctx, 30*time.Second)
 			d.settle(ctx, e)
@@ -426,11 +427,12 @@ func (d *Drive) renumber(n *node, to uint64) {
 	}
 	c := d.around(from)
 	d.mu.Lock()
-	d.move(n, to)
+	out := d.move(n, to)
 	if n.typ == metalog.TypeDir {
 		d.newParent(from, to)
 	}
 	d.mu.Unlock()
+	d.tell(out)
 	c.inode(to, true)
 	d.changed(c)
 }

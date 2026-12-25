@@ -461,7 +461,10 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 	case *fuseops.SyncFSOp:
 		return d.Sync(ctx)
 	case *fuseops.FlushFileOp:
-		return nil // what was written is in the write log
+		if h, err := fs.file(op.Handle); err == nil {
+			return h.Err() // else what was written is in the write log
+		}
+		return nil
 	case *fuseops.ReleaseFileHandleOp:
 		return fs.release(op.Handle)
 

@@ -123,6 +123,11 @@ func boot(t testing.TB, c Config) *machine {
 		if n := m.conflicts(); n > 0 && alone(t) {
 			t.Errorf("%d conflicts, and there is only one machine", n)
 		}
+		m.Drive.mu.Lock()
+		if n := m.Drive.retired; n > 0 && alone(t) {
+			t.Errorf("%d IDs were given up, and there is only one machine", n)
+		}
+		m.Drive.mu.Unlock()
 		m.log.mu.Lock()
 		m.log.t = nil
 		m.log.mu.Unlock()
@@ -340,8 +345,13 @@ func diffTrees(a, b map[string]string) string {
 // eventually waits until f returns nil.
 func eventually(t testing.TB, what string, f func() error) {
 	t.Helper()
+	within(t, 20*time.Second, what, f)
+}
+
+func within(t testing.TB, d time.Duration, what string, f func() error) {
+	t.Helper()
 	var err error
-	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		if err = f(); err == nil {
 			return
 		}
@@ -366,7 +376,12 @@ func (m *machine) atRest() {
 // settled waits until nothing is local any more, also of files that are open.
 func (m *machine) settled() {
 	m.t.Helper()
-	eventually(m.t, "settled", func() error {
+	m.settledIn(20 * time.Second)
+}
+
+func (m *machine) settledIn(d time.Duration) {
+	m.t.Helper()
+	within(m.t, d, "settled", func() error {
 		m.Drive.mu.Lock()
 		defer m.Drive.mu.Unlock()
 		if len(m.dirty) != 0 || m.places.n != 0 || m.unsure {

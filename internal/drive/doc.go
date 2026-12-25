@@ -112,10 +112,16 @@
 // can be merged with one of the same name. It says so (onNumber), and the ID moves to
 // the new number. For a folder all names in it are reported as changed then.
 //
-// Should a caller have looked up the new number just before that, there are two IDs
-// for one file for a while. Both work, and hear of what is written through the other
-// (tellTwins). Nothing about them may be cached (Attr.Cache). If the file is removed
-// here, only one of them keeps the content for the handles that are open.
+// A file never has two IDs, as what programs have seen of it must be known in one place.
+// So before a name is given out that leads to a conflict copy, the open file that has
+// become the copy is brought there (come), and the name gets its ID. Seldom somebody is
+// faster: the copy, or something new that got another number, was looked up just before.
+// Then the ID that was looked up is retired: each call with it or its handles fails with
+// ErrStale, and the next Lookup finds the other one. What was written through it stays.
+// This needs a second machine, or a state folder that was copied.
+//
+// A folder can have two IDs for a while. Both work, and nothing about them may be cached
+// (Attr.Cache).
 //
 // # What is touched
 //
@@ -281,6 +287,9 @@
 //     writes exactly where the file ended before another machine made it longer,
 //     writes at the end instead. One that opens a file without, and switches it on,
 //     appends where the kernel believes the end to be.
+//   - A program that has mapped a file (mmap) which becomes a conflict copy, and whose ID
+//     is retired then, see "Numbers", loses what it writes to the mapping after that.
+//     msync says so, but not a program that never calls it and has closed the file.
 //   - Two machines that use one database file at the same time, as with SQLite, get
 //     conflict copies. There are no locks between machines.
 //   - A folder without a log-id, of a build before this one, whose database is lost

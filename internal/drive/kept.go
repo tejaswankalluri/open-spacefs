@@ -147,6 +147,7 @@ func (k *kept) read(s *source, p []byte, off int64) error {
 // content is copied to where the removal does not reach it. Until done is called,
 // which says whether the file was removed, nobody can use the file.
 func (d *Drive) keepOpen(ctx context.Context, e *engine, ino uint64) (done func(bool), err error) {
+	d.come(info{ino: ino})
 	d.mu.Lock()
 	n := d.inos[ino]
 	if n == nil {

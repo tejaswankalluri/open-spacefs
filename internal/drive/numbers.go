@@ -112,8 +112,9 @@ func (d *Drive) onNumber(from, to uint64) {
 	d.mu.Lock()
 	var ns []*node
 	d.each(from, func(n *node) { ns = append(ns, n) })
+	var out []Change
 	for _, n := range ns {
-		d.move(n, to)
+		out = append(out, d.move(n, to)...)
 	}
 	d.newParent(from, to)
 	for _, f := range slices.Clone(d.copies[from]) { // or it would be sent to the old number
@@ -125,6 +126,7 @@ func (d *Drive) onNumber(from, to uint64) {
 	}
 	d.moves.Add(1)
 	d.mu.Unlock()
+	d.tell(out)
 	c.inode(to, true)
 	d.changed(c)
 }

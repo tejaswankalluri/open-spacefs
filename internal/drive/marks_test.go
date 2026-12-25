@@ -161,7 +161,11 @@ func TestMergeMany(t *testing.T) {
 	began := time.Now()
 	m.flush()
 	t.Logf("%d folders in %v", n, time.Since(began))
-	m.settled()
+	// The keeper rests 20 times as long as it has worked, so with a busy processor the
+	// second look at so many files comes late.
+	began = time.Now()
+	m.settledIn(2 * time.Minute)
+	t.Logf("settled after %v", time.Since(began))
 	ok(t, o.ask())
 	tree := o.tree()
 	eq(t, "files and folders", len(tree), 9*n)
