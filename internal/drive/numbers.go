@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"slices"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -102,7 +103,6 @@ func (d *Drive) onNumber(from, to uint64) {
 	d.mu.Lock()
 	again := d.renamed[from] == to
 	d.renamed[from] = to
-	n := d.inos[from]
 	d.mu.Unlock()
 	if again {
 		return
@@ -110,13 +110,19 @@ func (d *Drive) onNumber(from, to uint64) {
 	d.touchIno(to)
 	c := d.around(from)
 	d.mu.Lock()
-	if n == nil {
-		n = d.inos[from] // it may have been made just now
-	}
-	if n != nil {
+	var ns []*node
+	d.each(from, func(n *node) { ns = append(ns, n) })
+	for _, n := range ns {
 		d.move(n, to)
 	}
 	d.newParent(from, to)
+	for _, f := range slices.Clone(d.copies[from]) { // or it would be sent to the old number
+		d.goOn(f, to)
+		if own := f.own.Load(); own != nil && own.ino == from {
+			f.own.Store(&landing{own.version, to})
+			f.news.Add(1)
+		}
+	}
 	d.moves.Add(1)
 	d.mu.Unlock()
 	c.inode(to, true)

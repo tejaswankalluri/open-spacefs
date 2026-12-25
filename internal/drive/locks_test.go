@@ -23,7 +23,7 @@ var underLock = strings.Fields(`
 	metalog.NewIno d.wg.Go d.version.Add d.moves.Add d.moves.Load ctx.Value ctx.Value(movesKey{}).
 	n.file.stale.Store o.file.stale.Store f.own.Load f.own.Store f.news.Add
 	held Classify isNewer notOurs kick
-	d.now d.still d.each d.unlink d.know d.drop d.move d.attr d.giveLocked d.holdLocked d.emit d.newParent
+	d.now d.still d.each d.unlink d.know d.drop d.move d.attr d.giveLocked d.holdLocked d.emit d.newParent d.goOn
 	n.tell n.maybeEnd n.wrote f.n.maybeEnd f.n.wrote l.note c.inode c.place
 	fn
 	emit

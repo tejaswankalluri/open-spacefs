@@ -131,16 +131,33 @@ func (d *Drive) onLanded(l ingest.Landing) {
 	d.told[l.Ver] = true
 	fs := slices.Clone(d.copies[l.Ino])
 	d.each(l.Ino, func(n *node) {
-		if n.file != nil && !slices.Contains(fs, n.file) {
-			fs = append(fs, n.file)
+		// One that goes on elsewhere has nothing to do with this number any more, even if
+		// its node is still here.
+		if f := n.file; f != nil && f.goes == 0 {
+			fs = append(fs, f)
 		}
 	})
 	for _, f := range fs {
-		if l.Now != l.Ino && l.Now != 0 && !slices.Contains(d.copies[l.Now], f) {
-			d.copies[l.Now] = append(d.copies[l.Now], f)
+		if l.Now != l.Ino && l.Now != 0 {
+			d.goOn(f, l.Now)
 		}
 		f.own.Store(&landing{version{l.Ver, l.Content}, l.Now})
 		f.news.Add(1)
+	}
+}
+
+// goOn notes that f goes on with a conflict copy, or with none if ino is 0. It is about
+// one file at a time: what lands for another one must not count for it. d.mu is held.
+func (d *Drive) goOn(f *file, ino uint64) {
+	if f.goes != 0 {
+		if fs := slices.DeleteFunc(d.copies[f.goes], func(o *file) bool { return o == f }); len(fs) > 0 {
+			d.copies[f.goes] = fs
+		} else {
+			delete(d.copies, f.goes)
+		}
+	}
+	if f.goes = ino; ino != 0 {
+		d.copies[ino] = append(d.copies[ino], f)
 	}
 }
 

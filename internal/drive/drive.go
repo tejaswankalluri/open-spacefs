@@ -168,7 +168,8 @@ type Drive struct {
 	unsure bool // everything
 	// streams are those of our own transactions.
 	streams map[metalog.ID]bool
-	// copies are conflict copies of open files that go on with them, see onLanded.
+	// copies are the open files that go on with a conflict copy, by its number, as long as
+	// their nodes are not there, see goOn.
 	copies map[uint64][]*file
 	// renamed has the numbers that onNumber was told of.
 	renamed map[uint64]uint64

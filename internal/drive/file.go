@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +19,9 @@ type file struct {
 	n *node
 	// Guarded by Drive.mu. The file is gone from the node once refs is 0.
 	refs, writers int
+	// goes is the number of the conflict copy with which it goes on, until its node is
+	// there too. Also guarded by Drive.mu. See Drive.copies.
+	goes uint64
 
 	// stale: the content in the log has changed since it was loaded.
 	stale atomic.Bool
@@ -137,13 +139,7 @@ func (d *Drive) unhold(f *file, writer bool) {
 	if last {
 		f.n.file = nil
 		d.drop(f.n)
-		for i, c := range d.copies {
-			if c = slices.DeleteFunc(c, func(o *file) bool { return o == f }); len(c) > 0 {
-				d.copies[i] = c
-			} else {
-				delete(d.copies, i)
-			}
-		}
+		d.goOn(f, 0)
 	}
 	d.mu.Unlock()
 	if !written && !last {

@@ -790,3 +790,70 @@ func TestTwoIDs(t *testing.T) {
 	})
 	ok(t, h2.Close())
 }
+
+// TestCopyOfCopy has the file of a program become a conflict copy twice. Then another
+// program opens the first copy by its name and saves it. The first program has to stay in
+// the second copy.
+func TestCopyOfCopy(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &noCommit{Backend: b}
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
+	ok(t, o.put("x", "version 0"))
+	o.flush()
+	ok(t, m.ask())
+	h, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h.Close()
+	write := func(h *Handle, s string) {
+		t.Helper()
+		_, err := h.WriteAt(bg, []byte(s), 0)
+		ok(t, err)
+	}
+	other := func(p, s string) {
+		t.Helper()
+		ok(t, o.ask())
+		ok(t, o.put(p, s))
+		o.flush()
+	}
+	f.down.Store(true)
+	write(h, "one")
+	other("x", "THEIRS IN X")
+	f.down.Store(false)
+	m.flush()
+	m.settled()
+	first := ""
+	for p := range m.tree() {
+		if p != "x" {
+			first = p
+		}
+	}
+	f.down.Store(true)
+	write(h, "two")
+	other(first, "THEIRS IN THE COPY")
+	m.reopen()
+	f.down.Store(false)
+	m.flush()
+	m.settled()
+	// Not m.tree(): that would count as read.
+	h2, err := m.open(first, Flags{Write: true})
+	ok(t, err)
+	write(h2, "h2")
+	ok(t, h2.Close())
+	m.flush()
+	m.settled()
+
+	write(h, "tre")
+	s, err := readAll(h)
+	ok(t, err)
+	if s != "tresion 0" {
+		t.Errorf("the program sees %q, want %q", s, "tresion 0")
+	}
+	ok(t, h.Sync(bg))
+	m.flush()
+	tree := m.tree()
+	t.Logf("%q", tree)
+	if !strings.HasSuffix(tree[first], "h2EIRS IN THE COPY") {
+		t.Errorf("the first copy has %q", tree[first])
+	}
+}

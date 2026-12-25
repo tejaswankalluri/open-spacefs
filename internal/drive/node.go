@@ -307,6 +307,9 @@ func (d *Drive) move(n *node, to uint64) {
 	}
 	d.unlink(n)
 	n.ino = to
+	if n.file != nil && n.file.goes == to {
+		d.goOn(n.file, 0)
+	}
 	if o := d.inos[to]; o != nil {
 		o.twin, n.twin = true, true
 		d.twins[to] = append(d.twins[to], n)
