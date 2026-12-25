@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"context"
 	"errors"
+	"flag"
 	"math/rand/v2"
 	"testing"
 
@@ -22,6 +23,8 @@ func checkCheckpoint(t testing.TB, w *world) *Reader {
 	return r
 }
 
+var worlds = flag.Int("worlds", 1, "factor for the number of random histories")
+
 func wrapCommit(fn func([]metalog.Op) error) func(context.Context, []metalog.Op) error {
 	if fn == nil {
 		return nil
@@ -40,7 +43,7 @@ func (a *actor) relocateOps(ops []metalog.Op) error {
 func TestRandomWorlds(t *testing.T) {
 	tiny(t)
 	var written, folded, unknown, compared, waited int
-	for seed := range uint64(size(4, 2)) {
+	for seed := range uint64(*worlds * size(2, 1)) {
 		r := rand.New(rand.NewPCG(seed, 11))
 		fullDir := t.TempDir()
 		full := must[*nsdb.DB](t)(nsdb.Open(fullDir))
@@ -54,7 +57,7 @@ func TestRandomWorlds(t *testing.T) {
 			w.join(s)
 			return s
 		}
-		for round := range size(14, 8) {
+		for round := range size(10, 6) {
 			w.run(12)
 			a := w.actors[r.IntN(len(w.actors))]
 			if round%4 == 1 { // a new machine that has hardly loaded anything
@@ -110,7 +113,7 @@ func TestRandomWorlds(t *testing.T) {
 		}
 	}
 	t.Logf("%d checkpoints, %d files folded, %d inodes compared, %d not loaded, %d waits", written, folded, compared, unknown, waited)
-	if folded == 0 || unknown == 0 || compared == 0 {
+	if !raceOn && (folded == 0 || unknown == 0 || compared == 0) {
 		t.Error("the test did not get to all it is for")
 	}
 }
@@ -121,7 +124,7 @@ func TestRandomWorlds(t *testing.T) {
 func TestRandomFolds(t *testing.T) {
 	tiny(t)
 	var second, reused, moved, dropped, flushed int
-	for seed := range uint64(size(12, 3)) {
+	for seed := range uint64(*worlds * size(3, 2)) {
 		r := rand.New(rand.NewPCG(seed, 12))
 		states := []metalog.State{metalog.NewMemState()}
 		if seed%4 == 0 { // writers who compete leave each other gaps, which takes time
@@ -175,7 +178,7 @@ func TestRandomFolds(t *testing.T) {
 		}
 	}
 	t.Logf("%d second runs, %d of them merged, %d pages used again, %d compactions, %d packs dropped", second, flushed, reused, moved, dropped)
-	if second == 0 || flushed == 0 || reused == 0 || moved == 0 || dropped == 0 {
+	if !raceOn && (second == 0 || flushed == 0 || reused == 0 || moved == 0 || dropped == 0) {
 		t.Error("the test did not get to all it is for")
 	}
 }

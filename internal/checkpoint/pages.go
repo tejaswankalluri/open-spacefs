@@ -24,8 +24,12 @@ var ErrGone = errors.New("checkpoint: a pack is gone")
 const (
 	// fetchParallel is how many reads one client has on the way.
 	fetchParallel = 24
-	attempts      = 5
-	readTimeout   = 2 * time.Minute
+	// Pages that are at most maxGap apart are read together, up to maxRange. With
+	// fetchParallel reads of that size, both bound the memory a load takes.
+	maxGap      = 128 << 10
+	maxRange    = 2 << 20
+	attempts    = 5
+	readTimeout = 2 * time.Minute
 
 	// DefaultCache is how many bytes of pages a client keeps in memory.
 	DefaultCache = 32 << 20
@@ -171,7 +175,7 @@ func (c *client) fetch(ctx context.Context, refs []pack.Ref) ([][]byte, error) {
 	if len(need) == 0 {
 		return out, nil
 	}
-	plan, err := pack.Plan(need, pack.DefaultMaxGap, pack.DefaultMaxRange)
+	plan, err := pack.Plan(need, maxGap, maxRange)
 	if err != nil {
 		return nil, corrupt("%v", err)
 	}

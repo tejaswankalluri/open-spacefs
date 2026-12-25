@@ -32,7 +32,12 @@ func init() { retryDelay = time.Millisecond }
 // is only for large checkpoints.
 func tiny(t testing.TB) {
 	a, b, c, d, e, f := leafTarget, directBytes, minChanges, hotBytes, mapEvery, slackBytes
-	t.Cleanup(func() { leafTarget, directBytes, minChanges, hotBytes, mapEvery, slackBytes = a, b, c, d, e, f })
+	g, h, i := window, maxNodes, maxLeaves
+	t.Cleanup(func() {
+		leafTarget, directBytes, minChanges, hotBytes, mapEvery, slackBytes = a, b, c, d, e, f
+		window, maxNodes, maxLeaves = g, h, i
+	})
+	window, maxNodes, maxLeaves = 6, 60, 40
 	leafTarget, directBytes, minChanges, hotBytes, mapEvery, slackBytes = 400, 1500, 1500, 3000, 4, 5000
 }
 

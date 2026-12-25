@@ -1,0 +1,519 @@
+package checkpoint
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/rand/v2"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
+)
+
+func writeCheckpoint(t testing.TB, w *world) *metalog.StoredRoot {
+	t.Helper()
+	root, _, err := Write(ctx, Store{w.b, testSpace}, WriteOptions{})
+	check(t, err)
+	return root
+}
+
+// truncate raises the floor to the checkpoint and deletes all below it, as after
+// four days.
+func truncate(t testing.TB, b store.Backend) {
+	t.Helper()
+	now := time.Now().Add(-10 * 24 * time.Hour)
+	if at := loadRoot(t, b).LogFloorAt; at > 0 {
+		now = time.UnixMilli(at)
+	}
+	o := TruncateOptions{Delete: true, ServerTime: func(context.Context) (time.Time, error) { return now, nil }}
+	for range 4 {
+		now = now.Add(metalog.TruncateGrace + time.Minute)
+		must[TruncatePlan](t)(Truncate(ctx, Store{b, testSpace}, o))
+	}
+	root := loadRoot(t, b)
+	objs := must[[]store.ObjectInfo](t)(b.ListAfter(ctx, metalog.LogPrefix(testSpace), "", 1))
+	if root.LogFloor != root.Checkpoint.Seq || len(objs) > 0 && objs[0].Key < metalog.SegmentKey(testSpace, root.LogFloor) {
+		t.Fatalf("not truncated: %+v", root.Root)
+	}
+}
+
+// same fails if a state, after loading everything, is not what the log says.
+func same(t testing.TB, s *State, dir string, want *metalog.MemState) {
+	t.Helper()
+	loadSome(t, rand.New(rand.NewPCG(1, 1)), s, -1)
+	check(t, s.Check(ctx))
+	if dbDigest(t, s.DB, dir) != want.Digest() {
+		t.Fatal("the state differs from the log")
+	}
+}
+
+func catchUp(t testing.TB, s *State, b store.Backend) {
+	t.Helper()
+	l := must[*metalog.Log](t)(metalog.Open(ctx, metalog.Config{Backend: b, Space: testSpace, Host: "h", State: s}))
+	check(t, l.CatchUp(ctx))
+	check(t, l.Close(ctx))
+}
+
+func TestOpenAgain(t *testing.T) {
+	tiny(t)
+	w := newWorld(t, 21, metalog.NewMemState())
+	mem := w.actors[0].st.(*metalog.MemState)
+	w.run(80)
+	dir := t.TempDir()
+	open := func() *State { return must[*State](t)(Open(ctx, Config{Store: Store{w.b, testSpace}, Dir: dir})) }
+
+	// Without a checkpoint all comes from the log.
+	s := open()
+	catchUp(t, s, w.b)
+	same(t, s, dir, mem)
+	if s.source() != nil {
+		t.Error("there is a checkpoint")
+	}
+	check(t, s.Close())
+
+	// A state that is a bit older applies the log, and keeps what it had loaded.
+	w.run(20)
+	writeCheckpoint(t, w)
+	w.run(20)
+	s = open()
+	if pos := must[metalog.Position](t)(s.Position(ctx)); pos.Seq != loadRoot(t, w.b).Checkpoint.Seq {
+		t.Errorf("at %d after Open", pos.Seq)
+	}
+	if _, err := s.DB.ReadDir(ctx, metalog.RootIno, "", 1); err != nil {
+		t.Errorf("a folder was unloaded: %v", err)
+	}
+	catchUp(t, s, w.b)
+	same(t, s, dir, mem)
+	check(t, s.Close())
+
+	// One that is behind the truncated log starts from the checkpoint.
+	w.run(40)
+	writeCheckpoint(t, w)
+	truncate(t, w.b)
+	s = open()
+	if pos := must[metalog.Position](t)(s.Position(ctx)); pos.Seq != loadRoot(t, w.b).Checkpoint.Seq {
+		t.Errorf("at %d after Open", pos.Seq)
+	}
+	w.run(10)
+	catchUp(t, s, w.b)
+	same(t, s, dir, mem)
+	check(t, s.Close())
+
+	// And one that belongs to another space is refused, and not replaced.
+	other := newWorld(t, 22, metalog.NewMemState())
+	other.run(10)
+	writeCheckpoint(t, other)
+	_, err := Open(ctx, Config{Store: Store{other.b, testSpace}, Dir: dir})
+	wantErr(t, err, metalog.ErrForked)
+	s = open()
+	same(t, s, dir, mem)
+	check(t, s.Close())
+}
+
+// TestReload: a machine sleeps while the log is truncated. It loads the
+// checkpoint, and a transaction whose outcome it does not know is found there.
+func TestReload(t *testing.T) {
+	tiny(t)
+	w := newWorld(t, 23, metalog.NewMemState())
+	w.run(60)
+	writeCheckpoint(t, w)
+	dir := t.TempDir()
+	s := openState(t, w.b, dir)
+
+	// It sends two transactions. One lands, but it does not hear of it.
+	sleeper := &flaky{Backend: w.b}
+	cfg := metalog.Config{Backend: sleeper, Space: testSpace, Host: "s", State: s}
+	l := must[*metalog.Log](t)(metalog.Open(ctx, cfg))
+	check(t, l.CatchUp(ctx))
+	stream := metalog.NewID()
+	mkdir := func(n uint64) metalog.Request {
+		return metalog.Request{ID: metalog.TxnID{Stream: stream, N: n}, Ops: []metalog.Op{&metalog.Create{
+			Inode: metalog.Inode{Ino: 1000 + n, Parent: metalog.RootIno, Name: fmt.Sprintf("upload-%d", n), Type: metalog.TypeDir},
+		}}}
+	}
+	landed, open := mkdir(1), mkdir(2)
+	check(t, l.Close(ctx))
+	_, err := w.actors[0].l.Commit(ctx, landed) // the same request, as the store saw it
+	check(t, err)
+
+	w.run(60)
+	writeCheckpoint(t, w)
+	truncate(t, w.b)
+	w.run(10)
+
+	l, err = metalog.Open(ctx, cfg)
+	if err == nil {
+		err = l.CatchUp(ctx)
+		check(t, l.Close(ctx))
+	}
+	wantErr(t, err, metalog.ErrNeedCheckpoint)
+	if Recovery(err) != Reload {
+		t.Fatal("no reload")
+	}
+	check(t, s.Reload(ctx))
+	l = must[*metalog.Log](t)(metalog.Open(ctx, cfg))
+	defer l.Close(ctx)
+	for _, r := range []metalog.Request{landed, open} {
+		r.Resubmit = true
+		res := must[metalog.Result](t)(l.Commit(ctx, r))
+		if res.Duplicate != (r.ID.N == 1) {
+			t.Errorf("transaction %d: %+v", r.ID.N, res)
+		}
+	}
+	for n := range 2 {
+		if e := must[nsdb.Entry](t)(s.Lookup(ctx, metalog.RootIno, fmt.Sprintf("upload-%d", n+1))); e.Ino != uint64(1001+n) {
+			t.Errorf("entry is %+v", e)
+		}
+	}
+	w.run(0)
+	same(t, s, dir, w.actors[0].st.(*metalog.MemState))
+}
+
+// TestRebuild: a damaged database is replaced from the checkpoint and the log.
+func TestRebuild(t *testing.T) {
+	tiny(t)
+	w := memWorld(t, 24)
+	dir := t.TempDir()
+	cfg := Config{Store: Store{w.b, testSpace}, Dir: dir}
+	s := must[*State](t)(Open(ctx, cfg))
+	catchUp(t, s, w.b)
+	loadSome(t, w.r, s, 5)
+	check(t, s.Condemn(ErrMismatch))
+	_, err := s.Checkpoint(ctx, nil)
+	if Recovery(err) != Rebuild {
+		t.Fatalf("no rebuild after %v", err)
+	}
+	check(t, s.Close())
+	s = openState(t, w.b, dir)
+	if a := s.MovedAside(); a == nil {
+		t.Error("the old database was not moved aside")
+	}
+	catchUp(t, s, w.b)
+	same(t, s, dir, w.actors[0].st.(*metalog.MemState))
+}
+
+// TestBadSegment: an intact segment that breaks the state stops everything. It is
+// never skipped, neither by a mount nor by a checkpoint.
+func TestBadSegment(t *testing.T) {
+	w := memWorld(t, 25)
+	pos := must[metalog.Position](t)(w.actors[0].l.Position(ctx))
+	bad := &metalog.Segment{
+		Header: metalog.Header{Seq: pos.Seq + 1, Nonce: metalog.NewID(), Prev: pos.Nonce, Writer: metalog.NewID()},
+		Txns: []metalog.Txn{{ID: metalog.TxnID{Stream: metalog.NewID(), N: 1}, Records: []metalog.Record{
+			&metalog.RemoveRecord{Ino: 12345, At: metalog.Place{Parent: 1, Name: "never"}},
+		}}},
+	}
+	body := must[[]byte](t)(bad.Encode())
+	old := rootBytes(t, w.b)
+	check(t, w.b.Put(ctx, metalog.SegmentKey(testSpace, bad.Seq), bytes.NewReader(body), int64(len(body))))
+
+	_, _, err := Write(ctx, Store{w.b, testSpace}, WriteOptions{})
+	wantErr(t, err, metalog.ErrDiverged)
+	if rootBytes(t, w.b) != old {
+		t.Error("ROOT was changed")
+	}
+	dir := t.TempDir()
+	run := func() error {
+		s, l, err := Mount(ctx, Config{Store: Store{w.b, testSpace}, Dir: dir})
+		if err != nil {
+			return err
+		}
+		return errors.Join(l.Close(ctx), s.Close())
+	}
+	// A machine that has not loaded the folder in question may go on for now: for
+	// all it knows the file was there.
+	err = run()
+	for range 3 {
+		if Recovery(err) != Rebuild {
+			break
+		}
+		err = run()
+	}
+	if err != nil && Recovery(err) != Stop {
+		t.Errorf("mount says %v", err)
+	}
+}
+
+// TestOldPacksGone: the pages of the checkpoint in use are deleted.
+func TestOldPacksGone(t *testing.T) {
+	tiny(t)
+	w := memWorld(t, 26)
+	mem := w.actors[0].st.(*metalog.MemState)
+	dir := t.TempDir()
+	s := openState(t, w.b, dir)
+	s.c.most = 0 // nothing stays in memory
+	old := s.source()
+	slackBytes = 0
+	for range 12 {
+		w.run(30)
+		writeCheckpoint(t, w)
+	}
+	in := map[string]bool{}
+	for _, k := range packsOf(openReader(t, w.b)) {
+		in[k] = true
+	}
+	n := 0
+	for _, k := range packsOf(old) {
+		if !in[k] {
+			check(t, w.b.Delete(ctx, k))
+			n++
+		}
+	}
+	if n == 0 {
+		t.Fatal("no pack was dropped")
+	}
+	// It is too old to load from the new one.
+	var err error
+	for _, dir := range w.inos {
+		if err = s.Load(ctx, []*metalog.NotLoadedError{{Ino: dir}}); err != nil {
+			break
+		}
+	}
+	wantErr(t, err, ErrBehind)
+	if Recovery(err) != Retry {
+		t.Error("that passes")
+	}
+	catchUp(t, s, w.b)
+	same(t, s, dir, mem) // finds the new one by itself
+	if s.source() == old {
+		t.Error("still on the old one")
+	}
+	// If the current one lacks a pack, that is damage.
+	check(t, w.b.Delete(ctx, pack.Key(testSpace, s.source().at.Root.Pack)))
+	_, err = Open(ctx, Config{Store: Store{w.b, testSpace}, Dir: t.TempDir()})
+	wantErr(t, err, ErrGone)
+	if Recovery(err) != Stop {
+		t.Error("there is nothing to wait for")
+	}
+}
+
+// TestBusyMount: everything at once: readers, checkpoints, newer checkpoints and
+// commits of others.
+func TestBusyMount(t *testing.T) {
+	tiny(t)
+	w := newWorld(t, 27, metalog.NewMemState())
+	w.run(150)
+	writeCheckpoint(t, w)
+	dir := t.TempDir()
+	s, l, err := Mount(ctx, Config{Store: Store{w.b, testSpace}, Dir: dir, Host: "h"})
+	check(t, err)
+	inos := append([]uint64(nil), w.inos...)
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	run := func(fn func(r *rand.Rand) error) {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(27, rand.Uint64()))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := fn(r); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	for range 4 {
+		run(func(r *rand.Rand) error {
+			_, err := s.ReadDir(ctx, inos[r.IntN(len(inos))], "", 100)
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, nsdb.ErrNotDir) {
+				err = nil
+			}
+			return err
+		})
+		run(func(r *rand.Rand) error {
+			_, err := s.Stat(ctx, inos[r.IntN(len(inos))])
+			if errors.Is(err, fs.ErrNotExist) {
+				err = nil
+			}
+			return err
+		})
+		run(func(r *rand.Rand) error { // someone who gives up
+			ctx, cancel := context.WithTimeout(ctx, time.Duration(r.IntN(300))*time.Microsecond)
+			defer cancel()
+			_, _ = s.ReadDir(ctx, inos[r.IntN(len(inos))], "", 100)
+			return nil
+		})
+	}
+	run(func(*rand.Rand) error { return l.CatchUp(ctx) })
+	run(func(*rand.Rand) error { _, err := s.Advance(ctx); return err })
+	run(func(*rand.Rand) error {
+		_, err := s.Checkpoint(ctx, nil)
+		if errors.Is(err, ErrSuperseded) || errors.Is(err, ErrNothingNew) {
+			err = nil
+		}
+		return err
+	})
+	for range size(12, 5) {
+		w.run(10)
+		if _, _, err := Write(ctx, Store{w.b, testSpace}, WriteOptions{}); err != nil && !errors.Is(err, ErrSuperseded) && !errors.Is(err, ErrNothingNew) {
+			t.Error(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	check(t, l.CatchUp(ctx))
+	same(t, s, dir, w.actors[0].st.(*metalog.MemState))
+	check(t, l.Close(ctx))
+	check(t, s.Close())
+}
+
+// TestMountRequests: a mount uses each thing it has fetched, and loads no more
+// than the top folder.
+func TestMountRequests(t *testing.T) {
+	w := memWorld(t, 28)
+	b := scaletest.Wrap(w.b)
+	n := int64(loadEnd(t, w.b) - loadRoot(t, w.b).Checkpoint.Seq)
+	s, l, err := Mount(ctx, Config{Store: Store{b, testSpace}, Dir: t.TempDir(), Host: "h"})
+	check(t, err)
+	t.Logf("%d segments after the checkpoint: %s", n, b.Snapshot())
+	if got := b.Snapshot().Requests(); got > n+8 {
+		t.Errorf("%d requests", got)
+	}
+	if got := s.Status(); got.Position-got.Checkpoint != uint64(n) || got.Records == 0 || got.LastWriter.IsZero() {
+		t.Errorf("status is %+v", got)
+	}
+	// Close stops what is read ahead.
+	b.SetAllLatency(time.Hour)
+	s.c = newClient(b, testSpace, 0)
+	s.source().c = s.c
+	s.mu.Lock()
+	s.ahead = false
+	s.mu.Unlock()
+	s.readAhead([]nsdb.Entry{{Ino: metalog.RootIno, Type: metalog.TypeDir}})
+	b.SetAllLatency(0)
+	check(t, l.Close(ctx))
+	check(t, s.Close())
+}
+
+func TestPolicy(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	p := DefaultPolicy
+	for _, c := range []struct {
+		name string
+		s    Status
+		want bool
+	}{
+		{"nothing", Status{Position: 5, Checkpoint: 5}, false},
+		{"first", Status{Position: 256}, true},
+		{"not yet", Status{Position: 255, LastCommit: now}, false},
+		{"busy, but soon after the last", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(-time.Minute), LastCommit: now}, false},
+		{"busy", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(-p.MinAge), LastCommit: now}, true},
+		{"import", Status{Position: 20, Checkpoint: 10, CheckpointAt: now, LastCommit: now, Records: p.Records}, true},
+		{"quiet", Status{Position: 42, Checkpoint: 10, CheckpointAt: now.Add(-time.Hour), LastCommit: now.Add(-p.Quiet)}, true},
+		{"not quiet", Status{Position: 42, Checkpoint: 10, CheckpointAt: now.Add(-time.Hour), LastCommit: now.Add(-time.Second)}, false},
+		{"quiet with little", Status{Position: 41, Checkpoint: 10, CheckpointAt: now.Add(-time.Hour), LastCommit: now.Add(-time.Hour)}, false},
+	} {
+		due, wait := p.Due(c.s, now, true)
+		if due != c.want || wait != 0 {
+			t.Errorf("%s: %v, %v", c.name, due, wait)
+		}
+		if due, wait = p.Due(c.s, now, false); due && (wait < p.Spread || wait > 2*p.Spread) {
+			t.Errorf("%s: another machine waits %v", c.name, wait)
+		}
+	}
+}
+
+func TestPlanTruncate(t *testing.T) {
+	now := time.UnixMilli(1766620800000)
+	root := func(ck, floor uint64, ago time.Duration) *metalog.Root {
+		r := &metalog.Root{LogFloor: floor}
+		if ck > 0 {
+			r.Checkpoint = &metalog.Checkpoint{Seq: ck}
+		}
+		if floor > 1 {
+			r.LogFloorAt = now.Add(-ago).UnixMilli()
+		}
+		return r
+	}
+	for _, c := range []struct {
+		name  string
+		root  *metalog.Root
+		stale bool
+		want  TruncatePlan
+	}{
+		{"no checkpoint", root(0, 1, 0), false, TruncatePlan{}},
+		{"first", root(9, 1, 0), false, TruncatePlan{RaiseTo: 9}},
+		{"checkpoint of the first segment", root(1, 1, 0), false, TruncatePlan{}},
+		{"too early", root(9, 5, 47*time.Hour), true, TruncatePlan{Wait: time.Hour}},
+		{"too early to raise again", root(9, 5, 47*time.Hour), false, TruncatePlan{Wait: time.Hour}},
+		{"clock is wrong", root(9, 5, -time.Hour), true, TruncatePlan{Wait: 49 * time.Hour}},
+		{"delete", root(9, 5, 48*time.Hour), true, TruncatePlan{DeleteBelow: 5}},
+		{"raise again", root(9, 5, 48*time.Hour), false, TruncatePlan{RaiseTo: 9}},
+		{"nothing new", root(9, 9, 48*time.Hour), false, TruncatePlan{}},
+	} {
+		if got := planTruncate(c.root, c.stale, now); got != c.want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	tiny(t)
+	w := memWorld(t, 29)
+	st := Store{w.b, testSpace}
+	now := time.Now().Truncate(time.Millisecond)
+	clock := func(context.Context) (time.Time, error) { return now, nil }
+	before := loadEnd(t, w.b)
+	for _, o := range []TruncateOptions{{}, {ServerTime: clock}, {Delete: true}} {
+		_, err := Truncate(ctx, st, o)
+		wantErr(t, err, ErrDeletionOff)
+	}
+	on := TruncateOptions{Delete: true, ServerTime: clock}
+
+	// A checkpoint that is damaged must not replace the log, wherever the damage is.
+	r := openReader(t, w.b)
+	run := r.tables[tInos].runs[runBase]
+	ref := run[len(run)-1].ref
+	key := pack.Key(testSpace, ref.Pack)
+	c := newClient(w.b, testSpace, 0)
+	body, _, err := c.read(ctx, key, 0, 0)
+	check(t, err)
+	bad := bytes.Clone(body)
+	bad[ref.Off] ^= 1
+	check(t, w.b.Put(ctx, key, bytes.NewReader(bad), int64(len(bad))))
+	_, err = Truncate(ctx, st, on)
+	wantErr(t, err, ErrCorrupt)
+	if loadRoot(t, w.b).LogFloor != 1 {
+		t.Fatal("the floor was raised")
+	}
+	check(t, w.b.Put(ctx, key, bytes.NewReader(body), int64(len(body))))
+
+	ck := loadRoot(t, w.b).Checkpoint.Seq
+	step := func(want TruncatePlan, left uint64) {
+		t.Helper()
+		if got := must[TruncatePlan](t)(Truncate(ctx, st, on)); got != want {
+			t.Errorf("did %+v, want %+v", got, want)
+		}
+		if n := loadEnd(t, w.b); n != left {
+			t.Errorf("%d segments left, not %d", n, left)
+		}
+	}
+	step(TruncatePlan{RaiseTo: ck}, before)
+	now = now.Add(metalog.TruncateGrace - time.Hour)
+	step(TruncatePlan{Wait: time.Hour}, before)
+	now = now.Add(time.Hour + time.Second)
+	step(TruncatePlan{DeleteBelow: ck}, before-ck+1)
+	step(TruncatePlan{}, before-ck+1)
+
+	// The rest is enough for everybody.
+	mem := w.actors[0].st.(*metalog.MemState)
+	dir := t.TempDir()
+	s := openState(t, w.b, dir)
+	catchUp(t, s, w.b)
+	same(t, s, dir, mem)
+	w.run(20)
+	writeCheckpoint(t, w)
+	check(t, openReader(t, w.b).Verify(ctx))
+}

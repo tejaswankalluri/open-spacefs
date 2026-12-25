@@ -17,6 +17,10 @@ import (
 // it.
 const warmSegments = 256
 
+// warmParallel is how many of them. A drive that was idle has fewer, see
+// DefaultPolicy, so all of them come in one round trip.
+const warmParallel = 40
+
 // Mount opens the State and the Log of a space and catches up. While the
 // checkpoint is loading it gets the segments after it, so that a mount takes three
 // round trips more or less: ROOT, the checkpoint, and what its hot part did not
@@ -118,7 +122,7 @@ func (h *heat) fetch(ctx context.Context, b store.Backend, space string, seq uin
 	}
 	objs := make([]object, min(len(list), warmSegments))
 	var g errgroup.Group
-	g.SetLimit(fetchParallel)
+	g.SetLimit(warmParallel)
 	var size int64
 	for i := range objs {
 		if size += list[i].Size; size > 32<<20 {

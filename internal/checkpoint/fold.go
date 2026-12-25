@@ -47,7 +47,7 @@ type fold struct {
 	owned   map[any]bool // streams and packs whose list was copied already
 
 	// expect has a hash for each inode that changed since the base, to compare
-	// with another state. It is zero for one that is gone.
+	// with another state. It is zero for one that is gone. It may be nil.
 	expect  map[uint64]sum
 	started map[tableID]map[string][]byte // rows of the global tables at the start
 }
@@ -725,7 +725,9 @@ func (f *fold) flush(ctx context.Context) error {
 	}
 	for ino, n := range f.nodes {
 		if n.now == nil {
-			f.expect[ino] = sum{}
+			if f.expect != nil {
+				f.expect[ino] = sum{}
+			}
 			continue
 		}
 		if n.now == n.old {
@@ -739,7 +741,9 @@ func (f *fold) flush(ctx context.Context) error {
 		te.rows++
 		h := hashRow(tEntries, r)
 		te.sum.add(h)
-		f.expect[ino] = h
+		if f.expect != nil {
+			f.expect[ino] = h
+		}
 		p := placeRow(n.now)
 		if n.old != nil && n.old.place() == n.now.place() {
 			delete(inos, p.key)

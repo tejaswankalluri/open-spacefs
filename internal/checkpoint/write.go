@@ -43,11 +43,6 @@ const (
 	batchSegments = 32
 	batchRecords  = 100_000
 
-	// maxNodes is how many inodes a fold holds before it brings them into pages,
-	// maxLeaves how many pages it keeps decoded.
-	maxNodes  = 200_000
-	maxLeaves = 8192
-
 	// mapLeaves bounds a map page. Most end earlier, see mapEvery.
 	mapLeaves = 2048
 
@@ -70,6 +65,10 @@ var (
 	// Packs whose pages are mostly out of use are emptied while all packs together
 	// have more than twice the size of the pages in use and this much.
 	slackBytes int64 = 8 << 20
+	// maxNodes is how many inodes a fold holds before it brings them into pages,
+	// maxLeaves how many pages it keeps decoded.
+	maxNodes  = 60_000
+	maxLeaves = 2048
 )
 
 // Store says where the space is.
@@ -163,6 +162,9 @@ func (w *writer) run(ctx context.Context) (*metalog.StoredRoot, error) {
 	}
 	if w.f, err = newFold(ctx, w.c, w.base, w.root.LogID); err != nil {
 		return nil, err
+	}
+	if w.o.DB == nil {
+		w.f.expect = nil // nothing to compare with
 	}
 	end, err := w.end(ctx)
 	if err != nil {

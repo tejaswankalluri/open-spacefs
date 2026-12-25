@@ -150,16 +150,17 @@ func (s *State) attach(ctx context.Context, root *metalog.StoredRoot, pos metalo
 
 // move makes r the checkpoint that is loaded from.
 func (s *State) move(ctx context.Context, r *Reader) error {
-	if err := s.DB.Rebase(ctx, r.at.Seq); err != nil {
-		return err
-	}
-	s.setSource(r)
-	return nil
-}
-
-func (s *State) setSource(r *Reader) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	err := s.DB.Rebase(ctx, r.at.Seq)
+	if err == nil {
+		s.setSource(r)
+	}
+	return err
+}
+
+// setSource needs s.mu.
+func (s *State) setSource(r *Reader) {
 	s.src = r
 	s.status.Checkpoint, s.status.CheckpointAt, s.status.Records = r.at.Seq, time.Now(), 0
 	s.status.Position = max(s.status.Position, r.at.Seq)
@@ -188,10 +189,16 @@ func (s *State) replace(ctx context.Context, r *Reader) error {
 	if err := g.Wait(); err != nil {
 		return err
 	}
-	if err := s.DB.Replace(ctx, r.top.pos, func(b *nsdb.Base) error { return fill(b, top[0], glob) }); err != nil {
+	// Loads that are under way must not see the new DB with the old checkpoint.
+	s.mu.Lock()
+	err := s.DB.Replace(ctx, r.top.pos, func(b *nsdb.Base) error { return fill(b, top[0], glob) })
+	if err == nil {
+		s.setSource(r)
+	}
+	s.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	s.setSource(r)
 	return s.loadFolder(ctx, metalog.RootIno)
 }
 
@@ -336,8 +343,7 @@ func (s *State) advance(ctx context.Context, root *metalog.StoredRoot) (bool, er
 	if err := s.DB.Rebase(ctx, ck.Seq); err != nil {
 		return false, err
 	}
-	s.src = r
-	s.status.Checkpoint, s.status.CheckpointAt, s.status.Records = ck.Seq, time.Now(), 0
+	s.setSource(r)
 	return true, nil
 }
 

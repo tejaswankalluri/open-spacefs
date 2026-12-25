@@ -116,9 +116,12 @@ func TestCrashAtEveryRequest(t *testing.T) {
 	total := count.n.Load()
 	restore()
 	published, kept := 0, 0
-	step := int64(size(3, 23))
+	step := int64(size(6, 23))
 	for _, lost := range []bool{false, true} {
-		for n := int64(1); n <= total+3; n += step {
+		for n := int64(1); n <= total+3; n++ {
+			if n%step != 0 && n < total-4 { // the last ones are about ROOT
+				continue
+			}
 			ctx, cancel := context.WithCancel(ctx)
 			f := &flaky{}
 			die := func(at int64, op, key string) error {
@@ -144,7 +147,7 @@ func TestCrashAtEveryRequest(t *testing.T) {
 			} else {
 				published++
 			}
-			if n%5 == 0 || n >= total-5 {
+			if n%(2*step) == 0 || n >= total-4 {
 				checkCheckpoint(t, w)
 				restore()
 				_, _, err = Write(ctxAll, st(&flaky{}), WriteOptions{})

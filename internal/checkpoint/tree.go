@@ -19,13 +19,13 @@ var (
 	directBytes int64 = 256 << 10
 	// The second run may grow to the larger of this size and one part of the base.
 	minChanges int64 = 1 << 20
+	// window is how many leaves are in memory at once when a whole run is read.
+	window = 256
 )
 
 const (
 	directFactor = 8
 	changesPart  = 16
-	// window is how many leaves are in memory at once when a whole run is read.
-	window = 256
 )
 
 // table is one of the sorted maps, with all that its map pages say.
@@ -154,18 +154,17 @@ func (c *client) each(ctx context.Context, t *table, lo, hi string, leaves int, 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// All ranges are fixed before anything runs.
 	base := overlap(t.runs[runBase], lo, hi)
+	bounds := []string{lo}
+	for i := leaves; i < len(base); i += leaves {
+		bounds = append(bounds, base[i].first)
+	}
+	bounds = append(bounds, hi)
 	parts := make(chan chan part, 3)
 	go func() {
 		defer close(parts)
-		for from := lo; ; {
-			to := hi
-			if len(base) > leaves {
-				base = base[leaves:]
-				to = base[0].first
-			} else {
-				base = nil
-			}
+		for i := range len(bounds) - 1 {
 			out := make(chan part, 1)
 			select {
 			case parts <- out:
@@ -173,15 +172,12 @@ func (c *client) each(ctx context.Context, t *table, lo, hi string, leaves int, 
 				return
 			}
 			go func() {
-				rows, err := c.scan(ctx, t, from, to)
+				rows, err := c.scan(ctx, t, bounds[i], bounds[i+1])
 				out <- part{rows, err}
 			}()
-			if base == nil {
-				return
-			}
-			from = to
 		}
 	}()
+	done := 0
 	for out := range parts {
 		p := <-out
 		if p.err != nil {
@@ -190,8 +186,15 @@ func (c *client) each(ctx context.Context, t *table, lo, hi string, leaves int, 
 		if err := fn(p.rows); err != nil {
 			return err
 		}
+		done++
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if done != len(bounds)-1 { // a part that is left out would look like a smaller folder
+		return fmt.Errorf("checkpoint: read %d of %d parts", done, len(bounds)-1)
+	}
+	return nil
 }
 
 // lookup finds rows by their keys. Keys that do not exist are not in the result.
