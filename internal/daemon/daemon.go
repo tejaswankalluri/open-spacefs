@@ -96,8 +96,8 @@ type daemon struct {
 	uploads  control.Progress // while it ends
 	notices  map[string]messages.Message
 	events   []control.Event
-	fresh    []freshEvent  // the paths are not known yet
-	unsaved  []string      // files that a sync has to name, see messages.NotSaved
+	fresh    []freshEvent // the paths are not known yet
+	unsaved  notSaved
 	eventing chan struct{} // to write them
 
 	naming sync.Mutex // so that they stay in order, see named
@@ -435,7 +435,7 @@ func (d *daemon) finish(limit time.Duration) {
 	if all { // what a program has written since the last time is lost, and nobody may say otherwise
 		get(5 * time.Second)
 	}
-	if n := d.notSaved(); len(n) > 0 {
+	if n, _ := d.notSaved(d.told()); len(n) > 0 {
 		d.Log.Error("not everything that programs have written could be saved", "files", n)
 		all = false
 	}

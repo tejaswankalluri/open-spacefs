@@ -143,16 +143,42 @@ type freshEvent struct {
 	ingest.Event
 }
 
-// notSaved returns the files that no sync has named yet.
-func (d *daemon) notSaved() []string {
+// notSaved has the files of messages.NotSaved, for sync and the end. Two can sync at the same
+// time, and each has to name what nobody was told of when it began.
+type notSaved struct {
+	files map[string]int // by path, which one it was at last
+	last  int
+	told  int // the user was told of those up to this one
+}
+
+// told returns where notSaved has to begin. It is for the start of a sync.
+func (d *daemon) told() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.unsaved.told
+}
+
+// tell notes that the user was told of the files up to n.
+func (d *daemon) tell(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.unsaved.told = max(d.unsaved.told, n)
+}
+
+// notSaved returns the files after since, and the number of the last one.
+func (d *daemon) notSaved(since int) (paths []string, last int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	d.named(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := d.unsaved
-	d.unsaved = nil
-	return out
+	for path, n := range d.unsaved.files {
+		if n > since {
+			paths = append(paths, path)
+		}
+	}
+	slices.Sort(paths)
+	return paths, d.unsaved.last
 }
 
 // happened adds an event, unless it is there already: some come twice.
@@ -199,9 +225,11 @@ func (d *daemon) named(ctx context.Context) {
 		d.Log.Error("what a program has written through a memory map is not saved", "path", path, "err", lost[id])
 		d.happened(control.Event{At: time.Now(), Path: path, Message: messages.NotSaved(errors.Is(lost[id], drive.ErrClosed), lost[id])})
 		d.mu.Lock()
-		if !slices.Contains(d.unsaved, path) {
-			d.unsaved = append(d.unsaved, path)
+		if d.unsaved.files == nil {
+			d.unsaved.files = map[string]int{}
 		}
+		d.unsaved.last++
+		d.unsaved.files[path] = d.unsaved.last
 		d.mu.Unlock()
 	}
 }
