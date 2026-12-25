@@ -416,9 +416,12 @@ func (s *server) ReleaseFileHandle(_ context.Context, op *fuseops.ReleaseFileHan
 	s.mu.Lock()
 	h := s.files[op.Handle]
 	delete(s.files, op.Handle)
+	written := h != nil && h.write
 	s.mu.Unlock()
-	if h != nil && h.ent != nil && s.writes != nil {
-		// Best-effort commit on last close so cp completes before unmount races.
+	if written && h.ent != nil && s.writes != nil {
+		// What came after the last close, as from mmap. Otherwise there is nothing to do:
+		// this runs after close has returned, and would upload what the next program is
+		// just writing.
 		_ = s.writes.Flush(context.Background(), h.ent)
 	}
 	return nil
