@@ -395,10 +395,15 @@ func TestCatchUpIsShared(t *testing.T) {
 		wantRead(t, s.open(c), data, 0, len(data))
 	}()
 	<-reached
-	eventually(t, "all packs to be missed", func() bool { return s.b.Snapshot().Ops[scaletest.OpGet].Errors == 20 })
+	// Not only the GETs must have failed: each fetch must have noted when.
+	eventually(t, "all to wait", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.catching != nil && s.catching.waiters == 20
+	})
 	close(goOn)
 	<-done
-	// The first may have begun before the others missed their pack.
+	// The first began before the others missed their pack.
 	if log.catchUps > 2 {
 		t.Errorf("%d catch-ups for one moment", log.catchUps)
 	}
