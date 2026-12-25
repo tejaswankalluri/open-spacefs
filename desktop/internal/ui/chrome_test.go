@@ -73,8 +73,13 @@ func newBrowser(t *testing.T) *browser {
 		t.Fatal(err)
 	}
 	conn.SetReadLimit(64 << 20)
-	b := &browser{t: t, ctx: ctx, conn: conn}
-	return b
+	// Asked to close, it also ends its helpers, which would write into its folder again.
+	t.Cleanup(func() {
+		if conn.Write(ctx, websocket.MessageText, []byte(`{"id":1000000,"method":"Browser.close"}`)) == nil {
+			_ = cmd.Wait()
+		}
+	})
+	return &browser{t: t, ctx: ctx, conn: conn}
 }
 
 // tab is a page in it.
