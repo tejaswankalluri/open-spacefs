@@ -25,17 +25,16 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
-// errStaleFreeze aborts a CDC compose attempt whose staged bytes moved
+// errStaleFreeze aborts a compose attempt whose staged bytes moved
 // underneath it; CommitCDC retries with a fresh freeze (bounded, like the
 // CAS loop — sustained writes racing a commit surface as a conflict error
 // for the sweeper to retry, exactly as v1 behaves under a competing writer).
-var errStaleFreeze = errors.New("pipeline: staged bytes changed during CDC compose")
+var errStaleFreeze = errors.New("pipeline: staged bytes changed during the commit")
 
 // cdcChunk is one resolved chunk with absolute file placement.
 type cdcChunk struct {
@@ -68,17 +67,19 @@ func (c *Committer) EnableCDC(opts chunker.Options) error {
 // mirrors v1 (stage_block per PUT chunk; manifest_commit stays the registry's
 // job), and superseded keys flow to the same grace-window GC.
 func (c *Committer) CommitCDC(ctx context.Context, s *Session) (*CommitResult, error) {
+	return c.CommitCDCWhile(ctx, ctx, s)
+}
+
+// CommitCDCWhile is to CommitCDC what CommitWhile is to Commit.
+func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*CommitResult, error) {
 	if c.cdc == nil {
 		return nil, fmt.Errorf("pipeline: CDC commit without EnableCDC")
 	}
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
-		return nil, ErrClosed
-	}
 	for attempt := 0; attempt < maxCommitAttempts; attempt++ {
 		fv := s.freeze()
+		if fv == nil {
+			return nil, ErrClosed
+		}
 		remote, err := c.fetchManifest(ctx, s)
 		if err != nil {
 			return nil, err
@@ -87,7 +88,7 @@ func (c *Committer) CommitCDC(ctx context.Context, s *Session) (*CommitResult, e
 		if remote != nil {
 			baseVersion = remote.Version
 		}
-		chunks, err := c.composeCDC(ctx, s, fv, remote)
+		chunks, err := c.composeCDC(blocks, s, fv, remote)
 		if err != nil {
 			if errors.Is(err, errStaleFreeze) {
 				continue
@@ -99,9 +100,12 @@ func (c *Committer) CommitCDC(ctx context.Context, s *Session) (*CommitResult, e
 			return nil, fmt.Errorf("pipeline: composed invalid CDC manifest: %w", err)
 		}
 		// No-op commit: composition matches what is stored.
-		if remote != nil && sameContent(man, remote) {
+		if remote != nil && sameContent(man, remote) && s.sameTime(remote) {
 			c.markCommittedSpans(s, fv)
 			return &CommitResult{Manifest: remote}, nil
+		}
+		if err := blocks.Err(); err != nil {
+			return nil, err
 		}
 		if err := c.putManifest(ctx, man); err != nil {
 			return nil, err
@@ -321,7 +325,7 @@ func (c *Committer) cutUploadSpan(ctx context.Context, s *Session, fv *FrozenVie
 	tmpName := f.Name()
 	defer func() {
 		f.Close()
-		os.Remove(tmpName) // crash debris shares this fate via the mount-time staging wipe
+		os.Remove(tmpName) // after a crash, the next mount moves it to the unsaved files
 	}()
 	if err := c.assembleSpan(ctx, s, fv, remote, remoteSize, staged, j.start, j.end, f); err != nil {
 		return nil, err
@@ -521,7 +525,7 @@ func (c *Committer) buildCDC(s *Session, fv *FrozenView, version int64, chunks [
 		Path:      s.Path(),
 		Size:      fv.Size,
 		BlockSize: int64(c.cdcOpts.TargetSize),
-		MtimeUnix: time.Now().Unix(),
+		MtimeUnix: s.mtimeUnix(),
 		Writer:    writerID(),
 		Chunking: &proto.ChunkingParams{
 			Algo:   chunker.Algorithm,

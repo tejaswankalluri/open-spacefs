@@ -3,8 +3,10 @@ package daemonctl
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -170,7 +172,12 @@ func TestUnmountSparesOthers(t *testing.T) {
 
 func TestUnmountStopsDaemon(t *testing.T) {
 	defer func(d time.Duration) { stopWait = d }(stopWait)
-	const at, addr = "/nowhere/my photos", "127.0.0.1:4711"
+	const at = "/nowhere/my photos"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"pending": {"files": 0}}`)
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
 	for _, c := range []struct {
 		name, mode, how string
 		old             bool
@@ -205,6 +212,52 @@ func TestUnmountStopsDaemon(t *testing.T) {
 			}
 			if left, _ := LoadEntry("photos"); left != nil {
 				t.Error("the entry is still there")
+			}
+		})
+	}
+}
+
+// An old drive's daemon that still has something, or does not say, is not killed either.
+// While it uploads, nobody gives up.
+func TestUnmountDoesNotKillWhatIsPending(t *testing.T) {
+	defer func(d, p time.Duration) { stopWait, Patience = d, p }(stopWait, Patience)
+	stopWait, Patience = 200*time.Millisecond, 600*time.Millisecond
+	const slow = 1500 * time.Millisecond
+	for name, c := range map[string]struct {
+		body    func(since time.Duration) string
+		atLeast time.Duration
+		killed  bool
+	}{
+		"older daemon": {body: func(time.Duration) string { return `{"pid": 1}` }},
+		"stalled":      {body: func(time.Duration) string { return `{"pending": {"files": 1}}` }, atLeast: 600 * time.Millisecond},
+		"uploads, then hangs": {func(since time.Duration) string {
+			if since > slow {
+				return `{"pending": {"files": 0}}`
+			}
+			return fmt.Sprintf(`{"pending": {"files": 1, "moved": %q}}`, time.Now().Format(time.RFC3339Nano))
+		}, slow, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			at := fakeSystem(t)
+			began := time.Now()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, c.body(time.Since(began)))
+			}))
+			defer srv.Close()
+			p := child(t, "stubborn", "/opt/ospacefsd")
+			got := saved(t, &Entry{Space: "photos", MountPoint: at, AdminAddr: strings.TrimPrefix(srv.URL, "http://"), PID: p.pid, ProcStart: startOf(t, p.pid), Format: FormatOld})
+			began = time.Now()
+			err := Unmount(got)
+			if took := time.Since(began); took < c.atLeast {
+				t.Errorf("gave up after %v", took)
+			}
+			var said *messages.Error
+			if c.killed {
+				if how := p.ended(5 * time.Second); err != nil || how != "signal: killed" {
+					t.Errorf("%v, ended with %q", err, how)
+				}
+			} else if !errors.As(err, &said) || said.Code != "still-running" || p.ended(100*time.Millisecond) != "" {
+				t.Errorf("%v, ended with %q", err, p.ended(0))
 			}
 		})
 	}

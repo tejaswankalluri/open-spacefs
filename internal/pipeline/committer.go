@@ -3,11 +3,11 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -57,15 +57,20 @@ type CommitResult struct {
 // gives no close signal, so the application may keep writing; blocks included
 // here are marked uploaded so the next commit skips them unless rewritten.
 func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, error) {
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
-		return nil, ErrClosed
-	}
-	fv := s.freeze()
+	return c.CommitWhile(ctx, ctx, s)
+}
 
+// CommitWhile is Commit that uploads blocks only while blocks lasts, which must end with
+// ctx. The manifest is not cut off by that: it could still arrive later, after what the
+// caller does next.
+func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*CommitResult, error) {
+	var fv *FrozenView
 	for attempt := 0; attempt < maxCommitAttempts; attempt++ {
+		if fv == nil {
+			if fv = s.freeze(); fv == nil {
+				return nil, ErrClosed
+			}
+		}
 		remote, err := c.fetchManifest(ctx, s)
 		if err != nil {
 			return nil, err
@@ -75,7 +80,11 @@ func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, erro
 			baseVersion = remote.Version
 		}
 
-		keys, err := c.compose(ctx, s, fv, remote)
+		keys, err := c.compose(blocks, s, fv, remote)
+		if errors.Is(err, errStaleFreeze) {
+			fv = nil
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -84,8 +93,11 @@ func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, erro
 			return nil, fmt.Errorf("pipeline: composed invalid manifest: %w", err)
 		}
 		// No-op commit: nothing dirty and composition matches what is stored.
-		if remote != nil && sameContent(man, remote) {
+		if remote != nil && sameContent(man, remote) && s.sameTime(remote) {
 			return &CommitResult{Manifest: remote}, nil
+		}
+		if err := blocks.Err(); err != nil {
+			return nil, err
 		}
 
 		if err := c.putManifest(ctx, man); err != nil {
@@ -141,7 +153,7 @@ func (c *Committer) compose(ctx context.Context, s *Session, fv *FrozenView,
 		}
 
 		fb, staged := fv.Blocks[idx]
-		if staged && fb.Key != "" {
+		if staged && fb.Key != "" && fb.Length == wantLen {
 			if cur, ok := s.uploadedKeyIfGen(idx, fb.Gen); ok && cur == fb.Key {
 				out[idx] = fb.Key
 				continue
@@ -191,13 +203,14 @@ func (c *Committer) blockBytes(ctx context.Context, s *Session, fv *FrozenView,
 	switch {
 	case staged:
 		// Current staged bytes win; post-freeze rewrites inside the frozen
-		// extent may leak in (documented skew — size stays frozen).
-		if snap, _, ok := s.snapshot(idx); ok && len(snap) > 0 {
-			data = snap
-			if int64(len(data)) > wantLen {
-				data = data[:wantLen]
-			}
+		// extent may leak in (documented skew — size stays frozen). If they are
+		// gone, by a truncate or since the daemon ends, the committed bytes must
+		// not take their place.
+		snap, _, _ := s.snapshot(idx)
+		if int64(len(snap)) < min(fv.Blocks[idx].Length, wantLen) {
+			return nil, fmt.Errorf("%w: staging block %d is gone", errStaleFreeze, idx)
 		}
+		data = snap[:min(int64(len(snap)), wantLen)]
 	case base != nil && idx < int64(len(base.Blocks)) && base.Blocks[idx].Len > 0:
 		// No staged bytes: seed from the committed block prefix.
 		take := base.Blocks[idx].Len
@@ -256,7 +269,7 @@ func (c *Committer) build(s *Session, fv *FrozenView, version int64, keys map[in
 		Path:      s.Path(),
 		Size:      fv.Size,
 		BlockSize: bs,
-		MtimeUnix: time.Now().Unix(),
+		MtimeUnix: s.mtimeUnix(),
 		Writer:    writerID(),
 	}
 	nb := proto.NumBlocks(fv.Size, bs)
@@ -319,9 +332,9 @@ func supersededKeys(old, new *proto.Manifest) []string {
 	return out
 }
 
-// sameContent ignores version/mtime/writer and compares size + block list.
+// sameContent ignores version/mtime/writer and compares path, size + block list.
 func sameContent(a, b *proto.Manifest) bool {
-	if a.Size != b.Size || len(a.Blocks) != len(b.Blocks) {
+	if a.Path != b.Path || a.Size != b.Size || len(a.Blocks) != len(b.Blocks) {
 		return false
 	}
 	for i := range a.Blocks {

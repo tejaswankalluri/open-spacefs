@@ -202,30 +202,26 @@ func (h *registryHost) Tree() *fscore.Tree    { return h.tree }
 func (h *registryHost) Store() store.Backend  { return h.b }
 func (h *registryHost) Clean(p string) string { return path.Clean("/" + p) }
 
-func (h *registryHost) InvalidateReaders(p string) {
-	if r := h.readers[p]; r != nil {
+func (h *registryHost) InvalidateReaders(uuid string) {
+	if r := h.readers[uuid]; r != nil {
 		_ = r.Release()
-		delete(h.readers, p)
+		delete(h.readers, uuid)
 	}
 }
 
-func (h *registryHost) CommittedReader(p string) *cache.CachedReader {
-	if r := h.readers[p]; r != nil {
+func (h *registryHost) CommittedReader(f *fscore.FileEntry) *cache.CachedReader {
+	if r := h.readers[f.UUID]; r != nil {
 		return r
 	}
-	node, err := h.tree.Resolve(p)
-	if err != nil || node.File == nil {
-		return nil
-	}
-	src, err := fscore.OpenReader(context.Background(), h.b, node.File)
+	src, err := fscore.OpenReader(context.Background(), h.b, f)
 	if err != nil {
 		return nil
 	}
-	r, err := cache.NewCachedReader(h.cache, src, node.File.Space, node.File.UUID, node.File.Version, cache.ReaderOpts{})
+	r, err := cache.NewCachedReader(h.cache, src, f.Space, f.UUID, src.Version(), cache.ReaderOpts{})
 	if err != nil {
 		return nil
 	}
-	h.readers[p] = r
+	h.readers[f.UUID] = r
 	return r
 }
 
@@ -251,7 +247,6 @@ func TestBaselineRegistry(t *testing.T) {
 		DB: db, Staging: r.staging, Flusher: r.flusher, Committer: r.commits, BlockSize: v1Block,
 		CommitIdle: time.Hour, SweepEvery: time.Hour, // only explicit flushes commit
 	})
-	t.Cleanup(func() { reg.Shutdown(context.Background()) })
 
 	for i := range fs.Count {
 		ent, err := reg.Create("/" + fs.Path(i))
@@ -268,9 +263,9 @@ func TestBaselineRegistry(t *testing.T) {
 	n := int64(fs.Count)
 	written := r.b.Snapshot()
 	t.Logf("%d files: %s", n, written)
-	AssertOps(t, "create, write, flush", written, map[Op]int64{OpPut: 2 * n, OpGet: 4 * n})
-	reg.Shutdown(t.Context())
-	AssertOps(t, "shutdown", r.b.Snapshot().Diff(written), map[Op]int64{OpGet: 2 * n})
+	AssertOps(t, "create, write, flush", written, map[Op]int64{OpPut: 2 * n, OpGet: 3 * n})
+	reg.Stop(writes.StopOptions{Dir: t.TempDir(), Patience: time.Minute})
+	AssertOps(t, "stop", r.b.Snapshot().Diff(written), nil)
 }
 
 // A mount reads every manifest twice: Recover, then LoadSpace. A cold and a

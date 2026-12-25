@@ -156,8 +156,8 @@ func TestRecoverSweepsOrphansKeepsReferenced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.StagingFilesRemoved != 1 {
-		t.Errorf("staging removed = %d, want 1", stats.StagingFilesRemoved)
+	if got, err := os.ReadFile(filepath.Join(stats.KeptIn, "deadbeef.incomplete")); err != nil || string(got) != "leftover" {
+		t.Errorf("staged file: %q, %v", got, err)
 	}
 	if stats.OrphansDeleted != 1 {
 		t.Errorf("orphans deleted = %d, want 1", stats.OrphansDeleted)

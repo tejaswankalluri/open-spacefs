@@ -12,13 +12,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
+	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
 // ErrNotStaged is returned by Session.ReadAt when a requested range must be
@@ -61,7 +64,7 @@ type block struct {
 type Session struct {
 	space     string
 	uuid      string
-	path      string // slash path in the space; immutable for the session
+	path      atomic.Value // string, the slash path in the space
 	blockSize int64
 	baseSize  int64 // committed size the overlay falls back against
 	// cdc is nil in v1 mode. Set, the session commits v2 manifests through
@@ -71,8 +74,8 @@ type Session struct {
 
 	// backfill, when set, seeds a freshly-touched block with the committed
 	// bytes it should inherit (partial overwrites inside existing files).
-	// A non-nil error means nothing usable was loaded: the block stays
-	// unstaged so reads fall through to committed data instead of zeros.
+	// A non-nil error means nothing usable was loaded: the write fails unless
+	// it replaces all of them.
 	// lowWater is the smallest size any Truncate ever applied: committed
 	// bytes at or beyond it were logically discarded and must not backfill.
 	backfill atomic.Pointer[func(idx int64, dst []byte) error]
@@ -84,6 +87,11 @@ type Session struct {
 	blocks map[int64]*block
 	spill  *os.File
 	closed bool
+	seq    uint64    // counts changes of the bytes, the size and the path
+	mtime  time.Time // of the last change of the bytes or the size, or what a program has set
+	// stored says that the bucket has everything. The spill file has another name
+	// then, so that it is not kept if the daemon ends without cleaning up.
+	stored bool
 }
 
 // SetBackfill installs the committed-data seeding hook (NFS layer). Must be
@@ -103,7 +111,7 @@ func (s *Session) Space() string { return s.space }
 func (s *Session) UUID() string { return s.uuid }
 
 // Path returns the slash path this session publishes the file under.
-func (s *Session) Path() string { return s.path }
+func (s *Session) Path() string { return s.path.Load().(string) }
 
 // SetPath republishes the session under a new path (rename with an active
 // write). The stored manifest picks the new path up at the next commit; a
@@ -111,8 +119,78 @@ func (s *Session) Path() string { return s.path }
 // writer's rename flow).
 func (s *Session) SetPath(p string) {
 	s.mu.Lock()
-	s.path = p
+	s.path.Store(p)
+	s.seq++
 	s.mu.Unlock()
+}
+
+// Seq returns a number that every change raises. A commit has everything only if it
+// is still the same afterwards.
+func (s *Session) Seq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
+}
+
+// changed must be called before every change of the bytes or the size, under mu.
+func (s *Session) changed() error {
+	if s.stored && s.spill != nil {
+		old := s.spillPath()
+		s.stored = false
+		if err := os.Rename(old, s.spillPath()); err != nil {
+			s.stored = true
+			return fmt.Errorf("pipeline: staging: %w", err)
+		}
+	}
+	s.stored = false
+	s.seq++
+	s.mtime = time.Now()
+	return nil
+}
+
+// Mtime returns when the file was changed last. It is zero if that was not here.
+func (s *Session) Mtime() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mtime
+}
+
+// SetMtime sets it to what a program wants. The next change sets it again. A commit that
+// runs may have the time before, so it does not count as having everything.
+func (s *Session) SetMtime(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mtime = t
+	s.seq++
+}
+
+// sameTime reports whether a stored version has the time of the last change, if there was
+// one here.
+func (s *Session) sameTime(man *proto.Manifest) bool {
+	t := s.Mtime()
+	return t.IsZero() || t.Unix() == man.MtimeUnix
+}
+
+// mtimeUnix is Mtime for a manifest.
+func (s *Session) mtimeUnix() int64 {
+	if t := s.Mtime(); !t.IsZero() {
+		return t.Unix()
+	}
+	return time.Now().Unix()
+}
+
+// MarkStored says that the bucket has everything up to seq.
+func (s *Session) MarkStored(seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seq != seq || s.stored || s.closed {
+		return
+	}
+	old := s.spillPath()
+	s.stored = true
+	if s.spill != nil && os.Rename(old, s.spillPath()) != nil {
+		s.stored = false // it is kept without need then
+	}
 }
 
 // BlockSize returns the fixed block size staging was opened with.
@@ -169,11 +247,14 @@ func (fv *FrozenView) DirtyCount() int {
 	return n
 }
 
-// freeze captures a consistent view under the session lock. It never fails:
-// a closed session yields an empty view (Commit rejects that beforehand).
+// freeze captures a consistent view under the session lock. It is nil for a closed
+// session: without its blocks, the old ones would be taken.
 func (s *Session) freeze() *FrozenView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	fv := &FrozenView{
 		Size:     s.size,
 		BaseSize: s.baseSize,
@@ -238,8 +319,14 @@ func (s *Session) backfillLen(idx int64) int64 {
 
 // spillPath is where this session's spilled blocks live (ADR-014).
 func (s *Session) spillPath() string {
-	return filepath.Join(s.st.opts.Dir, "spaces", s.space, s.uuid+".staging")
+	name := s.uuid + ".staging"
+	if s.stored {
+		name += storedSuffix
+	}
+	return filepath.Join(s.st.opts.Dir, "spaces", s.space, name)
 }
+
+const storedSuffix = ".stored"
 
 func (s *Session) spillOpen() (*os.File, error) {
 	if s.spill != nil {
@@ -258,13 +345,17 @@ func (s *Session) spillOpen() (*os.File, error) {
 }
 
 // grow reserves a buffer able to hold [0,want) of a block, charging the
-// staging pool for the delta. Returns the (possibly same) slice.
+// staging pool for the delta. Returns the (possibly same) slice. What is behind the
+// length of the block is zeros, also if a longer version was there before.
 func (s *Session) grow(b *block, want int64) ([]byte, error) {
 	if int64(cap(b.buf)) >= want {
 		// Store the extended view. copy(nb, b.buf) on the next realloc uses
 		// len, not b.length; a returned-only reslice dropped the 96–128 KiB
 		// NFS write (cmp char 98305) when cap next doubled to 256 KiB.
 		b.buf = b.buf[:want]
+		if want > b.length {
+			clear(b.buf[b.length:])
+		}
 		return b.buf, nil
 	}
 	// Grow geometrically but never past the block size: tiny appends should
@@ -280,18 +371,15 @@ func (s *Session) grow(b *block, want int64) ([]byte, error) {
 		next = s.blockSize
 	}
 	nb := make([]byte, want, next)
-	src := b.buf
-	if b.length > int64(len(src)) {
-		src = src[:b.length]
-	}
-	copy(nb, src)
+	copy(nb, b.buf[:b.length])
 	s.st.take(int64(cap(nb)) - int64(cap(b.buf)))
 	b.buf = nb
 	b.resident = true
 	return nb, nil
 }
 
-func (s *Session) blockForWrite(idx int64) (*block, error) {
+// blockForWrite returns block idx for a write of [bo, bo+want).
+func (s *Session) blockForWrite(idx, bo, want int64) (*block, error) {
 	b := s.blocks[idx]
 	if b == nil {
 		b = &block{resident: true}
@@ -305,13 +393,15 @@ func (s *Session) blockForWrite(idx int64) (*block, error) {
 				if err != nil {
 					return nil, err
 				}
+				// Seeded bytes are valid staged data: track them so reads,
+				// snapshots and spill see the full inherited prefix.
+				b.length = n
 				if ferr := (*fn)(idx, buf); ferr != nil {
-					slog.Warn("pipeline: backfill read failed",
-						"uuid", s.uuid, "idx", idx, "err", ferr)
-				} else {
-					// Seeded bytes are valid staged data: track them so reads,
-					// snapshots and spill see the full inherited prefix.
-					b.length = n
+					b.length = 0
+					if bo > 0 || want < n { // zeros would take the place of the rest
+						s.dropBlockLocked(idx, b)
+						return nil, fmt.Errorf("pipeline: %s#%d: read what is around the change: %w", s.uuid, idx, ferr)
+					}
 				}
 			}
 		}
@@ -366,6 +456,9 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 	if s.closed {
 		return 0, ErrClosed
 	}
+	if err := s.changed(); err != nil {
+		return 0, err
+	}
 	total := 0
 	for total < len(p) {
 		cur := off + int64(total)
@@ -375,7 +468,7 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 		if rem := s.blockSize - bo; want > rem {
 			want = rem
 		}
-		b, err := s.blockForWrite(idx)
+		b, err := s.blockForWrite(idx, bo, want)
 		if err != nil {
 			return int64(total), err
 		}
@@ -443,10 +536,10 @@ func (s *Session) ReadAt(p []byte, off int64) (int, error) {
 			}
 			copy(p[total:], data[bo:bo+span])
 		case cur >= s.baseSize:
-			// Extension hole: never committed, never written → zeros.
-			for i := int64(0); i < span; i++ {
-				p[int64(total)+i] = 0
-			}
+			// Extension hole: never committed, never written → zeros. The next
+			// block may have bytes.
+			span = min(span, s.blockSize-bo)
+			clear(p[total : total+int(span)])
 		default:
 			return total, fmt.Errorf("pipeline: block %d: %w", idx, ErrNotStaged)
 		}
@@ -536,6 +629,9 @@ func (s *Session) Truncate(n int64) error {
 	if s.closed {
 		return ErrClosed
 	}
+	if err := s.changed(); err != nil {
+		return err
+	}
 	for {
 		lw := s.lowWater.Load()
 		if n >= lw || s.lowWater.CompareAndSwap(lw, n) {
@@ -562,6 +658,24 @@ func (s *Session) Truncate(n int64) error {
 	return nil
 }
 
+// Reset forgets all changes up to seq. If there were others since, it does nothing. size
+// is that of the committed version.
+func (s *Session) Reset(size int64, seq uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seq != seq {
+		return false
+	}
+	s.seq++
+	for idx, b := range s.blocks {
+		s.dropBlockLocked(idx, b)
+	}
+	s.size, s.baseSize = size, size
+	s.lowWater.Store(math.MaxInt64)
+	s.mtime = time.Time{}
+	return true
+}
+
 // dropBlockLocked frees a block entirely. Spilled bytes are not punched out;
 // the whole spill file dies with the session.
 func (s *Session) dropBlockLocked(idx int64, b *block) {
@@ -583,6 +697,7 @@ func (s *Session) snapshot(idx int64) (data []byte, gen uint32, ok bool) {
 	}
 	raw, err := s.bytesLocked(b, idx)
 	if err != nil {
+		slog.Error("pipeline: staged bytes cannot be read", "err", err)
 		return nil, 0, false
 	}
 	cp := make([]byte, len(raw))

@@ -24,28 +24,28 @@ type Deps = writes.Deps
 func (b *backend) Tree() *fscore.Tree    { return b.tree }
 func (b *backend) Store() store.Backend  { return b.backend }
 func (b *backend) Clean(p string) string { return b.clean(p) }
-func (b *backend) InvalidateReaders(p string) {
-	b.readers.Remove(p)
+func (b *backend) InvalidateReaders(uuid string) {
+	b.readers.Remove(uuid)
 }
 
-func (b *backend) CommittedReader(p string) *cache.CachedReader {
-	node, err := b.tree.Resolve(p)
-	if err != nil || node.File == nil {
-		return nil
-	}
-	cr, cerr := b.readers.getOrAdd(p, func() (*cache.CachedReader, error) {
-		// The store adapter retries transient failures itself.
-		r, rerr := fscore.OpenReader(context.Background(), b.backend, node.File)
-		if rerr != nil {
-			return nil, rerr
-		}
-		return cache.NewCachedReader(b.cacheH, r, node.File.Space, node.File.UUID,
-			node.File.Version, cache.ReaderOpts{MaxReadahead: b.maxAhead})
-	})
-	if cerr != nil {
+func (b *backend) CommittedReader(f *fscore.FileEntry) *cache.CachedReader {
+	cr, err := b.reader(f)
+	if err != nil {
 		return nil
 	}
 	return cr
+}
+
+func (b *backend) reader(f *fscore.FileEntry) (*cache.CachedReader, error) {
+	return b.readers.getOrAdd(f, func() (*cache.CachedReader, error) {
+		// The store adapter retries transient failures itself.
+		r, err := fscore.OpenReader(context.Background(), b.backend, f)
+		if err != nil {
+			return nil, err
+		}
+		return cache.NewCachedReader(b.cacheH, r, f.Space, f.UUID, r.Version(),
+			cache.ReaderOpts{MaxReadahead: b.maxAhead})
+	})
 }
 
 func (b *backend) enableWrites(d Deps) {

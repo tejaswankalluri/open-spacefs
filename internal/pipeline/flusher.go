@@ -1,7 +1,6 @@
 package pipeline
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -57,6 +56,7 @@ type Flusher struct {
 	maxSeen  int64
 	uploads  int64
 	failures int64
+	health   health
 }
 
 const queueDepth = 1024
@@ -210,7 +210,7 @@ func (f *Flusher) process(j job) {
 func (f *Flusher) PutBlock(ctx context.Context, space string, data []byte) (string, error) {
 	key := hashKey(data)
 	objKey := proto.BlockKey(space, key)
-	if err := f.b.Put(ctx, objKey, bytes.NewReader(data), int64(len(data))); err != nil {
+	if err := f.put(ctx, objKey, data); err != nil {
 		return "", fmt.Errorf("pipeline: put %s: %w", objKey, err)
 	}
 	return key, nil

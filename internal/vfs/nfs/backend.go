@@ -5,7 +5,6 @@
 package nfs
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -32,13 +31,14 @@ import (
 var errReadOnly = errors.New("ospacefs/nfs: read-only transport")
 
 // Export serves space over a fresh loopback listener and returns the chosen
-// port plus a stop function that drains write sessions before closing.
+// port, the registry of the files that are written, and a function that ends the
+// server. What is not uploaded then is up to the registry's Stop.
 func Export(space string, tree *fscore.Tree, backend store.Backend,
 	cacheH *cache.Cache, maxReadahead int, d Deps,
-) (port int, stop func(), err error) {
+) (port int, reg *writes.Registry, stop func(), err error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return 0, nil, fmt.Errorf("nfs: listen: %w", err)
+		return 0, nil, nil, fmt.Errorf("nfs: listen: %w", err)
 	}
 	b := newBackend(space, tree, backend, cacheH, maxReadahead)
 	b.enableWrites(d)
@@ -49,18 +49,13 @@ func Export(space string, tree *fscore.Tree, backend store.Backend,
 		srvErr <- nfsgo.Serve(listener, cached)
 	}()
 	stopFn := func() {
-		if d.Staging != nil { // writer attached ⇒ drain sessions first
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			b.w.Shutdown(ctx)
-		}
 		listener.Close()
 		select {
 		case <-srvErr:
 		case <-time.After(2 * time.Second):
 		}
 	}
-	return listener.Addr().(*net.TCPAddr).Port, stopFn, nil
+	return listener.Addr().(*net.TCPAddr).Port, b.w, stopFn, nil
 }
 
 // backend implements billy.Filesystem over the fscore tree.
@@ -117,25 +112,16 @@ func (b *backend) openRO(filename string) (billy.File, error) {
 	// after the first commit. Serve the live session so a separate reader
 	// (Phase A dd) sees staged bytes instead of NFS3ERR_ACCESS.
 	if b.w != nil {
-		if ent := b.w.EntryFor(clean); ent != nil {
+		if ent := b.w.EntryOf(n.File.UUID); ent != nil {
 			return &overlayROFile{rwFile: rwFile{reg: b.w, ent: ent, name: clean}}, nil
 		}
 	}
-	cr, err := b.readers.getOrAdd(clean, func() (*cache.CachedReader, error) {
-		// The store adapter retries transient failures itself.
-		r, rerr := fscore.OpenReader(context.Background(), b.backend, n.File)
-		if rerr != nil {
-			slog.Error("ospacefs-nfs: open reader", "path", clean, "err", rerr)
-			if store.IsNotFound(rerr) {
-				return nil, fs.ErrNotExist
-			}
-			return nil, rerr
-		}
-		return cache.NewCachedReader(b.cacheH, r,
-			n.File.Space, n.File.UUID, n.File.Version,
-			cache.ReaderOpts{MaxReadahead: b.maxAhead})
-	})
+	cr, err := b.reader(n.File)
 	if err != nil {
+		slog.Error("ospacefs-nfs: open reader", "path", clean, "err", err)
+		if store.IsNotFound(err) {
+			return nil, fs.ErrNotExist
+		}
 		return nil, err
 	}
 	return &roFile{name: clean, size: cr.Size(), cr: cr}, nil
@@ -167,17 +153,12 @@ func (b *backend) Remove(filename string) error {
 	}
 	node, nerr := b.tree.Resolve(clean)
 	if nerr != nil {
-		// Absent from the tree — but an uncommitted session file lives only
-		// in the registry; removing it must succeed (POSIX unlink semantics).
-		if ent := b.w.EntryFor(clean); ent != nil {
-			return b.w.RemoveUncommitted(clean, ent)
-		}
 		return fs.ErrNotExist
 	}
 	if node.IsDir {
 		return b.w.RemoveDir(clean)
 	}
-	return b.w.RemoveFile(clean, node)
+	return b.w.RemoveFile(clean)
 }
 
 func (b *backend) MkdirAll(filename string, perm os.FileMode) error {
@@ -237,15 +218,7 @@ func (b *backend) Chtimes(name string, atime time.Time, mtime time.Time) error {
 	if err != nil || node.File == nil {
 		return fs.ErrNotExist
 	}
-	row, err := b.w.DB().GetFileByPath(b.space, strings.TrimPrefix(clean, "/"))
-	if err != nil {
-		return fs.ErrNotExist
-	}
-	row.Mtime = mtime.Unix()
-	if uerr := b.w.DB().UpsertFile(row); uerr != nil {
-		return uerr
-	}
-	return b.tree.AddFile(row)
+	return b.w.SetMtime(clean, mtime)
 }
 
 func (b *backend) Stat(p string) (os.FileInfo, error) {
@@ -254,15 +227,19 @@ func (b *backend) Stat(p string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, fs.ErrNotExist
 	}
+	return b.info(node), nil
+}
+
+func (b *backend) info(node *fscore.Node) os.FileInfo {
 	info := newNodeInfo(node)
 	// Overlay-aware size/mtime for paths with a live write session: ls and
 	// WCC post-attrs reflect staged progress without waiting for a commit.
 	if b.w != nil && !node.IsDir && node.File != nil {
-		if ent := b.w.EntryFor(clean); ent != nil {
+		if ent := b.w.EntryOf(node.File.UUID); ent != nil {
 			info.overrideSize(ent.Size())
 		}
 	}
-	return info, nil
+	return info
 }
 
 func (b *backend) Lstat(p string) (os.FileInfo, error) { return b.Stat(p) }
@@ -282,7 +259,7 @@ func (b *backend) ReadDir(p string) ([]os.FileInfo, error) {
 	sort.Slice(kids, func(i, j int) bool { return kids[i].Name < kids[j].Name })
 	out := make([]os.FileInfo, 0, len(kids))
 	for _, k := range kids {
-		out = append(out, newNodeInfo(k))
+		out = append(out, b.info(k)) // the client believes these sizes, too
 	}
 	return out, nil
 }

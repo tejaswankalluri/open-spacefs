@@ -104,3 +104,36 @@ func TestRemovedPathResolvesToNotFound(t *testing.T) {
 		t.Error("pruned dir still lookup-able")
 	}
 }
+
+func TestMoveKeepsTheInode(t *testing.T) {
+	tree, err := Build([]meta.FileRow{
+		{Space: "s", FileUUID: "u1", Path: "d/a", Size: 1},
+		{Space: "s", FileUUID: "u2", Path: "b", Size: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := tree.Resolve("/d/a")
+	b, _ := tree.Resolve("/b")
+	for _, to := range []string{"b", "x/y/z"} { // over another file, and into new folders
+		from, _ := tree.Get(a.Inode)
+		if err := tree.Move(from.AbsPath(), meta.FileRow{Space: "s", FileUUID: "u1", Path: to, Size: 3}); err != nil {
+			t.Fatal(err)
+		}
+		n, err := tree.Get(a.Inode)
+		if err != nil || n.AbsPath() != "/"+to || n.File.UUID != "u1" || n.File.Size != 3 {
+			t.Errorf("%s: %+v, %v", to, n, err)
+		}
+		if there, err := tree.Resolve(to); err != nil || there != n {
+			t.Errorf("%s: another node, %v", to, err)
+		}
+	}
+	for _, gone := range []string{"/d", "/b"} {
+		if _, err := tree.Resolve(gone); err == nil {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+	if _, err := tree.Get(b.Inode); err == nil {
+		t.Error("the replaced file is still there")
+	}
+}
