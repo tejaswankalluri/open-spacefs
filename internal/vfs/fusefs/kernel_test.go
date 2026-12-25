@@ -300,6 +300,31 @@ func TestInterrupt(t *testing.T) {
 		t.Errorf("ended after %v", d)
 	}
 	want(t, "why", out.Err(), context.Canceled)
+	want(t, "the answer", errno(in, out.Err()), syscall.EINTR)
+	want(t, "if there was no interrupt", errno(context.Background(), context.Canceled), syscall.EIO)
+}
+
+// TestForgetsAll looks a file up several times. The kernel gives all of it back at once.
+func TestForgetsAll(t *testing.T) {
+	m := start(t, newStore(), t.TempDir(), tune{})
+	ok(t, os.Mkdir(m.path("d"), 0o755))
+	m.write("d/f", "x")
+	ctx := context.Background()
+	d, err := m.d.Resolve(ctx, "d")
+	ok(t, err)
+	a, err := m.d.Resolve(ctx, "d/f")
+	ok(t, err)
+	for range 3 {
+		ok(t, m.fs.serve(ctx, &fuseops.LookUpInodeOp{Parent: fuseops.InodeID(d.ID), Name: "f"}))
+	}
+	ok(t, m.fs.inval.kernel.InvalidateEntry(fuseops.InodeID(d.ID), "f"))
+	m.fs.forget(a.ID, 4)
+	within(t, "to forget it", func() error {
+		if _, err := m.d.Stat(ctx, a.ID); err == nil {
+			return errors.New("still known")
+		}
+		return nil
+	})
 }
 
 // TestHandlesMatter does the same change through handles of different kinds, after

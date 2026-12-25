@@ -231,13 +231,20 @@ func (fs *FS) serve(octx context.Context, op any) (err error) {
 	if err == nil {
 		return nil
 	}
-	var no syscall.Errno
-	if e, ok := err.(syscall.Errno); ok {
-		no = e
-	} else if no = drive.Errno(err); no == syscall.EIO {
+	no := errno(octx, err)
+	if _, ok := err.(syscall.Errno); !ok && no == syscall.EIO {
 		fs.o.Logger.Warn("fuse: request failed", "op", opName(op), "err", err)
 	}
-	if no == syscall.EINTR && octx.Err() == nil { // it was our timeout
+	return no
+}
+
+// errno returns what a program sees. ctx is that of the request.
+func errno(ctx context.Context, err error) syscall.Errno {
+	no, ok := err.(syscall.Errno)
+	if !ok {
+		no = drive.Errno(err)
+	}
+	if no == syscall.EINTR && ctx.Err() == nil { // nobody has interrupted it
 		no = syscall.EIO
 	}
 	return no
