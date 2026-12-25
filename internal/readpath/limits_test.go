@@ -44,8 +44,8 @@ type stepBody struct {
 
 func (b *stepBody) Read(p []byte) (int, error) {
 	b.gate(b.at)
-	if err := b.ctx.Err(); err != nil {
-		return 0, err
+	if b.ctx != nil && b.ctx.Err() != nil {
+		return 0, b.ctx.Err()
 	}
 	n, err := b.r.Read(p[:min(len(p), b.size)])
 	b.at += n
@@ -74,12 +74,14 @@ func TestLeaveOneChunk(t *testing.T) {
 		leave int // chunk
 		at    int // when so many bytes have arrived
 		cut   bool
+		deaf  bool // the body ignores its context
 		down  int64
 	}{
-		{"before its turn", 1, 500, false, 3000},
-		{"half way", 1, 1500, false, 3000},
-		{"half way, then the connection breaks", 1, 1500, true, 3000},
-		{"the last one", 2, 500, false, 2000},
+		{"before its turn", 1, 500, false, false, 3000},
+		{"half way", 1, 1500, false, false, 3000},
+		{"half way, then the connection breaks", 1, 1500, true, false, 3000},
+		{"the last one", 2, 500, false, false, 2000},
+		{"the last one, deaf", 2, 500, false, true, 2000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reached, goOn := make(chan struct{}), make(chan struct{})
@@ -89,6 +91,9 @@ func TestLeaveOneChunk(t *testing.T) {
 				}
 				if tc.cut {
 					r = io.LimitReader(r, int64(tc.at))
+				}
+				if tc.deaf {
+					ctx = nil
 				}
 				return &stepBody{ctx, r, 500, 0, func(at int) {
 					if at == tc.at {

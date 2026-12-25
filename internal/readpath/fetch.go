@@ -574,7 +574,7 @@ func (s *stream) attempt(resumed bool) error {
 	}
 	defer body.Close()
 	r.missing.Remove(first.Pack) // if it was remembered, that was a wrong answer
-	in := &watched{r: body, timer: timer, limit: r.o.stallTimeout, first: func() { r.noteLatency(time.Since(start)) }}
+	in := &watched{ctx: ctx, r: body, timer: timer, limit: r.o.stallTimeout, first: func() { r.noteLatency(time.Since(start)) }}
 
 	fail := func(err error) error {
 		switch {
@@ -636,8 +636,10 @@ func (s *stream) tooShort(size int64) error {
 	return fmt.Errorf("%w: object ends at %d, inside or before this chunk", pack.ErrCorrupt, size)
 }
 
-// watched restarts a timer whenever data arrives.
+// watched restarts a timer whenever data arrives. It ends with ctx even if the
+// body does not, so that nothing is downloaded that nobody wants any more.
 type watched struct {
+	ctx   context.Context
 	r     io.Reader
 	timer *time.Timer
 	limit time.Duration
@@ -645,6 +647,9 @@ type watched struct {
 }
 
 func (w *watched) Read(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := w.r.Read(p)
 	if n > 0 {
 		w.timer.Reset(w.limit)
