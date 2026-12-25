@@ -292,7 +292,7 @@ dedup deferred (store-layout restructure).
   `ospacefs config`; `status`/`GET /v1/status` report logical-vs-stored
   bytes, dedup ratio, shared-chunk counts; `specs/benchmarks/M5-dedup.md`.
   *Verify: `status --json` on a deduped space shows ratio >1.*
-- [ ] T5-08 Offline migration `ospacefs migrate --space S [--dry-run]`:
+- [ ] (dropped 2026-12-25, no migration) T5-08 Offline migration `ospacefs migrate --space S [--dry-run]`:
   v1 → v2 idempotent (rerun uploads nothing new); dead fixed-blocks GC'd
   after grace; rollback = old manifests untouched until commit confirms.
   *Verify: migrate twice against live R2; second run zero PUTs; v1 space
@@ -392,26 +392,41 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   the conditions are B1-B5, T6-D17, a 21-day test drive with 3 machines and a dry run on the
   real drive.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
-  → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
-  100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
-  problems or with exactly those accepted. Going back to the old version in two steps, never
-  once the new drive is in use. Old clients must be stopped on every machine first. For
-  T6-16: the commands of `importer.Checklist`; when mounting, open, CatchUp, then `Ready`;
-  on ErrUnsupported or ErrGap ask `importer.Removed`; new v3 spaces get the fence too.
+  → Done 2026-12-25 and removed again the same day (T6-17): the owner decided that old drives
+  are not migrated. The code is in the history, last in 99ef54b (`internal/importer/`).
 
 **Wave 4 — switch over**
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
 - [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
   Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
-  `mount`, with status, sync and forget. Before the import of the real drive: `move`,
+  `mount`, with status, sync and forget. Before real files are copied to a v3 drive:
   `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
-  are. The first mount of an imported drive ends the way back, so it must be asked for.
+  are.
   **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
   daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
   `cache clear` no longer deletes waiting files if the entry of a drive is damaged.
   **Commands merged 2026-12-25** (create, mount, unmount, status, sync, forget), hidden until
-  the daemon of v3 exists; tested against a fake one. Open: the daemon, then `copy-out`, `move`.
-- [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
+  the daemon of v3 exists; tested against a fake one. Open: the daemon.
+  **Owner's decision 2026-12-25: no migration of old drives.** Dropped: `move`, `copy-out` for old
+  drives, the import (T6-14), the way back, the daily look at old manifests and
+  the look at the fence in the old path. Whoever has an old drive mounts both and copies the
+  files. Kept: old programs must refuse a v3 drive, `rescue` and reading out a damaged v3
+  drive, the soaks and the live run, now before real files are copied to a v3 drive.
+  First trials of the daemon on R2 2026-12-25 (t6-16-daemon, 577efe7): good. Review findings that
+  can wait (.git/review-artifacts/t6-16-daemon): the forced unmount at a signal is skipped if
+  saving takes 5 s; only 20 s of upload after a foreign unmount, and "There may be changes"
+  with none left; a late command can empty the socket in the registry entry; a drive in a
+  copied bucket needs `forget` first.
+- [ ] T6-17 Remove what v3 replaces. **Approved by the owner 2026-12-25.** In two parts:
+  1. → **Done 2026-12-25:** `internal/importer` and its texts, 10,000 lines. The fence, which
+     makes old programs refuse a v3 drive, is now `internal/fence`, tested with the old code and
+     with the released one (5d96ff5, 252853e). Until the daemon of T6-16 is merged nothing on
+     m6-scale notices a missing fence; nothing there mounts v3 either.
+     Look at again when v3 is stable: `LegacyChunk`/`ChunkLegacy` and reading v1/v2 blocks, which
+     nothing makes any more; `pack.Open`, which only `rescue` may need.
+  2. Only when v3 has replaced it in daily use: the v1/v2 write paths and the old cache
+     (`pipeline`, `vfs/writes`, `vfs/nfs`, `fscore`, `cache`, `meta`). Until then it is the
+     version that the owner uses, and macOS has no other.
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
 macOS code must keep compiling. v3 stays off by default there until tested on a real Mac.
@@ -572,9 +587,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   after the key was queued; 1,000 deletes cost about 6,000 requests instead of 242,000. An upload
   of old content could count for a file that was emptied and written anew; fixed as well.
 - [ ] T6-D30 Follow-ups of T6-D26 (tests in .git/review-artifacts/t6-d26):
-  1. **Before drives are moved to v3:** a block can be longer than its manifest says (write 100
+  1. Only the import cared, which is dropped, so low priority: a block can be longer than its manifest says (write 100
      bytes, longer by truncate, sync, shorter again). Reading is right, but the importer leaves
-     the file out with `WrongBlockSize` (`TestRV14LongerAndShorter`).
+     the file out. The importer is gone since T6-17.
   2. A DELETE without an answer that arrives after the block was uploaded again loses the block.
      Use the client without repeats (`once`) for blocks, and look again after the manifest.
   3. Tests for planted mistakes that lose content and that nothing catches: "no list" counts as
@@ -634,11 +649,21 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   to somebody else's symlink replaces that symlink. **Before real files go on a v3 drive**: this
   rule decides how each machine replays the log, so machines with different builds would come
   to different trees. Needs a note in ADR-023 and a test with an old and a new log.
+- [ ] T6-D33 Load the small files of a folder together. **First after T6-15.**
+  Measured on R2 2026-12-25 (577efe7, one run, laptop busy) with a React/Vite project of 4,377
+  files, 75 MB: `npm install` 19.3 s on the drive, 17.6 s on the local disk; build 9.4 s and
+  7.3 s. On an empty second computer the first build takes 192 s, with about 220 reads one after
+  the other, the next one 11 s. `readpath.WarmUp` does it with few requests and is tested, but
+  the drive never calls it. Decide what starts it (a few small files read from one folder) and
+  what stops it (size, cache, free tier).
+- [ ] T6-D34 Limits seen with npm, for the README: no hard links (EPERM; esbuild falls back to its
+  start script); a file watcher does not notice changes of another computer, the files are
+  right. Later: can the kernel be told so that inotify reports them?
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
      stops that, but files stored that way before stay damaged. Find them (size of the manifest
-     against its blocks) and name them in `status` or a check; the import must do so too.
+     against its blocks) and name them in `status` or a check.
   2. `rm -r` reports errors although everything is deleted: the drive drops a folder as soon as
      it is empty, so `rm` no longer finds it.
 - [ ] T6-D23 Follow-ups for `internal/vfs/fusefs` from its review. After T6-15.

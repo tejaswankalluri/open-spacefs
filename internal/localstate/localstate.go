@@ -25,7 +25,6 @@ const (
 	LockFile     = "lock"             // locked by whoever works on the folder
 	UnsentFile   = "unsent"           // there may be changes that are not uploaded
 	AdmittedFile = "admitted"         // Admitted
-	OldFilesFile = "old-files.json"   // the manifests of the old format at the last look
 	StatusFile   = "last-status.json" // control.Status when the drive was unmounted
 	EventsFile   = "events.json"      // the last []control.Event
 

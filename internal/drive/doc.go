@@ -23,7 +23,7 @@
 // write log has what was saved, and ingest goes on with it.
 //
 // Open does not make a space (metalog.CreateRoot). Whoever does has to write the
-// fence against old clients first (importer.FenceKey).
+// fence against old programs first (fence.Write).
 //
 // If the store cannot be reached and the namespace has caught up once, the drive
 // opens all the same, with what is known here. If not even the checkpoint of the

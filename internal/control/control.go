@@ -53,7 +53,6 @@ type StartEvent struct {
 const (
 	PhaseOpen    = "open"     // read what this computer has
 	PhaseCatchUp = "catch-up" // read what is new in the bucket
-	PhaseVerify  = "verify"   // compare a moved drive with its old files, in files
 	PhaseMount   = "mount"
 	PhaseUpload  = "upload" // in changes
 	PhaseStop    = "stop"   // ospacefs itself says this while it waits for the end of a daemon
@@ -61,10 +60,8 @@ const (
 
 // Arguments of the daemon that the user has to decide about. ospacefs passes them on.
 const (
-	ArgNoWayBack = "-no-way-back" // use a moved drive, after which nobody can go back
-	ArgAccept    = "-accept"      // with the ID of the problems that the user accepts
-	ArgUseFolder = "-use-folder"  // with the ID of the folder of the drive's earlier address
-	ArgNewFolder = "-new-folder"  // the drive is a copy; leave the folder of the other one
+	ArgUseFolder = "-use-folder" // with the ID of the folder of the drive's earlier address
+	ArgNewFolder = "-new-folder" // the drive is a copy; leave the folder of the other one
 )
 
 // Progress says what is being done. Total is 0 if nobody knows how much there is.

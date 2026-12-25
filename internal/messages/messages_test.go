@@ -19,7 +19,8 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
-	"github.com/tejaswankalluri/open-spacefs/internal/importer"
+	"github.com/tejaswankalluri/open-spacefs/internal/fence"
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
@@ -31,7 +32,7 @@ import (
 // packages are those whose errors a user can meet. One that does not exist yet
 // counts from the day on which it is merged.
 var packages = []string{
-	"store", "metalog", "nsdb", "checkpoint", "wal", "chunkcache", "readpath", "pack", "importer",
+	"store", "metalog", "nsdb", "checkpoint", "wal", "chunkcache", "readpath", "pack",
 	"ingest", "drive", "collector", "spaces", "localstate", "copyout",
 }
 
@@ -62,6 +63,17 @@ var silent = map[string]string{
 
 	"collector.ErrBehind":  "the next sweep comes by itself",
 	"collector.ErrForShow": "a mistake in the program",
+
+	"ingest.ErrClosed":    "only at the end",
+	"ingest.ErrRemoved":   "an answer for programs that use files",
+	"ingest.ErrNotExist":  "an answer for programs that use files",
+	"ingest.ErrExist":     "an answer for programs that use files",
+	"ingest.ErrNotDir":    "an answer for programs that use files",
+	"ingest.ErrIsDir":     "an answer for programs that use files",
+	"ingest.ErrNotEmpty":  "an answer for programs that use files",
+	"ingest.ErrInvalid":   "an answer for programs that use files",
+	"ingest.ErrNumbers":   "the drive looks the file up again",
+	"ingest.ErrNoNumbers": "a mistake in the program",
 
 	"localstate.ErrUnsent": "forget says it with the number of changes, see Unsent",
 
@@ -156,26 +168,21 @@ func TestEveryErrorHasText(t *testing.T) {
 }
 
 // mention is where a text tells the user to run something.
-var mention = regexp.MustCompile(`[:,] ospacefs |ospacefs (?:move|copy-out|changes) `)
+var mention = regexp.MustCompile(`[:,] ospacefs |ospacefs (?:copy-out|changes) `)
 
 // claims are promises that a text may only make if they are true for sure.
 var claims = regexp.MustCompile(`(?i)\bsafe\b|not lost|not affected|unchanged|nothing (?:is|was|has been) (?:lost|deleted|changed)|(?:is|are|was|were) (?:kept|saved)\b|(?:did|does) not (?:change|delete)`)
 
 // known says for the texts with a claim why it is true.
 var known = map[string]string{
-	"move-unfinished":       "a move never changes the old files",
-	"move-problems":         "a move never changes the old files",
-	"move-elsewhere":        "a move never changes the old files",
-	"old-drive-changing":    "a move never changes the old files",
-	"move-mismatch":         "a move never changes the old files",
 	"local-changes-damaged": "the write log has only what is not uploaded",
+	"locked":                "create only writes, and the fence keeps old programs from deleting",
 	"rescue-too-large":      "OpenSalvage only reads",
 	"rescue-impossible":     "Replace says so of ErrNoExchange",
 }
 
 // Every command that a text names. The later ones do not exist yet, see T6-16.
-var command = regexp.MustCompile(`^ospacefs (?:(?:mount|unmount|logs|status|forget|rescue|create|sync) photos|copy-out photos FOLDER|spaces list|config verify|changes list photos|` +
-	`move (?:check|lock|start|verify|back|guide) photos|move copy-out photos FOLDER)`)
+var command = regexp.MustCompile(`^ospacefs (?:(?:mount|unmount|logs|status|forget|rescue|create|sync) photos|copy-out photos FOLDER|spaces list|config verify|changes list photos)`)
 
 func TestTexts(t *testing.T) {
 	for i, e := range table {
@@ -198,7 +205,7 @@ func TestTexts(t *testing.T) {
 				table = old
 
 				all := m.String()
-				if m.Code != e.code || m.Text == "" || m.Next == "" && e.code != "not-locked" || m.Detail != err.Error() {
+				if m.Code != e.code || m.Text == "" || m.Next == "" || m.Detail != err.Error() {
 					t.Errorf("%d: incomplete: %+v", i, m)
 				}
 				if strings.ContainsAny(all, "{}") {
@@ -225,23 +232,6 @@ func TestTexts(t *testing.T) {
 				if claim := claims.FindString(strings.Replace(all, want, "", 1)); claim != "" && known[e.code] == "" {
 					t.Errorf("%s: %q: does the code that returns the error know that? Then say so in known: %s", e.code, claim, all)
 				}
-				if stop := strings.Index(all, "old version:"); strings.Contains(all, "Stop the old") || stop >= 0 && !strings.Contains(all[stop:], "wait until its files are") {
-					t.Errorf("%s: an old version must upload its files before it is stopped: %s", e.code, all)
-				}
-			}
-		}
-	}
-}
-
-// An error of each kind that can come with a used drive must not lead to the end of
-// that drive. Only what itself says that somebody goes back may name that command.
-func TestNeverGoBackAfterUse(t *testing.T) {
-	allowed := map[string]bool{"going-back": true, "went-back": true, "move-mismatch": true}
-	for _, e := range table {
-		for _, err := range e.errs {
-			m := Explain(err, About{Drive: "photos"}) // whoever says nothing about the use counts as a user
-			if strings.Contains(m.String(), "move back") && !allowed[m.Code] {
-				t.Errorf("%v: %s", err, m)
 			}
 		}
 	}
@@ -254,15 +244,11 @@ func TestExplain(t *testing.T) {
 		used bool
 		code string
 	}{
-		{"gap before the first use", fmt.Errorf("%w: %w", importer.ErrStray, metalog.ErrGap), false, "move-broken"},
-		{"gap after it", fmt.Errorf("%w: %w", importer.ErrStray, metalog.ErrGap), true, "history-damaged"},
+		{"gap in a used drive", metalog.ErrGap, true, "history-damaged"},
 		{"gap in a new drive", metalog.ErrGap, false, "history-damaged"},
 		{"refused change", &metalog.RejectError{Op: 2, Err: metalog.ErrNotEmpty}, true, "change-refused"},
 		{"packs are missing", fmt.Errorf("x: %w", &collector.DamageError{}), true, "data-missing"},
 		{"needs a checkpoint", metalog.ErrNeedCheckpoint, true, "behind"},
-		{"move into a used drive", fmt.Errorf("%w: %w", importer.ErrInUse, metalog.ErrNeedCheckpoint), true, "in-use"},
-		{"debris", importer.ErrDebris, false, "move-debris"},
-		{"debris of a used drive", importer.ErrDebris, true, "drive-damaged"},
 		{"no checkpoints, bad log", fmt.Errorf("%w: %w", ErrNoCheckpoints, checkpoint.ErrBadLog), true, "no-checkpoints"},
 		{"no checkpoints, mismatch", fmt.Errorf("%w: %w", ErrNoCheckpoints, checkpoint.ErrMismatch), true, "no-checkpoints"},
 		{"mismatch", checkpoint.ErrMismatch, true, "index-damaged"},
@@ -273,6 +259,9 @@ func TestExplain(t *testing.T) {
 		{"connection and damage", errors.Join(metalog.ErrCorrupt, context.DeadlineExceeded), true, "offline"},
 		{"stopped", fmt.Errorf("x: %w", context.Canceled), true, "stopped"},
 		{"stopped during a write", fmt.Errorf("%w: %w", store.ErrAmbiguousWrite, context.Canceled), true, "stopped"},
+		{"write log is full", ingest.ErrFull, true, "too-many-changes"},
+		{"upload stopped", fmt.Errorf("%w: %w", ingest.ErrStopped, errors.New("x")), true, "upload-stopped"},
+		{"upload stopped by damage", fmt.Errorf("%w: %w", ingest.ErrStopped, metalog.ErrGap), true, "history-damaged"},
 		{"unknown", errors.New("x"), true, "internal"},
 	} {
 		if m := Explain(c.err, About{Drive: "photos", NeverUsed: !c.used}); m.Code != c.code {
@@ -332,11 +321,18 @@ func TestExplainRequests(t *testing.T) {
 	}
 }
 
-func TestCommands(t *testing.T) {
-	for name, text := range map[string]string{"checklist": importer.Checklist, "advice": importer.NoFenceAdvice, "stray": importer.ErrStray.Error()} {
-		got := Commands(text, "photos")
-		if got == text || strings.ContainsAny(got, "{}") {
-			t.Errorf("%s: names in braces are left", name)
+// Nothing but the user can take the lock off a drive whose name was taken by create. The
+// text names the object, and says when removing it does no harm.
+func TestWayOutOfLock(t *testing.T) {
+	for _, create := range []bool{false, true} {
+		m := ForKind(spaces.Info{Name: "photos", Kind: spaces.OldLocked, HasOldFiles: maybe.Yes}, create)
+		for _, want := range []string{
+			"has deleted nothing", "Choose another name", "only if no drive of the new format with this name exists",
+			"and nothing else. Its name ends with: " + fence.Key("photos"),
+		} {
+			if !strings.Contains(m.String(), want) {
+				t.Errorf("create %v: nothing about %q: %s", create, want, m)
+			}
 		}
 	}
 }
@@ -351,13 +347,11 @@ func TestForKind(t *testing.T) {
 		{spaces.Info{Kind: spaces.Begun}, "not-created", ""},
 		{spaces.Info{Kind: spaces.Old, HasOldFiles: maybe.Yes}, "", "exists-old"},
 		{spaces.Info{Kind: spaces.OldLocked, HasOldFiles: maybe.Yes, UsedHere: maybe.No}, "locked", "locked"},
-		{spaces.Info{Kind: spaces.OldLocked, CleanUp: maybe.Yes, UsedHere: maybe.No}, "locked", "locked"},
 		{spaces.Info{Kind: spaces.V3}, "", "exists"},
 		{spaces.Info{Kind: spaces.V3, Untouched: maybe.No, HasOldFiles: maybe.No}, "", "exists"},
 		{spaces.Info{Kind: spaces.V3, Untouched: maybe.Yes}, "", "exists"}, // nobody has looked for old files
-		{spaces.Info{Kind: spaces.V3, Untouched: maybe.Yes, HasOldFiles: maybe.Yes}, "", "not-moved"},
+		{spaces.Info{Kind: spaces.V3, Untouched: maybe.Yes, HasOldFiles: maybe.Yes}, "", "exists"},
 		{spaces.Info{Kind: spaces.V3, Untouched: maybe.Yes, HasOldFiles: maybe.No}, "", ""},
-		{spaces.Info{Kind: spaces.GoingBack}, "going-back", "going-back"},
 		{spaces.Info{Kind: spaces.Newer, Why: why}, "newer", "newer"},
 		{spaces.Info{Kind: spaces.Gone, UsedHere: maybe.Yes, Why: why}, "drive-gone", "drive-gone"},
 		{spaces.Info{Kind: spaces.Gone, UsedHere: maybe.No, Why: why}, "drive-gone", "drive-gone"},
@@ -377,15 +371,11 @@ func TestForKind(t *testing.T) {
 				continue
 			}
 			all := m.String()
-			if m.Code != want || m.Next == "" || strings.ContainsAny(all, "{}") || !strings.Contains(m.Text, "photos") || claims.MatchString(all) {
+			if m.Code != want || m.Next == "" || strings.ContainsAny(all, "{}") || !strings.Contains(m.Text, "photos") || claims.MatchString(all) && known[m.Code] == "" {
 				t.Errorf("%+v, create %v: %+v, want %s", c.info, create, m, want)
 			}
 			if c.info.Why != nil && !strings.Contains(m.Detail, "why") {
 				t.Errorf("%+v: detail %q", c.info, m.Detail)
-			}
-			// Who may have used the drive must not be sent back.
-			if strings.Contains(all, "move back") && c.info.UsedHere != maybe.No && c.info.Kind != spaces.GoingBack {
-				t.Errorf("%+v: %s", c.info, all)
 			}
 		}
 	}

@@ -25,8 +25,8 @@ const (
 )
 
 // Reserved values of the two format numbers. No format may ever use them, so that
-// every build, old or new, stops with ErrUnsupported when it meets one. Going back
-// to the old drive format (T6-14) relies on that.
+// every build, old or new, stops with ErrUnsupported when it meets one. So a drive can
+// be closed for all of them. Nothing in this build writes them.
 const (
 	// RootFormatRemoved is the format of a ROOT whose drive is being removed.
 	RootFormatRemoved = 1 << 30

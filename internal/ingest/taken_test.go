@@ -158,17 +158,18 @@ func testTaken(t *testing.T, b *netStore, m *machine, c takenCase, theirs metalo
 
 	b.down.Store(true)
 	taken := false
-	var done atomic.Bool
+	var ready, done atomic.Bool
 	if when == "on its way" && c.inner == "" {
-		create(m)
 		m.onSubmit = func(*metalog.Request) {
-			if !taken {
+			if ready.Load() && !taken {
 				taken = true
 				take()
 				c.do(t, m)
 				done.Store(true)
 			}
 		}
+		create(m)
+		ready.Store(true)
 		b.down.Store(false)
 	} else {
 		create(m)
@@ -430,6 +431,7 @@ func TestReplacedIsNotSentAgain(t *testing.T) {
 					// The numbers of the next attempts are taken too. After the first refusal the
 					// creation would go into one commit with the rename.
 					taken := map[uint64]bool{}
+					var refused atomic.Bool
 					left := map[string]int{"doc": 3}
 					if then == "the newer one is refused too" {
 						left["new"] = 1
@@ -440,11 +442,12 @@ func TestReplacedIsNotSentAgain(t *testing.T) {
 								left[c.Inode.Name]--
 								taken[c.Inode.Ino] = true
 								o.take(c.Inode.Ino)
+								refused.Store(true)
 							}
 						}
 					}
 					m.save(root, "doc", []byte("older"))
-					for len(taken) == 0 {
+					for !refused.Load() {
 						time.Sleep(time.Millisecond)
 					}
 					if then == "the newer one is refused too" {

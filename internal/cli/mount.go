@@ -24,8 +24,6 @@ type MountCmd struct {
 	At    string `name:"at" help:"Mountpoint directory (default: ~/OpenSpaceFS/<space>)" type:"path"`
 
 	// For the new format. Hidden until the daemon can mount it.
-	NoWayBack bool   `name:"no-way-back" hidden:"" help:"Use a drive that was moved to the new format. After that nobody can go back to the old one"`
-	Accept    string `name:"accept" hidden:"" help:"ID of the problems of the move that you accept"`
 	UseFolder string `name:"use-folder" hidden:"" xor:"folder" help:"The bucket has a new name: go on with this folder"`
 	NewFolder bool   `name:"new-folder" hidden:"" xor:"folder" help:"The bucket is a copy: begin a new folder"`
 }
