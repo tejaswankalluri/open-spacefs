@@ -412,6 +412,11 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   the look at the fence in the old path. Whoever has an old drive mounts both and copies the
   files. Kept: old programs must refuse a v3 drive, `rescue` and reading out a damaged v3
   drive, the soaks and the live run, now before real files are copied to a v3 drive.
+  First trials of the daemon on R2 2026-12-25 (t6-16-daemon, 577efe7): good. Review findings that
+  can wait (.git/review-artifacts/t6-16-daemon): the forced unmount at a signal is skipped if
+  saving takes 5 s; only 20 s of upload after a foreign unmount, and "There may be changes"
+  with none left; a late command can empty the socket in the registry entry; a drive in a
+  copied bucket needs `forget` first.
 - [ ] T6-17 Remove what v3 replaces. **Approved by the owner 2026-12-25.** In two parts:
   1. → **Done 2026-12-25:** `internal/importer` and its texts, 10,000 lines. The fence, which
      makes old programs refuse a v3 drive, is now `internal/fence`, tested with the old code and
