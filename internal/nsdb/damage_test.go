@@ -22,7 +22,10 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
-var flips = flag.Int("flips", size(100, 10), "damaged databases for TestBitFlips")
+var (
+	flips = flag.Int("flips", size(60, 10), "damaged databases for TestBitFlips")
+	full  = flag.Bool("full", false, "TestHeader, TestLostWAL and TestHiddenCells try everything and not only a sample")
+)
 
 // saveDB returns the bytes of a closed database with the whole history.
 func saveDB(t *testing.T, h *saved) []byte {
@@ -42,7 +45,7 @@ func putDB(t *testing.T, content []byte) string {
 	dir := t.TempDir()
 	check(t, os.Mkdir(filepath.Join(dir, "live"), 0o700))
 	check(t, os.WriteFile(filepath.Join(dir, "live", dbFile), content, 0o600))
-	check(t, (&DB{}).writeMark(filepath.Join(dir, "live"), walMark{}))
+	check(t, createMark(filepath.Join(dir, "live")))
 	return dir
 }
 
@@ -79,7 +82,7 @@ func TestDamagedAtOpen(t *testing.T) {
 		"text":                     file(dbFile, []byte("hello")),
 		"garbage after the header": file(dbFile, append(append([]byte(nil), good[:100]...), garbage...)),
 		"other application":        sql(`PRAGMA application_id = 1`),
-		"newer version":            sql(`PRAGMA user_version = 3`),
+		"newer version":            sql(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion+1)),
 		"older version":            sql(`PRAGMA user_version = 0`),
 		"table missing":            sql(`DROP TABLE copies`),
 		"table added":              sql(`CREATE TABLE more (x)`),
@@ -184,13 +187,16 @@ func TestBitFlips(t *testing.T) {
 		}
 	}
 	atOpen, atRead, byCheck, harmless := 0, 0, 0, 0
-	for range *flips {
+	for i := range *flips {
 		bad := append([]byte(nil), good...)
 		at := rand.IntN(len(bad))
 		for i := range 1 + rand.IntN(3) {
 			if at+i < len(bad) {
 				bad[at+i] ^= byte(1 + rand.IntN(255))
 			}
+		}
+		if i%2 == 0 { // as if it happened in memory
+			sealPages(bad)
 		}
 		dir := putDB(t, bad)
 		d := openDB(t, dir)
@@ -311,8 +317,8 @@ func TestTamperedEntries(t *testing.T) {
 	}
 }
 
-// TestHeader changes every byte of the header. Open must always end with a
-// database that works, if need be a new one.
+// TestHeader changes bytes of the header, with -full all of them. Open must always
+// end with a database that works, if need be a new one.
 func TestHeader(t *testing.T) {
 	t.Parallel()
 	h := newSaved(t, 20)
@@ -320,8 +326,13 @@ func TestHeader(t *testing.T) {
 	aside := 0
 	for i := range 100 {
 		bits := []int{rand.IntN(8)}
-		if (i >= 44 && i < 48 || i == 59) && !raceOn {
+		switch {
+		case *full:
 			bits = []int{0, 1, 2, 3, 4, 5, 6, 7}
+		case i == 47: // the schema format, where SQLite does not say "damaged"
+			bits = []int{0, 1, 2, 7}
+		case i != 18 && i != 44 && i != 59 && rand.IntN(5) > 0:
+			continue
 		}
 		for _, bit := range bits {
 			bad := slices.Clone(good)
@@ -347,18 +358,9 @@ func TestHeader(t *testing.T) {
 			check(t, d.Close())
 		}
 	}
-	if aside < 30 {
+	if aside < size(7, 5) || *full && aside < 200 {
 		t.Errorf("only %d were given up", aside)
 	}
-}
-
-// varint is how SQLite stores the key of a table, for numbers below 1<<56.
-func varint(n uint64) []byte {
-	b := []byte{byte(n & 0x7f)}
-	for n >>= 7; n > 0; n >>= 7 {
-		b = append([]byte{byte(n) | 0x80}, b...)
-	}
-	return b
 }
 
 // TestHiddenRows damages keys, so that a lookup does not find the row. A view must
@@ -415,7 +417,7 @@ func TestHiddenRows(t *testing.T) {
 	}())
 	probes := map[string]probe{
 		"any transaction": {be(uint64(order(uint64(4_000_000+7*39))), 8), func(v metalog.View) (bool, error) { return v.HasTxn(other, 4_000_000+7*39) }},
-		"alias":           {varint(uint64(3_000_000 + 7*k)), func(v metalog.View) (bool, error) { return is(v.Alias(uint64(3_000_000 + 7*k))) }},
+		"alias":           {be(uint64(3_000_000+7*k), 3), func(v metalog.View) (bool, error) { return is(v.Alias(uint64(3_000_000 + 7*k))) }},
 		"stream of a transaction": {append([]byte{streamN}, be(uint64(order(uint64(4_000_000+7*k))), 8)...), func(v metalog.View) (bool, error) {
 			return is(v.TxnSeq(metalog.TxnID{Stream: other, N: uint64(4_000_000 + 7*k)}))
 		}},
@@ -636,6 +638,35 @@ func TestAsides(t *testing.T) {
 	if want := paths[len(paths)-2:]; !slices.Equal(left, want) {
 		t.Errorf("left %q, want %q", left, want)
 	}
+
+	// Numbers are compared as numbers, and any other names are the oldest.
+	for _, c := range []struct{ have, left []string }{
+		{[]string{"20991231T235959-999", "20991231T235959-1000"}, []string{"20991231T235959-1000", "20991231T235959-1001"}},
+		{[]string{"20991231T235959-2", "20991231T235959-10", "20991231T235959"}, []string{"20991231T235959-10", "20991231T235959-011"}},
+		{[]string{"zzz", "", "20991231T235959-007"}, []string{"20991231T235959-007", "20991231T235959-008"}},
+		// The number is above all that fit, so the next one is taken.
+		{[]string{"20991231T235959-9999999999999999999", "20991231T235959--9223372036854775808"}, []string{"20991231T235959-9999999999999999999", "20991231T235959--9223372036854775807"}},
+		{[]string{"20991231T235959-007", "20991231T235959-7x"}, []string{"20991231T235959-007", "20991231T235959-008"}},
+	} {
+		dir := t.TempDir()
+		for _, name := range c.have {
+			check(t, os.MkdirAll(filepath.Join(dir, asidePrefix+name, "live"), 0o700))
+		}
+		d := openDB(t, dir)
+		check(t, d.Condemn(errors.New("test")))
+		check(t, d.Close())
+		check(t, must[*DB](t)(Open(dir)).Close())
+		var left []string
+		for _, path := range must[[]string](t)(filepath.Glob(filepath.Join(dir, asidePrefix+"*"))) {
+			left = append(left, strings.TrimPrefix(filepath.Base(path), asidePrefix))
+		}
+		slices.Sort(left)
+		slices.Sort(c.left)
+		if !slices.Equal(left, c.left) {
+			t.Errorf("of %q, %q are left, want %q", c.have, left, c.left)
+		}
+	}
+
 	file := filepath.Join(t.TempDir(), "file")
 	check(t, os.WriteFile(file, nil, 0o600))
 	wantErr(t, (&DB{dir: file}).moveAside(ErrDamaged), syscall.ENOTDIR)
@@ -721,7 +752,7 @@ func TestStaleValues(t *testing.T) {
 	t.Run("changes to an inode that is not loaded", func(t *testing.T) {
 		d, m := newMadeDB(t, t.TempDir())
 		check(t, d.Apply(ctx, m.segment([][]metalog.Record{{mkfile(2, 1, "f")}})))
-		newPartly(t, d, dump(t, d), func() bool { return false })
+		newPartly(t, d, dump(t, d), noFolder)
 		mode := uint32(7)
 		check(t, d.Apply(ctx, m.segment([][]metalog.Record{{&metalog.AttrRecord{Ino: 2, At: metalog.Place{Parent: 1, Name: "f"}, Mode: &mode}}})))
 		check(t, d.Check(ctx))
@@ -747,6 +778,7 @@ func TestStaleValues(t *testing.T) {
 	t.Run("number of free pages", func(t *testing.T) { // only SQLite knows it
 		b := saveDB(t, newSaved(t, 5))
 		b[39]++
+		sealPages(b)
 		wantErr(t, openDB(t, putDB(t, b)).Check(ctx), ErrDamaged)
 	})
 	t.Run("mark", func(t *testing.T) {

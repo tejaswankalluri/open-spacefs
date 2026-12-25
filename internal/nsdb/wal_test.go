@@ -1,14 +1,17 @@
 package nsdb
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -117,10 +120,15 @@ func TestLongView(t *testing.T) {
 }
 
 // TestLostWAL damages, cuts or removes the WAL, also in the middle of a
-// checkpoint. Open must notice if the database needs what is lost.
+// checkpoint. Open must notice if the database needs what is lost. It tries a sample
+// of all moments, or with -full most.
 func TestLostWAL(t *testing.T) {
 	t.Parallel()
-	h := newSaved(t, size(60, 30))
+	steps := size(30, 20)
+	if *full {
+		steps = 60
+	}
+	h := newSaved(t, steps)
 	dir := t.TempDir()
 	d := openDB(t, dir)
 	setWAL(d, 25, 200)
@@ -138,7 +146,7 @@ func TestLostWAL(t *testing.T) {
 		check(t, d.Apply(ctx, s))
 		main, wal, mark := read(dbFile), read(dbFile+"-wal"), read(markFile)
 		copied := !slices.Equal(before, main)
-		if !copied && i%10 != 0 || rand.IntN(3) == 0 {
+		if skip := rand.IntN(3); !copied && i%10 != 0 || skip == 0 || skip == 1 && !*full && whole > 1 {
 			before = main
 			continue
 		}
@@ -190,7 +198,7 @@ func TestLostWAL(t *testing.T) {
 		}
 		before = main
 	}
-	if given == 0 || whole == 0 || len(kept) < 2 {
+	if given == 0 || whole == 0 || *full && len(kept) < 2 {
 		t.Errorf("%d given up, went back by %v", given, kept)
 	}
 	t.Logf("%d given up; went back by %v", given, kept)
@@ -212,6 +220,33 @@ func TestMark(t *testing.T) {
 	if two := mark(); one.frames == 0 || two == one {
 		t.Errorf("marks %+v and %+v", one, two)
 	}
+	if two, all := mark(), d.walFrames.Load(); two.frames != uint64(all) {
+		t.Errorf("%d of %d frames are marked", two.frames, all)
+	}
+
+	// The checksum of a frame does not cover its salts.
+	hurt := t.TempDir()
+	for _, name := range []string{dbFile + "-wal", markFile} {
+		check(t, os.WriteFile(filepath.Join(hurt, name), must[[]byte](t)(os.ReadFile(filepath.Join(d.live(), name))), 0o600))
+	}
+	if _, err := checkWAL(hurt); err != nil {
+		t.Error(err)
+	}
+	wal := must[[]byte](t)(os.ReadFile(filepath.Join(hurt, dbFile+"-wal")))
+	wal[walHeaderSize+walFrameSize+8] ^= 1
+	check(t, os.WriteFile(filepath.Join(hurt, dbFile+"-wal"), wal, 0o600))
+	wantErr(t, second(checkWAL(hurt)), ErrDamaged)
+
+	// The writer waits for others as before, once the WAL has started anew.
+	setWAL(d, 1, 2)
+	check(t, d.Apply(ctx, m.segmentOf(10, 1)))
+	check(t, d.update(ctx, func(x *tx) error {
+		if got := query(t, x.conn, "PRAGMA busy_timeout")[0][0]; got != int64(busyWait) {
+			t.Errorf("busy_timeout is %v", got)
+		}
+		return nil
+	}))
+
 	check(t, d.Close())
 	if x := mark(); x != (walMark{}) {
 		t.Errorf("a closed database has %+v", x)
@@ -246,6 +281,129 @@ func TestDirSync(t *testing.T) {
 	want := []string{"new", ". with live", "live with live", ".", "new", ". with live"}
 	if !slices.Equal(log, want) {
 		t.Errorf("synced %q, want %q", log, want)
+	}
+
+	realFile, synced := syncFile, ""
+	defer func() { syncFile = realFile }()
+	syncFile = func(f *os.File) error { synced = f.Name(); return realFile(f) }
+	check(t, real(dir))
+	if synced != dir {
+		t.Errorf("syncDir synced %q", synced)
+	}
+}
+
+// TestSyncOrder: the WAL must be on disk before the mark, and the mark before
+// anything is copied, or else a power loss leaves a mixture that nobody notices.
+func TestSyncOrder(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, 1000, 10000)
+	check(t, d.Apply(ctx, m.segmentOf(10, 1)))
+	var log []string
+	old := must[[]byte](t)(os.ReadFile(d.path()))
+	real := syncFile
+	defer func() { syncFile = real }()
+	syncFile = func(f *os.File) error {
+		what := filepath.Base(f.Name())
+		if what == markFile {
+			what = fmt.Sprintf("mark %v", must[walMark](t)(readMark(d.live())).frames > 0)
+		}
+		if !bytes.Equal(old, must[[]byte](t)(os.ReadFile(d.path()))) {
+			what += " after copying"
+		}
+		log = append(log, what)
+		return real(f)
+	}
+	setWAL(d, 1, 10000)
+	check(t, d.Apply(ctx, m.segmentOf(10, 1)))
+	if want := []string{"ns.db-wal", "mark true"}; !slices.Equal(log, want) {
+		t.Errorf("a checkpoint synced %q, want %q", log, want)
+	}
+	setWAL(d, 1000, 10000)
+	check(t, d.Apply(ctx, m.segmentOf(10, 1)))
+	old, log = must[[]byte](t)(os.ReadFile(d.path())), nil
+	check(t, d.Close())
+	if want := []string{"ns.db-wal", "mark true", "mark false after copying"}; !slices.Equal(log, want) {
+		t.Errorf("Close synced %q, want %q", log, want)
+	}
+}
+
+// TestNoWriter: if a segment fails and no new connection can be opened, the WAL that
+// the mark demands must stay.
+func TestNoWriter(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, 5, 100000)
+	for range 10 {
+		check(t, d.Apply(ctx, m.segmentOf(20, 1)))
+	}
+	at := must[metalog.Position](t)(d.Position(ctx))
+	d.mu.Lock() // all readers are gone
+	idle := d.idle
+	d.idle = nil
+	d.mu.Unlock()
+	for _, c := range idle {
+		check(t, c.close())
+	}
+	c := <-d.writer
+	check(t, c.run("PRAGMA max_page_count = 1"))
+	d.writer <- c
+	s := m.segmentOf(2000, 1000)
+	if err := d.Apply(ctx, s); err == nil || errors.Is(err, ErrDamaged) {
+		t.Fatalf("got error %v", err)
+	}
+	if c := <-d.writer; c != nil {
+		t.Fatal("the connection is still used")
+	}
+	d.writer <- nil
+	away := d.live() + "-away"
+	check(t, os.Rename(d.live(), away))
+	if err := d.Apply(ctx, s); err == nil || errors.Is(err, ErrDamaged) {
+		t.Fatalf("without a database: got error %v", err)
+	}
+	if must[walMark](t)(readMark(away)).frames == 0 {
+		t.Error("there is no mark")
+	}
+	dir := t.TempDir()
+	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(away)))
+	x := openDB(t, dir)
+	if a := x.MovedAside(); a != nil {
+		t.Errorf("given up: %v", a.Reason)
+	} else if got := must[metalog.Position](t)(x.Position(ctx)); got != at {
+		t.Errorf("at %+v, want %+v", got, at)
+	}
+	check(t, os.Rename(away, d.live()))
+	check(t, d.Apply(ctx, s))
+	check(t, d.Close())
+}
+
+// TestFewFiles: whatever Open cannot open for want of descriptors, it must leave the
+// WAL that the mark demands.
+func TestFewFiles(t *testing.T) {
+	src := copyMarked(t)
+	var limit syscall.Rlimit
+	check(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
+	defer func() { check(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit)) }()
+	failed, opened := 0, false
+	for more := 0; !opened && more < 60; more++ {
+		dir := t.TempDir()
+		check(t, os.CopyFS(dir, os.DirFS(src)))
+		f := must[*os.File](t)(os.Open(dir))
+		few := limit
+		few.Cur = uint64(f.Fd()) + uint64(more)
+		f.Close()
+		check(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &few))
+		d, err := Open(dir)
+		check(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
+		if opened = err == nil; !opened {
+			failed++
+			d = openDB(t, dir)
+		}
+		if d.MovedAside() != nil {
+			t.Fatalf("with %d descriptors: %v, and then %v", more, err, d.MovedAside().Reason)
+		}
+		check(t, d.Close())
+	}
+	if !opened || failed < 4 {
+		t.Errorf("%d times it failed, and in the end opened is %v", failed, opened)
 	}
 }
 
@@ -323,10 +481,167 @@ func TestWatch(t *testing.T) {
 	}
 }
 
+// TestLastCheck: whoever else needs a checked database can see when that was, and two
+// that want one at once do not both do it.
+func TestLastCheck(t *testing.T) {
+	delay := checkDelay
+	defer func() { checkDelay = delay }()
+	checkDelay = time.Hour
+	dir := copyLive(t)
+	d := openDB(t, dir)
+	is := func(d *DB, set bool) time.Time {
+		t.Helper()
+		at := must[time.Time](t)(d.LastCheck(ctx))
+		if at.IsZero() == set || time.Since(at) < 0 {
+			t.Errorf("the last check was at %v", at)
+		}
+		return at
+	}
+	is(d, false)
+	for range 2 { // closed, but not checked
+		check(t, d.Close())
+		d = openDB(t, dir)
+		is(d, false)
+	}
+	check(t, d.Close())
+	c := must[*conn](t)(d.openLive()) // an Open that fails after this closes both again
+	check(t, errors.Join(d.anchor.close(), d.closeWriter(c)))
+	d = openDB(t, dir)
+	is(d, false)
+	d.writer <- func() *conn { // killed again, before anything was written
+		c := <-d.writer
+		dir = t.TempDir()
+		check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+		return c
+	}()
+	check(t, d.Close())
+	d = openDB(t, dir)
+	is(d, false)
+	check(t, d.Check(ctx))
+	at := is(d, true)
+	check(t, d.Close())
+	d = openDB(t, dir)
+	if again := is(d, true); !again.Equal(at) {
+		t.Errorf("%v became %v", at, again)
+	}
+
+	d.checking <- struct{}{} // one runs
+	short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	wantErr(t, d.Check(short), context.DeadlineExceeded)
+	done := make(chan error)
+	go func() { done <- d.Check(ctx) }()
+	for d.awaited.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	p := pacer{d, time.Now().Add(-time.Hour)}
+	if p.rest(); time.Since(p.since) < time.Minute {
+		t.Error("it does not hurry")
+	}
+	raw(t, d, `INSERT INTO aliases VALUES (9, 2, 5)`) // to see whether another one runs
+	time.Sleep(10 * time.Millisecond)
+	d.checked.Add(1)
+	<-d.checking
+	check(t, <-done)
+	if d.awaited.Load() != 0 {
+		t.Error("still awaited")
+	}
+	wantErr(t, d.Check(ctx), ErrDamaged)
+	wantErr(t, second(d.LastCheck(ctx)), ErrDamaged)
+}
+
+// TestCheckTime: LastCheck gives the time of what the Check has seen, and Fill does not
+// believe a Check that began before it.
+func TestCheckTime(t *testing.T) {
+	full, m := newMadeDB(t, t.TempDir())
+	check(t, full.Apply(ctx, m.segment([][]metalog.Record{{mkdir(10, 1, "cold"), mkfile(20, 10, "a")}})))
+	d := newPartly(t, openDB(t, t.TempDir()), dump(t, full), noFolder)
+	check(t, d.loadDir(ctx, 1))
+	var files []metalog.Record
+	for i := range 100 {
+		files = append(files, mkfile(uint64(100+i), 1, fmt.Sprint(i)))
+	}
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{files})))
+	began, rested := time.Now(), false
+	check(t, d.check(ctx, anew, func() {
+		if !rested {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		rested = true
+	}))
+	if at := must[time.Time](t)(d.LastCheck(ctx)); at.After(began) || !rested {
+		t.Errorf("a Check that began at %v is of %v", began, at)
+	}
+
+	d.checking <- struct{}{} // one runs
+	done := make(chan error)
+	go func() {
+		done <- second(d.Fill(ctx, 1, Part{Inodes: []*metalog.Inode{{Ino: 30, Parent: 1, Name: "x", Type: metalog.TypeFile, Ver: 1}}}))
+	}()
+	for d.awaited.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	raw(t, d.DB, `INSERT INTO aliases VALUES (9, 2, 5)`)
+	d.checked.Add(1)
+	<-d.checking
+	wantErr(t, <-done, ErrDamaged)
+}
+
+// TestCloseWithoutMark: if the mark cannot be written, the WAL stays, or else the next
+// Open would take it for lost, or forget that a Check is due.
+func TestCloseWithoutMark(t *testing.T) {
+	delay := checkDelay
+	defer func() { checkDelay = delay }()
+	checkDelay = time.Hour
+	for _, killed := range []bool{true, false} {
+		for _, every := range []int64{1 << 40, 1} {
+			dir := t.TempDir()
+			if killed {
+				dir = copyOf(t, every)
+			}
+			d := openDB(t, dir)
+			setWAL(d, every, 1<<40)
+			if !killed {
+				check(t, d.Init(ctx, metalog.NewID()))
+				m := newMaker(must[metalog.Position](t)(d.Position(ctx)))
+				check(t, d.Apply(ctx, m.segmentOf(10, 5)))
+			}
+			want := digest(t, d)
+			check(t, d.markFile.Close()) // so that no write works
+			if d.Close() == nil {
+				t.Error("Close says nothing")
+			}
+			if walSize(t, d) == 0 {
+				t.Error("the WAL is gone")
+			}
+			d = openDB(t, dir)
+			if d.MovedAside() != nil {
+				t.Fatalf("killed %v, every %d: %v", killed, every, d.MovedAside().Reason)
+			}
+			if !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || digest(t, d) != want {
+				t.Errorf("killed %v, every %d: no Check is due, or another state", killed, every)
+			}
+			check(t, d.Check(ctx))
+			check(t, d.Close())
+			d = openDB(t, dir)
+			if must[time.Time](t)(d.LastCheck(ctx)).IsZero() {
+				t.Errorf("killed %v, every %d: a Check is still due", killed, every)
+			}
+			check(t, d.Close())
+		}
+	}
+}
+
 // copyLive returns the directory of a new healthy database as a killed process
 // leaves it.
-func copyLive(t *testing.T) string {
+func copyLive(t *testing.T) string { return copyOf(t, 1000) }
+
+// copyMarked is copyLive with a mark, so that the WAL is needed.
+func copyMarked(t *testing.T) string { return copyOf(t, 1) }
+
+func copyOf(t *testing.T, every int64) string {
 	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, every, 1<<40)
 	check(t, d.Apply(ctx, m.segmentOf(10, 5)))
 	dir := t.TempDir()
 	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))

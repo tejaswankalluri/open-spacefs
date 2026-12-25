@@ -1,12 +1,14 @@
 package nsdb
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -27,6 +29,15 @@ func size(normal, race int) int {
 		return race
 	}
 	return normal
+}
+
+// inOrder returns the keys of m, always in the same order.
+func inOrder[K comparable, V any](m map[K]V) []K {
+	text := make(map[K]string, len(m))
+	for k := range m {
+		text[k] = fmt.Sprint(k)
+	}
+	return slices.SortedFunc(maps.Keys(m), func(a, b K) int { return cmp.Compare(text[a], text[b]) })
 }
 
 func must[T any](t testing.TB) func(T, error) T {

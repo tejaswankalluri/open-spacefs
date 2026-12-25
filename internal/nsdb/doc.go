@@ -43,7 +43,9 @@
 // or ends early. So ns.db-mark records, before each checkpoint, up to which frame
 // pages may be copied, and Open compares the WAL with it. A program that closes
 // ns.db after a crash, such as the sqlite3 shell, removes the WAL without knowing
-// of the mark; that costs a rebuild.
+// of the mark; that costs a rebuild. SQLite itself does the same whenever the last
+// connection closes. So one is opened that nobody uses until Close, and if Close cannot
+// write the mark, it keeps the WAL. The mark also says whether a Check is still due.
 //
 // Checkpoints run after a commit, on the writing connection: every 16 MiB of WAL
 // as far as readers allow, and above 64 MiB with a short wait for readers, so that
@@ -52,19 +54,36 @@
 //
 // # Damage
 //
-// SQLite notices a broken page structure, but not a flipped bit in a value. So
-// every row ends in a CRC-32C over its key and value, checked at each read. Any
-// damage makes all later calls return ErrDamaged and condemns the database: the
-// next Open moves it aside and starts from empty.
+// SQLite notices a broken page structure, but not a flipped bit in a value, nor one in
+// a key, which hides the row. That is worse than an error, as the writer would then
+// publish a create for a name that is taken, which every other machine refuses. And
+// once SQLite changes a page of which it does not see all rows, those are lost without
+// a trace.
 //
-// A damaged key hides its row. That is worse than an error, as the writer would
-// then publish a create for a name that is taken, which every other machine
-// refuses. So whenever a read finds nothing, it also reads the rows on both sides
-// of the gap and checks them, whatever folder or stream they belong to: the search
-// for the true key ends beside the damaged row. What this cannot see is a page that
-// is lost or stale as a whole, or a damaged key in an inner page that leads the
-// search to another place. Check finds those. It runs by itself after an unclean
-// stop, and once a week.
+// So each page ends in a checksum over its content and its number, which is verified
+// whenever SQLite reads the page, and the frames of the WAL are verified in the same
+// way. See sumVFS. What SQLite does not find does not exist, then. Any damage makes all
+// later calls return ErrDamaged and condemns the database: the next Open moves it aside
+// and starts from empty.
+//
+// Every row also has a CRC-32C over its key and value, checked at each read. It is
+// there for what happens to a page in memory, before it is written.
+//
+// What a checksum cannot see is a lost write: the disk said that a page was written,
+// and later returns the old one, which is valid and in its place. Such a page can hide
+// a file or bring one back, and this machine may then publish what the others refuse.
+// Check notices it where something is stored twice: the names and inodes of entries,
+// their contents, copies and folders. Neither Check nor the comparison when a checkpoint
+// is made notices an older page of aliases, dirs of removed inodes, packs, remaps,
+// streams, txns or meta, and Check does not notice one of entries in which only
+// attributes are older. Check runs by itself after an unclean stop, and once a day.
+//
+// The checksums are in bytes that SQLite leaves free for such a use, so its shell can
+// read the database. If that writes to it, the pages it wrote count as damaged.
+//
+// This uses modernc.org/libc as modernc.org/sqlite does, which needs the version that it
+// was built with. So update both together only, and run TestPageSums, TestOverflowReads,
+// TestLargeTransaction and TestWALReads then.
 //
 // A segment that does not fit means that the database or the log is wrong. The
 // first is far more likely, so Apply condemns the database and returns ErrDamaged.
@@ -82,12 +101,18 @@
 // loaded since the last Apply is still there. Copies, aliases, packs, remaps and
 // streams are always complete.
 //
+// meta says, with a checksum, whether something is not loaded. The index that finds
+// it is only asked when a segment ends. Before the database is called complete, the
+// table is asked as well. Until then dirs is all that knows of a removed inode that the
+// checkpoint still has. If that were forgotten, Fill would bring it back, and this
+// machine would publish changes of it that no other one accepts.
+//
 // A partly loaded database cannot notice every segment that does not fit, but it
 // never refuses one that does.
 //
 // # Tables
 //
-//	meta      k, v            Position, progress of Reindex, and others
+//	meta      k, v            Position, whether all is loaded, and others
 //	entries   parent, name -> ino, v
 //	contents  ino -> v        contents over maxInline bytes
 //	copies    origin, ver -> ino
