@@ -34,24 +34,38 @@ func newObject(data []byte, at time.Time) Object {
 	return Object{ETag: `"` + hex.EncodeToString(sum[:]) + `"`, Modified: at, Size: int64(len(data)), data: data}
 }
 
-func (o *Object) read(off, n int64) ([]byte, error) {
+// open returns the data. What it returns stays the same, also if the object is replaced or
+// deleted then, so the caller needs the lock of the server only for this call.
+func (o *Object) open() (content, error) {
 	if o.file == "" {
-		return o.data[off : off+n], nil
+		return content{data: o.data}, nil
 	}
 	f, err := os.Open(o.file)
-	if err != nil {
-		return nil, err
+	return content{file: f}, err
+}
+
+type content struct {
+	data []byte
+	file *os.File
+}
+
+func (c content) close() {
+	if c.file != nil {
+		c.file.Close()
 	}
-	defer f.Close()
-	// Another version may be there by now.
-	if _, now, err := readHeader(f); err != nil || now.ETag != o.ETag || now.Size != o.Size {
-		return nil, errors.Join(err, errors.New("s3test: the object has changed"))
+}
+
+// read returns n bytes from off, and ends c.
+func (c content) read(off, n int64) ([]byte, error) {
+	if c.file == nil {
+		return c.data[off : off+n], nil
 	}
+	defer c.close()
 	data := make([]byte, n)
-	_, err = f.ReadAt(data, headerLen+off)
-	if err == io.EOF && n == 0 {
-		err = nil
+	if n == 0 {
+		return data, nil
 	}
+	_, err := c.file.ReadAt(data, headerLen+off)
 	return data, err
 }
 
@@ -170,11 +184,9 @@ func (s *Server) Put(key string, data []byte) Object {
 // PutObject stores an object that Put or Get has returned, also after a change of
 // its ETag or time.
 func (s *Server) PutObject(key string, o Object) {
-	data, err := o.read(0, o.Size)
-	o.data, o.file = data, ""
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err = errors.Join(err, s.objects.put(key, o)); err != nil {
+	if err := s.objects.put(key, o); err != nil {
 		s.t.Errorf("s3test: put %s: %v", key, err)
 	}
 }
@@ -186,10 +198,14 @@ func (s *Server) Get(key string) (o Object, data []byte, ok bool) {
 	if o, ok = s.objects.get(key); !ok {
 		return o, nil, false
 	}
-	data, err := o.read(0, o.Size)
+	c, err := o.open()
+	if err == nil {
+		data, err = c.read(0, o.Size)
+	}
 	if err != nil {
 		s.t.Errorf("s3test: get %s: %v", key, err)
 	}
+	o.data, o.file = data, "" // for PutObject
 	return o, slices.Clone(data), true
 }
 

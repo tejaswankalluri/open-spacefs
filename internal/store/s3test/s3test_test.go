@@ -3,13 +3,18 @@ package s3test_test
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +43,16 @@ func TestMain(m *testing.M) {
 	os.Exit(0)
 }
 
+// both runs test with the bucket in memory and in a folder. newServer makes a new one.
+func both(t *testing.T, test func(t *testing.T, newServer func(*testing.T) *s3test.Server)) {
+	t.Run("memory", func(t *testing.T) {
+		test(t, func(t *testing.T) *s3test.Server { return s3test.New(t, "") })
+	})
+	t.Run("folder", func(t *testing.T) {
+		test(t, func(t *testing.T) *s3test.Server { return s3test.New(t, t.TempDir()) })
+	})
+}
+
 func open(t *testing.T, s *s3test.Server) *store.S3 {
 	t.Helper()
 	b, err := store.OpenS3(s.Storage("p"))
@@ -58,14 +73,16 @@ func read(b *store.S3, key string, off, n int64) (string, error) {
 	return string(data), err
 }
 
-func TestKilledClient(t *testing.T) {
+func TestKilledClient(t *testing.T) { both(t, testKilledClient) }
+
+func testKilledClient(t *testing.T, newServer func(*testing.T) *s3test.Server) {
 	for _, c := range []struct {
 		name   string
 		after  bool
 		stored bool
 	}{{"before the PUT", false, false}, {"after the PUT, before the answer", true, true}} {
 		t.Run(c.name, func(t *testing.T) {
-			s := s3test.New(t, "")
+			s := newServer(t)
 			child := exec.Command(os.Args[0])
 			child.Env = append(os.Environ(), childEnv+"="+s.HTTP.URL)
 			started := make(chan struct{})
@@ -154,7 +171,9 @@ func TestBucketInFolder(t *testing.T) {
 	}
 }
 
-func TestFaults(t *testing.T) {
+func TestFaults(t *testing.T) { both(t, testFaults) }
+
+func testFaults(t *testing.T, newServer func(*testing.T) *s3test.Server) {
 	put := func(s *s3test.Server) error {
 		_, err := open(t, s).PutIfAbsent(t.Context(), "k", []byte("x"))
 		return err
@@ -162,21 +181,21 @@ func TestFaults(t *testing.T) {
 	stored := func(s *s3test.Server) bool { return len(s.Keys("p/k")) == 1 }
 
 	t.Run("lost answer", func(t *testing.T) {
-		s := s3test.New(t, "")
+		s := newServer(t)
 		s.Lose = 1
 		if err := put(s); !errors.Is(err, store.ErrAmbiguousWrite) || !stored(s) {
 			t.Errorf("%v, stored %v", err, stored(s))
 		}
 	})
 	t.Run("refused", func(t *testing.T) {
-		s := s3test.New(t, "")
+		s := newServer(t)
 		s.Fail = 1
 		if err := put(s); err == nil || stored(s) {
 			t.Errorf("%v, stored %v", err, stored(s))
 		}
 	})
 	t.Run("down and up", func(t *testing.T) {
-		s := s3test.New(t, "")
+		s := newServer(t)
 		s.SetDown(true)
 		if err := put(s); err == nil || stored(s) {
 			t.Errorf("down: %v, stored %v", err, stored(s))
@@ -187,7 +206,7 @@ func TestFaults(t *testing.T) {
 		}
 	})
 	t.Run("wrong access key", func(t *testing.T) {
-		s := s3test.New(t, "")
+		s := newServer(t)
 		cfg := s.Storage("p")
 		cfg.AccessKeyID = "other"
 		b, err := store.OpenS3(cfg)
@@ -200,7 +219,7 @@ func TestFaults(t *testing.T) {
 		}
 	})
 	t.Run("latency and clock", func(t *testing.T) {
-		s := s3test.New(t, "")
+		s := newServer(t)
 		s.Latency = 60 * time.Millisecond
 		s.Now = func() time.Time { return time.Now().Add(-time.Hour) }
 		var at store.ServerTime
@@ -215,8 +234,10 @@ func TestFaults(t *testing.T) {
 	})
 }
 
-func TestCounts(t *testing.T) {
-	s := s3test.New(t, "")
+func TestCounts(t *testing.T) { both(t, testCounts) }
+
+func testCounts(t *testing.T, newServer func(*testing.T) *s3test.Server) {
+	s := newServer(t)
 	b := open(t, s)
 	_ = b.Put(t.Context(), "k", strings.NewReader("x"), 1)
 	_, _ = b.List(t.Context(), "")
@@ -229,7 +250,9 @@ func TestCounts(t *testing.T) {
 }
 
 // What has arrived takes effect, also if the client has given up meanwhile.
-func TestLateRequests(t *testing.T) {
+func TestLateRequests(t *testing.T) { both(t, testLateRequests) }
+
+func testLateRequests(t *testing.T, newServer func(*testing.T) *s3test.Server) {
 	for name, send := range map[string]func(context.Context, *store.S3) error{
 		"put": func(ctx context.Context, b *store.S3) error {
 			_, err := b.PutIfAbsent(ctx, "new", bytes.Repeat([]byte("x"), 1<<20))
@@ -238,7 +261,7 @@ func TestLateRequests(t *testing.T) {
 		"delete": func(ctx context.Context, b *store.S3) error { return b.Delete(ctx, "old") },
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := s3test.New(t, "")
+			s := newServer(t)
 			s.Put("p/old", []byte("x"))
 			s.Latency = 500 * time.Millisecond
 			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
@@ -260,8 +283,10 @@ func TestLateRequests(t *testing.T) {
 }
 
 // The time of an answer is that at which it is sent, by the clock of the server.
-func TestDateOfAnswer(t *testing.T) {
-	s := s3test.New(t, "")
+func TestDateOfAnswer(t *testing.T) { both(t, testDateOfAnswer) }
+
+func testDateOfAnswer(t *testing.T, newServer func(*testing.T) *s3test.Server) {
+	s := newServer(t)
 	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	s.Now = func() time.Time { return now }
 	s.Put("p/k", []byte("old"))
@@ -279,5 +304,167 @@ func TestDateOfAnswer(t *testing.T) {
 	}
 	if !at.Time().Equal(info.ModTime) || !info.ModTime.Equal(time.Date(2030, 1, 2, 3, 5, 5, 0, time.UTC)) {
 		t.Errorf("answered at %v, object of %v", at.Time().UTC(), info.ModTime.UTC())
+	}
+}
+
+// Both kinds of bucket give the same answers to the same requests.
+func TestSameAnswers(t *testing.T) {
+	now := time.Date(2030, 1, 2, 3, 4, 5, 678, time.UTC)
+	var servers []*s3test.Server
+	for _, dir := range []string{"", t.TempDir()} {
+		s := s3test.New(t, dir)
+		s.PageSize = 3
+		s.Now = func() time.Time { return now }
+		servers = append(servers, s)
+	}
+	send := func(s *s3test.Server, method, target, body string, header http.Header) string {
+		r, err := http.NewRequest(method, s.HTTP.URL+"/"+s3test.Bucket+"/"+target, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header = header.Clone()
+		r.Header.Set("Authorization", "Credential="+s3test.AccessKey+"/")
+		a, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Body.Close()
+		data, err := io.ReadAll(a.Body)
+		return fmt.Sprintf("%d %v %d %q %v", a.StatusCode, a.Header, a.ContentLength, data, err)
+	}
+	const seed = 5
+	rnd := rand.New(rand.NewPCG(seed, 0))
+	keys := []string{"a", "a/b", "a/%C3%BC%20x", "b", "c/1", "c/2", "c/3", "c/4"}
+	seen := map[string]int{}
+	for i := range 4000 {
+		if i%7 == 0 {
+			now = now.Add(time.Duration(rnd.IntN(3e9)))
+		}
+		if i%400 == 0 {
+			strict, ignore, noLength := rnd.IntN(2) == 0, rnd.IntN(4) == 0, rnd.IntN(3) == 0
+			for _, s := range servers {
+				s.Set(func(s *s3test.Server) { s.StrictRange, s.IgnoreRange, s.NoLength = strict, ignore, noLength })
+			}
+		}
+		key := keys[rnd.IntN(len(keys))]
+		body := strings.Repeat(fmt.Sprint(rnd.IntN(4)), rnd.IntN(3)*3000)
+		h := http.Header{}
+		method, target := http.MethodPut, key
+		switch rnd.IntN(8) {
+		case 0:
+		case 1:
+			h.Set("If-None-Match", "*")
+		case 2:
+			etag := fmt.Sprintf("%x", md5.Sum([]byte(body)))
+			if o, _, ok := servers[0].Get(strings.NewReplacer("%C3%BC", "ü", "%20", " ").Replace(key)); ok && rnd.IntN(3) > 0 {
+				etag = strings.Trim(o.ETag, `"`)
+			}
+			h.Set("If-Match", `"`+etag+`"`)
+		case 3:
+			method, body = http.MethodDelete, ""
+		case 4:
+			method, body = http.MethodHead, ""
+		case 5, 6:
+			method, body = http.MethodGet, ""
+			if rnd.IntN(3) > 0 {
+				first := rnd.IntN(7000)
+				h.Set("Range", fmt.Sprintf("bytes=%d-%d", first, first+rnd.IntN(4000)))
+			}
+		case 7:
+			method, body = http.MethodGet, ""
+			target = "?list-type=2&encoding-type=url&prefix=" + []string{"", "a", "c/", "none"}[rnd.IntN(4)]
+			if rnd.IntN(2) == 0 {
+				target += "&continuation-token=tok:" + key
+			}
+		}
+		one, two := send(servers[0], method, target, body, h), send(servers[1], method, target, body, h)
+		if one != two {
+			t.Fatalf("request %d, %s %s %v:\n%s\n%s", i, method, target, h, one, two)
+		}
+		seen[method+" "+one[:3]]++
+	}
+	for _, want := range []string{"PUT 200", "PUT 412", "PUT 404", "GET 200", "GET 206", "GET 416", "GET 404", "HEAD 200", "HEAD 404", "DELETE 204"} {
+		if seen[want] == 0 {
+			t.Errorf("never %s", want)
+		}
+	}
+	t.Log(seen)
+}
+
+// A read gets one version, whole, while others replace and delete the object, and only
+// one of those who write at once under a condition succeeds.
+func TestAtOnce(t *testing.T) { both(t, atOnce) }
+
+func atOnce(t *testing.T, newServer func(*testing.T) *s3test.Server) {
+	s := newServer(t)
+	b := open(t, s)
+	const size = 200_000
+	version := func(c byte) []byte { return bytes.Repeat([]byte{c}, size) }
+	s.Put("p/k", version('a'))
+	var writers, readers sync.WaitGroup
+	done := make(chan struct{})
+	writers.Go(func() {
+		for i := range 300 {
+			if i%5 == 4 {
+				s.Delete("p/k")
+			}
+			s.Put("p/k", version(byte('a'+i%26)))
+		}
+	})
+	for range 4 {
+		readers.Go(func() {
+			for n := 0; ; n++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				got, err := read(b, "k", 0, 0)
+				if store.IsNotFound(err) {
+					continue
+				}
+				if err != nil || len(got) != size || strings.Count(got, got[:1]) != size {
+					t.Errorf("%d bytes, %v", len(got), err)
+					return
+				}
+			}
+		})
+	}
+	writers.Wait()
+	close(done)
+	readers.Wait()
+
+	for round := range 20 {
+		o, _, _ := s.Get("p/k")
+		var won atomic.Int64
+		for i := range 8 {
+			writers.Go(func() {
+				_, err := b.PutIfMatch(t.Context(), "k", fmt.Appendf(nil, "%d %d", round, i), strings.Trim(o.ETag, `"`))
+				if err == nil {
+					won.Add(1)
+				} else if !store.IsPreconditionFailed(err) {
+					t.Error(err)
+				}
+			})
+		}
+		writers.Wait()
+		if won.Load() != 1 {
+			t.Fatalf("%d of 8 have replaced one version", won.Load())
+		}
+	}
+}
+
+// An object that Get has returned can be put back, also if it was replaced meanwhile.
+func TestPutBack(t *testing.T) { both(t, putBack) }
+
+func putBack(t *testing.T, newServer func(*testing.T) *s3test.Server) {
+	s := newServer(t)
+	s.Put("k", []byte("old"))
+	o, _, _ := s.Get("k")
+	s.Put("k", []byte("newer"))
+	s.Delete("k")
+	s.PutObject("k", o)
+	if now, data, ok := s.Get("k"); !ok || string(data) != "old" || now.ETag != o.ETag || !now.Modified.Equal(o.Modified) {
+		t.Errorf("%v %q %+v", ok, data, now)
 	}
 }
