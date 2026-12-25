@@ -356,6 +356,7 @@ func oracleCheck(t *testing.T, x *oracleLog, fs *simFS, what string) {
 	// Marks that are gone without any trace, which no reader could notice.
 	vanished := false
 	marked := map[uint64]bool{}
+	movedMark := map[uint64]bool{} // still there
 	topMark := uint64(0)
 	for p, was := range x.files {
 		if !strings.HasSuffix(p, ".rel") {
@@ -380,6 +381,9 @@ func oracleCheck(t *testing.T, x *oracleLog, fs *simFS, what string) {
 			for _, m := range b {
 				if m.kind == 1 {
 					topMark = max(topMark, m.first+m.count-1)
+				}
+				for q := range m.count {
+					movedMark[m.first+q] = movedMark[m.first+q] || m.kind == 2
 				}
 			}
 		}
@@ -431,6 +435,8 @@ func oracleCheck(t *testing.T, x *oracleLog, fs *simFS, what string) {
 		switch {
 		case !named && (lsn <= max(top, syn) || lsn == seq && seq <= topMark):
 			fail("loss of %d, LSN %d, not reported: %+v", seq, lsn, rep.Missing)
+		case !named && movedMark[seq] && rep.Unaccounted == 0:
+			fail("relocated record %d is gone without a word", seq)
 		case named && lsn <= syn && !rep.SyncedLoss:
 			fail("%d, LSN %d, was synced", seq, lsn)
 		}

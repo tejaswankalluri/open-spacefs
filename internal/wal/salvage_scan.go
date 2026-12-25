@@ -47,8 +47,9 @@ const (
 )
 
 // salvageMaxItems limits runs, copies, marks, losses and gaps in headers
-// together, which take 24 to about 100 bytes each. Variable for tests.
-var salvageMaxItems = 16 << 20
+// together. The peak was measured at up to 200 bytes each, 800 MiB in total, most
+// of it while the lists are sorted and merged. Variable for tests.
+var salvageMaxItems = 4 << 20
 
 type salvageSeg struct {
 	id        uint64
@@ -442,6 +443,10 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 		case off == segHeaderSize && e.kind == relDead:
 			seg.dead = true
 		case e.kind == relReleased || e.kind == relMoved:
+			if n := len(seg.own); n > 0 && seg.own[n-1].kind == e.kind && seg.own[n-1].first+seg.own[n-1].count == e.first {
+				seg.own[n-1].count += e.count
+				break
+			}
 			seg.own = append(seg.own, e)
 			err = s.track()
 		default:
@@ -878,6 +883,10 @@ func (s *Salvage) sum() error {
 	}
 	// A record that was moved had a Seq of its own, even if all copies are gone.
 	s.lost = append(s.lost, s.moved...).normalize()
+	var moved ranges // all of them, wherever the copies should be
+	for _, seg := range s.segs {
+		moved = append(moved, seg.movedSeqs...)
+	}
 	var known ranges // Seqs and LSNs of what was found
 	for _, c := range s.copies {
 		known = append(known, relEntry{first: c.seq, count: 1}, relEntry{first: c.lsn, count: 1})
@@ -887,7 +896,11 @@ func (s *Salvage) sum() error {
 			known = append(known, relEntry{first: run.lsn, count: run.n})
 		}
 	}
-	for _, m := range s.lost.subtract(s.released).subtract(known.normalize()) {
+	known = known.normalize()
+	for _, m := range moved.normalize().subtract(s.lost).subtract(s.released).subtract(known) {
+		r.Unaccounted += m.count
+	}
+	for _, m := range s.lost.subtract(s.released).subtract(known) {
 		last := m.first + m.count - 1
 		if last == openEnd {
 			last = math.MaxUint64
@@ -1059,12 +1072,18 @@ func (s *Salvage) emit(g []salvageCopy, h *frameHeader, fn func(SalvagedRecord, 
 			ok = ok && fh.logID == s.id && fh.lsn == c.lsn
 		}
 		if !ok && !c.bad {
+			if !changed {
+				g = slices.Clone(g) // the next walk counts it again
+			}
 			g[best].bad, changed = true, true // there may be another copy
 			continue
 		}
 		r.Record = Record{fh.hdr, Location{Seq: c.seq, Segment: c.seg.id, Offset: c.off + frameHeaderSize, Length: int64(fh.length)}}
 		r.crc = fh.payloadCRC
 		if !ok || c.bad && changed {
+			if changed && r.State != StateReleased {
+				s.changed++
+			}
 			s.lostRecord(r)
 			return nil
 		}

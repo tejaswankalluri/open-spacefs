@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"golang.org/x/sys/unix"
 )
 
 // State says whether a salvaged record still has to be replayed.
@@ -71,14 +73,20 @@ type SalvageReport struct {
 	// gets to it, is added here, possibly without its Header and length; the
 	// counts above remain as they were.
 	Damaged []SalvagedRecord
-	// Missing has the numbers of all places where a record was lost without a
-	// trace of its own, unless it is known to be released. That number is the
-	// record's Seq, except for a relocated copy: then the record had some lower
-	// Seq, which is listed as well if a mark with the old copy names it, and no
-	// newer segment was deleted in which it may have been released. So if Missing is not empty, any older record not
-	// found may be lost as well. Some numbers may never have been used. Last is
-	// math.MaxUint64 if there is no telling where the loss ends.
+	// Missing lists the numbers of lost records. Records that are known to be
+	// released are not in it, and some of the numbers may never have been used.
+	// Last is math.MaxUint64 if nothing tells where the loss ends.
+	//
+	// The number is the record's Seq, unless the lost record was a relocated
+	// copy. Then it is the copy's own number, which is higher than its Seq. The
+	// Seq is listed as well if a release mark still names it. If none does, it is
+	// unknown. So if Missing is not empty, any older record may be lost too.
 	Missing []SeqRange
+	// Unaccounted is the number of records that were relocated and of which no
+	// copy was found, although this may be in order: a newer segment was deleted
+	// since, and they were either released there or are lost. Nothing tells which.
+	// An intact log can have some, too.
+	Unaccounted uint64
 	// SyncedLoss: Damaged or Missing includes records that had been synced and
 	// are not known to be released. If false, nothing indicates such a loss; the
 	// end of the log can still have been cut off without leaving a trace.
@@ -92,16 +100,19 @@ type SalvageReport struct {
 }
 
 // Salvage gives read-only access to a log that Open refuses with ErrCorrupt. It
-// never changes, creates or deletes anything in the directory. It is not safe
-// for concurrent use.
+// never changes, creates or deletes anything in the directory, with one
+// exception: Replace creates the lock file if it is missing. It is not safe for
+// concurrent use.
 //
 // A program that repairs a log should:
 //
 //  1. Make sure that nothing uses the log, and call OpenSalvage. ErrLocked means
 //     that something does. ErrUnsupported means that a newer build is needed; stop.
+//     Use the real path: Rewrite refuses a log that was opened through a link.
 //     The Salvage stays open, and thereby the log locked, until the last step.
 //  2. Show the Report: the damage, the damaged and missing records, whether
-//     synced data was lost. If Unlocked, ask whether any process is running.
+//     synced data was lost, and how many records are unaccounted for. If
+//     Unlocked, ask whether any process is running.
 //  3. Go through Records. Drop those known, by (ID, Seq), to be committed.
 //     Live ones are kept without asking only if the program can also tell from
 //     the metadata that no newer version of the same data was committed. If it
@@ -120,15 +131,17 @@ type SalvageReport struct {
 //     killed; ask the user, then delete it. If the target itself exists, choose
 //     another name and delete nothing: if Replace was interrupted, it may be the
 //     damaged log.
-//  6. Look at Report().Damaged again: it lists what could not be read any more
-//     and is therefore not in the new log.
+//  6. If Rewrite says that records were lost meanwhile, show how many. They are
+//     not in the new log, whatever the user chose. Report().Damaged now lists
+//     them, as far as there is room.
 //  7. Drop or translate everything that refers to records of the old log: lists
 //     of committed (ID, Seq) and stored Locations mean nothing in the new one,
 //     which has another ID and starts over with Seq 1. The written callback of
 //     Rewrite has the new places.
 //  8. Call Replace, with a name for the damaged log that says what it is, and
 //     Close. Tell the user where the damaged log is now, that it must never be
-//     put back, and that only they should delete it.
+//     put back, and that only they should delete it. If Replace fails with
+//     ErrNoExchange, nothing was changed: show the error, which says what to do.
 //
 // Missing or damaged records can leave holes in files. The program must name
 // the files that Damaged refers to, and say that others may be affected too if
@@ -160,24 +173,24 @@ type Salvage struct {
 
 	relocated ranges          // LSNs of relocated copies, once needed
 	inReport  map[uint64]bool // Seqs in report.Damaged
+	changed   int             // unreleased records that turned out unreadable, over all walks
 	rewritten string          // result of the last successful Rewrite
+	at        *os.File        // the directory itself, wherever it is moved
 
 	cur *salvageFile // last file used by Read
 }
 
 // OpenSalvage examines the log in dir, reading it in full. Memory use does not
-// depend on the amount of data: it is about 40 bytes per relocated record,
-// damaged place and release mark. With more than 16 million of these in total it
-// gives up with an error.
+// depend on the amount of data, but on the number of relocated records, damaged
+// places and release marks: each takes up to about 200 bytes. With more than 4
+// million of them in total, 800 MiB, it gives up with an error. Marks for
+// consecutive records that follow each other count as one.
 func OpenSalvage(dir string) (*Salvage, error) { return openSalvage(dir, osFS{}) }
 
 func openSalvage(dir string, fsys fsys) (_ *Salvage, err error) {
 	s := &Salvage{fs: fsys}
 	if s.dir, err = filepath.Abs(dir); err != nil {
 		return nil, fmt.Errorf("wal: %w", err)
-	}
-	if err := checkReplacing(s.fs, s.dir); err != nil {
-		return nil, err
 	}
 	s.lock, err = s.fs.Lock(filepath.Join(s.dir, "lock"), false)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -190,6 +203,10 @@ func openSalvage(dir string, fsys fsys) (_ *Salvage, err error) {
 			s.Close()
 		}
 	}()
+	// Keeping it open also keeps its inode number from being used again.
+	if s.at, err = os.OpenFile(s.dir, os.O_RDONLY|unix.O_DIRECTORY, 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("wal: %w", err)
+	}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -207,6 +224,10 @@ func (s *Salvage) Close() error {
 	if s.cur != nil {
 		s.cur.f.Close()
 		s.cur = nil
+	}
+	if s.at != nil {
+		s.at.Close()
+		s.at = nil
 	}
 	if s.lock == nil {
 		return nil
@@ -255,38 +276,46 @@ func (s *Salvage) Read(r SalvagedRecord) ([]byte, error) {
 	return b, nil
 }
 
-// Rewrite creates a new log in dir with those live and unknown records for which
-// keep returns true. They keep their order but get new Seqs, and the log a new
-// ID. Released records are never offered to keep. If written is not nil, it is
-// told the place of each record in the new log; none of it counts until Rewrite
-// returns nil.
+// Rewrite creates a new log in dir. It holds those live and unknown records for
+// which keep returns true, in the same order. They get new Seqs, and the log gets
+// a new ID. Released records are left out without asking keep.
 //
-// A record that can no longer be read is left out and added to
-// Report().Damaged, even if keep returned true for it.
+// If written is not nil, it is told the new place of each record. That is only
+// valid once Rewrite has returned without an error.
 //
-// Dir must not exist, nor be inside the damaged log. It appears complete and durable, or not at all: the log is
-// built in dir+".partial", which must not exist either and stays behind only
-// if the process dies.
-func (s *Salvage) Rewrite(ctx context.Context, dir string, keep func(SalvagedRecord) bool, written func(SalvagedRecord, Location)) error {
+// Lost is the number of live and unknown records that OpenSalvage found intact
+// but that can no longer be read. They are not in the new log. If there are any,
+// tell the user: the new log is usable, but incomplete. Report().Damaged lists
+// these records too, but only up to its limit.
+//
+// Dir must not exist, and must not be inside the damaged log. The damaged log
+// must have been opened by its real path, not through a link, because Replace
+// needs that. The new log is built in dir+".partial", which must not exist
+// either. Dir then appears complete and durable, or not at all. The partial
+// directory is only left behind if the process dies.
+func (s *Salvage) Rewrite(ctx context.Context, dir string, keep func(SalvagedRecord) bool, written func(SalvagedRecord, Location)) (lost int, err error) {
 	return s.rewrite(ctx, osFS{}, dir, keep, written)
 }
 
-func (s *Salvage) rewrite(ctx context.Context, fsys fsys, dir string, keep func(SalvagedRecord) bool, written func(SalvagedRecord, Location)) (err error) {
+func (s *Salvage) rewrite(ctx context.Context, fsys fsys, dir string, keep func(SalvagedRecord) bool, written func(SalvagedRecord, Location)) (lost int, err error) {
 	if dir, err = filepath.Abs(dir); err != nil {
-		return fmt.Errorf("wal: %w", err)
+		return 0, fmt.Errorf("wal: %w", err)
+	}
+	if err := s.notLinked(); err != nil {
+		return 0, err
 	}
 	partial := dir + ".partial"
 	for _, d := range []string{dir, partial} {
 		if _, err := os.Lstat(d); err == nil {
-			return fmt.Errorf("wal: %s: %w", d, fs.ErrExist)
+			return 0, fmt.Errorf("wal: %s: %w", d, fs.ErrExist)
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("wal: %w", err)
+			return 0, fmt.Errorf("wal: %w", err)
 		}
 	}
 	if in, err := isInside(dir, s.dir); err != nil {
-		return fmt.Errorf("wal: %w", err)
+		return 0, fmt.Errorf("wal: %w", err)
 	} else if in {
-		return fmt.Errorf("wal: %s is inside the damaged log", dir)
+		return 0, fmt.Errorf("wal: %s is inside the damaged log", dir)
 	}
 	s.rewritten = ""
 	// Nothing is released here, so an append that hits a cap would never return.
@@ -304,14 +333,16 @@ func (s *Salvage) rewrite(ctx context.Context, fsys fsys, dir string, keep func(
 		}
 	}()
 	if err != nil {
-		return err
+		return 0, err
 	}
+	before := s.changed
 	err = s.Records(func(r SalvagedRecord) error {
 		if r.State == StateReleased || !keep(r) {
 			return nil
 		}
 		b, err := s.Read(r)
 		if errors.Is(err, ErrCorrupt) {
+			s.changed++
 			s.lostRecord(r)
 			return nil
 		} else if err != nil {
@@ -324,18 +355,33 @@ func (s *Salvage) rewrite(ctx context.Context, fsys fsys, dir string, keep func(
 		return err
 	})
 	if err = errors.Join(err, l.Close()); err != nil {
-		return err
+		return 0, err
 	}
 	if err = fsys.SyncDir(partial); err == nil {
 		err = fsys.Rename(partial, dir)
 	}
 	if err != nil {
-		return fmt.Errorf("wal: %w", err)
+		return 0, fmt.Errorf("wal: %w", err)
 	}
 	if err := fsys.SyncDir(filepath.Dir(dir)); err != nil {
-		return fmt.Errorf("wal: %s is complete but may not survive a power loss: %w", dir, err)
+		return 0, fmt.Errorf("wal: %s is complete but may not survive a power loss: %w", dir, err)
 	}
 	s.rewritten = dir
+	return s.changed - before, nil
+}
+
+// notLinked fails if the last part of the path is a link. Exchanging that would
+// not move the log.
+func (s *Salvage) notLinked() error {
+	st, err := os.Lstat(s.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // noticed elsewhere
+	} else if err != nil {
+		return fmt.Errorf("wal: %w", err)
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("wal: %s is a link; open the damaged log by its real path", s.dir)
+	}
 	return nil
 }
 
@@ -380,37 +426,26 @@ func isInside(path, dir string) (bool, error) {
 	}
 }
 
-const replacingSuffix = ".replacing"
-
-// checkReplacing fails if Replace was interrupted halfway.
-func checkReplacing(fsys fsys, dir string) error {
-	path := dir + replacingSuffix
-	f, err := fsys.OpenFile(path, os.O_RDONLY)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("wal: %w", err)
-	}
-	defer f.Close()
-	b, err := readUpTo(f, 16<<10)
-	if err != nil {
-		return fmt.Errorf("wal: %w", err)
-	}
-	return fmt.Errorf("wal: %s exists: %s", path, b)
-}
+// ErrNoExchange is returned by Replace on a file system that cannot exchange two
+// directories in one step.
+var ErrNoExchange = errors.New("the file system cannot exchange two directories")
 
 // Replace puts the log made by the last Rewrite in the place of the damaged one,
 // which is renamed to aside. That must be a new name in the same directory. No
-// process can open either log meanwhile, and at no time, not even after a crash,
-// will Open create an empty log in their place.
+// process can open either log meanwhile. The path of the log leads to one of the
+// two at any time, even after a crash, so Open never creates an empty one there.
+// A crash can leave the other one under the name that the new log had.
 //
-// Where the filesystem can exchange two directories, a crash leaves either log in
-// place, and the other one under its own or the other's name. Elsewhere, a file
-// with the suffix ".replacing" makes Open and OpenSalvage fail until the user
-// has finished the job. It says how.
+// ErrNoExchange means that the file system lacks what this needs, and that
+// nothing was changed. All common ones have it: ext4, xfs, btrfs, tmpfs and APFS.
+// There is deliberately no other way, because with two renames a daemon that
+// starts in between would begin an empty log.
 //
-// The error tells how far it got. Unless it is nil the Salvage remains usable
-// only if the damaged log is still in place. Afterwards it is good for Close.
+// Replace refuses if another log has taken the place of the damaged one since
+// OpenSalvage. If the lock file was missing, it creates and locks one to be sure.
+//
+// The error says whether the logs were exchanged. If so, the Salvage is only good
+// for Close.
 func (s *Salvage) Replace(aside string) error { return s.replace(osFS{}, aside) }
 
 func (s *Salvage) replace(fsys fsys, aside string) error {
@@ -430,10 +465,20 @@ func (s *Salvage) replace(fsys fsys, aside string) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("wal: %w", err)
 	}
-	if st, err := os.Lstat(s.dir); err != nil {
-		return fmt.Errorf("wal: %w", err)
-	} else if !st.IsDir() {
-		return fmt.Errorf("wal: %s is a link; open the log by its real path to replace it", s.dir)
+	if err := s.stillThere(); err != nil {
+		return err
+	}
+	if s.lock == nil {
+		if s.lock, err = fsys.Lock(filepath.Join(s.dir, "lock"), true); err != nil {
+			s.lock = nil
+			return fmt.Errorf("wal: nothing was replaced: %w", err)
+		}
+		// Another repair may have finished just before.
+		if err := s.stillThere(); err != nil {
+			s.lock.Close()
+			s.lock = nil
+			return err
+		}
 	}
 	lock, err := fsys.Lock(filepath.Join(from, "lock"), false)
 	if err != nil {
@@ -442,8 +487,10 @@ func (s *Salvage) replace(fsys fsys, aside string) error {
 	defer lock.Close()
 
 	err = fsys.Exchange(s.dir, from)
-	if errors.Is(err, errors.ErrUnsupported) {
-		return s.replaceInSteps(fsys, from, aside)
+	if errors.Is(err, ErrNoExchange) {
+		return fmt.Errorf("wal: nothing was replaced: %w. The new log is complete in %s. "+
+			"Move that directory to a file system that can, such as ext4, xfs, btrfs or APFS, and use the log there. "+
+			"Do not remove or rename %s while a process may still open it, or an empty log will be created", err, from, s.dir)
 	} else if err != nil {
 		return fmt.Errorf("wal: nothing was replaced: %w", err)
 	}
@@ -462,44 +509,21 @@ func (s *Salvage) replace(fsys fsys, aside string) error {
 	return nil
 }
 
-// replaceInSteps does without an atomic exchange.
-func (s *Salvage) replaceInSteps(fsys fsys, from, aside string) (err error) {
-	marker := s.dir + replacingSuffix
-	text := fmt.Sprintf("replacing a damaged log was interrupted. If %q is missing, rename %q to it. "+
-		"Then delete this file. The damaged log is %q once that exists; never put it back.\n", s.dir, from, aside)
-	unmark := func() error {
-		if err := fsys.Remove(marker); err != nil {
-			return err
-		}
-		return syncParents(fsys, marker)
+// stillThere fails if the path no longer leads to the directory that was opened.
+func (s *Salvage) stillThere() error {
+	if s.at == nil {
+		return fmt.Errorf("wal: nothing was replaced: %s: %w", s.dir, fs.ErrNotExist)
 	}
-	f, err := fsys.OpenFile(marker, os.O_RDWR|os.O_CREATE|os.O_EXCL)
+	was, err := s.at.Stat()
 	if err != nil {
 		return fmt.Errorf("wal: nothing was replaced: %w", err)
 	}
-	err = errors.Join(writeFull(f, 0, []byte(text)), f.Sync(), f.Close())
-	if err == nil {
-		err = syncParents(fsys, marker)
-	}
-	if err == nil {
-		err = fsys.Rename(s.dir, aside)
-	}
+	is, err := os.Lstat(s.dir)
 	if err != nil {
-		return fmt.Errorf("wal: nothing was replaced: %w", errors.Join(err, unmark()))
+		return fmt.Errorf("wal: nothing was replaced: %w", err)
 	}
-	if err := fsys.Rename(from, s.dir); err != nil {
-		if e := fsys.Rename(aside, s.dir); e != nil {
-			s.gone()
-			return fmt.Errorf("wal: stopped halfway, see %s: %w", marker, errors.Join(err, e))
-		}
-		return fmt.Errorf("wal: nothing was replaced: %w", errors.Join(err, unmark()))
-	}
-	s.gone()
-	if err = syncParents(fsys, s.dir, from); err == nil {
-		err = unmark()
-	}
-	if err != nil {
-		return fmt.Errorf("wal: the new log is in place, but %s may still exist: %w", marker, err)
+	if !os.SameFile(is, was) {
+		return fmt.Errorf("wal: nothing was replaced: %s is not the damaged log any more", s.dir)
 	}
 	return nil
 }

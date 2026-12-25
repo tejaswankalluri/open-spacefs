@@ -790,25 +790,25 @@ func TestSalvageRewrite(t *testing.T) {
 		}
 	}
 	ctx, cancel := context.WithCancel(bg)
-	if err := s.Rewrite(ctx, target, func(r SalvagedRecord) bool { cancel(); return true }, nil); !errors.Is(err, context.Canceled) {
+	if _, err := s.Rewrite(ctx, target, func(r SalvagedRecord) bool { cancel(); return true }, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	nothingLeft("cancelled")
-	if err := s.Rewrite(bg, filepath.Join(dir, "new"), all, nil); err == nil {
+	if _, err := s.Rewrite(bg, filepath.Join(dir, "new"), all, nil); err == nil {
 		t.Error("wrote into the damaged log")
 	}
-	if err := s.Rewrite(bg, dir, all, nil); !errors.Is(err, fs.ErrExist) {
+	if _, err := s.Rewrite(bg, dir, all, nil); !errors.Is(err, fs.ErrExist) {
 		t.Error(err)
 	}
 	noErr(t, os.MkdirAll(target+".partial", 0o700))
-	if err := s.Rewrite(bg, target, all, nil); !errors.Is(err, fs.ErrExist) {
+	if _, err := s.Rewrite(bg, target, all, nil); !errors.Is(err, fs.ErrExist) {
 		t.Error(err)
 	}
 	noErr(t, os.Remove(target+".partial"))
 
 	var kept []SalvagedRecord
 	places := map[uint64]Location{}
-	noErr(t, s.Rewrite(bg, target, func(r SalvagedRecord) bool {
+	lost, err := s.Rewrite(bg, target, func(r SalvagedRecord) bool {
 		if r.State != StateLive {
 			t.Errorf("offered %+v", r)
 		}
@@ -817,7 +817,11 @@ func TestSalvageRewrite(t *testing.T) {
 		}
 		kept = append(kept, r)
 		return true
-	}, func(r SalvagedRecord, loc Location) { places[r.Seq] = loc }))
+	}, func(r SalvagedRecord, loc Location) { places[r.Seq] = loc })
+	noErr(t, err)
+	if lost != 0 {
+		t.Errorf("%d lost", lost)
+	}
 	if !slices.Equal(before, snapshot()) {
 		t.Error("damaged log changed")
 	}
@@ -876,7 +880,7 @@ func TestSalvageRewriteFails(t *testing.T) {
 	for n := 1; n < 50; n++ {
 		target := filepath.Join(base, fmt.Sprint(n))
 		f := &syncFailFS{osFS{}, n}
-		err := s.rewrite(bg, f, target, func(SalvagedRecord) bool { return true }, nil)
+		_, err := s.rewrite(bg, f, target, func(SalvagedRecord) bool { return true }, nil)
 		_, partial := os.Lstat(target + ".partial")
 		_, done := os.Lstat(target)
 		if partial == nil || (err == nil) != (done == nil) {

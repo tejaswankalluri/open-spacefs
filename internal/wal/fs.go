@@ -17,7 +17,7 @@ type fsys interface {
 	ReadDir(dir string) ([]string, error)
 	Rename(from, to string) error
 	// Exchange swaps two directories in one atomic step. It fails with
-	// errors.ErrUnsupported, having done nothing, where that is not possible.
+	// ErrNoExchange, having done nothing, where that is not possible.
 	Exchange(a, b string) error
 	Remove(path string) error
 	SyncDir(dir string) error
@@ -143,12 +143,15 @@ func (osFS) Rename(from, to string) error { return os.Rename(from, to) }
 func (osFS) Remove(path string) error     { return os.Remove(path) }
 
 func (osFS) Exchange(a, b string) error {
-	err := retryEINTR(func() error { return exchange(a, b) })
+	return exchangeError(a, b, retryEINTR(func() error { return exchange(a, b) }))
+}
+
+func exchangeError(a, b string, err error) error {
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENOTSUP):
-		return fmt.Errorf("%w: exchange %s and %s: %w", errors.ErrUnsupported, a, b, err)
+		return fmt.Errorf("%w (%w)", ErrNoExchange, err)
 	}
 	return &os.LinkError{Op: "exchange", Old: a, New: b, Err: err}
 }
@@ -171,24 +174,23 @@ func (osFS) Lock(path string, create bool) (io.Closer, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = retryEINTR(func() error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) })
-	if err != nil {
-		f.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%w: %s", ErrLocked, path)
-		}
-		return nil, fmt.Errorf("lock %s: %w", path, err)
-	}
-	if err := stillAt(f, path); err != nil {
+	if err := lockFile(f, path); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
 }
 
-// stillAt fails if path now leads to another file than f, for which it was
-// opened: Salvage.Replace may have put another directory there in between.
-func stillAt(f *os.File, path string) error {
+// lockFile locks f, which was opened as path. It fails if path now leads to
+// another file: Salvage.Replace may have put another directory there meanwhile,
+// and then the lock would be worthless.
+func lockFile(f *os.File, path string) error {
+	err := retryEINTR(func() error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) })
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return fmt.Errorf("%w: %s", ErrLocked, path)
+	} else if err != nil {
+		return fmt.Errorf("lock %s: %w", path, err)
+	}
 	was, err := f.Stat()
 	if err != nil {
 		return err

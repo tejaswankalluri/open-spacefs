@@ -37,6 +37,8 @@ func flip(fs *simFS, path string, at int) {
 func wal(id uint64) string { return "/wal/" + segName(id) }
 func rel(id uint64) string { return "/wal/" + relName(id) }
 
+func second(_ int, err error) error { return err }
+
 func seqs(got map[uint64]SalvagedRecord) (out []uint64) {
 	for q := range got {
 		out = append(out, q)
@@ -79,7 +81,7 @@ func TestSalvageMovedRecordGone(t *testing.T) {
 	b := damaged.get(wal(2))
 	clear(b[segHeaderSize+180:][:180])
 	damaged.set(wal(2), b)
-	if got, rep := examine(t, damaged); !slices.Equal(seqs(got), []uint64{6}) || !slices.Equal(rep.Missing, []SeqRange{{2, 2}, {7, 9}}) || !rep.SyncedLoss {
+	if got, rep := examine(t, damaged); !slices.Equal(seqs(got), []uint64{6}) || !slices.Equal(rep.Missing, []SeqRange{{2, 2}, {7, 9}}) || rep.Unaccounted != 0 || !rep.SyncedLoss {
 		t.Errorf("%v %+v", seqs(got), rep)
 	}
 
@@ -94,15 +96,36 @@ func TestSalvageMovedRecordGone(t *testing.T) {
 	if fs.names[wal(2)] != nil || fs.names[rel(1)] == nil {
 		t.Fatal("setup")
 	}
-	if _, rep := examine(t, fs); len(rep.Missing)+len(rep.Damage) != 0 {
+	if _, rep := examine(t, fs); len(rep.Missing)+len(rep.Damage) != 0 || rep.Unaccounted != 0 {
 		t.Errorf("%+v", rep)
 	}
 	// Not even if the mark for it is gone, as long as that for the segment is not.
 	b = fs.get(rel(2))
 	clear(b[relFirstMark:])
 	fs.set(rel(2), b)
-	if _, rep := examine(t, fs); len(rep.Missing) != 0 {
+	// Then nothing tells whether it was released, though.
+	if _, rep := examine(t, fs); len(rep.Missing) != 0 || rep.Unaccounted != 1 {
 		t.Errorf("%+v", rep)
+	}
+}
+
+// The newest copy of a record was in a segment that was deleted, but an older one
+// is still there. That is not unaccounted for.
+func TestSalvageOldCopyLeft(t *testing.T) {
+	fs, l := plainLog(t, 1024, 5, 100)
+	mustAppend(t, l, fill(100, 's')) // segment 2
+	noErr(t, l.Relocate(bg, 2))
+	mustAppend(t, l, fill(800, 't')) // segment 3
+	noErr(t, l.Release(2, 6))
+	noErr(t, l.Close())
+	if fs.names[wal(2)] != nil || fs.names[seg1] == nil {
+		t.Fatal("setup")
+	}
+	b := fs.get(rel(2))
+	clear(b[relFirstMark:])
+	fs.set(rel(2), b)
+	if got, rep := examine(t, fs); got[2].State != StateUnknown || rep.Unaccounted != 0 {
+		t.Errorf("%+v %+v", got[2], rep)
 	}
 }
 
@@ -145,6 +168,11 @@ func TestSalvageStaleMarks(t *testing.T) {
 	noErr(t, l.Release(r.Seq))
 	fs.processCrash()
 	flip(fs, rel(1), relFirstMark)
+	hole := fs.clone()
+	flip(hole, seg1, segHeaderSize+380+20) // the released one
+	if got, _ := examine(t, hole); got[r.Seq].Segment != 3 || got[r.Seq].State != StateUnknown {
+		t.Errorf("hole in segment: %+v", got[r.Seq])
+	}
 	fs.set(seg1, fs.get(seg1)[:segHeaderSize+380]) // just before the released one
 	flip(fs, wal(2), 20)
 	flip(fs, rel(2), 20)
@@ -699,9 +727,18 @@ func TestSalvageFlaky(t *testing.T) {
 		noErr(t, err)
 		target := filepath.Join(base, fmt.Sprint(left))
 		copied := map[uint64]bool{}
-		noErr(t, s.rewrite(bg, osFS{}, target, func(SalvagedRecord) bool { return true },
-			func(r SalvagedRecord, _ Location) { copied[r.Seq] = true }))
 		rep := s.Report()
+		intact := rep.Live + rep.Unknown
+		for _, r := range rep.Damaged {
+			if r.Length == 0 {
+				intact++ // it was at first, but not any more when OpenSalvage finished
+			}
+		}
+		if n, err := s.rewrite(bg, osFS{}, target, func(SalvagedRecord) bool { return true },
+			func(r SalvagedRecord, _ Location) { copied[r.Seq] = true }); err != nil || n != intact-len(copied) {
+			t.Errorf("%d reads: %d of %d copied, lost %d, %v", left, len(copied), intact, n, err)
+		}
+		rep = s.Report()
 		for seq := uint64(1); seq <= 60; seq++ {
 			lost := 0
 			for _, r := range rep.Damaged {
@@ -802,14 +839,21 @@ func TestRewriteThroughLinks(t *testing.T) {
 	}
 	before := list()
 	for _, c := range [][2]string{
-		{dir, filepath.Join(dir, "new")}, {dir, filepath.Join(link, "new")}, {link, filepath.Join(dir, "new")},
+		{dir, filepath.Join(dir, "new")}, {dir, filepath.Join(link, "new")}, {link, filepath.Join(dir, "new")}, {link, filepath.Join(base, "new")},
 		{dir, filepath.Join(link, "a", "b", "new")}, {dir, filepath.Join(sub, "new")}, {dir, filepath.Join(sub, "a", "new")},
 		{dir, filepath.Join(dangling, "new")},
 	} {
 		s, err := OpenSalvage(c[0])
 		noErr(t, err)
-		if err := s.Rewrite(bg, c[1], func(SalvagedRecord) bool { return true }, nil); err == nil {
+		if _, err := s.Rewrite(bg, c[1], func(SalvagedRecord) bool { return true }, nil); err == nil {
 			t.Errorf("%s written while salvaging %s", c[1], c[0])
+		} else if c[0] == link && !strings.Contains(err.Error(), "real path") || c[1] == filepath.Join(dangling, "new") && !strings.Contains(err.Error(), "link to nothing") {
+			t.Errorf("%v: %v", c, err)
+		}
+		for _, p := range []string{c[1], c[1] + ".partial"} {
+			if _, err := os.Lstat(p); err == nil {
+				t.Errorf("%v: %s exists", c, p)
+			}
 		}
 		noErr(t, s.Close())
 		if after := list(); !slices.Equal(before, after) {
@@ -820,7 +864,7 @@ func TestRewriteThroughLinks(t *testing.T) {
 	s, err := OpenSalvage(dir)
 	noErr(t, err)
 	defer s.Close()
-	noErr(t, s.Rewrite(bg, filepath.Join(dir, "sub", "out", "new"), func(SalvagedRecord) bool { return true }, nil))
+	noErr(t, second(s.Rewrite(bg, filepath.Join(dir, "sub", "out", "new"), func(SalvagedRecord) bool { return true }, nil)))
 }
 
 // recordFS notes, and may fail, what happens to directories.
@@ -854,7 +898,7 @@ func (r *recordFS) Rename(a, b string) error {
 
 func (r *recordFS) Exchange(a, b string) error {
 	if r.noExchange {
-		return errors.ErrUnsupported
+		return ErrNoExchange
 	}
 	if err := r.op("exchange %s %s", filepath.Base(a), filepath.Base(b)); err != nil {
 		return err
@@ -885,7 +929,12 @@ func (r *recordFS) OpenFile(p string, flag int) (file, error) {
 	return r.fsys.OpenFile(p, flag)
 }
 
-func (r *recordFS) Lock(p string, create bool) (io.Closer, error) { return r.fsys.Lock(p, create) }
+func (r *recordFS) Lock(p string, create bool) (io.Closer, error) {
+	if r.before != nil {
+		r.before("lock " + filepath.Base(filepath.Dir(p)))
+	}
+	return r.fsys.Lock(p, create)
+}
 
 // A new log is durable before it gets its name, and so is the name in the end.
 func TestRewriteOrder(t *testing.T) {
@@ -897,7 +946,7 @@ func TestRewriteOrder(t *testing.T) {
 	defer s.Close()
 	parent := filepath.Join(base, "parent")
 	r := &recordFS{fsys: osFS{}}
-	noErr(t, s.rewrite(bg, r, filepath.Join(parent, "new"), func(SalvagedRecord) bool { return true }, nil))
+	noErr(t, second(s.rewrite(bg, r, filepath.Join(parent, "new"), func(SalvagedRecord) bool { return true }, nil)))
 	if n := len(r.ops); n < 3 || !slices.Equal(r.ops[n-3:], []string{"sync new.partial", "rename new.partial new", "sync parent"}) {
 		t.Error(r.ops)
 	}
@@ -906,210 +955,12 @@ func TestRewriteOrder(t *testing.T) {
 	for n := total - 2; n <= total; n++ {
 		r := &recordFS{fsys: osFS{}, failAt: n}
 		target := filepath.Join(parent, fmt.Sprint(n))
-		err := s.rewrite(bg, r, target, func(SalvagedRecord) bool { return true }, nil)
+		_, err := s.rewrite(bg, r, target, func(SalvagedRecord) bool { return true }, nil)
 		if _, e := os.Lstat(target); err == nil || (e == nil) != (n == total) {
 			t.Errorf("%s failed: %v, target: %v", r.ops[n-1], err, e)
 		}
 		if err := s.Replace(filepath.Join(base, "aside")); err == nil {
 			t.Fatal("replaced by a log that is not durable")
 		}
-	}
-}
-
-func TestSalvageReplace(t *testing.T) {
-	all := func(SalvagedRecord) bool { return true }
-	type state struct {
-		base, dir, from, aside string
-		oldID, newID           uint64
-		s                      *Salvage
-	}
-	setup := func() (x state) {
-		x.base = t.TempDir()
-		x.dir, x.from, x.aside = filepath.Join(x.base, "wal"), filepath.Join(x.base, "new"), filepath.Join(x.base, "damaged")
-		x.oldID = smallLog(t, x.dir)
-		p := filepath.Join(x.dir, segName(1))
-		b, err := os.ReadFile(p)
-		noErr(t, err)
-		b[200] ^= 1
-		noErr(t, os.WriteFile(p, b, 0o600))
-		x.s, err = OpenSalvage(x.dir)
-		noErr(t, err)
-		if err := x.s.Replace(x.aside); err == nil {
-			t.Fatal("replaced by nothing")
-		}
-		noErr(t, x.s.Rewrite(bg, x.from, all, nil))
-		b, err = os.ReadFile(filepath.Join(x.from, "synced"))
-		noErr(t, err)
-		x.newID, _, _, _ = decodeSynced(b)
-		return x
-	}
-	// where returns the names under which a log exists.
-	where := func(x state, id uint64) (out []string) {
-		for _, d := range []string{x.dir, x.from, x.aside} {
-			if b, err := os.ReadFile(filepath.Join(d, "synced")); err == nil {
-				if got, _, _, _ := decodeSynced(b); got == id {
-					out = append(out, filepath.Base(d))
-				}
-			}
-		}
-		return out
-	}
-
-	for _, noExchange := range []bool{false, true} {
-		x := setup()
-		r := &recordFS{fsys: osFS{}, noExchange: noExchange}
-		r.before = func(op string) {
-			if l, err := Open(x.dir, Options{}); err == nil {
-				l.Close()
-				t.Errorf("before %s: the log can be opened", op)
-			} else if !errors.Is(err, ErrLocked) && !strings.Contains(err.Error(), "was interrupted") {
-				t.Errorf("before %s: %v", op, err)
-			}
-		}
-		noErr(t, x.s.replace(r, x.aside))
-		parent := "sync " + filepath.Base(x.base)
-		want := []string{"exchange wal new", parent, "rename new damaged", parent}
-		if noExchange {
-			want = []string{"create wal.replacing", parent, "rename wal damaged", "rename new wal", parent, "remove wal.replacing", parent}
-		}
-		if !slices.Equal(r.ops, want) {
-			t.Errorf("%q", r.ops)
-		}
-		if a, b := where(x, x.oldID), where(x, x.newID); !slices.Equal(a, []string{"damaged"}) || !slices.Equal(b, []string{"wal"}) {
-			t.Errorf("damaged log at %v, new one at %v", a, b)
-		}
-		if names, _ := os.ReadDir(x.base); len(names) != 2 {
-			t.Errorf("%v", names)
-		}
-		if len(salvaged(t, x.s)) != 0 || x.s.Replace(x.aside+"2") == nil {
-			t.Error("still usable")
-		}
-		noErr(t, x.s.Close())
-		l, err := Open(x.dir, Options{})
-		noErr(t, err)
-		if l.ID() != x.newID || len(l.Live()) != 4 {
-			t.Errorf("%d records", len(l.Live()))
-		}
-		noErr(t, l.Close())
-
-		for n := range r.ops {
-			for _, die := range []bool{false, true} {
-				x := setup()
-				r := &recordFS{fsys: osFS{}, noExchange: noExchange, failAt: n + 1, die: die}
-				err := x.s.replace(r, x.aside)
-				noErr(t, x.s.Close())
-				what := fmt.Sprintf("%s fails, for good: %v", r.ops[n], die)
-				a, b := where(x, x.oldID), where(x, x.newID)
-				if err == nil || len(a) != 1 || len(b) != 1 {
-					t.Fatalf("%s: %v; damaged log at %v, new one at %v", what, err, a, b)
-				}
-				if r.ops[n] == "rename new wal" && !die && a[0] != "wal" {
-					t.Errorf("%s: not undone", what)
-				}
-				if strings.Contains(err.Error(), "nothing was replaced") != (a[0] == "wal") {
-					t.Errorf("%s: %v, but the damaged log is at %s", what, err, a[0])
-				}
-				l, err := Open(x.dir, Options{})
-				switch {
-				case err == nil:
-					if l.ID() != x.newID {
-						t.Errorf("%s: a third log", what)
-					}
-					noErr(t, l.Close())
-				case errors.Is(err, ErrCorrupt):
-					if a[0] != "wal" {
-						t.Errorf("%s: %v", what, err)
-					}
-				default:
-					marker := x.dir + replacingSuffix
-					if !strings.Contains(err.Error(), marker) || !die && a[0] == "wal" {
-						t.Fatalf("%s: %v", what, err)
-					}
-					if _, err := OpenSalvage(x.dir); err == nil || !strings.Contains(err.Error(), marker) {
-						t.Errorf("%s: %v", what, err)
-					}
-					// Do as it says.
-					if _, err := os.Lstat(x.dir); err != nil {
-						noErr(t, os.Rename(x.from, x.dir))
-					}
-					noErr(t, os.Remove(marker))
-					l, err := Open(x.dir, Options{})
-					if a[0] == "wal" {
-						if !errors.Is(err, ErrCorrupt) {
-							t.Errorf("%s: %v", what, err)
-						}
-						break
-					}
-					noErr(t, err)
-					if l.ID() != x.newID {
-						t.Errorf("%s: wrong log", what)
-					}
-					noErr(t, l.Close())
-				}
-			}
-		}
-	}
-
-	x := setup()
-	defer x.s.Close()
-	for _, aside := range []string{x.dir, x.from, filepath.Join(x.dir, "a"), filepath.Join(x.base, "sub", "a")} {
-		if err := x.s.Replace(aside); err == nil {
-			t.Fatalf("renamed to %s", aside)
-		}
-	}
-	l, err := Open(x.from, Options{})
-	noErr(t, err)
-	if err := x.s.Replace(x.aside); !errors.Is(err, ErrLocked) {
-		t.Errorf("new log in use: %v", err)
-	}
-	noErr(t, l.Close())
-	if a := where(x, x.oldID); !slices.Equal(a, []string{"wal"}) {
-		t.Error(a)
-	}
-	link := filepath.Join(x.base, "link")
-	noErr(t, x.s.Close())
-	noErr(t, os.Symlink(x.dir, link))
-	s, err := OpenSalvage(link)
-	noErr(t, err)
-	defer s.Close()
-	noErr(t, s.Rewrite(bg, filepath.Join(x.base, "new2"), all, nil))
-	if err := s.Replace(x.aside); err == nil {
-		t.Error("replaced a link")
-	}
-}
-
-// A lock on a directory that has just been moved away is worthless.
-func TestLockReplaced(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "lock")
-	f, err := os.Create(p)
-	noErr(t, err)
-	defer f.Close()
-	noErr(t, stillAt(f, p))
-	noErr(t, os.Rename(p, p+"2"))
-	if err := stillAt(f, p); !errors.Is(err, fs.ErrNotExist) {
-		t.Error(err)
-	}
-	noErr(t, os.WriteFile(p, nil, 0o600))
-	if err := stillAt(f, p); !errors.Is(err, ErrLocked) {
-		t.Error(err)
-	}
-}
-
-// replacingFS is caught by a replacement just as the lock is taken.
-type replacingFS struct{ *simFS }
-
-func (r replacingFS) Lock(p string, create bool) (io.Closer, error) {
-	c, err := r.simFS.Lock(p, create)
-	r.set("/wal"+replacingSuffix, []byte("halfway"))
-	return c, err
-}
-
-func TestOpenDuringReplace(t *testing.T) {
-	fs := newSimFS()
-	if _, err := Open("/wal", Options{fs: replacingFS{fs}}); err == nil || !strings.Contains(err.Error(), "halfway") {
-		t.Error(err)
-	}
-	if len(fs.files()) != 1 || fs.locked {
-		t.Errorf("%d files, locked: %v", len(fs.files()), fs.locked)
 	}
 }
