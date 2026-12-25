@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"syscall"
@@ -14,8 +15,6 @@ import (
 	"time"
 
 	"github.com/jacobsa/fuse/fuseops"
-
-	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 )
 
 // holder keeps one answer back, as a machine under load does.
@@ -75,14 +74,18 @@ func list(p string) ([]string, error) {
 func TestLateAnswer(t *testing.T) {
 	h := &holder{}
 	m := start(t, newStore(), t.TempDir(), tune{fs: func(o *Options) { o.late = h.late }})
-	root := fuseops.InodeID(drive.RootID)
+	// Not in the top folder: a desktop watches that of every mount for its trash, and
+	// looks up what is made there.
+	ok(t, os.Mkdir(m.path("d"), 0o755))
+	d, err := m.d.Resolve(context.Background(), "d")
+	ok(t, err)
 	asks := map[string]struct {
 		match func(op any) bool
 		ask   func(name string) error
 	}{
 		"listing": {
 			func(op any) bool { _, ok := op.(*fuseops.ReadDirPlusOp); return ok },
-			func(string) error { _, err := list(m.dir); return err },
+			func(string) error { _, err := list(m.path("d")); return err },
 		},
 		"lookup": {
 			func(op any) bool { _, ok := op.(*fuseops.LookUpInodeOp); return ok },
@@ -109,7 +112,7 @@ func TestLateAnswer(t *testing.T) {
 			for _, size := range []int{3, 8192} {
 				t.Run(fmt.Sprintf("%s/open=%v/%d", what, open, size), func(t *testing.T) {
 					n++
-					name := fmt.Sprint("f", n)
+					name := fmt.Sprint("d/f", n)
 					old := strings.Repeat("o", size)
 					m.write(name, old)
 					f, err := os.OpenFile(m.path(name), os.O_APPEND|os.O_RDWR, 0)
@@ -124,10 +127,10 @@ func TestLateAnswer(t *testing.T) {
 						to := name + "new"
 						_, err := os.Lstat(m.path(to))
 						want(t, "not there", errors.Is(err, syscall.ENOENT), true)
-						ok(t, m.d.Rename(context.Background(), drive.RootID, name, drive.RootID, to))
+						ok(t, m.d.Rename(context.Background(), d.ID, path.Base(name), d.ID, path.Base(to)))
 						name = to
 					default: // so that only the open file knows the inode
-						ok(t, m.fs.inval.kernel.InvalidateEntry(root, name))
+						ok(t, m.fs.inval.kernel.InvalidateEntry(fuseops.InodeID(d.ID), path.Base(name)))
 					}
 					wait, release := h.next(t, a.match)
 					done := make(chan error, 1)
@@ -190,14 +193,15 @@ func direct(t *testing.T, p string) []byte {
 func TestLateListing(t *testing.T) {
 	h := &holder{}
 	m := start(t, newStore(), t.TempDir(), tune{fs: func(o *Options) { o.late = h.late }})
+	ok(t, os.Mkdir(m.path("d"), 0o755)) // see TestLateAnswer
 	for _, n := range []string{"a", "b", "c"} {
-		m.write(n, n)
+		m.write("d/"+n, n)
 	}
 	wait, release := h.next(t, func(op any) bool { _, ok := op.(*fuseops.ReadDirPlusOp); return ok })
 	listed, changed := make(chan error, 1), make(chan error, 1)
-	go func() { _, err := list(m.dir); listed <- err }()
+	go func() { _, err := list(m.path("d")); listed <- err }()
 	wait()
-	go func() { changed <- errors.Join(os.Rename(m.path("a"), m.path("b")), os.Remove(m.path("c"))) }()
+	go func() { changed <- errors.Join(os.Rename(m.path("d/a"), m.path("d/b")), os.Remove(m.path("d/c"))) }()
 	select {
 	case err := <-changed:
 		t.Errorf("a name changed while the folder was read, %v", err)
@@ -207,12 +211,12 @@ func TestLateListing(t *testing.T) {
 	release()
 	ok(t, <-listed)
 	ok(t, <-changed)
-	want(t, "b", m.read("b"), "a")
+	want(t, "b", m.read("d/b"), "a")
 	for _, n := range []string{"a", "c"} {
-		_, err := os.Lstat(m.path(n))
+		_, err := os.Lstat(m.path("d/" + n))
 		want(t, n+" is gone", errors.Is(err, syscall.ENOENT), true)
 	}
-	want(t, "all", m.names("."), "b")
+	want(t, "all", m.names("d"), "b")
 }
 
 // TestListingsMeet has several programs read a folder at different speed, while a

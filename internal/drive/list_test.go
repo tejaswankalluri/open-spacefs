@@ -290,3 +290,42 @@ func TestListNumber(t *testing.T) {
 	}
 	eq(t, "entries", len(seen), 40)
 }
+
+// TestListRefs counts the references that a listing gives: one for each entry that was
+// taken, and none for the one that did not fit.
+func TestListRefs(t *testing.T) {
+	t.Parallel()
+	m := boot(t, testConfig(newStore(), t.TempDir()))
+	ok(t, m.mkdir("d"))
+	for _, n := range []string{"a", "b", "c"} {
+		ok(t, m.put("d/"+n, n))
+	}
+	d, err := m.Resolve(bg, "d")
+	ok(t, err)
+	read := func(take int) (ids []uint64) {
+		l := m.List(d.ID)
+		defer l.Close()
+		_, err := l.Read(bg, "", 10, true, func(e *Entry) bool {
+			ids = append(ids, e.ID)
+			return len(ids) <= take
+		})
+		ok(t, err)
+		return ids
+	}
+	known := func(id uint64) bool {
+		_, err := m.Stat(bg, id)
+		return err == nil
+	}
+	ids := read(2)
+	eq(t, "entries", len(ids), 3)
+	eq(t, "the one that did not fit is known", known(ids[2]), false)
+	again := read(2)
+	eq(t, "the same IDs", slices.Equal(ids[:2], again[:2]), true)
+	for i, id := range ids[:2] {
+		eq(t, fmt.Sprint(i, " is known"), known(id), true)
+		m.Forget(id, 1)
+		eq(t, fmt.Sprint(i, " is known after one of two"), known(id), true)
+		m.Forget(id, 1)
+		eq(t, fmt.Sprint(i, " is known after both"), known(id), false)
+	}
+}

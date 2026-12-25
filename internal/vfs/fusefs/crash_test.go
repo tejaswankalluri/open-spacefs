@@ -243,19 +243,23 @@ func child(args []string) {
 	}
 	d, err := drive.Open(context.Background(), c)
 	fatal(err)
+	quarrels := func() {}
 	if landing {
 		c.Dir, c.OnChange, c.OnEvent = args[1]+"-other", nil, nil
 		c.Poll, c.PollIdle = 50*time.Millisecond, 50*time.Millisecond
 		other, err := drive.Open(context.Background(), c)
 		fatal(err)
-		go quarrel(d, "here")
-		go quarrel(other, "there")
-		// Conflicts can end, such as when a fault has hit that file.
-		time.AfterFunc(6*time.Second, func() { _ = syscall.Kill(os.Getpid(), syscall.SIGKILL) })
+		quarrels = func() {
+			go quarrel(d, "here")
+			go quarrel(other, "there")
+			// Conflicts can end, such as when a fault has hit that file.
+			time.AfterFunc(6*time.Second, func() { _ = syscall.Kill(os.Getpid(), syscall.SIGKILL) })
+		}
 	}
 	m, err := fs.Mount(args[2], d)
 	fatal(err)
 	fmt.Println("ready")
+	quarrels()  // which can kill it at once
 	go func() { // so that no child outlives a test that was killed
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(3)
