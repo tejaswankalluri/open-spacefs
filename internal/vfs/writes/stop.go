@@ -72,6 +72,12 @@ func (w *Registry) Pending() pipeline.Pending {
 			p.Names = append(p.Names, ent.sess.Path())
 		}
 	}
+	w.pendingMu.Lock()
+	if p.Files < w.files || p.Bytes < w.bytes {
+		w.d.Flusher.Report(nil)
+	}
+	w.files, w.bytes = p.Files, p.Bytes
+	w.pendingMu.Unlock()
 	w.d.Flusher.Health(&p)
 	return p
 }
@@ -118,7 +124,7 @@ func (w *Registry) Stop(o StopOptions) {
 	}()
 
 	s := &stop{w: w, dir: o.Dir, copies: map[*Entry]saved{}}
-	for {
+	for wait := 200 * time.Millisecond; ; wait = min(wait*2, 5*time.Second) {
 		ok := s.saveAll()
 		if ok {
 			s.upload(ctx)
@@ -128,7 +134,11 @@ func (w *Registry) Stop(o StopOptions) {
 		if ok = s.saveAll() && ok; ok && (ctx.Err() != nil || len(s.uploadable()) == 0) {
 			break
 		}
-		time.Sleep(200 * time.Millisecond) // the disk may be full, or the network away
+		select { // the disk may be full, or the network away
+		case <-time.After(wait):
+		case <-ctx.Done():
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
 	s.complete()
 	for ent, c := range s.copies {
@@ -141,6 +151,9 @@ func (w *Registry) Stop(o StopOptions) {
 	w.mu.Lock()
 	w.byPath = map[string]*Entry{}
 	w.mu.Unlock()
+	w.pendingMu.Lock()
+	w.files, w.bytes = 0, 0 // that is no progress
+	w.pendingMu.Unlock()
 }
 
 type stop struct {

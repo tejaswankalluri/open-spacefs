@@ -68,6 +68,7 @@ const (
 	defaultCommitIdle = 3 * time.Second
 	defaultSweepEvery = 500 * time.Millisecond
 	defaultAppendAge  = 60 * time.Second
+	maxRetryWait      = 15 * time.Second // less than unmount waits for progress
 	replacedEvery     = time.Minute
 	maxRenameRetries  = 3
 )
@@ -97,6 +98,10 @@ type Registry struct {
 	// they would come back.
 	replaced      map[string][]string
 	replacedTried time.Time // by the sweeper
+
+	pendingMu sync.Mutex
+	files     int   // what Pending has returned last
+	bytes     int64 // the same
 
 	renaming sync.Mutex // held by Rename, which holds two entries
 
@@ -135,6 +140,9 @@ type Entry struct {
 	broken atomic.Bool
 
 	unsent atomic.Int64 // what Pending has seen last
+
+	failures int       // of the sweeper with this file, one after the other
+	retryAt  time.Time // when it tries again. Only the sweeper uses these two
 
 	// removed is set when the file is gone from the bucket, by who holds committing. No
 	// commit may begin after that, or it would bring the file back.
@@ -206,16 +214,22 @@ func (w *Registry) sweep() {
 		w.submitComplete(ent)
 
 		since := ent.dirtySince.Load()
-		if since == 0 {
+		if since == 0 || now.Before(ent.retryAt) {
 			continue
 		}
 		idle := now.UnixNano() - ent.lastWrite.Load()
 		if idle >= int64(w.d.CommitIdle) || now.UnixNano()-since >= int64(w.d.AppendAge) && ent.onlyAppended() {
-			if _, err := w.commitEntry(ctx, ent); err != nil &&
-				!errors.Is(err, ErrRemoved) {
-				slog.Warn("ospacefs-writes: idle commit failed; will retry",
-					"path", ent.Path(), "err", err)
+			_, err := w.commitEntry(ctx, ent)
+			if err == nil || errors.Is(err, ErrRemoved) {
+				ent.failures = 0
+				continue
 			}
+			// Each try costs requests, so wait longer each time.
+			wait := min(w.d.SweepEvery<<min(ent.failures, 10), maxRetryWait)
+			ent.failures++
+			ent.retryAt = time.Now().Add(wait)
+			slog.Warn("ospacefs-writes: idle commit failed; will retry",
+				"path", ent.Path(), "in", wait, "err", err)
 		}
 	}
 }

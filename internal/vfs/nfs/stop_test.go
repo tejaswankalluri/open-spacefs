@@ -274,3 +274,19 @@ func TestStopWithADeafProgram(t *testing.T) {
 		t.Errorf("%d bytes written, stored %d, kept %d", len(want), len(got), len(kept(t, dir)["log"]))
 	}
 }
+
+// The blocks get there, but the last step always fails. That is no progress.
+func TestStopWithoutProgress(t *testing.T) {
+	fx, st := seedFaulty(t, nil)
+	st.Inject(&scaletest.Fault{Op: scaletest.OpPut, Match: isManifest})
+	create(t, fx, "/a")
+	change(t, fx, "/a", 0, "data")
+	before := st.Snapshot().Of(scaletest.OpPut)
+	time.Sleep(time.Second)
+	if n := st.Snapshot().Of(scaletest.OpPut) - before; n > 20 { // 100 sweeps
+		t.Errorf("%d uploads in a second", n)
+	}
+	dir := t.TempDir()
+	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 500 * time.Millisecond}), 5*time.Second)
+	wantKept(t, dir, map[string]string{"a": "data"})
+}

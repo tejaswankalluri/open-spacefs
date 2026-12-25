@@ -201,8 +201,11 @@ func (c *UnmountCmd) awaitUploads(ctx *Context, e *daemonctl.Entry) error {
 			continue
 		case err != nil:
 			return fmt.Errorf("the daemon of %s does not say what is not uploaded, so nothing was unmounted: %w. Its log: ospacefs logs %s. To end it anyway: ospacefs unmount %s --force", e.Space, err, e.Space, e.Space)
-		case p == nil || p.Files == 0:
-			return nil // nil: a daemon of an older version, which uploads for 15 s when it ends
+		case p == nil:
+			fmt.Fprintf(ctx.Stderr, "the daemon of %s is of an older version and cannot say whether everything is uploaded. When it ends, it goes on uploading for 15 seconds at most\n", e.Space)
+			return nil
+		case p.Files == 0:
+			return nil
 		}
 		left := fmt.Sprintf("%s (%s)", files(p.Files), bytesText(p.Bytes))
 		if c.Force {

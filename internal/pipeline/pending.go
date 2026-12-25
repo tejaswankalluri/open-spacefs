@@ -14,7 +14,7 @@ type Pending struct {
 	Names  []string  `json:"names,omitempty"` // the oldest ones first, not all if there are many
 
 	Moved    time.Time `json:"moved,omitzero"`    // when bytes were sent last
-	Uploaded time.Time `json:"uploaded,omitzero"` // when an upload worked last
+	Uploaded time.Time `json:"uploaded,omitzero"` // when less was left than before
 	Failed   time.Time `json:"failed,omitzero"`   // when one failed last
 	Error    string    `json:"error,omitempty"`   // why, if none has worked since
 }
@@ -38,7 +38,9 @@ type health struct {
 	err                     error
 }
 
-// Report tells how an upload went that did not go through the Flusher, or not only.
+// Report tells that the upload of something has failed, or that less is left than before.
+// A block that was sent does not count by itself: if the last step fails each time, it may
+// be sent again and again.
 func (f *Flusher) Report(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -60,10 +62,10 @@ func (f *Flusher) Health(p *Pending) {
 	}
 }
 
-// put uploads and notes the progress.
+// put uploads and notes that bytes move.
 func (f *Flusher) put(ctx context.Context, key string, data []byte) error {
 	err := f.b.Put(ctx, key, &sending{bytes.NewReader(data), f}, int64(len(data)))
-	if ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		f.Report(err)
 	}
 	return err
