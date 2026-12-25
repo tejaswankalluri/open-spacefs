@@ -488,8 +488,8 @@
 // wait is the oldest build in use. So RootMaxAge may become less in a later build,
 // but never more, and the repair must go on waiting for the 10 minutes of this one.
 // The builds from before this rule trust a ROOT for an hour: while one of them may
-// be in use, the wait is two hours. That is also what MayTruncate and the importer
-// wait, whatever RootMaxAge is.
+// be in use, the wait is two hours. That is also what MayTruncate waits,
+// whatever RootMaxAge is.
 //
 // A segment can still be added later, by a machine that was paused between its
 // look at ROOT and its PUT. That one is not reported as done. If the server does

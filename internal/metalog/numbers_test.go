@@ -195,10 +195,9 @@ func TestNumbersAreLimited(t *testing.T) {
 // costs a lookup, which is easy to miss.
 func TestWhoMakesNumbers(t *testing.T) {
 	fine := map[string]string{
-		"internal/importer/importer.go": "its state is always complete",
-		"internal/ingest/node.go":       "ids that never get into the log",
-		"internal/drive/node.go":        "ids that never get into the log",
-		"internal/drive/state.go":       "only while there is no log, which refuses it later if it is taken",
+		"internal/ingest/node.go": "ids that never get into the log",
+		"internal/drive/node.go":  "ids that never get into the log",
+		"internal/drive/state.go": "only while there is no log, which refuses it later if it is taken",
 	}
 	files := 0
 	for _, dir := range []string{"internal", "cmd"} {

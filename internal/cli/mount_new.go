@@ -18,12 +18,6 @@ import (
 
 // daemonArgs are what the user has decided.
 func (c *MountCmd) daemonArgs() (args []string) {
-	if c.NoWayBack {
-		args = append(args, control.ArgNoWayBack)
-	}
-	if c.Accept != "" {
-		args = append(args, control.ArgAccept, c.Accept)
-	}
 	if c.UseFolder != "" {
 		args = append(args, control.ArgUseFolder, c.UseFolder)
 	}
