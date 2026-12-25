@@ -493,6 +493,24 @@ func TestUnmountWithoutNetwork(t *testing.T) {
 	}
 }
 
+// The daemon is killed while unmount waits, for example since the memory has run out.
+func TestKillDuringUnmount(t *testing.T) {
+	r := newRig(t)
+	_, e := r.mount()
+	r.b.set(true, 0)
+	if err := write(r.path("report"), noise(3000), false); err == nil {
+		t.Fatal("close reports success")
+	}
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		_ = syscall.Kill(e.PID, syscall.SIGKILL)
+	}()
+	r.wantRun(1, []string{"unmount", testSpace}, "unmounted photos", "may be lost:\n  report\n")
+	if daemonctl.IsMountPoint(r.mnt) {
+		t.Error("the drive is still there")
+	}
+}
+
 // The network comes back while unmount waits.
 func TestUnmountWaits(t *testing.T) {
 	r := newRig(t)

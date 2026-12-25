@@ -140,9 +140,10 @@ func (c *UnmountCmd) unmountOld(ctx *Context, e *daemonctl.Entry) error {
 		if err := daemonctl.Unmount(e); err != nil {
 			return err
 		}
-		return c.done(ctx, e, 0)
+		return c.done(ctx, e, 0, nil)
 	}
-	if err := c.awaitUploads(ctx, e); err != nil {
+	left, err := c.awaitUploads(ctx, e)
+	if err != nil {
 		return err
 	}
 	if daemonctl.IsMountPoint(e.MountPoint) {
@@ -154,6 +155,9 @@ func (c *UnmountCmd) unmountOld(ctx *Context, e *daemonctl.Entry) error {
 			return fmt.Errorf("cannot unmount %s, so the daemon goes on: %w", e.MountPoint, err)
 		}
 	}
+	if e.Running() {
+		left = nil // it takes care of the rest when it ends
+	}
 	stop := daemonctl.Unmount
 	if c.Force {
 		stop = daemonctl.UnmountNow
@@ -161,11 +165,12 @@ func (c *UnmountCmd) unmountOld(ctx *Context, e *daemonctl.Entry) error {
 	if err := stop(e); err != nil {
 		return err
 	}
-	return c.done(ctx, e, count()-before)
+	return c.done(ctx, e, count()-before, left)
 }
 
-// done tells the result. kept is how many files went into the folder.
-func (c *UnmountCmd) done(ctx *Context, e *daemonctl.Entry, kept int) error {
+// done tells the result. kept is how many files went into the folder. left is what was not
+// uploaded when the daemon ended by itself.
+func (c *UnmountCmd) done(ctx *Context, e *daemonctl.Entry, kept int, left *pipeline.Pending) error {
 	out := map[string]any{"unmounted": e.Space}
 	text := "unmounted " + e.Space
 	if kept > 0 {
@@ -174,10 +179,13 @@ func (c *UnmountCmd) done(ctx *Context, e *daemonctl.Entry, kept int) error {
 			return err
 		}
 		text += fmt.Sprintf(". %s did not get into the bucket: %s", files(kept), rows[0].Dir)
-		if !c.Force {
+		if !c.Force && (left == nil || left.Files <= kept) {
 			return errors.New(text)
 		}
 		out["unsaved"] = unsavedRow{e.Space, kept, rows[0].Dir}
+	}
+	if left != nil && left.Files > kept {
+		return fmt.Errorf("%s. The daemon had ended before everything was uploaded. Not all of these files are in the bucket or on this computer, as far as is known, so changes may be lost:\n%sIts log: ospacefs logs %s", text, namesText(left), e.Space)
 	}
 	if ctx.JSON {
 		return ctx.printJSON(out)
@@ -186,43 +194,45 @@ func (c *UnmountCmd) done(ctx *Context, e *daemonctl.Entry, kept int) error {
 	return nil
 }
 
-// awaitUploads returns nil when nothing is left, or with --force.
-func (c *UnmountCmd) awaitUploads(ctx *Context, e *daemonctl.Entry) error {
+// awaitUploads returns when nothing is left, or with --force, or when the daemon has ended.
+// left is its last answer.
+func (c *UnmountCmd) awaitUploads(ctx *Context, e *daemonctl.Entry) (left *pipeline.Pending, err error) {
 	began := time.Now()
 	said, saidAt := "", time.Time{}
 	for ; ; time.Sleep(200 * time.Millisecond) {
 		p, err := e.Pending()
 		switch {
 		case err != nil && !e.Running():
-			return nil // it has ended by itself
+			return left, nil // it has ended by itself
 		case err != nil && c.Force:
-			return nil // it saves what it has when it ends
+			return left, nil // it saves what it has when it ends
 		case err != nil && time.Since(began) < daemonctl.Patience:
 			continue
 		case err != nil:
-			return fmt.Errorf("the daemon of %s does not say what is not uploaded, so nothing was unmounted: %w. Its log: ospacefs logs %s. To end it anyway: ospacefs unmount %s --force", e.Space, err, e.Space, e.Space)
+			return nil, fmt.Errorf("the daemon of %s does not say what is not uploaded, so nothing was unmounted: %w. Its log: ospacefs logs %s. To end it anyway: ospacefs unmount %s --force", e.Space, err, e.Space, e.Space)
 		case p == nil:
 			fmt.Fprintf(ctx.Stderr, "the daemon of %s is of an older version and cannot say whether everything is uploaded. When it ends, it goes on uploading for 15 seconds at most\n", e.Space)
-			return nil
+			return p, nil
 		case p.Files == 0:
-			return nil
+			return p, nil
 		}
-		left := fmt.Sprintf("%s (%s)", files(p.Files), bytesText(p.Bytes))
+		left = p
+		what := fmt.Sprintf("%s (%s)", files(p.Files), bytesText(p.Bytes))
 		if c.Force {
-			fmt.Fprintf(ctx.Stderr, "not uploaded: %s\n%s", left, namesText(p))
-			return nil
+			fmt.Fprintf(ctx.Stderr, "not uploaded: %s\n%s", what, namesText(p))
+			return p, nil
 		}
 		if p.Stalled(began, daemonctl.Patience) {
 			why := "A program may still be writing"
 			if p.Error != "" {
 				why = "The last error: " + p.Error
 			}
-			return fmt.Errorf("%s of %s not uploaded, and there was no progress for %s. %s\n%sNothing was unmounted, and the upload goes on. To unmount anyway, and keep these files in a folder on this computer: ospacefs unmount %s --force",
-				left, e.Space, daemonctl.Patience, why, namesText(p), e.Space)
+			return nil, fmt.Errorf("%s of %s not uploaded, and there was no progress for %s. %s\n%sNothing was unmounted, and the upload goes on. To unmount anyway, and keep these files in a folder on this computer: ospacefs unmount %s --force",
+				what, e.Space, daemonctl.Patience, why, namesText(p), e.Space)
 		}
-		if left != said && time.Since(saidAt) >= time.Second {
-			fmt.Fprintf(ctx.Stderr, "uploading, %s left\n", left)
-			said, saidAt = left, time.Now()
+		if what != said && time.Since(saidAt) >= time.Second {
+			fmt.Fprintf(ctx.Stderr, "uploading, %s left\n", what)
+			said, saidAt = what, time.Now()
 		}
 	}
 }
