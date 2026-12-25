@@ -403,11 +403,16 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   clock for a space that is mounted every day: a deleted large file is gone after 15 to 16 days, 8 to
   9 above the size limit, `--now` can free it after 3 to 4. Tried on R2 except for the deletion
   itself, which needs days.
-  **Small files (in the log) and packs shared with files that are kept are not freed by that.** Next:
-  old log segments behind the same switch (t6-13-delete, reviewed, two small fixes first), then
-  compaction of half-empty packs (t6-13-compact, in review). Known limit: two computers that take
-  turns every two to three weeks may wait for months. Remaps of moved chunks stay for ever; from
-  about 1 million on that matters (90 MB for a new machine), then ForgetPack has to be built.
+  Step 3, done 2026-12-26 (76d88dc), reviewed, 390 random histories: old log segments go too, behind
+  the same switch, about two weeks after they were stored. **That frees small files only in part**
+  (measured with the whole bucket searched for 45 days): what was moved into a pack stays while
+  anything in the pack is used, and the first checkpoint keeps the content of small files in its
+  pages, hidden by a marker. Next: pages that are written without that content and rewritten when
+  much in them is hidden (t6-13-pages; the first checkpoint of 10,000 small files 1.2 instead of
+  41.7 MB), and compaction of half-empty packs (t6-13-compact, e549d89, in review).
+  Known limit: two computers that take turns every two to three weeks may wait for months. Remaps
+  of moved chunks stay for ever; from about 1 million on that matters (90 MB for a new machine),
+  then ForgetPack has to be built.
   Small things of `cleanup`, later: no time limit for the whole sweep; leftover v1/v2 blocks are not
   in the total; if ROOT can't be written it takes 86 s and gives an unfitting reason; it doesn't
   say that it waits for a checkpoint; `--seen` accepts an ID that doesn't exist.
@@ -870,6 +875,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D43 `TestFolderOfSmallFiles` (`internal/readpath`) wants exactly 10 GETs and sees 11 or 12 in about
   one run of four on a busy machine. Not from a change of the code (the same program byte for
   byte). Is it only the test, or do readers get more requests than needed if they are slow?
+- [ ] T6-D44 A file that is written once and then stays open is not uploaded after 30 s, only when it is
+  closed or something else changes in the space. Also in v0.1.0. Nothing is lost, and `ospacefs sync`
+  uploads it. Fixed on t6-d17 (4a38232).
+- [ ] T6-D45 `TestUnseenModel/3` (`internal/drive`) once ended with "settled: 1 dirty" after its 20 s, in a
+  full run on a busy machine. Not seen again in over 150 repeats, with v0.1.0 or later. Is it the test,
+  or can a change stay behind although Flush was called? It is being repeated with more output.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
