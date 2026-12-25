@@ -522,6 +522,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Also in this task, found 2026-12-25 while building it: a save during the background upload
   of the same file can be replaced by the older state; a change in the middle of a file whose
   stored version cannot be read right then stores zeros around it. Both without an error.
+- [ ] T6-D20 A machine never publishes an inode number that it has not judged
+  (`internal/metalog`). Today a number that the partly loaded state does not know counts as
+  free, so a copied or restored state folder can create one that is taken, and then no
+  machine can replay the log any more. Look up every number that this open Log has not handed
+  out itself. No format change. **Before the first release of v3**, as older builds in use
+  would keep the gap. Found in the review of T6-15.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
