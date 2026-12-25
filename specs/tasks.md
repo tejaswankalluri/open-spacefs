@@ -450,12 +450,15 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   so it can't land in a gap unnoticed (one class B request per commit). Checked live on R2.
   Polling rule for T6-16 in metalog's doc.go. Known limit: the loss of the newest segments,
   or of several in a row, is noticed late.
-- [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
+- [x] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
-  Merged 2026-12-25: a checksum for every page, checked at every read, schema version 5
-  (1,028 random damages, none unnoticed but lost writes). Open: the list of written
-  checksums, which finds those.
+  → **Done 2026-12-25**: a checksum for every page, checked at every read; old frames in the
+  WAL are noticed; a list of all written checksums finds writes that the disk has lost.
+  Schema version 5. 2,400 trials with random damage: no wrong answer and no false alarm on
+  the last version. Stays unnoticed: an old page that is first read after a kill; a lost
+  write of the WAL header together with the frames after it; a flip in the -shm file
+  (belongs into doc.go). Idea for later: a row count and sum per table in `meta`.
 - [ ] T6-D14 Save one round trip when mounting (`internal/checkpoint/mount.go`): give the Log
   the ROOT read first if it is at most 10 s old, with its server time and that of each
   fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
