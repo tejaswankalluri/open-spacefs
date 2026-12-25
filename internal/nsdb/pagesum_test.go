@@ -1,6 +1,7 @@
 package nsdb
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -198,6 +199,66 @@ func TestWALReads(t *testing.T) {
 		} else if err == nil && digest(t, d) != want {
 			t.Error("another state")
 		}
+	}
+}
+
+// TestStaleFrames lets the WAL start anew, and puts back runs of frames as they were
+// before, as a disk does that lost those writes. Such frames are valid, and from the
+// second one on they also follow the one before.
+func TestStaleFrames(t *testing.T) {
+	t.Parallel()
+	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.Apply(ctx, m.segmentOf(200, 100)))
+	path := d.path() + "-wal"
+	old := must[[]byte](t)(os.ReadFile(path))
+	setWAL(d, 1, 1)
+	check(t, d.Apply(ctx, m.segmentOf(1, 1)))
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.Apply(ctx, m.segmentOf(100, 50)))
+	wal := must[[]byte](t)(os.ReadFile(path))
+	frames := int(d.walFrames.Load())
+	if bytes.Equal(old[16:24], wal[16:24]) || frames < 20 || (len(old)-walHeaderSize)/walFrameSize < frames {
+		t.Fatalf("the WAL did not start anew, or has %d frames", frames)
+	}
+	at := func(frame int) int { return walHeaderSize + frame*walFrameSize }
+	last := map[uint32]int{} // the frame that has the page
+	for f := range frames {
+		last[binary.BigEndian.Uint32(wal[at(f):])] = f
+	}
+	f := must[*os.File](t)(os.OpenFile(path, os.O_RDWR, 0))
+	defer f.Close()
+	// A new connection for each, as another may have the page in memory.
+	noticed := func(page uint32) bool {
+		c := must[*conn](t)(openConn(d.path()))
+		_, err := c.texts(ctx, fmt.Sprintf("SELECT length(data) FROM sqlite_dbpage WHERE pgno = %d", page))
+		if check(t, c.close()); err != nil && !errors.Is(err, ErrDamaged) {
+			t.Fatal(err)
+		}
+		return err != nil
+	}
+	tried := 0
+	for _, run := range []int{0, 1, 2, 4, 16} {
+		for range size(40, 6) {
+			start := rand.IntN(frames - run)
+			// The frame after the run does not follow the one before any more.
+			hurt := func(frame int) bool { return run > 0 && frame >= start && frame <= start+run }
+			must[int](t)(f.WriteAt(old[at(start):at(start+run)], int64(at(start))))
+			for page, frame := range last {
+				if !hurt(frame) && rand.IntN(10) > 0 {
+					continue
+				}
+				tried++
+				// Every connection reads the first page.
+				if got, want := noticed(page), hurt(frame) || hurt(last[1]); got != want {
+					t.Errorf("frames %d to %d are stale: page %d in frame %d, noticed %v", start, start+run-1, page, frame, got)
+				}
+			}
+			must[int](t)(f.WriteAt(wal[at(start):at(start+run)], int64(at(start))))
+		}
+	}
+	if tried < 50 {
+		t.Errorf("only %d pages were read", tried)
 	}
 }
 

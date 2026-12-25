@@ -1,6 +1,7 @@
 package nsdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -183,6 +184,13 @@ func pageTraits(tls *libc.TLS, file uintptr) int32 {
 // walRead verifies a page by the checksum of its frame, which goes on from that of the
 // frame before. SQLite reads a page alone whenever it uses it. It reads the header of
 // the file, and whole frames, only where it looks at the checksums by itself.
+//
+// When the WAL starts anew, the old frames stay behind the new ones. If the disk loses
+// several writes in a row, an old frame follows an old one, and their checksums fit. So
+// the salts must be those in the header of the file, too. SQLite writes it only with the
+// first frame, after it got the locks of all who read from the WAL, so whoever reads a
+// frame finds the header that belongs to it. If the write of the header is lost as well,
+// nobody notices.
 func walRead(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 	read := goFunc[ioFunc](systemMethods(file).FxRead)
 	rc := read(tls, file, buf, n, off)
@@ -200,19 +208,22 @@ func walRead(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 	if off == walHeaderSize+24 {
 		before = 24
 	}
-	tmp := tls.Alloc(32)
-	defer tls.Free(32)
+	tmp := tls.Alloc(40)
+	defer tls.Free(40)
 	if rc = read(tls, file, tmp, 24, off-24); rc == sqlite3.SQLITE_OK {
 		rc = read(tls, file, tmp+24, 8, before)
+	}
+	if rc == sqlite3.SQLITE_OK {
+		rc = read(tls, file, tmp+32, 8, 16)
 	}
 	if rc != sqlite3.SQLITE_OK {
 		return rc
 	}
-	h := bytesAt(tmp, 32)
+	h := bytesAt(tmp, 40)
 	sum := walSum{order: walOrder, s0: binary.BigEndian.Uint32(h[24:]), s1: binary.BigEndian.Uint32(h[28:])}
 	sum.add(h[:8])
 	sum.add(bytesAt(buf, n))
-	if !sum.is(h[16:24]) {
+	if !sum.is(h[16:24]) || !bytes.Equal(h[8:16], h[32:]) {
 		return sqlite3.SQLITE_CORRUPT
 	}
 	return rc
