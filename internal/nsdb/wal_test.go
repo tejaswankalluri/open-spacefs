@@ -654,6 +654,37 @@ func TestCloseWithoutMark(t *testing.T) {
 	}
 }
 
+// TestSecondMark: Close copies the WAL, and then cannot write that it is not needed any
+// more. The first mark says that it is, so it has to stay.
+func TestSecondMark(t *testing.T) {
+	delay, real := checkDelay, syncFile
+	defer func() { checkDelay, syncFile = delay, real }()
+	checkDelay = time.Hour
+	d, m := newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+	want, marks := digest(t, d), 0
+	syncFile = func(f *os.File) error {
+		err := real(f)
+		if f == d.markFile {
+			marks++
+			f.Close() // so that the next write fails
+		}
+		return err
+	}
+	err := d.Close()
+	syncFile = real
+	if marks != 1 || err == nil {
+		t.Fatalf("%d marks were written, and Close says %v", marks, err)
+	}
+	d = openDB(t, d.dir)
+	if d.MovedAside() != nil {
+		t.Fatal(d.MovedAside().Reason)
+	}
+	if !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || digest(t, d) != want {
+		t.Error("no Check is due, or another state")
+	}
+}
+
 // copyLive returns the directory of a new healthy database as a killed process
 // leaves it.
 func copyLive(t *testing.T) string { return copyOf(t, 1000) }
