@@ -140,7 +140,7 @@ func (c *Committer) compose(ctx context.Context, s *Session, fv *FrozenView,
 		}
 
 		fb, staged := fv.Blocks[idx]
-		if staged && fb.Key != "" {
+		if staged && fb.Key != "" && fb.Length == wantLen {
 			if cur, ok := s.uploadedKeyIfGen(idx, fb.Gen); ok && cur == fb.Key {
 				out[idx] = fb.Key
 				continue

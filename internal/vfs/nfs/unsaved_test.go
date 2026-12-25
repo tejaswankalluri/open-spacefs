@@ -478,3 +478,29 @@ func TestFailedTruncateKeepsOtherChanges(t *testing.T) {
 		t.Errorf("stored: %q", got)
 	}
 }
+
+// The last block of the stored version is short. When the file grows behind it, that
+// block has to be sent again with its zeros.
+func TestHoleBehindAStoredEnd(t *testing.T) {
+	fx, st := seedFaulty(t, nil)
+	create(t, fx, "/a")
+	ent := write(t, fx, "/a", "four")
+	flush(t, fx, ent)
+	want := make([]byte, testBS*2+1)
+	copy(want, "four")
+	want[testBS*2] = 'x'
+	if _, err := fx.b.w.WriteAt(ent, []byte("x"), testBS*2); err != nil {
+		t.Fatal(err)
+	}
+	flush(t, fx, ent)
+	if got, _ := stored(t, st, "a"); !bytes.Equal(got, want) {
+		t.Errorf("%d bytes, want %d", len(got), len(want))
+	}
+	if err := fx.b.w.Truncate(ent, testBS*3); err != nil {
+		t.Fatal(err)
+	}
+	flush(t, fx, ent)
+	if got, _ := stored(t, st, "a"); !bytes.Equal(got, append(want, make([]byte, testBS-1)...)) {
+		t.Errorf("after truncate: %d bytes, want %d", len(got), testBS*3)
+	}
+}
