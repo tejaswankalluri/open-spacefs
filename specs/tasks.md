@@ -473,6 +473,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   measurement on a busy laptop, 256 MiB of random data, one core: fastcdc-v1.0.0 325-380
   MB/s, jc (legacy) 1,270-1,630 MB/s, SHA-256 460 MB/s. Not a bottleneck for uploads, so
   switch only if reuse after edits is as good and the chunk sizes stay close to 1 MiB.
+- [ ] T6-D16 Skip versions that nobody needs (`internal/ingest/`). A file that is saved many
+  times while offline is uploaded once per save: 200 saves of 1 MiB through a temporary
+  file and rename took 200 MiB and 31 minutes, 2 MiB and 25 s when saved in place. Drop
+  versions in between that were never sent. After T6-09. Found in its second review (N9).
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
