@@ -400,7 +400,11 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   are not migrated. The code is in the history, last in 99ef54b (`internal/importer/`).
 
 **Wave 4 — switch over**
-- [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
+- [x] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
+  → **Done 2026-12-25** (8bd9d60, texts 56d67c8): `internal/drive` and `internal/vfs/fusefs`, both
+  reviewed. Follow-ups in T6-D21, T6-D23, T6-D33, T6-D35. Tested on Linux 7.0 only; before 6.15
+  listings come without attributes and writes through a map are untested. Speeds and known limits
+  in .git/agent-tools/t6-15-report.md. The real R2 comes with T6-16.
 - [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
   Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
   `mount`, with status, sync and forget. Before real files are copied to a v3 drive:
@@ -565,6 +569,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   stops when the drive becomes held; no `x.Close()` with `d.mu` held; waiting renames and
   removals behind a full write log can be cancelled; tests for the planted mistakes 02, 03, 04,
   05, 16, 17 and 18 of the review.
+  Also: merging thousands of folders is slow (3,000 took 18 s, one stat can wait 1.6 s);
+  the upload of a file whose ID was given up can wait until the next round of the keeper;
+  `TestMergeMany` (3,000 folders) and `TestMarksWhileFull` fail on a busy machine. In today's
+  version `TestUnmountOld/the_daemon_ends_by_itself` (cli) does the same.
 - [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews. 2 comes first, it matters for tens of
   thousands of files. Tests named R09 are in .git/review-artifacts/t6-09.
   1. Open gets slow with the square of the number of renumbered new files or folders: 8,000
