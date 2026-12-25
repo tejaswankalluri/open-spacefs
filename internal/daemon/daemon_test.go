@@ -49,7 +49,18 @@ func TestFinishWithoutHandOver(t *testing.T) {
 		if d.drive, err = drive.Open(t.Context(), drive.Config{Backend: b, Space: "photos", Dir: d.held.Dir, CacheDir: t.TempDir()}); err != nil {
 			t.Fatal(err)
 		}
+		abort := filepath.Join(t.TempDir(), "abort")
+		if d.abort, err = os.Create(abort); err != nil {
+			t.Fatal(err)
+		}
+		if !slow { // the mount has ended
+			close(d.gone)
+		}
 		d.finish(control.DefaultWait)
+		// The connection to the kernel is ended if it is still there.
+		if data, err := os.ReadFile(abort); err != nil || (len(data) > 0) != slow {
+			t.Errorf("slow %v: abort %q %v", slow, data, err)
+		}
 		var st control.Status
 		if err := localstate.Read(d.held.Dir, localstate.StatusFile, &st); err != nil {
 			t.Fatal(err)
