@@ -371,7 +371,10 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [ ] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
   A machine runs the full index check before it writes a checkpoint, and stores the state
   digest in it. On a divergence it rebuilds its local state before it blames the log.
-- [ ] T6-12 Read path: file record → chunk cache → merged range reads. Needs T6-06, T6-07.
+- [x] T6-12 Read path: file record → chunk cache → merged range reads. Needs T6-06, T6-07.
+  → **Done 2026-12-25**: three review rounds. Against simulated links at least as fast as
+  today's reader, about 3x for one stream at 450 ms. 1 GiB in 191 GETs; 1,000 small files
+  that were packed together in 1. Not yet run on live R2 (T6-16).
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
   The grace period before a pack is deleted must outlast any running fetch, and remaps must
   outlive every open file handle that still holds old content.
