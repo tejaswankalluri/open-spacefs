@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
+	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
@@ -263,4 +265,58 @@ func (c *cleaner) own() map[pack.ID]bool {
 		ids[id] = true
 	}
 	return ids
+}
+
+// TestSpaceOfSmallFiles: what a person sees who deletes many small files and waits.
+func TestSpaceOfSmallFiles(t *testing.T) {
+	t.Parallel()
+	mem := store.NewMemory()
+	o := boot(t, testConfig(scaletest.Wrap(mem), t.TempDir()))
+	c := newCleaner(t, mem)
+	size := func() (n int64) {
+		objs, err := mem.List(bg, metalog.Prefix("s"))
+		ok(t, err)
+		for _, x := range objs {
+			n += x.Size
+		}
+		return n
+	}
+	ok(t, o.put("keep", "keep"))
+	o.flush()
+	empty := size()
+	for i := range 30 {
+		ok(t, o.put(fmt.Sprint("small", i), noise(20<<10)))
+	}
+	o.flush()
+	full := size()
+	for i := range 30 {
+		ok(t, o.remove(fmt.Sprint("small", i), false))
+	}
+	o.flush()
+
+	ahead := time.Duration(0)
+	now := func() time.Time { return time.Now().Add(ahead) }
+	mem.SetClock(now)
+	col, err := collector.Open(collector.Options{
+		Store: checkpoint.Store{Backend: mem, Space: "s"}, Log: c.log, File: filepath.Join(t.TempDir(), "gc"), Generation: "1", Clock: now,
+		Checkpoint: func(context.Context) error { c.checkpoint(); return nil },
+	})
+	ok(t, err)
+	gone := 0
+	for d := 1; d <= 25; d++ {
+		for col.Due() {
+			_, err := col.Run(bg, collector.Order{Act: true})
+			ok(t, err)
+			ahead += time.Hour
+		}
+		if s := size(); gone == 0 && s < full/10 {
+			gone = d
+			t.Logf("day %d: %d bytes of %d, at first %d", d, s, full, empty)
+		}
+		ahead += 23 * time.Hour
+	}
+	if gone < 14 || gone > 18 {
+		t.Errorf("the space was free on day %d, %d bytes are left of %d", gone, size(), full)
+	}
+	eq(t, "keep", o.mustGetSoon("keep"), "keep")
 }
