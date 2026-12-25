@@ -610,14 +610,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   18. **Before a command salvages a log.** A file can come back without its first bytes,
       unreported, hiding the good one: a power loss brings back a part of its finished records,
       the done record that calls them finished can't be read, and a salvage loses that done
-      record. Seed 700554 with -model.nsdb, `TestLostBarrier`; the fix (Open notes the done
-      record in `late`, Adopt sets aside what is before it) is begun on t6-d24-barrier. A second
-      way that this fix does not cover: the done record has a damaged payload but an intact
-      header, and the salvage runs before any process has worked; `Adopt` does not raise `end`
-      for it. Test `TestR09Revived` and a trial fix of `Adopt` for both ways:
-      review09_bi*_test.go and trial-fix-700554.diff in .git/review-artifacts/t6-09. Also there:
-      an older complete state of the file can come back as a conflict copy. Without damage it
-      can't happen (two agents, separately).
+      record. Seed 700554 with -model.nsdb, `TestLostBarrier`; both ways are fixed in 2d7c176
+      (t6-d24-barrier), not reviewed; also to run: -race and longer random runs with a salvage.
+      Also there: an older complete state of the file can come back as a conflict copy. Without
+      damage it can't happen (two agents, separately).
 - [x] T6-D26 **Loses data in today's version.** Blocks of a deleted or changed file are deleted from
   the bucket although a new file uses them. A delete queues the blocks for 5 s (an edit for
   300 s); `ensureChunk` finds such a block still there and doesn't upload it; the GC then asks
@@ -720,7 +716,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   start script); a file watcher does not notice changes of another computer, the files are
   right. Later: can the kernel be told so that inotify reports them?
 - [ ] T6-D35 Two programs and a brand-new conflict copy. **After v0.1, before real files**
-  (begun on t6-d35). Found in the review of T6-15 (`TestRVApplyGap`, `TestRVGapNoRepair` in
+  (begun on t6-d35, e377d0a: ingest gives `ErrLanding` and the drive waits; state in
+  .git/agent-tools/t6-09-report.md). Found in the review of T6-15 (`TestRVApplyGap`, `TestRVGapNoRepair` in
   .git/review-artifacts/t6-15), fails every time when the gap is forced. Another machine's save
   turns the open version of program A into a copy; before ingest has taken over that outcome,
   program B opens the copy and writes, and A writes too. After a repair, or when one handle of A
