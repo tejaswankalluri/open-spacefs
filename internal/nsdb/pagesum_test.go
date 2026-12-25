@@ -120,7 +120,7 @@ func TestPageSums(t *testing.T) {
 	setWAL(d, 1, 1)
 	check(t, d.Apply(ctx, m.segmentOf(1, 1)))
 	setWAL(d, 1<<40, 1<<40)
-	check(t, d.setChecked(ctx, time.Now()))
+	check(t, d.setChecked(ctx, time.Now().Add(-time.Hour)))
 	size := must[os.FileInfo](t)(os.Stat(d.path())).Size()
 	check(t, os.Truncate(d.path(), size-pageSize))
 	c := must[*conn](t)(openConn(d.path()))
@@ -305,7 +305,12 @@ func TestOldPages(t *testing.T) {
 		d := open(func(files map[string][]byte) {})
 		if killed {
 			setWAL(d, 1<<40, 1<<40)
-			check(t, d.setChecked(ctx, time.Now())) // so that there is a WAL
+			// So that there is a WAL. The time has to be another one than when the database
+			// was made, or else nothing is written.
+			check(t, d.setChecked(ctx, time.Now().Add(-time.Hour)))
+			if walSize(t, d) == 0 {
+				t.Fatal("there is no WAL")
+			}
 			dir := t.TempDir()
 			check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
 			d = openDB(t, dir)

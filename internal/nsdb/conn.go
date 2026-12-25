@@ -22,7 +22,7 @@ type conn struct {
 	dc    driver.Conn
 	stmts [numStmts]driver.Stmt
 	ctx   context.Context // of the current call
-	args  [6]driver.NamedValue
+	args  [dirsAtOnce]driver.NamedValue
 	vals  [6]driver.Value
 }
 
