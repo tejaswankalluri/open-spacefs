@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
+	"sync"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
@@ -33,8 +35,13 @@ func (d *daemon) admit(ctx context.Context, v metalog.State) error {
 			return messages.UsedElsewhere(d.Space, f.Bucket, f.ID())
 		}
 	}
-	there, err := fence.Present(ctx, d.Backend, d.Space)
-	if err != nil {
+	var there, old bool
+	var noFence, noFiles error
+	var wg sync.WaitGroup
+	wg.Go(func() { there, noFence = fence.Present(ctx, d.Backend, d.Space) })
+	wg.Go(func() { old, noFiles = fence.HasOldFiles(ctx, d.Backend, d.Space) })
+	wg.Wait()
+	if err := cmp.Or(noFence, noFiles); err != nil {
 		return err
 	}
 	if !there {
@@ -42,10 +49,9 @@ func (d *daemon) admit(ctx context.Context, v metalog.State) error {
 			return err
 		}
 		d.notice(messages.FenceMissing(d.Space))
-	}
-	old, err := fence.HasOldFiles(ctx, d.Backend, d.Space)
-	if err != nil {
-		return err
+		if old, err = fence.HasOldFiles(ctx, d.Backend, d.Space); err != nil { // until it was there
+			return err
+		}
 	}
 	if old {
 		d.notice(messages.OldFilesBeside(d.Space))

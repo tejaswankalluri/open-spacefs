@@ -1,9 +1,11 @@
 package spaces
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
@@ -18,14 +20,15 @@ import (
 //
 // It takes one request for a drive of the new format that is in use, and a few otherwise.
 func Detect(ctx context.Context, b store.Backend, state string, a localstate.Address) (Info, error) {
-	info, err := look(ctx, b, a.Space)
+	info, err := look(ctx, b, a.Space, true)
 	if err != nil {
 		info = Info{Name: a.Space}
 	}
 	return combine(info, localstate.Dir(state, a)), err
 }
 
-func look(ctx context.Context, b store.Backend, space string) (Info, error) {
+// look looks a second time, if again is set and the first time makes no sense.
+func look(ctx context.Context, b store.Backend, space string, again bool) (Info, error) {
 	info := Info{Name: space}
 	root, err := metalog.LoadRoot(ctx, b, space)
 	switch {
@@ -51,19 +54,22 @@ func look(ctx context.Context, b store.Backend, space string) (Info, error) {
 	}
 
 	// There is no ROOT.
-	parts, err := b.ListAfter(ctx, metalog.Prefix(space), "", 1)
-	if err != nil {
-		return info, err
-	}
-	fenced, err := fence.Present(ctx, b, space)
-	if err != nil {
-		return info, err
-	}
-	if info.HasOldFiles, err = hasOldFiles(ctx, b, space); err != nil {
+	var parts []store.ObjectInfo
+	var fenced bool
+	var errs [3]error
+	var wg sync.WaitGroup
+	wg.Go(func() { parts, errs[0] = b.ListAfter(ctx, metalog.Prefix(space), "", 1) })
+	wg.Go(func() { fenced, errs[1] = fence.Present(ctx, b, space) })
+	wg.Go(func() { info.HasOldFiles, errs[2] = hasOldFiles(ctx, b, space) })
+	wg.Wait()
+	if err := cmp.Or(errs[:]...); err != nil {
 		return info, err
 	}
 	old := info.HasOldFiles == maybe.Yes
 	switch {
+	case len(parts) > 0 && again:
+		// Somebody may have made the drive since.
+		return look(ctx, b, space, false)
 	case len(parts) > 0:
 		info.Kind, info.Why = Damaged, fmt.Errorf("there is %s, but no ROOT", parts[0].Key)
 	case fenced && old:
