@@ -63,7 +63,8 @@ func StatusOf(v metalog.View) (Status, error) {
 // NoFenceAdvice is what to tell a user if Ready returns ErrNotLocked. The names of
 // commands in braces are those of Checklist.
 const NoFenceAdvice = `The files of the old version are still there, but nothing locks old versions out of
-this drive any more. Stop old versions on every computer now.
+this drive any more. On each computer that has an old version: wait until its files are
+uploaded, then unmount it and quit ospacefs.
 If nobody has started an old version since the move:
   - The new drive is already in use: {lock}, then mount it.
   - It was never mounted: {lock}, then {verify}. If that says OK, mount it.
