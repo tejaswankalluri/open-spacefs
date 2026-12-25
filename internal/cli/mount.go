@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
@@ -49,6 +50,11 @@ func (c *MountCmd) Run(ctx *Context) error {
 		Space:      c.Space,
 		MountPoint: mp,
 		ConfigPath: cfgPath,
+		OnEvent: func(ev control.StartEvent) {
+			if ev.Progress != nil && ev.Progress.Phase == control.PhaseStop && !ctx.JSON {
+				fmt.Fprintf(ctx.Stderr, "%s: waiting for ospacefsd to stop\n", c.Space)
+			}
+		},
 	})
 	if err != nil {
 		var said *messages.Error

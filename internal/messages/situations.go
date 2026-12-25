@@ -152,3 +152,22 @@ func DamagedEntry(drive, path string, reason error) *Error {
 		Detail: reason.Error(),
 	}}
 }
+
+// Busy is for a drive whose registry entry another ospacefs has locked for long.
+func Busy(drive string) *Error {
+	return &Error{Message{
+		Code: "busy",
+		Text: fmt.Sprintf("Another ospacefs command is working on %q.", drive),
+		Next: "Try again in a moment.",
+	}}
+}
+
+// NoLocks is for a registry on a file system that cannot lock files.
+func NoLocks(path string, reason error) *Error {
+	return &Error{Message{
+		Code:   "no-locks",
+		Text:   fmt.Sprintf("ospacefs cannot lock the file %s. It needs that so that two commands do not disturb each other.", path),
+		Next:   "Some network file systems cannot do it. Set XDG_STATE_HOME to a folder on a disk of this computer, and keep it that way.",
+		Detail: reason.Error(),
+	}}
+}

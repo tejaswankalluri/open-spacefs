@@ -39,7 +39,7 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	if err := ScrubStale(); err != nil {
 		return nil, err
 	}
-	c, err := startNew(opts)
+	c, err := startNew(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -77,8 +77,8 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 
 // startNew starts a daemon if there is none for the space, and enters it into the
 // registry, so that unmount finds it whatever happens later.
-func startNew(opts MountOpts) (*starting, error) {
-	unlock, err := lockEntry(opts.Space)
+func startNew(ctx context.Context, opts MountOpts) (*starting, error) {
+	unlock, err := lockEntry(ctx, opts.Space)
 	if err != nil {
 		return nil, err
 	}

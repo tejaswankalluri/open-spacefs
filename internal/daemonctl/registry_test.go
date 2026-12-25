@@ -1,6 +1,7 @@
 package daemonctl
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -153,20 +154,30 @@ func TestLockEntry(t *testing.T) {
 	defer func(d time.Duration) { lockWait = d }(lockWait)
 	lockWait = 100 * time.Millisecond
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	unlock, err := lockEntry("photos")
+	unlock, err := lockEntry(t.Context(), "photos")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lockEntry("photos"); err == nil {
-		t.Error("locked twice")
+	var said *messages.Error
+	if _, err := lockEntry(t.Context(), "photos"); !errors.As(err, &said) || said.Code != "busy" {
+		t.Errorf("locked twice: %v", err)
 	}
-	other, err := lockEntry("music")
+	if _, err := WhileUnmounted(t.Context(), "photos", func() error { t.Error("called"); return nil }); err == nil {
+		t.Error("WhileUnmounted does not lock")
+	}
+	lockWait = time.Minute
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := SpawnAndWait(ctx, MountOpts{Space: "photos", MountPoint: t.TempDir()}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("mount given up: %v", err)
+	}
+	other, err := lockEntry(t.Context(), "music")
 	if err != nil {
 		t.Fatal(err)
 	}
 	other()
 	unlock()
-	again, err := lockEntry("photos")
+	again, err := lockEntry(t.Context(), "photos")
 	if err != nil {
 		t.Fatal(err)
 	}
