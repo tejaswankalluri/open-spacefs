@@ -398,3 +398,53 @@ func TestNeedlessWait(t *testing.T) {
 		}
 	}
 }
+
+// TestLateFolderReplaces: two new folders cannot be read for a while, and the second one
+// was to replace the first. Meanwhile the user makes a folder with the same name, moves it
+// and goes on there. In the log the first one becomes that folder, and the second one is
+// still to replace it. It must not.
+func TestLateFolderReplaces(t *testing.T) {
+	for _, work := range []bool{false, true} {
+		t.Run(fmt.Sprintf("work %v", work), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "keep", nil)
+				m.flush()
+				b.down.Store(true)
+				m.mkdir(root, "dir")
+				check(t, m.in.Rename(bg, root, "dir", root, "dir2"))
+				m.mkdir(root, "dir")
+				check(t, m.in.Rename(bg, root, "dir", root, "dir2"))
+				m.crash()
+				undo := spoil(t, m, ofType(recCreate))
+				check(t, m.start(&gate{}))
+				m.mkdir(root, "dir")
+				b.down.Store(false)
+				time.Sleep(time.Minute) // it is in the log
+				b.down.Store(true)
+				check(t, m.in.Rename(bg, root, "dir", root, "dir2"))
+				dir := m.lookup(root, "dir2").Ino
+				if work {
+					m.save(dir, "work", []byte("work"))
+				}
+				m.crash()
+				undo()
+				check(t, m.start(&gate{}))
+				b.down.Store(false)
+				m.flush()
+				m.save(m.lookup(root, "dir2").Ino, "more", []byte("more"))
+				m.flush()
+				check(t, m.log.CatchUp(bg))
+				if now := m.lookup(root, "dir2"); now.LogIno != dir {
+					t.Errorf("dir2 is %d, was %d", now.LogIno, dir)
+				}
+				all := logTree(t, b)
+				if all["dir2/more"] == "" || (all["dir2/work"] != "") != work || all["dir2 (conflict set aside 2000-01-01)"] == "" {
+					t.Errorf("the log has %v", all)
+				}
+				if s := diff(m.seen(), all); s != "" {
+					t.Error(s)
+				}
+			})
+		})
+	}
+}
