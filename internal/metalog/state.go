@@ -213,8 +213,8 @@ func (a applier) record(r Record) error {
 	switch r := r.(type) {
 	case *CreateRecord:
 		n := r.Inode
-		// Numbers are random, so nobody has to load anything to see that this one
-		// is new. Who knows better checks it.
+		// The writer has made sure that the number is new, see Create.resolve. So
+		// nobody has to load anything to check it again.
 		if old, err := tx.Inode(n.Ino); err != nil && !errors.Is(err, ErrNotLoaded) {
 			return err
 		} else if old != nil {

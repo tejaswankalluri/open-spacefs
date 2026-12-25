@@ -36,7 +36,7 @@ type Effect struct {
 
 type (
 	// Create adds a file, directory or symlink. Inode is complete except for
-	// Origin; numbers come from NewIno and NewVersion. The inode number belongs
+	// Origin; numbers come from Log.NewIno and NewVersion. The inode number belongs
 	// to this transaction for good and must never be submitted under another
 	// TxnID, see "Commit identity" in the package doc.
 	Create struct {
@@ -138,14 +138,14 @@ type resolver struct {
 	host string
 	now  time.Time
 	tx   *layer // over the state just before this transaction
-	// resubmit says that the transaction is not new, so its inode numbers may be
-	// in use and have to be looked up.
-	resubmit bool
-	recs     []Record
+	// unused reports whether nobody can have an inode of this number. If it says no
+	// the number is looked up.
+	unused func(ino uint64) bool
+	recs   []Record
 }
 
 func newResolver(host string, now time.Time, base View) *resolver {
-	return &resolver{host: host, now: now, tx: &layer{base: base}}
+	return &resolver{host: host, now: now, tx: &layer{base: base}, unused: func(uint64) bool { return false }}
 }
 
 // run resolves ops. A *RejectError refuses this transaction only; any other
@@ -403,11 +403,17 @@ func (o *Create) resolve(r *resolver) (Effect, error) {
 	if n.Origin != 0 {
 		return Effect{}, fmt.Errorf("%w: origin is set by the log", ErrInvalid)
 	}
-	// This covers the alias of a merged folder, too.
-	if old, err := r.tx.Inode(n.Ino); err != nil && (r.resubmit || !errors.Is(err, ErrNotLoaded)) {
+	// All other machines trust that this was checked, see applier.record. It covers
+	// the alias of a merged folder, too.
+	if old, err := r.tx.Inode(n.Ino); err != nil && !(errors.Is(err, ErrNotLoaded) && r.unused(n.Ino)) {
 		return Effect{}, err
 	} else if old != nil {
 		return Effect{}, fmt.Errorf("%w: %d", ErrInodeExists, n.Ino)
+	}
+	if to, err := r.tx.Alias(n.Ino); err != nil {
+		return Effect{}, err
+	} else if to != 0 {
+		return Effect{}, fmt.Errorf("%w: %d was a folder that is %d now", ErrInodeExists, n.Ino, to)
 	}
 	dir, diverted, err := r.dir(n.Parent, o.ParentName)
 	if err != nil {
