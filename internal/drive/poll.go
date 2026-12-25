@@ -72,6 +72,9 @@ func (d *Drive) poll() {
 	}
 }
 
+// askLimit is for what ask wants from the store.
+const askLimit = 90 * time.Second
+
 // ask looks for new segments and whether the engine is all right.
 func (d *Drive) ask() error {
 	e := d.current()
@@ -80,7 +83,7 @@ func (d *Drive) ask() error {
 	}
 	defer d.release(e)
 
-	ctx, cancel := context.WithTimeout(e.ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(e.ctx, askLimit)
 	defer cancel()
 	if e.bare != nil {
 		return d.attach(ctx, e)
@@ -100,7 +103,7 @@ func (d *Drive) ask() error {
 			return err
 		}
 	}
-	err := d.connect(ctx, e)
+	err := d.connect(e.ctx, e, askLimit)
 	if err == nil && held(why) {
 		d.setHalt(nil)
 		e.ing.Resume()
@@ -184,7 +187,7 @@ func (l locator) CatchUp(ctx context.Context) error {
 	defer l.d.release(e)
 	ctx, done := e.within(ctx)
 	defer done()
-	return l.d.connect(ctx, e)
+	return l.d.follow(ctx, e)
 }
 
 // chunkReader reads committed chunks for ingest.

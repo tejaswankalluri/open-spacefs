@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -133,29 +134,38 @@ func (e *StartError) Error() string { return e.Text }
 func (e *StartError) Unwrap() error { return e.Err }
 
 // gate is the store as ingest gets it: nothing is written while the drive is held.
+// Before connect has let the engine in, writing waits. The packs that wait are those
+// that ingest would have in memory anyway, as it has only so many builders.
 type gate struct {
 	store.Backend
 	d *Drive
+	e *engine
 }
 
-func (g gate) open() error {
-	g.d.mu.Lock()
-	defer g.d.mu.Unlock()
-	if held(g.d.halt) {
-		return g.d.halt
+func (g gate) open(ctx context.Context) error {
+	for {
+		if err := g.d.halted(); held(err) {
+			return err
+		}
+		select {
+		case <-g.e.open:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second): // it may be held by now
+		}
 	}
-	return nil
 }
 
 func (g gate) Put(ctx context.Context, key string, r io.Reader, size int64) error {
-	if err := g.open(); err != nil {
+	if err := g.open(ctx); err != nil {
 		return err
 	}
 	return g.Backend.Put(ctx, key, r, size)
 }
 
 func (g gate) PutIfAbsent(ctx context.Context, key string, body []byte) (string, error) {
-	if err := g.open(); err != nil {
+	if err := g.open(ctx); err != nil {
 		return "", err
 	}
 	return g.Backend.PutIfAbsent(ctx, key, body)

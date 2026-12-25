@@ -178,7 +178,9 @@ type engine struct {
 
 	lock   chan struct{}              // held while connecting for the first time
 	log    *metalog.Log               // does not change once caught is set
-	caught atomic.Bool                // the log has caught up at least once
+	caught atomic.Bool                // the log has caught up, and we may use it
+	open   chan struct{}              // closed then
+	entry  chan struct{}              // held while that is decided, as this can take long
 	writer atomic.Pointer[metalog.ID] // who we are in the log, once that is known
 
 	// For commit.
@@ -198,6 +200,13 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, places: map[metalog.Place]*touch{}, unsure: true,
 		streams: map[metalog.ID]bool{}, times: map[uint64]int64{}, flow: make(chan struct{}),
+	}
+	if cfg.Create {
+		if _, err := metalog.LoadRoot(ctx, cfg.Backend, cfg.Space); errors.Is(err, metalog.ErrNoLog) {
+			if _, err := metalog.CreateRoot(ctx, cfg.Backend, cfg.Space); err != nil {
+				return nil, err
+			}
+		}
 	}
 	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -236,13 +245,6 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 	r.Space, r.Backend, r.Cache, r.Locator = cfg.Space, cfg.Backend, d.cache, locator{d}
 	if d.fetch, err = readpath.New(r); err != nil {
 		return nil, err
-	}
-	if cfg.Create {
-		if _, err := metalog.LoadRoot(ctx, cfg.Backend, cfg.Space); errors.Is(err, metalog.ErrNoLog) {
-			if _, err := metalog.CreateRoot(ctx, cfg.Backend, cfg.Space); err != nil {
-				return nil, err
-			}
-		}
 	}
 	if d.eng, err = d.openEngine(ctx, cfg.StartWait); err != nil {
 		if held(err) {
@@ -325,7 +327,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 	d.mu.Lock()
 	d.parked = map[parkedKey]ingest.Event{} // they are tried again
 	d.mu.Unlock()
-	e := &engine{own: newOwnLog(d), lock: make(chan struct{}, 1)}
+	e := &engine{own: newOwnLog(d), lock: make(chan struct{}, 1), entry: make(chan struct{}, 1), open: make(chan struct{})}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	defer func() {
 		if err != nil {
@@ -340,12 +342,11 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 		if err == nil && e.bare != nil {
 			err = e.bare
 		} else if err == nil {
-			cctx, cancel := ctx, context.CancelFunc(func() {})
-			if !isNew {
-				cctx, cancel = context.WithTimeout(ctx, wait)
+			limit := wait
+			if isNew {
+				limit = 0
 			}
-			err = d.connect(cctx, e)
-			cancel()
+			err = d.connect(ctx, e, limit)
 		} else if e.ns == nil && Classify(err) != Rebuild {
 			return nil, fmt.Errorf("open namespace: %w", err)
 		}
@@ -376,7 +377,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 	}
 
 	c := ingest.Config{
-		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: gate{d.cfg.Backend, d}, Space: d.cfg.Space,
+		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: gate{d.cfg.Backend, d, e}, Space: d.cfg.Space,
 		OnEvent: d.event, Fatal: func(err error) bool { return Classify(err) > Retry }, Logger: d.cfg.Logger,
 	}
 	if d.cfg.Ingest != nil {
@@ -410,9 +411,9 @@ func (d *Drive) condemn(ctx context.Context, e *engine, why error) error {
 	return err
 }
 
-// connect opens the log if that was not possible before, and catches up. Only then
-// may ingest use it.
-func (d *Drive) connect(ctx context.Context, e *engine) error {
+// follow opens the log if that was not possible before, and catches up. It sends
+// nothing and lets nothing be sent.
+func (d *Drive) follow(ctx context.Context, e *engine) error {
 	if e.caught.Load() {
 		return e.log.CatchUp(ctx)
 	}
@@ -428,10 +429,10 @@ func (d *Drive) connect(ctx context.Context, e *engine) error {
 	for reloaded := false; ; {
 		err := d.catchUp(ctx, e)
 		if err == nil {
-			break
+			return nil
 		}
 		r, ok := e.ns.(Reloader)
-		if !ok || reloaded || !errors.Is(err, metalog.ErrNeedCheckpoint) {
+		if !ok || reloaded || e.caught.Load() || !errors.Is(err, metalog.ErrNeedCheckpoint) {
 			return err
 		}
 		reloaded = true
@@ -444,21 +445,53 @@ func (d *Drive) connect(ctx context.Context, e *engine) error {
 		}
 		d.changedAll()
 	}
-	if !e.caught.Load() {
-		// Before anything pending can go there.
-		pos, err := e.db.Position(ctx)
-		if err == nil {
-			err = d.sameDrive(pos.LogID)
+}
+
+// connect catches up, for at most limit if that is not 0. The first time it also
+// finds out whether this drive may be used. Only then may ingest send anything.
+func (d *Drive) connect(ctx context.Context, e *engine, limit time.Duration) error {
+	follow := func() error {
+		fctx, cancel := ctx, context.CancelFunc(func() {})
+		if limit > 0 {
+			fctx, cancel = context.WithTimeout(ctx, limit)
 		}
+		defer cancel()
+		return d.follow(fctx, e)
+	}
+	if err := follow(); err != nil || e.caught.Load() {
+		return err
+	}
+	select {
+	case e.entry <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-e.entry }()
+	if e.caught.Load() {
+		return nil
+	}
+	same := func() error {
+		pos, err := e.db.Position(ctx)
 		if err != nil {
 			return err
 		}
-		if err := os.Remove(filepath.Join(d.cfg.Dir, newMark)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		e.caught.Store(true)
-		e.own.set(e.log)
+		return d.sameDrive(pos.LogID)
 	}
+	if err := same(); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(d.cfg.Dir, newMark)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	select {
+	case e.lock <- struct{}{}: // follow changes e.log
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-e.lock }()
+	e.caught.Store(true)
+	close(e.open)
+	e.own.set(e.log)
 	return nil
 }
 
@@ -805,14 +838,7 @@ func (d *Drive) Close(ctx context.Context) error {
 		d.last = e
 		d.mu.Unlock()
 		d.detach() // so that nothing waits for the end of an open file
-		if !e.caught.Load() {
-			_ = d.connect(ctx, e)
-		}
-		ferr := d.halted()
-		if !held(ferr) && (ferr == nil || e.bare == nil) { // else nothing can be uploaded
-			ferr = e.ing.Flush(ctx)
-		}
-		if ferr != nil {
+		if ferr := d.finish(ctx, e); ferr != nil {
 			if n := e.ing.Stats().Pending; n > 0 {
 				err = fmt.Errorf("%w: %d: %w", ErrNotUploaded, n, ferr)
 			}
@@ -828,6 +854,29 @@ func (d *Drive) Close(ctx context.Context) error {
 		d.shut(e, nil)
 	}
 	return errors.Join(err, d.fetch.Close(), d.cache.Close())
+}
+
+// finish uploads what is pending in the end, if that is allowed. Nobody else tries to
+// connect any more.
+func (d *Drive) finish(ctx context.Context, e *engine) error {
+	if err := d.halted(); held(err) {
+		return err
+	}
+	for !e.caught.Load() && e.ing.Stats().Pending > 0 {
+		err := d.connect(ctx, e, 0)
+		if err == nil {
+			break
+		}
+		if e.bare != nil || Classify(err) != Retry {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(min(d.cfg.Poll, time.Second)):
+		}
+	}
+	return e.ing.Flush(ctx)
 }
 
 // Status says how the drive is, for people.
