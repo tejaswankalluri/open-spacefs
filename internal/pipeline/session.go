@@ -17,6 +17,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 )
@@ -84,7 +85,8 @@ type Session struct {
 	blocks map[int64]*block
 	spill  *os.File
 	closed bool
-	seq    uint64 // counts changes of the bytes, the size and the path
+	seq    uint64    // counts changes of the bytes, the size and the path
+	mtime  time.Time // of the last change of the bytes or the size, or what a program has set
 	// stored says that the bucket has everything. The spill file has another name
 	// then, so that it is not kept if the daemon ends without cleaning up.
 	stored bool
@@ -140,7 +142,30 @@ func (s *Session) changed() error {
 	}
 	s.stored = false
 	s.seq++
+	s.mtime = time.Now()
 	return nil
+}
+
+// Mtime returns when the file was changed last. It is zero if that was not here.
+func (s *Session) Mtime() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mtime
+}
+
+// SetMtime sets it to what a program wants. The next change sets it again.
+func (s *Session) SetMtime(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mtime = t
+}
+
+// mtimeUnix is Mtime for a manifest.
+func (s *Session) mtimeUnix() int64 {
+	if t := s.Mtime(); !t.IsZero() {
+		return t.Unix()
+	}
+	return time.Now().Unix()
 }
 
 // MarkStored says that the bucket has everything up to seq.
@@ -629,6 +654,7 @@ func (s *Session) Reset(size int64) {
 	}
 	s.size, s.baseSize = size, size
 	s.lowWater.Store(math.MaxInt64)
+	s.mtime = time.Time{}
 }
 
 // dropBlockLocked frees a block entirely. Spilled bytes are not punched out;

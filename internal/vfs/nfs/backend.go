@@ -233,15 +233,7 @@ func (b *backend) Chtimes(name string, atime time.Time, mtime time.Time) error {
 	if err != nil || node.File == nil {
 		return fs.ErrNotExist
 	}
-	row, err := b.w.DB().GetFileByPath(b.space, strings.TrimPrefix(clean, "/"))
-	if err != nil {
-		return fs.ErrNotExist
-	}
-	row.Mtime = mtime.Unix()
-	if uerr := b.w.DB().UpsertFile(row); uerr != nil {
-		return uerr
-	}
-	return b.tree.AddFile(row)
+	return b.w.SetMtime(clean, mtime)
 }
 
 func (b *backend) Stat(p string) (os.FileInfo, error) {

@@ -25,7 +25,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 	"github.com/tejaswankalluri/open-spacefs/proto"
@@ -521,7 +520,7 @@ func (c *Committer) buildCDC(s *Session, fv *FrozenView, version int64, chunks [
 		Path:      s.Path(),
 		Size:      fv.Size,
 		BlockSize: int64(c.cdcOpts.TargetSize),
-		MtimeUnix: time.Now().Unix(),
+		MtimeUnix: s.mtimeUnix(),
 		Writer:    writerID(),
 		Chunking: &proto.ChunkingParams{
 			Algo:   chunker.Algorithm,

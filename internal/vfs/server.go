@@ -34,7 +34,7 @@ type fileHandle struct {
 	reader *fscore.FileReader // lazy RO reader (no write stack / clean file)
 	cr     *cache.CachedReader
 	ent    *writes.Entry // non-nil when opened for write or overlay
-	write  bool // written to, and not closed since. Guarded by server.mu
+	write  bool          // written to, and not closed since. Guarded by server.mu
 }
 
 type server struct {
@@ -55,6 +55,8 @@ type server struct {
 	nextHandle atomic.Uint64
 	dirs       map[fuseops.HandleID]*dirHandle
 	files      map[fuseops.HandleID]*fileHandle
+
+	lastWrite atomic.Int64 // unix nano
 }
 
 func (s *server) node(id fuseops.InodeID) (*fscore.Node, error) {
@@ -77,6 +79,9 @@ func (s *server) attrs(n *fscore.Node) fuseops.InodeAttributes {
 	if s.writes != nil && !n.IsDir {
 		if ent := s.writes.EntryFor(n.AbsPath()); ent != nil {
 			a.Size = uint64(ent.Size())
+			if t := ent.Session().Mtime(); !t.IsZero() {
+				a.Mtime, a.Ctime = t, t
+			}
 		}
 	}
 	return a
@@ -139,12 +144,7 @@ func (s *server) SetInodeAttributes(ctx context.Context, op *fuseops.SetInodeAtt
 		}
 	}
 	if op.Mtime != nil && !n.IsDir && n.File != nil {
-		row, gerr := s.writes.DB().GetFileByPath(s.space, writes.RelPath(p))
-		if gerr == nil {
-			row.Mtime = op.Mtime.Unix()
-			_ = s.writes.DB().UpsertFile(row)
-			_ = s.tree.AddFile(row)
-		}
+		_ = s.writes.SetMtime(p, *op.Mtime)
 	}
 	// Mode changes are acknowledged without persistence (ADR-017).
 	op.Attributes = s.attrs(n)
@@ -318,6 +318,7 @@ func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
 	if s.readOnly || s.writes == nil {
 		return syscall.EPERM
 	}
+	defer func() { s.lastWrite.Store(time.Now().UnixNano()) }()
 	s.mu.Lock()
 	h, ok := s.files[op.Handle]
 	if ok {

@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -256,7 +255,7 @@ func (c *Committer) build(s *Session, fv *FrozenView, version int64, keys map[in
 		Path:      s.Path(),
 		Size:      fv.Size,
 		BlockSize: bs,
-		MtimeUnix: time.Now().Unix(),
+		MtimeUnix: s.mtimeUnix(),
 		Writer:    writerID(),
 	}
 	nb := proto.NumBlocks(fv.Size, bs)

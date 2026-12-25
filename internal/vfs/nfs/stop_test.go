@@ -241,3 +241,36 @@ func TestStopWaitsIfNothingCanBeKept(t *testing.T) {
 	within(t, done, 20*time.Second)
 	wantStored(t, st, "a", "data")
 }
+
+// A program that writes on in spite of the errors does not keep Stop from ending.
+func TestStopWithADeafProgram(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"log": []byte("line\n")})
+	st.SetLatency(scaletest.OpPut, 60*time.Millisecond) // a write comes during each upload
+	ent, err := fx.b.w.OpenWrite("/log", os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "line\n"
+	quit, quitted := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(quitted)
+		for off := ent.Size(); ; off += 5 {
+			if _, err := fx.b.w.WriteAt(ent, []byte("line\n"), off); err == nil {
+				want += "line\n"
+			}
+			select {
+			case <-quit:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	dir := t.TempDir()
+	within(t, stopInBackground(fx, writes.StopOptions{Dir: dir, Patience: 500 * time.Millisecond}), 5*time.Second)
+	close(quit)
+	<-quitted
+	if got, _ := stored(t, st, "log"); !strings.HasPrefix(string(got), want) && !strings.HasPrefix(kept(t, dir)["log"], want) {
+		t.Errorf("%d bytes written, stored %d, kept %d", len(want), len(got), len(kept(t, dir)["log"]))
+	}
+}

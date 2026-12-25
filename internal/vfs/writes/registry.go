@@ -78,8 +78,9 @@ type Registry struct {
 	mu     sync.Mutex
 	byPath map[string]*Entry
 
-	stop chan struct{} // closed when Stop begins
-	done chan struct{}
+	stop  chan struct{} // closed when Stop begins
+	ended atomic.Bool   // no change is taken any more
+	done  chan struct{}
 
 	// InUse reports whether a program has the file open for writing. It is nil if the
 	// transport cannot tell. Set it before the first write.
@@ -295,6 +296,9 @@ func (e *Entry) Size() int64 { return e.sess.Size() }
 
 // WriteAt stages bytes and marks the entry dirty.
 func (w *Registry) WriteAt(ent *Entry, p []byte, off int64) (int64, error) {
+	if w.ended.Load() {
+		return 0, w.refuse(ent)
+	}
 	if ent.onlyAppended() && !w.appends(ent, p, off) {
 		ent.setAppended(false)
 	}
@@ -319,8 +323,8 @@ func (e *Entry) setAppended(v bool) {
 	e.appended = v
 }
 
-// appends reports whether a write leaves all bytes of the file as they are. The kernel
-// writes whole pages, so the last bytes of the file often come once more.
+// appends reports whether a write leaves all bytes of the file as they are. NFS clients
+// write whole pages, so the last bytes of the file often come once more.
 func (w *Registry) appends(ent *Entry, p []byte, off int64) bool {
 	again := ent.sess.Size() - off
 	if again <= 0 {
@@ -336,6 +340,9 @@ func (w *Registry) appends(ent *Entry, p []byte, off int64) bool {
 
 // Truncate resizes the session and marks dirty.
 func (w *Registry) Truncate(ent *Entry, size int64) error {
+	if w.ended.Load() {
+		return w.refuse(ent)
+	}
 	ent.setAppended(false)
 	err := ent.sess.Truncate(size)
 	w.mutate(ent)
@@ -808,6 +815,23 @@ func (w *Registry) MkdirAll(clean string) error {
 }
 
 // --- lifecycle ---
+
+// SetMtime sets the time of the last change here. In the bucket it is changed only with
+// the next upload of the file.
+func (w *Registry) SetMtime(clean string, t time.Time) error {
+	row, err := w.d.DB.GetFileByPath(w.space, RelPath(clean))
+	if err != nil {
+		return fs.ErrNotExist
+	}
+	if ent := w.EntryFor(clean); ent != nil {
+		ent.sess.SetMtime(t)
+	}
+	row.Mtime = t.Unix()
+	if err := w.d.DB.UpsertFile(row); err != nil {
+		return err
+	}
+	return w.host.Tree().AddFile(row)
+}
 
 // touch records activity only (opens must not look dirty to the sweeper).
 func (w *Registry) Touch(ent *Entry) {

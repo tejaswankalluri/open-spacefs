@@ -85,6 +85,11 @@ func Mount(opts Options, backend store.Backend, tree *fscore.Tree) (*Mounted, er
 			ReadOnly:    readOnly,
 			ErrorLogger: log.New(os.Stderr, "ospacefs-vfs: ", log.LstdFlags),
 			Options:     nil,
+			// With that cache the kernel keeps what programs write to itself for up to
+			// 30 s and then hands over many writes at once. Until then the file looks
+			// unchanged and in between as if nobody wrote to it, so that it would be
+			// stored half changed.
+			DisableWritebackCaching: true,
 		},
 	)
 	if err != nil {
@@ -104,6 +109,40 @@ func (m *Mounted) Join(ctx context.Context) error {
 // Unmount detaches the filesystem. It fails while a program has a file open. What is not
 // uploaded then is up to Writes().Stop.
 func (m *Mounted) Unmount() error { return fuse.Unmount(m.mfs.Dir()) }
+
+// quiet is how long no write may come until HandOver takes it that there are no more.
+const quiet = 300 * time.Millisecond
+
+// HandOver makes the kernel hand over what programs have changed through memory maps. It
+// is for when Unmount has failed, which does it otherwise. Not every kernel waits until
+// the writes are through, so HandOver looks for itself.
+func (m *Mounted) HandOver(ctx context.Context) {
+	done := make(chan error, 1)
+	go func() { done <- syncfs(m.mfs.Dir()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			slog.Warn("vfs: sync before the end", "err", err)
+		}
+	case <-ctx.Done():
+		slog.Warn("vfs: the kernel may still have changes of open files")
+		return
+	}
+	for since := time.Now(); ; {
+		if t := time.Unix(0, m.srv.lastWrite.Load()); t.After(since) {
+			since = t
+		}
+		wait := time.Until(since.Add(quiet))
+		if wait <= 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
 
 // Writes returns the registry of the files that are written.
 func (m *Mounted) Writes() *writes.Registry { return m.srv.writes }

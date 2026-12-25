@@ -134,6 +134,9 @@ func mountOptions(point, space string, cfg *config.Config) vfs.Options {
 // without them. What is left is in a folder then.
 const stopPatience = 15 * time.Second
 
+// handOverTime is how long the kernel may take to hand over changes of open files.
+const handOverTime = 5 * time.Second
+
 func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan struct{}, cfg *config.Config, logger *slog.Logger,
 	opts vfs.Options, transport string, nfsSoft bool, adminAddr string,
 ) error {
@@ -205,6 +208,7 @@ func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan stru
 
 	var mountDir string
 	var unmount func() error
+	var handOver func(context.Context)
 	var written *writes.Registry
 	mode := "read-only"
 
@@ -303,7 +307,7 @@ func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan stru
 				return err
 			}
 			mountDir, written = mounted.Dir(), mounted.Writes()
-			unmount = mounted.Unmount
+			unmount, handOver = mounted.Unmount, mounted.HandOver
 			go func() {
 				_ = mounted.Join(ctx)
 				logger.Info("mount detached, exiting")
@@ -334,6 +338,18 @@ func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan stru
 	// First, since the kernel hands over what programs have written. It fails if a file is
 	// open, and then the programs get errors from here on.
 	err = unmount()
+	if err != nil && handOver != nil {
+		limit, done := context.WithTimeout(context.Background(), handOverTime)
+		go func() {
+			select {
+			case <-giveUp:
+				done()
+			case <-limit.Done():
+			}
+		}()
+		handOver(limit)
+		done()
+	}
 	written.Stop(writes.StopOptions{
 		Dir:      pipeline.UnsavedDir(cfg.Cache.Dir, opts.Space),
 		Patience: stopPatience,
