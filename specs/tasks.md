@@ -821,6 +821,17 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   gets the number of the copy, and each open says "file no longer exists" until the daemon starts
   again. The content is safe. Needs a second machine. Found in the review of T6-D35
   (`TestR09Dropped`, trial fix in .git/review-artifacts/t6-d35).
+- [ ] T6-D40 A file replaced by a late rename, found 2026-12-26 with `TestFoldAsSent` (once in about
+  500 runs; v0.1.0 has it too). A folder made here and one that another machine has renamed to the
+  same name become one folder. A program that still holds the ID of the other one, and renames onto
+  a name that is in both, then replaces a file that it may not know of, without a conflict copy or
+  a message. By path it can't happen: the old name is gone. It is the same with any file that
+  arrives just before a rename onto its name, and as on any file system the target of that moment
+  is replaced. So this is no fault of the merge of folders; keeping both would need a rule for all
+  renames onto a file that has just arrived. Rare, decide later.
+- [x] T6-D41 Go 1.27 (`go 1.27.0`, `toolchain go1.27.5`). **Done 2026-12-26.** No change of the code. The
+  tests found three that depended on timing or order, all with Go 1.26 too: `TestDiskFaultsPassThrough`
+  and `TestReadReleased` are repaired; `twoFolders` (`TestFoldAsSent`) follows on t6-fold.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
