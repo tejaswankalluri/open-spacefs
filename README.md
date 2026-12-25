@@ -88,7 +88,7 @@ This storage format is new. **Keep a copy of your files elsewhere.**
 - Never copy the folder `~/.local/state/open-spacefs` to another computer. Each computer makes its own when it mounts the space.
 - Never open programs with a database (mail programs, photo catalogues, accounting, password files, browser profiles, virtual machines) on two computers at once. Close the program, run `ospacefs sync NAME`, wait for "Everything is uploaded", and only then open it on the other computer.
 
-If two computers change a file at the same time, both versions stay: one of them gets a name with "conflict" in it. `ospacefs status NAME` shows that, and everything else that needs you. If a change cannot be uploaded at all, `ospacefs changes list NAME` says why, and how to save a copy of the file or give the change up. With `--details` it also shows how many requests were sent since the mount, in the two groups that Cloudflare R2 has free limits for.
+If two computers change a file at the same time, both versions stay: one of them gets a name with "conflict" in it. `ospacefs status NAME` shows that, and everything else that needs you. With `--details` it also shows how many requests were sent since the mount, in the two groups that Cloudflare R2 has free limits for. If a change cannot be uploaded at all, `ospacefs changes list NAME` says why, and how to save a copy of the file or give the change up.
 
 ## Spaces of the old format, and Macs
 

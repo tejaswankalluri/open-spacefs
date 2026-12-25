@@ -99,7 +99,8 @@ type daemon struct {
 	events   []control.Event
 	fresh    []freshEvent // the paths are not known yet
 	unsaved  notSaved
-	eventing chan struct{} // to write them
+	eventing chan struct{}     // to write them
+	copies   map[string]string // by the ID of the change, see control.Change.Copy
 
 	clean cleaner
 

@@ -193,9 +193,9 @@ type Status struct {
 	NeedsYou []messages.Message `json:"needs_you,omitempty"`
 	Looked   time.Time          `json:"looked,omitzero"`
 	Events   []Event            `json:"events,omitempty"`
-	// Changes are those that cannot be uploaded. They are only in the file: CallChanges
-	// has them while the drive is mounted.
-	Changes []Change `json:"changes,omitempty"`
+	// Changes are those that cannot be uploaded, for the time after the drive is unmounted.
+	// It is null if nobody could tell, and before that: then CallChanges has them.
+	Changes []Change `json:"changes"`
 
 	Stored  *Stored  `json:"stored,omitempty"`
 	Cleanup *Cleanup `json:"cleanup,omitempty"`
@@ -259,7 +259,10 @@ type Change struct {
 	// New says that the bucket does not have it, so it is gone after CallDiscard.
 	New bool `json:"new"`
 	// With are the IDs that CallDiscard needs together with this one.
-	With   []string         `json:"with,omitempty"`
+	With []string `json:"with,omitempty"`
+	// Copy is the last complete file that CallSave has written of it since the mount. The
+	// user may have deleted it.
+	Copy   string           `json:"copy,omitempty"`
 	Reason messages.Message `json:"reason"`
 }
 

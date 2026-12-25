@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
+	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -16,11 +18,17 @@ import (
 // changes lists what cannot be uploaded.
 func (d *daemon) changes(ctx context.Context) ([]control.Change, error) {
 	all, err := d.drive.Parked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	copies := maps.Clone(d.copies)
+	d.mu.Unlock()
 	out := []control.Change{}
 	for _, p := range all {
 		c := control.Change{
 			ID: p.ID, Path: p.Path, Type: "file", Op: p.Op, At: p.Time,
-			HasContent: p.HasData, New: p.New, With: p.With, Reason: messages.WhyKept(p.Err),
+			HasContent: p.HasData, New: p.New, With: p.With, Copy: copies[p.ID], Reason: messages.WhyKept(p.Err),
 		}
 		switch p.Type {
 		case metalog.TypeDir:
@@ -33,10 +41,11 @@ func (d *daemon) changes(ctx context.Context) ([]control.Change, error) {
 		}
 		out = append(out, c)
 	}
-	return out, err
+	return out, nil
 }
 
-// lastChanges is for the note about the time when the drive is not mounted.
+// lastChanges is for the note about the time when the drive is not mounted. It is nil if
+// nobody can tell.
 func (d *daemon) lastChanges() []control.Change {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -77,7 +86,9 @@ func (d *daemon) kept(ctx context.Context, r *replies, req control.Request) {
 			}
 			if err != nil {
 				var said *messages.Error
-				if !errors.As(err, &said) {
+				if errors.Is(err, drive.ErrClosed) { // it only uploads what is left
+					said = messages.Finishing(d.Space)
+				} else if !errors.As(err, &said) {
 					said = &messages.Error{Message: messages.Explain(err, messages.About{Drive: d.Space})}
 				}
 				_ = r.fail(said)
@@ -108,6 +119,14 @@ func (d *daemon) save(ctx context.Context, id, folder string) (*control.Saved, e
 	}
 	if known {
 		out.Missing = maybe.Exactly(missing)
+	}
+	if out.Complete {
+		d.mu.Lock()
+		if d.copies == nil {
+			d.copies = map[string]string{}
+		}
+		d.copies[id] = out.File
+		d.mu.Unlock()
 	}
 	return out, nil
 }

@@ -640,15 +640,31 @@ func TestChanges(t *testing.T) {
 		c.run(1, []string{"changes", "save", "photos", to}, "The copy could not be written to")
 	}
 	must(t, os.Chmod(to, 0o700))
-	c.run(0, []string{"changes", "save", "photos", "copies"}, `"large" was saved as "`+to+`/large"`, "NOT COMPLETE: only 7 B of 3.1 MB could be read", `What is missing: "`+to)
+	c.run(1, []string{"changes", "save", "photos", "copies"}, `"large" was saved as "`+to+`/large"`, "NOT COMPLETE: only 7 B of 3.1 MB could be read", `What is missing: "`+to)
 	got, err := os.ReadFile(to + "/large")
 	must(t, err)
 	if len(got) != len(random) || string(got[5000:5007]) != "changed" {
 		t.Errorf("the copy has %d bytes, and %q", len(got), got[5000:5007])
 	}
-	c.run(0, []string{"--json", "changes", "save", "photos", to, "--id", id}, `"complete": false`, `large (2)`)
+	if out := c.run(1, []string{"--json", "changes", "save", "photos", to, "--id", id}, `"complete": false`, `large (2)`, `"failed": []`); !json.Valid([]byte(out)) {
+		t.Errorf("not one JSON value: %s", out)
+	}
 
-	c.run(0, []string{"unmount", "photos", "--wait", "1s"})
+	// While it still uploads after the unmount, the mountpoint is a folder like any other.
+	offline.Store(true)
+	c.write("waits", "x")
+	unmount := c.cmd("unmount", "photos", "--wait", "8s")
+	must(t, unmount.Start())
+	for e := c.entry("photos"); !e.Finishing(); time.Sleep(20 * time.Millisecond) {
+		if !e.Running() {
+			t.Fatal("it has ended")
+		}
+	}
+	if out := c.run(1, []string{"changes", "save", "photos", to}); !strings.Contains(out, "NOT COMPLETE") && !strings.Contains(out, "is unmounted") {
+		t.Errorf("save while it uploads: %s", out)
+	}
+	must(t, unmount.Wait())
+	offline.Store(false)
 	c.run(0, []string{"changes", "list", "photos"}, "photos is not mounted. This is what was known on ", `"large"`, "ospacefs mount photos")
 	c.run(4, []string{"changes", "discard", "photos", id, "--yes"}, "is not mounted")
 	c.run(0, []string{"mount", "photos", "--at", c.mnt})
@@ -663,6 +679,7 @@ func TestChanges(t *testing.T) {
 		x.expect("it cannot be undone")
 		x.expect(`"large", changed, 3.1 MB`)
 		x.expect("Afterwards it is as in the bucket, without this change.")
+		x.expect("NO COMPLETE COPY")
 		x.expect("Give up 1 change of photos? [y/N] ")
 		x.send(answer)
 		if answer == "y\n" {

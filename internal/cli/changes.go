@@ -39,6 +39,9 @@ type changesList struct {
 	// At is when it was like this. While the space is not mounted that is its last end.
 	At      time.Time        `json:"at"`
 	Changes []control.Change `json:"changes"`
+	// Pending is how many changes are not uploaded, also those that just wait. It is only
+	// known while the space is not mounted; otherwise status has it.
+	Pending maybe.Int `json:"pending"`
 }
 
 func (c *ChangesListCmd) Run(ctx *Context) error {
@@ -109,12 +112,17 @@ func (l *changesList) unmounted(ctx *Context) error {
 		return fmt.Errorf("this computer knows nothing about a space %q of the new format", l.Space)
 	}
 	st := lastStatus(all[i])
+	if !st.At.IsZero() {
+		l.At = st.At
+	}
+	l.Pending = st.Pending
 	switch {
 	case st.Pending.None() || st.At.IsZero() && all[i].Unsent == maybe.No:
-	case st.At.IsZero():
+		l.Pending = maybe.Exactly(0)
+	case st.Changes == nil: // the daemon was killed, or could not tell
 		return exitf(ExitNotMounted, "%s is not mounted, and it is not known what its last mount has left. To see that, mount it: ospacefs mount %s", l.Space, l.Space)
 	default:
-		l.At, l.Changes = st.At, st.Changes
+		l.Changes = st.Changes
 	}
 	return nil
 }
@@ -126,6 +134,9 @@ func (l *changesList) print(ctx *Context) {
 	}
 	if len(l.Changes) == 0 {
 		ctx.println("There is no change of %s that cannot be uploaded.", l.Space)
+		if !l.Mounted && !l.Pending.None() {
+			ctx.println("%s To upload what is waiting, mount the space: ospacefs mount %s", messages.Waiting(l.Pending), l.Space)
+		}
 		return
 	}
 	ctx.println("%s of %s cannot be uploaded, and only this computer has what is in it:", count(int64(len(l.Changes)), "change"), l.Space)
@@ -189,6 +200,16 @@ type savedChange struct {
 	control.Saved
 }
 
+// failedChange is one of which there is no copy.
+type failedChange struct {
+	ID    string           `json:"id"`
+	Path  string           `json:"path"`
+	Error messages.Message `json:"error"`
+}
+
+// Run saves all it can. It ends with an error if a copy is missing or not complete, so that
+// a script does not go on and give the change up.
+
 func (c *ChangesSaveCmd) Run(ctx *Context) error {
 	e, all, err := mountedChanges(c.Space)
 	if err != nil {
@@ -203,28 +224,42 @@ func (c *ChangesSaveCmd) Run(ctx *Context) error {
 			return err
 		}
 	}
-	saved := []savedChange{}
+	if i := slices.IndexFunc(all, func(c control.Change) bool { return !c.HasContent }); i >= 0 && len(c.ID) > 0 {
+		return exitf(ExitUsage, "there is nothing to save of %s: %s. Nothing was saved", all[i].ID, changeText(all[i]))
+	}
+	saved, lost, whole := []savedChange{}, []failedChange{}, true
 	run, stop := interruptible()
 	defer stop()
 	for _, ch := range all {
 		if !ch.HasContent {
-			if len(c.ID) > 0 {
-				return exitf(ExitUsage, "there is nothing to save of %s: %s", ch.ID, changeText(ch))
-			}
 			continue
 		}
 		s := savedChange{ID: ch.ID, Path: ch.Path}
 		if err := e.Call(run, control.Request{Call: control.CallSave, ID: ch.ID, Folder: folder}, nil, &s.Saved); err != nil {
-			return failed(run, e.Space, err)
+			var said *messages.Error
+			if !errors.As(err, &said) { // interrupted, or the daemon is gone
+				return failed(run, e.Space, err)
+			}
+			lost = append(lost, failedChange{ch.ID, ch.Path, said.Message})
+			if !ctx.JSON {
+				ctx.println("NOT SAVED: %s\n  %s", changeText(ch), strings.ReplaceAll(said.String(), "\n", "\n  "))
+			}
+			continue
 		}
-		saved = append(saved, s)
+		saved, whole = append(saved, s), whole && s.Complete
 		if !ctx.JSON {
 			s.print(ctx)
 		}
 	}
+	bad := !whole || len(lost) > 0
 	switch {
 	case ctx.JSON:
-		return ctx.printJSON(map[string]any{"space": e.Space, "saved": saved})
+		if err := ctx.printJSON(map[string]any{"space": e.Space, "saved": saved, "failed": lost}); err != nil || !bad {
+			return err
+		}
+		return errSaid
+	case bad:
+		return exitf(ExitRuntime, "not everything could be saved completely, see above. The changes are still in the list: ospacefs changes list %s", e.Space)
 	case len(saved) == 0:
 		ctx.println("There is no file to save: no change of %s with content is waiting that cannot be uploaded.", e.Space)
 	default:
@@ -298,6 +333,9 @@ func outside(folder string, e *daemonctl.Entry) (string, error) {
 	case !at.IsDir():
 		return "", exitf(ExitUsage, "%s is not a folder", folder)
 	}
+	if e.Finishing() { // the mountpoint is a folder like any other by now
+		return folder, nil
+	}
 	top, err := os.Stat(e.MountPoint)
 	if err != nil {
 		return "", err
@@ -361,17 +399,25 @@ func (c *ChangesDiscardCmd) Run(ctx *Context) error {
 
 func (c *ChangesDiscardCmd) sure(ctx *Context, space string, list []control.Change) error {
 	fmt.Fprintln(ctx.Stderr, "This gives up for good, and it cannot be undone:")
-	content := false
+	missing := false
 	for _, ch := range list {
-		content = content || ch.HasContent
 		then := "Afterwards it is as in the bucket, without this change."
 		if ch.New {
 			then = "Afterwards it is gone: the bucket does not have it."
 		}
 		fmt.Fprintf(ctx.Stderr, "  %s\n    %s\n", changeText(ch), then)
+		if !ch.HasContent {
+			continue
+		}
+		if st, err := os.Stat(ch.Copy); ch.Copy != "" && err == nil && st.Mode().IsRegular() {
+			fmt.Fprintf(ctx.Stderr, "    A complete copy was saved as %q\n", ch.Copy)
+			continue
+		}
+		missing = true
+		fmt.Fprintln(ctx.Stderr, "    NO COMPLETE COPY of it is known that was saved with 'ospacefs changes save' since the space was mounted.")
 	}
-	if content {
-		fmt.Fprintf(ctx.Stderr, "To have a copy, answer n and save it first: ospacefs changes save %s FOLDER\n", space)
+	if missing {
+		fmt.Fprintf(ctx.Stderr, "To save what there is, answer n and run this first: ospacefs changes save %s FOLDER\n", space)
 	}
 	fmt.Fprintf(ctx.Stderr, "Give up %s of %s? [y/N] ", count(int64(len(list)), "change"), space)
 	line, _ := bufio.NewReader(ctx.Stdin).ReadString('\n')
