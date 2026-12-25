@@ -116,6 +116,28 @@ func TestSecondMount(t *testing.T) {
 	}
 }
 
+// Programs get all that the terminal shows.
+func TestMountJSON(t *testing.T) {
+	w := newWorld(t)
+	w.daemon(scenario{Start: []control.StartEvent{{Warning: &messages.Message{Code: "old-files", Text: "14 old files."}}}})
+	var out struct {
+		MountPoint string
+		Warnings   []messages.Message
+		About      string
+	}
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"--config", w.config, "--json", "mount", "photos", "--at", w.at}, &stdout, &stderr)
+	if err := json.Unmarshal(stdout.Bytes(), &out); code != ExitOK || err != nil || out.MountPoint != w.at || len(out.Warnings) != 1 || !strings.Contains(out.About, "two computers") {
+		t.Errorf("code %d, %v: %s%s", code, err, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	code = Run([]string{"--config", w.config, "--json", "sync", "other"}, &stdout, &stderr) // no text of package messages
+	var no struct{ Error messages.Message }
+	if err := json.Unmarshal(stdout.Bytes(), &no); code != ExitNotMounted || err != nil || no.Error.Code != "failed" || !strings.Contains(no.Error.Text, "other") {
+		t.Errorf("code %d, %v: %s", code, err, stdout.String())
+	}
+}
+
 func TestMountFails(t *testing.T) {
 	w := newWorld(t)
 	w.daemon(scenario{Start: []control.StartEvent{{Error: &messages.Message{Code: "locked", Text: "Locked.", Next: "Go on."}}}})
@@ -346,6 +368,11 @@ func TestCreate(t *testing.T) {
 		})
 	}
 	w := newWorld(t)
+	fakeDetect(spaces.Info{Kind: spaces.None}, nil)
+	parts.create = func(context.Context, store.Backend, string) (spaces.Info, error) { return fresh, nil }
+	if text := w.run(ExitOK, []string{"--json", "create", "photos"}, `"created": "photos"`, "Keep a copy of your files", "never open them on two computers"); strings.Contains(text, "Mount it with") {
+		t.Error(text)
+	}
 	for _, name := range []string{"Photos", "a b", "-a", "a-", "a/b", "..", "ä", strings.Repeat("a", 64)} {
 		w.run(ExitUsage, []string{"create", "--", name}, "cannot be the name")
 	}
@@ -424,7 +451,7 @@ func TestStatusShowsWhatWaits(t *testing.T) {
 		t.Error(text)
 	}
 	var out struct{ Waiting []waitingRow }
-	if err := json.Unmarshal([]byte(w.run(ExitOK, []string{"--json", "status"})), &out); err != nil || len(out.Waiting) != 2 {
+	if err := json.Unmarshal([]byte(w.run(ExitOK, []string{"--json", "status"})), &out); err != nil || len(out.Waiting) != 2 || !strings.Contains(out.Waiting[0].Text, "not uploaded yet") {
 		t.Errorf("%+v, %v", out, err)
 	}
 }

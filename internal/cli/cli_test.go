@@ -24,7 +24,7 @@ func TestVersionAndHelp(t *testing.T) {
 		t.Fatalf("out=%q", out.String())
 	}
 	code = Run([]string{"--json", "version"}, &out, &errb)
-	if code != ExitOK || !strings.Contains(out.String(), `"version"`) {
+	if code != ExitOK || !strings.Contains(out.String(), `"version"`) || !strings.Contains(out.String(), `"interface": 1`) {
 		t.Fatalf("json version: code=%d out=%s", code, out.String())
 	}
 }
