@@ -1,0 +1,162 @@
+package drive
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
+)
+
+// ErrOtherDrive means that the space was deleted and made again. The local state,
+// with changes that may not be uploaded, belongs to the old one.
+var ErrOtherDrive = errors.New("drive: this is a different drive with the same name")
+
+// idFile says of which log Config.Dir is, so above all to which one the changes in
+// the write log belong. The namespace knows it too, but can get lost.
+const idFile = "log-id"
+
+func (d *Drive) loadID() error {
+	b, err := os.ReadFile(filepath.Join(d.cfg.Dir, idFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		err = d.logID.UnmarshalText([]byte(strings.TrimSpace(string(b))))
+	}
+	if err != nil {
+		return fmt.Errorf("drive: read %s: %w", idFile, err)
+	}
+	return nil
+}
+
+// sameDrive compares id with the log of the local state, and notes it if there was
+// none yet.
+func (d *Drive) sameDrive(id metalog.ID) error {
+	d.mu.Lock()
+	have := d.logID
+	d.mu.Unlock()
+	if id == have {
+		return nil
+	}
+	if !have.IsZero() {
+		return fmt.Errorf("%w: the space has log %s, the local state is of %s", ErrOtherDrive, id, have)
+	}
+	if err := writeFile(filepath.Join(d.cfg.Dir, idFile), id.String()+"\n"); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.logID = id
+	d.mu.Unlock()
+	return nil
+}
+
+// checkRoot reads ROOT and says whether this build may work with it, and whether it
+// is still the same drive.
+func (d *Drive) checkRoot(ctx context.Context) error {
+	r, err := metalog.LoadRoot(ctx, d.cfg.Backend, d.cfg.Space)
+	if err != nil {
+		return err
+	}
+	return d.sameDrive(r.LogID)
+}
+
+// judge is Classify, but before it says Rebuild it looks at ROOT. If the space is
+// another one now, or was changed by a newer build, then there is nothing wrong with
+// the local state, and it must not be given up. If ROOT cannot be read it is too
+// early for that as well, and the answer is Reopen.
+func (d *Drive) judge(ctx context.Context, err error) (Action, error) {
+	act := Classify(err)
+	if act != Rebuild {
+		return act, err
+	}
+	rerr := d.checkRoot(ctx)
+	if rerr == nil {
+		return Rebuild, err
+	}
+	if Classify(rerr) == Stop {
+		return Stop, fmt.Errorf("%w (before that: %v)", rerr, err)
+	}
+	return Reopen, fmt.Errorf("root cannot be read: %w (before that: %v)", rerr, err)
+}
+
+// isNewer reports whether err says that a newer build was here.
+func isNewer(err error) bool {
+	return errors.Is(err, metalog.ErrUnsupported) || errors.Is(err, checkpoint.ErrUnsupported)
+}
+
+// held reports whether nothing may be sent to the store because of err. Other
+// errors for which the drive is halted are found again with each commit.
+func held(err error) bool { return isNewer(err) || errors.Is(err, ErrOtherDrive) }
+
+// problem describes err for the user. pending is -1 if it is not known.
+func (d *Drive) problem(err error, pending int) string {
+	switch {
+	case err == nil:
+		return ""
+	case isNewer(err):
+		s := "This drive was changed by a newer version of ospacefs. Update it on this computer. "
+		switch pending {
+		case -1:
+			return s + "Changes that were not uploaded yet are kept in " + d.cfg.Dir + "."
+		case 1:
+			return s + "1 change is saved here and not uploaded yet."
+		}
+		return s + fmt.Sprintf("%d changes are saved here and not uploaded yet.", pending)
+	case errors.Is(err, ErrOtherDrive):
+		s := "This is a different drive with the same name. "
+		switch pending {
+		case -1:
+			return s + "Changes that were not uploaded are kept in " + d.cfg.Dir + "."
+		case 1:
+			return s + "1 change that was not uploaded is kept in " + d.cfg.Dir + "."
+		}
+		return s + fmt.Sprintf("%d changes that were not uploaded are kept in %s.", pending, d.cfg.Dir)
+	}
+	return err.Error()
+}
+
+// StartError is returned by Open if the drive cannot be used. Its text is for the
+// user.
+type StartError struct {
+	Text string
+	Err  error
+}
+
+func (e *StartError) Error() string { return e.Text }
+func (e *StartError) Unwrap() error { return e.Err }
+
+// gate is the store as ingest gets it: nothing is written while the drive is held.
+type gate struct {
+	store.Backend
+	d *Drive
+}
+
+func (g gate) open() error {
+	g.d.mu.Lock()
+	defer g.d.mu.Unlock()
+	if held(g.d.halt) {
+		return g.d.halt
+	}
+	return nil
+}
+
+func (g gate) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if err := g.open(); err != nil {
+		return err
+	}
+	return g.Backend.Put(ctx, key, r, size)
+}
+
+func (g gate) PutIfAbsent(ctx context.Context, key string, body []byte) (string, error) {
+	if err := g.open(); err != nil {
+		return "", err
+	}
+	return g.Backend.PutIfAbsent(ctx, key, body)
+}

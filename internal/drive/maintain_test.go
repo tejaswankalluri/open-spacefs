@@ -293,3 +293,49 @@ func TestCheckpointInTheWay(t *testing.T) {
 func must(t testing.TB) func(nsdb.Entry, error) nsdb.Entry {
 	return func(e nsdb.Entry, err error) nsdb.Entry { t.Helper(); ok(t, err); return e }
 }
+
+// newerPages cannot read the pages of the checkpoint.
+type newerPages struct{ checkpointed }
+
+func (n newerPages) Load(context.Context, []*metalog.NotLoadedError) error {
+	return fmt.Errorf("page 7: %w", checkpoint.ErrUnsupported)
+}
+
+func (n newerPages) Stat(ctx context.Context, ino uint64) (nsdb.Entry, error) {
+	return n.DB.Stat(ctx, ino)
+}
+
+func (n newerPages) Lookup(ctx context.Context, dir uint64, name string) (nsdb.Entry, error) {
+	return n.DB.Lookup(ctx, dir, name)
+}
+
+// TestNewerPage checks that a page of a newer build stops all uploads, for good, but
+// not the saving of files.
+func TestNewerPage(t *testing.T) {
+	f := &flaky{Backend: newStore()}
+	_, _ = withCheckpoint(t, f)
+	c := testConfig(f, t.TempDir())
+	c.Namespace = func(ctx context.Context, dir string) (Namespace, error) {
+		s, err := checkpoint.Open(ctx, checkpoint.Config{Store: checkpoint.Store{Backend: f, Space: "s"}, Dir: dir})
+		return newerPages{checkpointed{s}}, err
+	}
+	m := boot(t, c)
+	eq(t, "problem", m.Status(bg).Problem, "")
+	if _, err := m.get("far/1"); Errno(err) != syscall.EIO {
+		t.Fatalf("a folder that cannot be read: %v", err)
+	}
+	pos := m.Status(bg).Position
+	ok(t, m.put("here", "here"))
+	time.Sleep(300 * time.Millisecond) // several polls, and ROOT is good
+	s := m.Status(bg)
+	if s.Newer == nil || s.ReadOnly != nil || s.Upload.Pending == 0 || s.Position != pos {
+		t.Fatalf("%+v", s)
+	}
+	eq(t, "here", m.mustGet("here"), "here")
+	c.Namespace = nil // the update
+	m.halt(time.Second)
+	m = boot(t, c)
+	m.flush()
+	eq(t, "far/1", m.mustGet("far/1"), "far1")
+	eq(t, "here", m.mustGet("here"), "here")
+}

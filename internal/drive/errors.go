@@ -76,6 +76,7 @@ var actions = []struct {
 	{errAttach, Reopen, syscall.EIO},
 	{nsdb.ErrDamaged, Rebuild, syscall.EIO},
 	{checkpoint.ErrMismatch, Rebuild, syscall.EIO},
+	{ErrOtherDrive, Stop, syscall.EIO},
 	{metalog.ErrForked, Rebuild, syscall.EIO},
 	{metalog.ErrDiverged, Rebuild, syscall.EIO},
 	{metalog.ErrNeedCheckpoint, Reload, syscall.EIO},

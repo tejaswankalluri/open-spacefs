@@ -58,14 +58,26 @@ func checkFormat(dir string, oldest, current int) error {
 	if err == nil && have == current {
 		return nil
 	}
+	return writeFile(path, fmt.Sprintf("%s%d\n", formatPrefix, current))
+}
+
+// writeFile replaces a small file, so that a crash leaves the old or the new one.
+func writeFile(path, content string) error {
 	tmp := path + ".new"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(f, "%s%d\n", formatPrefix, current)
+	_, err = f.WriteString(content)
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }

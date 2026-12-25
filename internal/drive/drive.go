@@ -111,12 +111,18 @@ type Drive struct {
 	version atomic.Uint64
 	lastUse atomic.Int64 // Unix nanoseconds
 
-	mu        sync.Mutex
-	eng       *engine       // nil during a repair
-	ready     chan struct{} // closed when there is an engine again
-	closed    bool
-	halt      error // why nothing can be changed
-	repairing error // why there is no engine
+	mu     sync.Mutex
+	eng    *engine       // nil during a repair
+	ready  chan struct{} // closed when there is an engine again
+	closed bool
+	// halt is why the log cannot be followed. Nothing can be changed then, except
+	// after an isNewer error: changes are kept in the write log until the update.
+	halt error
+	// stuck is set if halt cannot go away before the next Open.
+	stuck     bool
+	flow      chan struct{} // closed while halt is not held
+	logID     metalog.ID    // of the local state, zero until it is known
+	repairing error         // why there is no engine
 	// noCheckpoints is why no more are made until the next Open.
 	noCheckpoints error
 	// parked has what the present ingest has reported as parked, by inode and name.
@@ -190,8 +196,9 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, places: map[metalog.Place]*touch{}, unsure: true,
-		streams: map[metalog.ID]bool{}, times: map[uint64]int64{},
+		streams: map[metalog.ID]bool{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
+	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	root := &node{id: RootID, ino: metalog.RootIno, typ: metalog.TypeDir, refs: 1}
 	d.ids[RootID], d.inos[root.ino] = root, root
@@ -199,6 +206,10 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		return nil, err
 	}
 	if err := checkFormat(cfg.Dir, oldestFormat, stateFormat); err != nil {
+		return nil, err
+	}
+
+	if err := d.loadID(); err != nil {
 		return nil, err
 	}
 
@@ -233,7 +244,16 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		}
 	}
 	if d.eng, err = d.openEngine(ctx, cfg.StartWait); err != nil {
+		if held(err) {
+			err = &StartError{d.problem(err, -1), err}
+		}
 		return nil, err
+	}
+	if why := d.eng.bare; errors.Is(why, ErrOtherDrive) {
+		n := d.eng.ing.Stats().Pending
+		d.eng.cancel()
+		d.shut(d.eng, nil)
+		return nil, &StartError{d.problem(why, n), why}
 	}
 	d.lastUse.Store(time.Now().UnixNano())
 	d.wg.Go(d.poll)
@@ -261,6 +281,9 @@ func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration
 	if err == nil && pos == (metalog.Position{}) {
 		err = os.WriteFile(mark, nil, 0o600)
 	}
+	if err == nil && pos != (metalog.Position{}) && d.logID.IsZero() {
+		err = d.sameDrive(pos.LogID) // a folder of the first build
+	}
 	if err = errors.Join(err, db.Close()); err != nil {
 		return false, err
 	}
@@ -278,7 +301,8 @@ func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration
 	defer cancel()
 	ns, err := open(cctx, dir)
 	if err != nil {
-		if isNew || ctx.Err() != nil || Classify(err) == Rebuild {
+		act, jerr := d.judge(cctx, err)
+		if err = jerr; isNew || ctx.Err() != nil || act == Rebuild {
 			return isNew, err
 		}
 		if db, derr := nsdb.Open(dir); derr != nil {
@@ -325,6 +349,9 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 			return nil, fmt.Errorf("open namespace: %w", err)
 		}
 		if err == nil {
+			if held(d.halted()) { // the store may be used again
+				d.setHalt(nil)
+			}
 			break
 		}
 		act := Classify(err)
@@ -341,14 +368,14 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 		if isNew || ctx.Err() != nil || e.ns == nil {
 			return nil, err
 		}
-		if act != Retry {
+		if act != Retry && act != Reopen {
 			d.setHalt(err)
 		}
 		break
 	}
 
 	c := ingest.Config{
-		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: d.cfg.Backend, Space: d.cfg.Space,
+		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: gate{d.cfg.Backend, d}, Space: d.cfg.Space,
 		OnEvent: d.event, Fatal: func(err error) bool { return Classify(err) > Retry }, Logger: d.cfg.Logger,
 	}
 	if d.cfg.Ingest != nil {
@@ -417,6 +444,14 @@ func (d *Drive) connect(ctx context.Context, e *engine) error {
 		d.changedAll()
 	}
 	if !e.caught.Load() {
+		// Before anything pending can go there.
+		pos, err := e.db.Position(ctx)
+		if err == nil {
+			err = d.sameDrive(pos.LogID)
+		}
+		if err != nil {
+			return err
+		}
 		if err := os.Remove(filepath.Join(d.cfg.Dir, newMark)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -445,9 +480,7 @@ func (d *Drive) shut(e *engine, why error) {
 			d.cfg.Logger.Warn("drive: close "+what, "err", err)
 		}
 	}
-	if l, err := closedLog(); err == nil {
-		e.own.set(l) // or Submit would wait for ever
-	}
+	e.own.close() // or Submit would wait for ever
 	if e.ing != nil {
 		report("ingest", e.ing.Close())
 		if why == nil {
@@ -495,6 +528,9 @@ func (d *Drive) acquire(ctx context.Context) (*engine, error) {
 		}
 		ready, why := d.ready, d.repairing
 		d.mu.Unlock()
+		if Classify(why) == Stop { // it can take days
+			return nil, fmt.Errorf("%w: %w", ErrRepairing, why)
+		}
 		if limit == nil {
 			t := time.NewTimer(d.cfg.RepairWait)
 			defer t.Stop()
@@ -545,6 +581,9 @@ func (d *Drive) do(ctx context.Context, fn func(context.Context, *engine) error)
 		ectx, done := e.within(ctx)
 		err = e.load(ectx, func() error { return fn(ectx, e) })
 		done()
+		if errors.Is(err, checkpoint.ErrUnsupported) { // while loading a folder
+			d.setHalt(err)
+		}
 		act := Classify(err)
 		if act == Reopen || act == Rebuild {
 			d.repair(e, err)
@@ -587,22 +626,41 @@ func (d *Drive) change(ctx context.Context, fn func(context.Context, *engine) er
 		d.mu.Lock()
 		err := d.halt
 		d.mu.Unlock()
-		if err != nil {
+		if err != nil && !isNewer(err) {
 			return halted(err)
 		}
 		return fn(ctx, e)
 	})
 }
 
-// setHalt notes that nothing may be changed any more, or with nil that it may.
+func (d *Drive) halted() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.halt
+}
+
+// setHalt notes that the log cannot be followed any more, or with nil that it can.
 func (d *Drive) setHalt(err error) {
 	d.mu.Lock()
+	if d.stuck {
+		d.mu.Unlock()
+		return
+	}
 	was := d.halt
 	d.halt = err
+	// If it is a page, ROOT may be good, and there is no way to ask again.
+	d.stuck = errors.Is(err, checkpoint.ErrUnsupported)
+	if held(was) != held(err) {
+		if held(err) {
+			d.flow = make(chan struct{})
+		} else {
+			close(d.flow)
+		}
+	}
 	d.mu.Unlock()
 	if (was == nil) != (err == nil) {
 		if err != nil {
-			d.cfg.Logger.Error("drive: read only from now on", "err", err)
+			d.cfg.Logger.Error("drive: the log cannot be followed, nothing is uploaded", "err", err)
 		} else {
 			d.cfg.Logger.Info("drive: changes are possible again")
 		}
@@ -672,8 +730,15 @@ func (d *Drive) replace(e *engine, why error) {
 			return
 		}
 		d.cfg.Logger.Warn("drive: open local state again", "err", err)
+		if Classify(err) == Stop {
+			d.setHalt(err)
+		}
 		d.mu.Lock()
 		d.repairing = err
+		if Classify(err) == Stop { // whoever waits need not go on
+			close(d.ready)
+			d.ready = make(chan struct{})
+		}
 		d.mu.Unlock()
 		select {
 		case <-time.After(wait):
@@ -708,6 +773,9 @@ func (d *Drive) Sync(ctx context.Context) error {
 func (d *Drive) Flush(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, d.cfg.FlushLimit)
 	defer cancel()
+	if err := d.halted(); held(err) {
+		return fmt.Errorf("%w: %w", ErrNotUploaded, err)
+	}
 	return d.do(ctx, func(ctx context.Context, e *engine) error { return e.ing.Flush(ctx) })
 }
 
@@ -734,7 +802,11 @@ func (d *Drive) Close(ctx context.Context) error {
 		if !e.caught.Load() {
 			_ = d.connect(ctx, e)
 		}
-		if ferr := e.ing.Flush(ctx); ferr != nil {
+		ferr := d.halted()
+		if !held(ferr) && (ferr == nil || e.bare == nil) { // else nothing can be uploaded
+			ferr = e.ing.Flush(ctx)
+		}
+		if ferr != nil {
 			if n := e.ing.Stats().Pending; n > 0 {
 				err = fmt.Errorf("%w: %d: %w", ErrNotUploaded, n, ferr)
 			}
@@ -750,9 +822,15 @@ func (d *Drive) Close(ctx context.Context) error {
 
 // Status says how the drive is, for people.
 type Status struct {
+	// Problem tells the user what is wrong, "" if nothing is.
+	Problem string
 	// ReadOnly is why nothing can be changed, or nil. The drive looks again from
 	// time to time whether the reason has gone.
 	ReadOnly error
+	// Newer is set if a newer build has changed the drive. Nothing is uploaded then,
+	// and changes of others do not show. Changes made here stay in the write log
+	// until this build is replaced.
+	Newer error
 	// Parked names changes that cannot be uploaded and stay in the write log. There
 	// may be more, see Upload.Parked. The next Open tries them again.
 	Parked []ingest.Event
@@ -773,9 +851,15 @@ type Status struct {
 // Status returns a snapshot. It does not wait for anything but the local disk.
 func (d *Drive) Status(ctx context.Context) Status {
 	d.mu.Lock()
-	s := Status{ReadOnly: d.halt, Repairing: d.repairing, NoCheckpoints: d.noCheckpoints}
+	s := Status{Repairing: d.repairing, NoCheckpoints: d.noCheckpoints}
 	for _, ev := range d.parked {
 		s.Parked = append(s.Parked, ev)
+	}
+	why := d.halt
+	if isNewer(why) {
+		s.Newer = why
+	} else {
+		s.ReadOnly = why
 	}
 	e := d.eng
 	if e != nil {
@@ -791,6 +875,7 @@ func (d *Drive) Status(ctx context.Context) Status {
 		}
 		d.release(e)
 	}
+	s.Problem = d.problem(why, s.Upload.Pending)
 	s.Read, s.Cache = d.fetch.Stats(), d.cache.Stats()
 	return s
 }

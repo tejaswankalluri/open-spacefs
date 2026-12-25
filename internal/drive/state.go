@@ -126,6 +126,7 @@ type ownLog struct {
 	mu    sync.Mutex
 	log   submitter
 	ready chan struct{}
+	end   chan struct{}         // closed by close
 	owed  map[metalog.ID]uint64 // for Settled, until there is a log
 }
 
@@ -135,7 +136,7 @@ type submitter interface {
 }
 
 func newOwnLog(d *Drive) *ownLog {
-	return &ownLog{d: d, ready: make(chan struct{}), owed: map[metalog.ID]uint64{}}
+	return &ownLog{d: d, ready: make(chan struct{}), end: make(chan struct{}), owed: map[metalog.ID]uint64{}}
 }
 
 // set gives it the log. Only the first one counts.
@@ -152,8 +153,13 @@ func (o *ownLog) set(l submitter) {
 	close(o.ready)
 }
 
+// close lets everybody go who waits in Submit. What they have gets no outcome.
+func (o *ownLog) close() { close(o.end) }
+
 func (o *ownLog) Submit(r metalog.Request) *metalog.Ticket {
-	<-o.ready
+	if !o.wait(o.ready) || !o.wait(o.d.flowing()) {
+		return closedLog().Submit(r)
+	}
 	o.d.mu.Lock()
 	o.d.streams[r.ID.Stream] = true
 	o.d.mu.Unlock()
@@ -170,16 +176,42 @@ func (o *ownLog) Settled(stream metalog.ID, n uint64) {
 	o.log.Settled(stream, n)
 }
 
+// wait waits for c, and returns false if the ownLog was closed before.
+func (o *ownLog) wait(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+	}
+	select {
+	case <-c:
+		return true
+	case <-o.end:
+		return false
+	}
+}
+
+// flowing returns a channel that is closed once the store may be written to.
+func (d *Drive) flowing() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.flow
+}
+
 // closedLog returns a log that answers every Submit with metalog.ErrClosed, which
-// is no outcome. Only a real one can make tickets.
-var closedLog = sync.OnceValues(func() (*metalog.Log, error) {
+// is no outcome. Only a real one can make tickets. It is all in memory, so an error
+// is a mistake in this program.
+var closedLog = sync.OnceValue(func() *metalog.Log {
 	ctx, b := context.Background(), store.NewMemory()
 	if _, err := metalog.CreateRoot(ctx, b, "none"); err != nil {
-		return nil, err
+		panic(err)
 	}
 	l, err := metalog.Open(ctx, metalog.Config{Backend: b, Space: "none", State: metalog.NewMemState()})
-	if err != nil {
-		return nil, err
+	if err == nil {
+		err = l.Close(ctx)
 	}
-	return l, l.Close(ctx)
+	if err != nil {
+		panic(err)
+	}
+	return l
 })

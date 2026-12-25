@@ -85,7 +85,27 @@ func (d *Drive) ask() error {
 	if e.bare != nil {
 		return d.attach(ctx, e)
 	}
+	d.mu.Lock()
+	why, stuck := d.halt, d.stuck
+	d.mu.Unlock()
+	if stuck {
+		return why
+	}
+	if held(why) {
+		// The log looks at ROOT only from time to time, so its word is not enough.
+		if err := d.checkRoot(ctx); err != nil {
+			if Classify(err) == Stop {
+				d.setHalt(err)
+			}
+			return err
+		}
+	}
 	err := d.connect(ctx, e)
+	if err == nil && held(why) {
+		d.setHalt(nil)
+		e.ing.Resume()
+		return nil
+	}
 	if err == nil {
 		if err = e.ing.Stats().Stopped; err != nil && Classify(err) != Reopen && Classify(err) != Rebuild {
 			d.setHalt(err)
@@ -93,7 +113,7 @@ func (d *Drive) ask() error {
 			return err
 		}
 	}
-	act := Classify(err)
+	act, err := d.judge(ctx, err)
 	if _, ok := e.ns.(Reloader); ok && act == Reload {
 		act = Reopen // which loads the checkpoint
 	}
@@ -118,7 +138,7 @@ func (d *Drive) attach(ctx context.Context, e *engine) error {
 	if early {
 		return e.bare
 	}
-	if _, err := metalog.LoadRoot(ctx, d.cfg.Backend, d.cfg.Space); err != nil {
+	if err := d.checkRoot(ctx); err != nil {
 		if Classify(err) == Stop {
 			d.setHalt(err)
 		}

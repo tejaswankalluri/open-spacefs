@@ -64,15 +64,19 @@ func (d *Drive) openState(ctx context.Context, dir string) (Namespace, error) {
 	return checkpointed{s}, nil
 }
 
-// examine says what to do about an error that Classify wants a rebuild for. The
-// namespace may find that it is not that bad, and is condemned if it is.
+// examine says what to do about an error that Classify wants a rebuild for. ROOT may
+// have the reason, or the namespace may find that it is not that bad. If the answer
+// is Rebuild it is condemned.
 func (d *Drive) examine(ctx context.Context, e *engine, err error) (Action, error) {
+	rctx, cancel := context.WithTimeout(ctx, d.cfg.StartWait)
+	act, err := d.judge(rctx, err)
+	cancel()
 	x, ok := e.ns.(examiner)
-	if act := Classify(err); act != Rebuild || !ok {
+	if act != Rebuild || !ok {
 		return act, err
 	}
-	act, err := x.Examine(ctx, err)
-	switch act {
+	res, err := x.Examine(ctx, err)
+	switch res {
 	case checkpoint.Rebuild:
 		return Rebuild, err
 	case checkpoint.Stop:
@@ -142,7 +146,10 @@ func (d *Drive) tend(e *engine, u *upkeep) {
 	}
 	if over(u.advanced, advanceEvery) {
 		u.advanced = time.Now()
-		if _, err := st.Advance(e.ctx); err != nil {
+		if _, err := st.Advance(e.ctx); held(err) {
+			d.setHalt(err)
+			return
+		} else if err != nil {
 			d.cfg.Logger.Warn("drive: look for a newer checkpoint", "err", err)
 		}
 	}
@@ -166,7 +173,19 @@ func (d *Drive) tend(e *engine, u *upkeep) {
 		if made {
 			u.fails, u.retry, u.checked = 0, time.Time{}, time.Now()
 		}
+	case isNewer(err): // ROOT, or the checkpoint it names
+		d.setHalt(err)
 	default:
+		if checkpoint.Recovery(err) == checkpoint.Rebuild {
+			act, jerr := d.judge(e.ctx, err)
+			if act == Stop {
+				d.setHalt(jerr)
+				return
+			}
+			if act != Rebuild { // too early to tell
+				err = jerr
+			}
+		}
 		act, err := st.Examine(e.ctx, err)
 		if act == checkpoint.Rebuild && !u.mended {
 			u.mended = true
