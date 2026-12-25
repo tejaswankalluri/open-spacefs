@@ -317,10 +317,10 @@ func (r *room) print(ctx *Context) {
 	}
 	ctx.println("What is not uploaded yet is not counted.")
 	if r.Foreign > 0 {
-		ctx.println("%s in the folder of the space are not from ospacefs. They are not counted.", count(int64(r.Foreign), "object"))
+		ctx.println("Not counted, as not from ospacefs: %s in the folder of the space.", count(int64(r.Foreign), "object"))
 	}
 	if r.Cleanup.On {
-		ctx.println("Cleanup of the bucket: %s", cleanupText(r.Cleanup))
+		ctx.println("Cleanup of the bucket: %s", cleanupText(r.Cleanup, true))
 	} else {
 		ctx.println("Nothing of this is deleted from the bucket, as the cleanup is off. To switch it on: ospacefs cleanup %s --on", r.Drive)
 	}

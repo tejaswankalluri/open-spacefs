@@ -127,7 +127,7 @@ func TestCleanup(t *testing.T) {
 	if r := w.room(); r.Unknown != 5000 || r.Foreign != 1 {
 		t.Errorf("%+v", r)
 	}
-	w.run(ExitOK, []string{"cleanup", "photos"}, "5.0 kB  from uploads that were interrupted", "1 object in the folder of the space")
+	w.run(ExitOK, []string{"cleanup", "photos"}, "5.0 kB  from uploads that were interrupted", "Not counted, as not from ospacefs: 1 object")
 }
 
 func TestCleanupCannotTell(t *testing.T) {
@@ -293,9 +293,8 @@ func TestCleanupSwitch(t *testing.T) {
 	if !strings.Contains(saved(), "false") {
 		t.Error("a command has changed the file of a mounted drive")
 	}
-	const line = "3.0 GB could be deleted later; 2.0 GB of it go from about "
-	w.run(ExitOK, []string{"cleanup", "photos"}, line, "Freed so far: 1.0 GB")
-	w.run(ExitOK, []string{"status", "photos"}, line)
+	w.run(ExitOK, []string{"cleanup", "photos"}, "It looks about once a day, the last time on ", " on, 2.0 GB go", "Freed so far: 1.0 GB")
+	w.run(ExitOK, []string{"status", "photos"}, "3.0 GB were waiting to be deleted. From about ", " on, 2.0 GB go")
 
 	// The configuration names another bucket since the mount.
 	t.Setenv("SPACEFS_BUCKET", "another")
@@ -313,12 +312,12 @@ func TestCleanupText(t *testing.T) {
 		"on, while the space is mounted": {On: true},
 		"on, has not looked yet":         {On: true, Known: true},
 		"on, looking right now":          {On: true, Known: true, Running: true},
-		"stopped, as something was wrong. See: ospacefs status":                                                   {On: true, Known: true, Alarm: "x", Last: at},
-		"on, but another computer does it, at least until 26 Dec":                                                 {On: true, Known: true, Elsewhere: at},
-		"on. On 26 Dec 12:00, 0 B could be deleted later":                                                         {On: true, Known: true, Last: at},
-		"on. On 26 Dec 12:00, 5.0 kB could be deleted later. The last time it did not get to the end: no network": {On: true, Known: true, Last: at, Waiting: 5000, Error: "no network"},
+		"stopped, as something was wrong. See: ospacefs status":                                                                         {On: true, Known: true, Alarm: "x", Last: at},
+		"on, but another computer does it, at least until 26 Dec":                                                                       {On: true, Known: true, Elsewhere: at},
+		"on. At the last look, on 26 Dec 12:00, nothing was waiting to be deleted":                                                      {On: true, Known: true, Last: at},
+		"on. At the last look, on 26 Dec 12:00, 5.0 kB were waiting to be deleted. The last time it did not get to the end: no network": {On: true, Known: true, Last: at, Waiting: 5000, Error: "no network"},
 	} {
-		if got := cleanupText(&c); got != want {
+		if got := cleanupText(&c, false); got != want {
 			t.Errorf("%+v: %q, want %q", c, got, want)
 		}
 	}

@@ -136,10 +136,10 @@ func (c *StatusCmd) printNew(ctx *Context, r statusRow, left *waitingRow) {
 		ctx.println("  %s  %s: %s", ev.At.Local().Format("2 Jan 15:04"), ev.Path, ev.Message.Text)
 	}
 	if bytes, known := storedBytes(st); known {
-		ctx.println("  Storage: %.1f GB, seen %s", float64(bytes)/1e9, st.Stored.At.Local().Format("2 Jan 15:04"))
+		ctx.println("  Storage: %s, seen %s", bytesText(bytes), st.Stored.At.Local().Format("2 Jan 15:04"))
 	}
 	if st.Cleanup != nil {
-		ctx.println("  Cleanup of the bucket: %s", cleanupText(st.Cleanup))
+		ctx.println("  Cleanup of the bucket: %s", cleanupText(st.Cleanup, false))
 	}
 	if c.Details {
 		for _, k := range slices.Sorted(maps.Keys(st.Details)) {
