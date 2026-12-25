@@ -371,9 +371,14 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   `internal/ingest/`. Needs T6-04, T6-05, T6-07, T6-08.
 
 **Wave 3 — scale-out**
-- [ ] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
+- [x] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
   A machine runs the full index check before it writes a checkpoint, and stores the state
   digest in it. On a divergence it rebuilds its local state before it blames the log.
+  → **Done 2026-12-25** (`internal/checkpoint/`): two review rounds, format v1 frozen in
+  ADR-024. 1M files mount in 2.2 s with 49 requests (simulated 450 ms). First checkpoint of
+  1M files about 30 s and 880 MiB of memory. For T6-15: `Examine` says what to do about an
+  error; after a failed checkpoint pause 1 minute, doubling up to 1 hour; after
+  `NoCheckpoints` no more tries until the next mount; keep one `Truncator`.
 - [x] T6-12 Read path: file record → chunk cache → merged range reads. Needs T6-06, T6-07.
   → **Done 2026-12-25**: three review rounds. Against simulated links at least as fast as
   today's reader, about 3x for one stream at 450 ms. 1 GiB in 191 GETs; 1,000 small files
@@ -381,7 +386,13 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
   The grace period before a pack is deleted must outlast any running fetch, and remaps must
   outlive every open file handle that still holds old content.
-- [ ] T6-14 Import of v1/v2 manifests. Needs T6-07.
+- [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
+  → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
+  100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
+  problems or with exactly those accepted. Going back to the old version in two steps, never
+  once the new drive is in use. Old clients must be stopped on every machine first. For
+  T6-16: the commands of `importer.Checklist`; when mounting, open, CatchUp, then `Ready`;
+  on ErrUnsupported or ErrGap ask `importer.Removed`; new v3 spaces get the fence too.
 
 **Wave 4 — switch over**
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
@@ -429,15 +440,22 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+- [ ] T6-D14 Save one round trip when mounting (`internal/checkpoint/mount.go`): give the Log
+  the ROOT read first if it is at most 10 s old, with its server time and that of each
+  fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
+  200,000 files, no false success at any sleep point. After T6-16.
 - [ ] T6-D12 Faster loading of very large folders in `internal/nsdb/`. A folder of 200,000 files
   takes about 19 s, 12 s of it CPU in `fillInode` (4-5 lookups per row that mostly find
   nothing, single-row INSERTs, 40 commits). Bulk Fill for one folder with sorted entries,
   one range query for what is known, INSERTs of about 100 rows. Goal: under 4 s.
   After T6-D10.
-- [ ] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
+- [x] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
   folder emptied, then removed and created again twice in one segment ("directory has -1
   entries"). `Log` and the resolver use the same `layer`. Found in T6-11, round 2.
   *States that disagree make machines diverge, so before T6-16.*
+  → **Done 2026-12-25**: checked with a model without layers over 1,550 histories; correct
+  logs replay the same on old and new builds. For T6-13: `Settled` followed by `DropStream`
+  of one stream before the next commit publishes the floor again (harmless).
 - [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
   be minutes old and deletes without checking again (`pipeline/recover.go`,
   `deleteOrphans`), so mounting on one machine while another saves can delete the new
@@ -451,10 +469,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   the directory is still the one examined, or it can report losses that aren't real.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
-- [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
+- [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
   mount with GETs faulted on metadata packs only, which must fail, so a process-wide page
   cache can't hide metadata reads. Also: raw network errors injected before a conditional
   PUT should be ambiguous, cap the Gate's total hold time, keep read errors while peeking.
+  → **Done 2026-12-25** with T6-11.
 
 - [ ] T5-D1 v1 commit resurrects truncated-away bytes on shrink-then-sparse-
   regrow: fixed `compose` reuses untouched base blocks (and merges base

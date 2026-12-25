@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -482,6 +484,10 @@ func TestConditionalPutFaults(t *testing.T) {
 		{"429", Before, minio.ErrorResponse{Code: "TooManyRequests", StatusCode: 429}, false, false, true},
 		{"403", Before, minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403}, false, false, false},
 		{"408", Before, minio.ErrorResponse{Code: "RequestTimeout", StatusCode: 408}, false, true, false},
+		{"reset", Before, syscall.ECONNRESET, false, true, false},
+		{"raw network error", Before, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("broken")}, false, true, false},
+		{"broken off", Before, io.ErrUnexpectedEOF, false, true, false},
+		{"answer without a status", Before, minio.ErrorResponse{Code: "InternalError"}, false, true, false},
 		{"503", Before, minio.ErrorResponse{Code: "SlowDown", StatusCode: 503}, false, true, false},
 	} {
 		b := Wrap(store.NewMemory())
@@ -694,6 +700,51 @@ func onePack(t *testing.T, kind pack.Kind) string {
 	return string(obj)
 }
 
+// A read error is not lost because a gate looked at the start of the body.
+func TestPeekKeepsReadErrors(t *testing.T) {
+	for n, want := range map[int]string{0: "", 5: "xxxxx", headSize - 1: "xxxxxxxxxxxxxxx", headSize: "xxxxxxxxxxxxxxxx", 40: strings.Repeat("x", 40)} {
+		broken, left := errors.New("broken"), n
+		once := false
+		body := readerFunc(func(p []byte) (int, error) {
+			if left > 0 {
+				m := copy(p, strings.Repeat("x", left))
+				left -= m
+				return m, nil
+			}
+			if once { // like a connection that says so only one time
+				return 0, io.EOF
+			}
+			once = true
+			return 0, broken
+		})
+		b := Wrap(store.NewMemory())
+		b.SetGate(&Gate{Op: OpGet, Want: 1, Timeout: time.Second})
+		r, head := b.peek(body)
+		got, err := io.ReadAll(r)
+		if string(got) != want || err != broken || string(head) != want[:min(n, headSize)] {
+			t.Errorf("%d bytes: read %q with %v, head %q", n, got, err, head)
+		}
+	}
+}
+
+// Only the header tells a metadata pack, and looking at it is not a request.
+func TestIsMetaPack(t *testing.T) {
+	b := Wrap(store.NewMemory())
+	mustPut(t, b, "spaces/s/v3/packs/m", onePack(t, pack.KindMeta))
+	mustPut(t, b, "spaces/s/v3/packs/d", onePack(t, pack.KindData))
+	mustPut(t, b, "spaces/s/v3/packs/short", "x")
+	mustPut(t, b, "spaces/s/v3/log/m", onePack(t, pack.KindMeta))
+	b.Reset()
+	for key, want := range map[string]bool{"packs/m": true, "packs/d": false, "packs/short": false, "packs/none": false, "log/m": false} {
+		if b.IsMetaPack("spaces/s/v3/"+key) != want {
+			t.Errorf("%s: not %v", key, want)
+		}
+	}
+	if n := b.Snapshot().Requests(); n != 0 {
+		t.Errorf("%d requests", n)
+	}
+}
+
 // The gate must accept exactly Want, on a machine of any speed.
 func TestGate(t *testing.T) {
 	data, metadata := onePack(t, pack.KindData), onePack(t, pack.KindMeta)
@@ -761,6 +812,26 @@ func TestGate(t *testing.T) {
 	if gate.Peak() != 4 || gate.Check() == nil {
 		t.Errorf("slow surplus: peak %d, %v", gate.Peak(), gate.Check())
 	}
+	// But not for ever: arrivals that never end do not keep the gate closed.
+	endless := Wrap(store.NewMemory())
+	endless.SetGate(&Gate{Op: OpPut, Want: 1, Timeout: time.Minute, Linger: 20 * time.Millisecond})
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		_ = endless.Put(context.Background(), "a", strings.NewReader("x"), 1)
+	}()
+	giveUp := time.After(20 * time.Second)
+	for held := true; held; {
+		wg.Go(func() { _ = endless.Put(context.Background(), "b", strings.NewReader("x"), 1) })
+		select {
+		case <-first:
+			held = false
+		case <-giveUp:
+			t.Fatal("the gate stays closed")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	wg.Wait()
 	// A cancelled call leaves the gate.
 	b := Wrap(store.NewMemory())
 	b.SetGate(&Gate{Op: OpPut, Want: 2, Timeout: time.Hour})
