@@ -1,0 +1,247 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/pprof"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/control"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
+)
+
+// listen opens the socket. Only this user can reach it: by the mode of its folder, and
+// accept asks the kernel as well. The folder of the drive is locked, so whatever is
+// there is left from a daemon that has ended.
+func listen(path string) (net.Listener, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); !st.IsDir() || !ok || int(sys.Uid) != os.Getuid() {
+		return nil, fmt.Errorf("%s is not a folder of this user", dir)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// accept answers requests until l is closed. The returned group has the connections.
+func (d *daemon) accept(l net.Listener) *sync.WaitGroup {
+	var conns sync.WaitGroup
+	conns.Go(func() {
+		for {
+			c, err := l.Accept()
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if err != nil { // too many open files, perhaps
+				d.Log.Warn("socket", "err", err)
+				time.Sleep(time.Second)
+				continue
+			}
+			conns.Go(func() {
+				defer c.Close()
+				if uid, err := peer(c); err != nil || uid != os.Getuid() {
+					d.Log.Warn("a request of another user was refused", "uid", uid, "err", err)
+					return
+				}
+				d.answer(c)
+			})
+		}
+	})
+	return &conns
+}
+
+func (d *daemon) answer(c net.Conn) {
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	req, err := control.ReadRequest(c)
+	r := &replies{conn: c}
+	if err != nil {
+		if errors.Is(err, control.ErrRequest) {
+			r.fail(messages.OtherVersion(d.Space))
+		}
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { // ospacefs says nothing more, so this ends when it goes away
+		_, _ = io.Copy(io.Discard, c)
+		cancel()
+	}()
+	switch req.Call {
+	case control.CallStatus:
+		r.end(d.status())
+	case control.CallSync:
+		d.sync(ctx, r, req.Wait)
+	case control.CallStop:
+		d.stop(r, req.Wait)
+	default:
+		r.fail(messages.NotYet(req.Call))
+	}
+}
+
+// replies writes to a connection. If that breaks, the call goes on or not, as it likes.
+type replies struct {
+	conn net.Conn
+	last time.Time
+	said control.Progress
+}
+
+func (r *replies) send(re control.Reply) {
+	r.last = time.Now()
+	_ = r.conn.SetWriteDeadline(r.last.Add(10 * time.Second))
+	_ = json.NewEncoder(r.conn).Encode(re)
+}
+
+func (r *replies) fail(e *messages.Error) { r.send(control.Reply{Error: &e.Message, End: true}) }
+
+func (r *replies) end(st control.Status) {
+	data, err := json.Marshal(st)
+	if err != nil { // Details can have anything
+		st.Details = nil
+		data, _ = json.Marshal(st)
+	}
+	r.send(control.Reply{Result: data, End: true})
+}
+
+// progress says something if there is news, or if it is time for a sign of life.
+func (r *replies) progress(p control.Progress) {
+	switch {
+	case p != r.said:
+		r.said = p
+		r.send(control.Reply{Progress: &p})
+	case time.Since(r.last) >= control.Heartbeat:
+		r.send(control.Reply{})
+	}
+}
+
+// sync uploads what was saved so far.
+func (d *daemon) sync(ctx context.Context, r *replies, wait time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, min(wait, maxWait))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.drive.Flush(ctx) }()
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	var total int64
+	for {
+		select {
+		case err := <-done:
+			st := d.status()
+			if err == nil {
+				// Somebody may have saved more since. What this is about is uploaded.
+				st.Pending = maybe.Exactly(0)
+			} else {
+				d.Log.Info("sync", "err", err)
+				if st.Pending.None() {
+					st.Pending = maybe.Int{}
+				}
+			}
+			r.end(st)
+			return
+		case <-t.C:
+			if n, known := d.status().Pending.Known(); known {
+				total = max(total, n)
+				r.progress(control.Progress{Phase: control.PhaseUpload, Done: total - n, Total: total})
+			} else {
+				r.progress(r.said)
+			}
+		}
+	}
+}
+
+// stop unmounts and ends the daemon. It goes on if the connection breaks.
+func (d *daemon) stop(r *replies, wait time.Duration) {
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	c := stopCall{wait, make(chan *messages.Error, 1)}
+	stops := d.stops // nil once it was taken
+	for {
+		select {
+		case stops <- c:
+			stops = nil
+		case no := <-c.refused:
+			r.fail(no)
+			return
+		case <-d.ended: // whoever has asked for it
+			r.end(d.final)
+			return
+		case <-t.C:
+			d.mu.Lock()
+			p := d.uploads
+			d.mu.Unlock()
+			r.progress(p)
+		}
+	}
+}
+
+// serveWeb answers on the address that daemons of the old format have. It can be reached
+// by every program of this computer, so nothing can be changed there. It names the format:
+// an ospacefs that finds only this must not take it for an old drive.
+func (d *daemon) serveWeb(socket string) (stop func(), err error) {
+	if d.AdminAddr == "" {
+		return func() {}, nil
+	}
+	host, _, err := net.SplitHostPort(d.AdminAddr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return nil, fmt.Errorf("the address %s can be reached from other computers", d.AdminAddr)
+	}
+	l, err := net.Listen("tcp", d.AdminAddr)
+	if err != nil {
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	say := func(path string, v func() any) {
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(v())
+		})
+	}
+	say("/readyz", func() any {
+		return map[string]any{"ready": true, "format": daemonctl.FormatNew, "space": d.Space, "socket": socket}
+	})
+	say("/v1/status", func() any {
+		return map[string]any{
+			"version": d.Version, "format": daemonctl.FormatNew, "space": d.Space, "mountpoint": d.MountPoint,
+			"pid": os.Getpid(), "ready": true, "mode": "read-write", "transport": "fuse", "socket": socket,
+		}
+	})
+	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	s := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = s.Serve(l) }()
+	return func() { _ = s.Close() }, nil
+}

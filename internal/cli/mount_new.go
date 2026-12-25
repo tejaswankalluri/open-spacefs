@@ -48,7 +48,7 @@ func (c *MountCmd) careful(ctx context.Context, cfg *config.Config, state, at st
 	if used != maybe.No {
 		return true
 	}
-	if parts.detect == nil || !daemonctl.Occupied(at) {
+	if !daemonctl.Occupied(at) {
 		return false
 	}
 	b, err := store.OpenS3(cfg.Storage)

@@ -28,9 +28,6 @@ func (c *CreateCmd) Run(ctx *Context) error {
 	if goos != "linux" {
 		return messages.NoMac(c.Drive)
 	}
-	if parts.detect == nil || parts.create == nil {
-		return messages.NotYet("create")
-	}
 	cfg, err := loadEffective(ctx)
 	if err != nil {
 		return err

@@ -284,3 +284,25 @@ func FindByMountOrSpace(ref string) (*Entry, error) {
 	}
 	return nil, fmt.Errorf("not mounted: %s", ref)
 }
+
+// Announce is for a daemon of the new format: it enters its socket into its own entry. If
+// the ospacefs that has started it is killed before it does so, nobody could find the
+// daemon otherwise. Without such an entry it does nothing.
+func Announce(space, socket string) error {
+	pid := os.Getpid()
+	start, err := procStart(pid)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockEntry(context.Background(), space)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	e, err := LoadEntry(space)
+	if err != nil || e == nil || !e.sameDaemon(&Entry{PID: pid, ProcStart: start}) {
+		return err
+	}
+	e.Format, e.Socket = FormatNew, socket
+	return SaveEntry(e)
+}

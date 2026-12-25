@@ -22,9 +22,6 @@ type ForgetCmd struct {
 }
 
 func (c *ForgetCmd) Run(ctx *Context) error {
-	if parts.lock == nil {
-		return messages.NotYet("forget")
-	}
 	if err := sanitizeSpace(c.Drive); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}

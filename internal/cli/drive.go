@@ -21,16 +21,24 @@ import (
 
 // This file has what the commands for drives of the new format share.
 
-// parts are functions of T6-16 that other packages do not have yet. A command that
-// needs one says so if it is nil. The tests put fakes here.
-var parts struct {
-	// detect is to be spaces.Detect.
+// parts are what the commands use of other packages. The tests put fakes here.
+var parts = struct {
 	detect func(ctx context.Context, b store.Backend, state string, a localstate.Address) (spaces.Info, error)
-	// create makes a drive and returns what there is then. That can be something else, if
-	// an old version saved files under the name at the same time.
+	// create returns what there is then. That can be something else than a new drive, if an
+	// old version saved files under the name at the same time.
 	create func(ctx context.Context, b store.Backend, space string) (spaces.Info, error)
 	// lock locks the folder of a drive, or fails if somebody else works on it.
 	lock func(dir string) (io.Closer, error)
+}{
+	detect: spaces.Detect,
+	create: spaces.Create,
+	lock: func(dir string) (io.Closer, error) {
+		h, err := localstate.Lock(dir)
+		if err != nil {
+			return nil, err // not a nil *Held in an io.Closer
+		}
+		return h, nil
+	},
 }
 
 func address(cfg *config.Config, space string) localstate.Address {
