@@ -246,8 +246,9 @@ func pageTraits(tls *libc.TLS, file uintptr) int32 {
 // several writes in a row, an old frame follows an old one, and their checksums fit. So
 // the salts must be those in the header of the file, too. SQLite writes it only with the
 // first frame, after it got the locks of all who read from the WAL, so whoever reads a
-// frame finds the header that belongs to it. If the write of the header is lost as well,
-// nobody notices.
+// frame finds the header that belongs to it. Two cases stay unnoticed: the write of the
+// header is lost as well, or the lost frames were written over those of a commit that
+// failed halfway, which have the same salts.
 func walRead(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 	read := goFunc[ioFunc](systemMethods(file).FxRead)
 	rc := read(tls, file, buf, n, off)

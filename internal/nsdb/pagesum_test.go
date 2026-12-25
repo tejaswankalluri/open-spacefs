@@ -13,6 +13,10 @@ import (
 	"slices"
 	"testing"
 	"time"
+	"unsafe"
+
+	"modernc.org/libc"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -123,6 +127,38 @@ func TestPageSums(t *testing.T) {
 	_, err := c.texts(ctx, `SELECT total(length(data)) FROM sqlite_dbpage`)
 	wantErr(t, err, ErrDamaged)
 	check(t, c.close())
+}
+
+// TestFailedWrite: if a page could not be written, nobody knows what the file has there.
+// The list must not go on to expect what was there before.
+func TestFailedWrite(t *testing.T) {
+	tls := libc.NewTLS()
+	defer tls.Close()
+	l := &pageList{}
+	followPages(t.Name(), l)
+	defer followPages(t.Name(), nil)
+
+	size := libc.Tsize_t(unsafe.Sizeof(ioMethods{}))
+	system, methods := libc.Xcalloc(tls, 1, size), libc.Xcalloc(tls, 1, size)
+	file, buf := libc.Xcalloc(tls, 1, 64), libc.Xcalloc(tls, 1, pageSize)
+	for _, p := range []uintptr{system, methods, file, buf} {
+		defer libc.Xfree(tls, p)
+	}
+	disk := at[sqlite3.Tsqlite3_io_methods](system)
+	works := func(*libc.TLS, uintptr, uintptr, int32, int64) int32 { return sqlite3.SQLITE_OK }
+	fails := func(*libc.TLS, uintptr, uintptr, int32, int64) int32 { return sqlite3.SQLITE_IOERR_WRITE }
+	at[ioMethods](methods).system, at[ioMethods](methods).list = system, listNumber(t.Name())
+	at[sqliteFile](file).FpMethods = methods
+
+	const page = 3
+	disk.FxWrite = cFunc(works)
+	if rc := pageWrite(tls, file, buf, pageSize, page*pageSize); rc != sqlite3.SQLITE_OK || l.fits(page, 1) {
+		t.Fatalf("a page that was written: %d, and any other fits", rc)
+	}
+	disk.FxWrite = cFunc(fails)
+	if rc := pageWrite(tls, file, buf, pageSize, page*pageSize); rc != sqlite3.SQLITE_IOERR_WRITE || !l.fits(page, 1) {
+		t.Errorf("after a write that failed: %d, or what is there does not fit", rc)
+	}
 }
 
 // TestOldPages puts back pages as they were before the last segments, as a disk does
