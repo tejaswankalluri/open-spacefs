@@ -161,6 +161,7 @@ type Options struct {
 	warmWait     time.Duration
 	beforeInsert func()           // called where the cache may hang
 	sweeps       int              // -1: none, 1: whatever the limits say
+	reuse        func([]byte)     // called for each pack buffer that is given back
 	now          func() time.Time // the clock of the readahead
 }
 
@@ -185,9 +186,10 @@ type Fetcher struct {
 
 	// See sweep.go.
 	misses    *lru.Cache[section, time.Time] // the last one in a section
-	sections  *lru.Cache[section, time.Time] // swept ones, and when they may be again
-	sweptUsed atomic.Int64                   // bytes read from them
-	keeps     chan struct{}                  // held by running Keeps
+	sections  *lru.Cache[section, *sweptSection]
+	sweptUsed atomic.Int64  // bytes read from them, each once
+	keeps     chan struct{} // held by running Keeps
+	keepStuck atomic.Bool   // one of them has taken too long, and still runs
 
 	mu     sync.Mutex
 	closed bool
@@ -285,7 +287,7 @@ func New(o Options) (*Fetcher, error) {
 	r.pieces, _ = lru.New[legacyKey, []pack.Hash](keptSplit)
 	r.missing, _ = lru.New[pack.ID, time.Time](keptMissing)
 	r.misses, _ = lru.New[section, time.Time](keptSections)
-	r.sections, _ = lru.New[section, time.Time](keptSections)
+	r.sections, _ = lru.New[section, *sweptSection](keptSections)
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	go r.inserter()
 	return r, nil

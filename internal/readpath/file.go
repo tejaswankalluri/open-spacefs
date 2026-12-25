@@ -171,6 +171,7 @@ func (f *File) readPart(ctx context.Context, p []byte, off int64) (int, error) {
 				q.done = true
 			} else {
 				q.ref, q.err = refOf(c)
+				q.part = f.c.Size > smallChunk
 				held += c.Len
 				if q.err == nil {
 					last.ref = q.ref
@@ -196,6 +197,7 @@ type request struct {
 	ref  pack.Ref
 	dst  []byte
 	off  int64 // in the chunk
+	part bool  // of a file that is not small
 	done bool
 	err  error
 }
@@ -231,11 +233,11 @@ func (r *Fetcher) read(ctx context.Context, reqs []request, ahead func() (*run, 
 		r.releaseAll(cs)
 	}()
 	for force := false; ; force = true {
-		refs := make([]pack.Ref, len(miss))
+		refs, part := make([]pack.Ref, len(miss)), make([]bool, len(miss))
 		for i, q := range miss {
-			refs[i] = q.ref
+			refs[i], part[i] = q.ref, q.part
 		}
-		cs, err := r.acquire(refs, true, force, rn, extra)
+		cs, err := r.acquireOf(refs, part, true, force, rn, extra)
 		if err != nil {
 			for i := range reqs {
 				if q := &reqs[i]; !q.done && q.err == nil {
@@ -307,7 +309,7 @@ func (r *Fetcher) local(q *request) bool {
 	}
 	r.mu.Unlock()
 	if q.done = r.readCache(q.ref, q.dst, q.off); q.done {
-		r.used(q.ref, len(q.dst))
+		r.used(q.ref, q.off, int64(len(q.dst)))
 	}
 	return q.done
 }

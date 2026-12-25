@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
@@ -17,8 +18,8 @@ import (
 // a round trip each. So the second miss in a pack within missWindow starts a sweep:
 // one GET for the whole pack, all of whose chunks go to the cache.
 //
-// Only small chunks count and wait for a sweep. Chunks of large files are read
-// ahead, and a random read in a large file says nothing about its neighbours.
+// Only misses of small files count. Large files are read ahead, and a random read in
+// one, or a look at its end, says nothing about its neighbours.
 
 const (
 	// smallChunk is the shortest chunk of a file that is cut into several.
@@ -73,6 +74,9 @@ func (r *Fetcher) takeBuffer() *packBuffer {
 
 // giveBuffer is called with mu held.
 func (r *Fetcher) giveBuffer(b *packBuffer) {
+	if r.o.reuse != nil {
+		r.o.reuse(b[:])
+	}
 	r.sweeps.spare = append(r.sweeps.spare, b)
 	if r.sweeps.drop == nil {
 		r.sweeps.drop = time.AfterFunc(keepBuffers, func() {
@@ -92,6 +96,16 @@ type section struct {
 }
 
 func sectionOf(ref pack.Ref) section { return section{ref.Pack, ref.Off / sweepBytes} }
+
+// sweptSection is a section that was swept, or the old place of chunks from one.
+type sweptSection struct {
+	again time.Time // when it may be swept again; guarded by Fetcher.mu
+	// used has a bit for each usedUnit of the section that was read.
+	used [(sweepBytes+smallChunk)/usedUnit/64 + 1]atomic.Uint64
+}
+
+// usedUnit is what each part of a section counts for when it is read.
+const usedUnit = 4 << 10
 
 // sweep fetches one section. Fetcher.mu guards what is below; the bytes in
 // buf[:got] do not change any more.
@@ -152,7 +166,7 @@ func (r *Fetcher) swept(f *fetch, groups [][]*chunk) [][]*chunk {
 			}
 			at := sectionOf(c.loc)
 			s := r.sweeps.running[at]
-			if s == nil && c.urgent && !missed[at] {
+			if s == nil && c.urgent && c.small && !missed[at] {
 				if missed == nil {
 					missed = map[section]bool{}
 				}
@@ -171,7 +185,7 @@ func (r *Fetcher) swept(f *fetch, groups [][]*chunk) [][]*chunk {
 				s.waiting = append(s.waiting, c)
 			}
 			if old := sectionOf(c.ref); old != at && !r.sections.Contains(old) {
-				r.sections.Add(old, time.Time{}) // so that reads by the old place count, see used
+				r.sections.Add(old, &sweptSection{}) // so that reads by the old place count, see used
 			}
 		}
 		groups[i] = kept
@@ -202,6 +216,7 @@ func (r *Fetcher) miss(at section) *sweep {
 	}
 	s := &sweep{at: at, off: at.n * sweepBytes}
 	r.sweeps.running[at] = s
+	r.sections.Add(at, &sweptSection{})
 	r.stats.Sweeps++
 	r.wg.Add(1)
 	go r.sweep(s)
@@ -210,7 +225,7 @@ func (r *Fetcher) miss(at section) *sweep {
 
 // maySweep checks the limits. The caller holds mu.
 func (r *Fetcher) maySweep(at section, now time.Time) bool {
-	if until, ok := r.sections.Peek(at); ok && now.Before(until) || now.Before(r.sweeps.pause) {
+	if old, ok := r.sections.Peek(at); ok && now.Before(old.again) || now.Before(r.sweeps.pause) {
 		return false
 	}
 	if now.Sub(r.sweeps.since) > time.Hour {
@@ -225,10 +240,22 @@ func (r *Fetcher) maySweep(at section, now time.Time) bool {
 		r.runningBG < r.o.Fetches*3/4 && r.runBytesB+sweepBytes <= r.o.FetchBytes*3/4 && r.o.Cache.TakesUnread()
 }
 
-// used notes that n bytes of a chunk were served without a GET.
-func (r *Fetcher) used(ref pack.Ref, n int) {
-	if ref.StoredLen <= smallChunk && !isLegacy(ref) && r.sections.Contains(sectionOf(ref)) {
-		r.sweptUsed.Add(int64(n))
+// used notes that n bytes at off of a chunk were served without a GET. Reading them
+// again does not count, or a few files could lift the limit for unused data.
+func (r *Fetcher) used(ref pack.Ref, off, n int64) {
+	if ref.StoredLen > smallChunk || isLegacy(ref) || n <= 0 {
+		return
+	}
+	at := sectionOf(ref)
+	s, ok := r.sections.Peek(at)
+	if !ok {
+		return
+	}
+	off += ref.Off - at.n*sweepBytes
+	for u := off / usedUnit; u <= (off+n-1)/usedUnit; u++ {
+		if bit := uint64(1) << (u % 64); s.used[u/64].Load()&bit == 0 && s.used[u/64].Or(bit)&bit == 0 {
+			r.sweptUsed.Add(usedUnit)
+		}
 	}
 }
 
@@ -269,7 +296,9 @@ func (r *Fetcher) sweep(s *sweep) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.sweeps.running, s.at)
-	r.sections.Add(s.at, time.Now().Add(next))
+	if at, ok := r.sections.Peek(s.at); ok {
+		at.again = time.Now().Add(next)
+	}
 	if err == nil && s.readers == 0 { // nobody finds s any more
 		r.giveBuffer(space)
 	}
@@ -348,7 +377,7 @@ func (r *Fetcher) serve(s *sweep, c *chunk) {
 	from := c.loc.Off - s.off
 	data := append([]byte(nil), buf[from:from+c.loc.StoredLen]...) // buf is not to live longer because of it
 	if c.loc.Check(data) == nil {
-		r.sweptUsed.Add(int64(len(data)))
+		r.used(c.loc, 0, int64(len(data)))
 		r.finish(c, data, nil)
 		return
 	}
@@ -446,7 +475,8 @@ const (
 
 // Keep caches the chunks of a pack that was uploaded here, so that what was saved
 // on this computer can be read without the network. It copies body and returns before
-// the cache has it. If the cache is much too slow, the pack is left out.
+// the cache has it. If the cache is much too slow, the pack is left out, and so are the
+// next ones, without waiting again, until the cache has taken the one it is at.
 func (r *Fetcher) Keep(id pack.ID, body []byte) {
 	idx, err := pack.ParseTail(id, int64(len(body)), body)
 	if err != nil {
@@ -455,11 +485,15 @@ func (r *Fetcher) Keep(id pack.ID, body []byte) {
 	select {
 	case r.keeps <- struct{}{}:
 	default:
+		if r.keepStuck.Load() {
+			return
+		}
 		wait := time.NewTimer(keepWait)
 		defer wait.Stop()
 		select {
 		case r.keeps <- struct{}{}:
 		case <-wait.C:
+			r.keepStuck.Store(true)
 			return
 		case <-r.ctx.Done():
 			return
@@ -476,7 +510,10 @@ func (r *Fetcher) Keep(id pack.ID, body []byte) {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		defer func() { <-r.keeps }()
+		defer func() {
+			r.keepStuck.Store(false)
+			<-r.keeps
+		}()
 		_ = guard("cache", func() error { r.keepChunks(idx, data, 0, r.o.Cache.PutSaved); return nil })
 		r.mu.Lock()
 		defer r.mu.Unlock()
