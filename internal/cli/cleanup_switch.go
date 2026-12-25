@@ -17,15 +17,18 @@ import (
 
 // The part of cleanup that changes something. The daemon does it, as only that deletes.
 
-// notFreed is what no step of the collector frees so far. README.md says the same.
+// notFreed is what no step of the collector frees so far. README.md says the same. A small
+// file is in the log, whose old parts go. But once there was a checkpoint, it is also in a
+// pack with others and in one of the checkpoint, and those stay while anything in them is
+// used.
 const notFreed = `Small files, and files that were uploaded together with others that you keep, stay
-for now: this version cannot free their space yet.
+for now, or a part of them: this version cannot free all of their room yet.
 `
 
 const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the space is mounted.
 
 Large files that you delete, and earlier versions of large files that you change, now leave the bucket
-after about 16 days. ` + notFreed + `
+after about 16 days, and old parts of the log of changes after about 2 weeks. ` + notFreed + `
 If the space takes more than 8 GB, the oldest goes earlier, after about 9 days.
 It takes longer if the space is not mounted here every day: about 19 days with every other day, and
 about 5 weeks with one day a week.

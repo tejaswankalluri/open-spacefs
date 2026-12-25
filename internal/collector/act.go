@@ -47,20 +47,28 @@ func (p *permit) check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if r.LogID != p.log {
-		return fmt.Errorf("%w: the space was made again", metalog.ErrRootChanged)
-	}
-	if err := p.c.checkAlarm(ctx, r); err != nil {
+	if err := p.c.may(ctx, r, p.log); err != nil {
 		return err
 	}
-	mine, _, err := p.c.standing(r, false)
+	p.at = now
+	return nil
+}
+
+// may returns nil if this machine may go on by what r says.
+func (c *Collector) may(ctx context.Context, r *metalog.StoredRoot, log metalog.ID) error {
+	if r.LogID != log {
+		return fmt.Errorf("%w: the space was made again", metalog.ErrRootChanged)
+	}
+	if err := c.checkAlarm(ctx, r); err != nil {
+		return err
+	}
+	mine, _, err := c.standing(r, false)
 	if err != nil {
-		return p.c.leased(err)
+		return c.leased(err)
 	}
 	if !mine {
 		return fmt.Errorf("%w: the lease has ended", metalog.ErrRootChanged)
 	}
-	p.at = now
 	return nil
 }
 
@@ -72,7 +80,7 @@ func over(start, now time.Time, d time.Duration) bool {
 }
 
 // act does what the plan says. The memory is saved by now.
-func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
+func (c *Collector) act(ctx context.Context, plan *Plan, rules Rules, rep *Report) error {
 	steps, err := plan.Steps()
 	if err != nil {
 		return err
@@ -93,7 +101,7 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 	berr := c.bar(ctx, p, plan, steps, rep)
 	made := (want || rep.GivenUp+rep.Barred > 0) && c.checkpoint(ctx)
 	rep.more = made || rep.Retired > 0
-	return errors.Join(derr, berr, ctx.Err())
+	return errors.Join(derr, berr, c.truncate(ctx, plan, rules, rep), ctx.Err())
 }
 
 // delete deletes objects, one after the other. Those that are given up are deleted in

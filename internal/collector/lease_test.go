@@ -21,6 +21,37 @@ func (w *world) storedRoot() *metalog.StoredRoot {
 	return must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
 }
 
+// TestClearOnlyTheSeenAlarm: a person clears an alarm, and the machine sleeps in that
+// moment. The alarm that another one raises meanwhile is a new one, and stays.
+func TestClearOnlyTheSeenAlarm(t *testing.T) {
+	for _, updates := range []int{0, 25} { // with many, nobody can say what has landed
+		w, m, _ := daily(t, 140, 3)
+		w.setLease(metalog.Lease{Owner: alarmOwner, Epoch: 5, Expires: w.now().UnixMilli() + alarmFor})
+		o := m.options(w.b)
+		slept := false
+		o.Store.Backend = &hooked{Backend: w.b, before: func(string) error {
+			if !slept {
+				slept = true
+				w.setLease(metalog.Lease{Owner: metalog.NewID(), Epoch: 6, Expires: 1})
+				for range updates {
+					must[*metalog.StoredRoot](t)(metalog.UpdateRoot(ctx, w.b, testSpace, w.storedRoot(), func(*metalog.Root) error { return nil }))
+				}
+				w.setLease(metalog.Lease{Owner: alarmOwner, Epoch: 7, Expires: w.now().UnixMilli() + alarmFor})
+			}
+			return nil
+		}}
+		c := open(t, o)
+		var alarm *AlarmError
+		if err := c.ClearAlarm(ctx); !errors.As(err, &alarm) {
+			t.Errorf("%d updates: %v", updates, err)
+		}
+		if _, ok := alarmIn(w.storedRoot().GC); !ok {
+			t.Errorf("%d updates: the new alarm is gone", updates)
+		}
+		check(t, c.ClearAlarm(ctx)) // now it is known
+	}
+}
+
 // rootOnly fails the test if anything but ROOT is read or written.
 type rootOnly struct {
 	store.Backend
