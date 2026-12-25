@@ -78,6 +78,11 @@ const (
 	CallChanges = "changes" // the Result is a []Change
 	CallCleanup = "cleanup" // look for data that nobody needs; deletes nothing
 
+	// CallCheckpoint writes a list of all files into the bucket if there were changes
+	// since the last one: until then, what was deleted counts as used. The Result is a
+	// Checkpoint.
+	CallCheckpoint = "checkpoint"
+
 	// These two take a Wait. The Result is the Status after it. All is uploaded only
 	// if its Pending is known to be 0.
 	CallSync = "sync" // upload what was changed so far
@@ -106,7 +111,7 @@ var ErrRequest = errors.New("control: unknown request")
 
 // calls says which fields each one takes.
 var calls = map[string]struct{ wait, id bool }{
-	CallStatus: {}, CallChanges: {}, CallCleanup: {},
+	CallStatus: {}, CallChanges: {}, CallCleanup: {}, CallCheckpoint: {},
 	CallSync: {wait: true}, CallStop: {wait: true},
 	CallDiscard: {id: true}, CallClearAlarm: {id: true},
 }
@@ -166,6 +171,13 @@ type Status struct {
 	Stored *Stored `json:"stored,omitempty"`
 	// Details has technical values for people who look for a fault.
 	Details map[string]any `json:"details,omitempty"`
+}
+
+// Checkpoint is what came of CallCheckpoint.
+type Checkpoint struct {
+	// Wait is set if there are changes since the last one, but that is so new that there
+	// may be another one only after this time.
+	Wait time.Duration `json:"wait,omitempty"`
 }
 
 // Stored is how much is in the bucket, as of a sweep.

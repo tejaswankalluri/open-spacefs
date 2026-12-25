@@ -162,3 +162,47 @@ func TestSyncsAtOnce(t *testing.T) {
 		t.Fatalf("after one that was killed: %s", got)
 	}
 }
+
+// A command that looks at the bucket gets a checkpoint if there is something new, but not
+// one after the other.
+func TestCheckpointForCommand(t *testing.T) {
+	d := newDaemon(t)
+	ask := func() (c control.Checkpoint) {
+		t.Helper()
+		here, there := net.Pipe()
+		go func() { d.checkpoint(context.Background(), &replies{conn: there}); there.Close() }()
+		var r control.Reply
+		if err := json.NewDecoder(here).Decode(&r); err != nil || r.Error != nil || !r.End {
+			t.Fatalf("%+v, %v", r, err)
+		}
+		if err := json.Unmarshal(r.Result, &c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	at := func() uint64 { return d.drive.Status(t.Context()).Checkpoint.Checkpoint }
+	change := func(name string) {
+		t.Helper()
+		if _, err := d.drive.Mkdir(t.Context(), drive.RootID, name, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.drive.Flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c := ask(); c.Wait != 0 || at() != 0 {
+		t.Errorf("an empty drive: %+v, checkpoint %d", c, at())
+	}
+	change("a")
+	if c := ask(); c.Wait != 0 || at() == 0 {
+		t.Errorf("something new: %+v, checkpoint %d", c, at())
+	}
+	first := at()
+	if c := ask(); c.Wait != 0 || at() != first {
+		t.Errorf("nothing new: %+v, checkpoint %d", c, at())
+	}
+	change("b")
+	if c := ask(); c.Wait <= 0 || c.Wait > checkpointEvery || at() != first {
+		t.Errorf("too soon: %+v, checkpoint %d", c, at())
+	}
+}

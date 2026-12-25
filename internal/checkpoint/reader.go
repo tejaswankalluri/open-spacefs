@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -123,6 +124,9 @@ func OpenReader(ctx context.Context, cfg Store, root *metalog.StoredRoot, cache 
 
 // Position returns the segment the checkpoint is of.
 func (r *Reader) Position() metalog.Position { return r.top.pos }
+
+// Created is when it was made, by the clock of its writer.
+func (r *Reader) Created() time.Time { return time.UnixMilli(r.top.created) }
 
 // Files is how many inodes the checkpoint has.
 func (r *Reader) Files() uint64 { return r.tables[tEntries].rows }

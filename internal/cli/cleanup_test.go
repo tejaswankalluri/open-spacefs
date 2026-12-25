@@ -1,16 +1,21 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
+	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -64,7 +69,7 @@ func (w *world) room() (r room) {
 	if err := json.Unmarshal([]byte(w.run(ExitOK, []string{"--json", "cleanup", "photos"})), &r); err != nil {
 		w.t.Fatal(err)
 	}
-	if sum := r.Used + r.Unneeded + r.HalfEmpty + r.Unknown + r.Lists; sum != r.Total {
+	if sum := r.Used + r.Unneeded + r.HalfEmpty + r.Unknown + r.Lists + r.Log + r.OldLog; sum != r.Total {
 		w.t.Errorf("the parts are %d together, not %d: %+v", sum, r.Total, r)
 	}
 	var all int64
@@ -84,22 +89,22 @@ func about(n, want int64) bool { return n >= want && n < want+want/50+2000 }
 func TestCleanup(t *testing.T) {
 	w := newWorld(t)
 	st := w.filled()
-	if r := w.room(); !r.Late || r.Unneeded != 0 || r.Used < 5_300_000 {
+	if r := w.room(); !r.Late || !r.Since.IsZero() || r.Unneeded != 0 || r.Used < 5_300_000 {
 		t.Errorf("before a checkpoint: %+v", r)
 	}
-	w.run(ExitOK, []string{"cleanup", "photos"}, "deleted or changed lately may still count as used")
+	w.run(ExitOK, []string{"cleanup", "photos"}, "used by files, or by files that were deleted or changed\n", "deleted or changed so far still counts as used", "ospacefs mount photos")
 
 	if _, _, err := checkpoint.Write(t.Context(), st, checkpoint.WriteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	before := w.bucket.Counts()
 	r := w.room()
-	if r.Late || r.Deletes || !about(r.Used, 1_500_000) || !about(r.Unneeded, 2_300_000) || r.HalfEmpty < 1_400_000 || r.HalfEmpty > 1_900_000 || r.Unknown != 0 || r.Lists == 0 {
+	if r.Late || r.Deletes || !about(r.Used, 1_500_000) || !about(r.Unneeded, 2_300_000) || r.HalfEmpty < 1_400_000 || r.HalfEmpty > 1_900_000 || r.Unknown != 0 || r.Lists == 0 || r.Log == 0 || r.OldLog == 0 {
 		t.Errorf("%+v", r)
 	}
 	text := w.run(ExitOK, []string{"cleanup", "photos"}, "photos takes ", " in the bucket:", "1.5 MB  used by files", "2.3 MB  left over from deleted",
 		" MB  left over too", "does not delete anything from the bucket yet", "less than 1 % of that")
-	for _, no := range []string{"lately", "interrupted", "not from ospacefs"} {
+	for _, no := range []string{"still counts as used", "interrupted", "not from ospacefs"} {
 		if strings.Contains(text, no) {
 			t.Errorf("%q in: %s", no, text)
 		}
@@ -159,5 +164,73 @@ func TestCleanupCannotTell(t *testing.T) {
 			w.bucket.Delete(pack.Key("photos", x.ID))
 		}
 	}
-	w.run(ExitRuntime, []string{"cleanup", "photos"}, "is missing in the bucket", "\n  keep", "Do not delete anything")
+	w.run(ExitRuntime, []string{"cleanup", "photos"}, "is missing in the bucket", "\n  \"keep\"", "Do not delete anything")
+}
+
+// What the daemon says about the checkpoint only changes the advice.
+func TestCleanupMounted(t *testing.T) {
+	for name, c := range map[string]struct {
+		reply control.Reply
+		want  string
+	}{
+		"made":          {control.Reply{Result: []byte(`{}`), End: true}, "Run this again in a few minutes"},
+		"too soon":      {control.Reply{Result: []byte(`{"wait":30000000000}`), End: true}, "Run this again in 31 s"},
+		"other version": {control.Reply{Error: &messages.OtherVersion("photos").Message, End: true}, "could not write its new list of files: \"photos\" was mounted by another version"},
+		"it ends":       {control.Reply{}, "did not answer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			w.filled()
+			w.daemon(scenario{Replies: map[string][]control.Reply{control.CallCheckpoint: {c.reply}}})
+			w.mount()
+			w.run(ExitOK, []string{"cleanup", "photos"}, " MB  used by files", c.want)
+			if n := w.noted(); !slices.Contains(n, "call checkpoint 0s") {
+				t.Errorf("the daemon got %q", n)
+			}
+		})
+	}
+}
+
+// Each save of a small file leaves one more version in the log.
+func TestCleanupSmallFile(t *testing.T) {
+	w := newWorld(t)
+	b, err := store.OpenS3(w.bucket.Storage(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := metalog.CreateRoot(t.Context(), b, "photos"); err != nil {
+		t.Fatal(err)
+	}
+	w.run(ExitOK, []string{"cleanup", "photos"}, "photos is empty")
+	d, err := drive.Open(t.Context(), drive.Config{Backend: b, Space: "photos", Dir: t.TempDir(), CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close(context.Background())
+	_, h, err := d.Create(t.Context(), drive.RootID, "note", 0o644, drive.Flags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	const size, saves = 60_000, 10
+	data := make([]byte, size)
+	for i := range saves {
+		_, _ = rand.NewChaCha8([32]byte{byte(i)}).Read(data)
+		_, err := h.WriteAt(t.Context(), data, 0)
+		if err := errors.Join(err, h.Sync(t.Context()), d.Flush(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := w.room(); r.Log < saves*size || r.OldLog != 0 {
+		t.Errorf("before a checkpoint: %+v", r)
+	}
+	w.run(ExitOK, []string{"cleanup", "photos"}, "log of the latest changes, with small files in it")
+	if _, _, err := checkpoint.Write(t.Context(), checkpoint.Store{Backend: b, Space: "photos"}, checkpoint.WriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.room(); r.OldLog < (saves-1)*size || r.Log > size+5000 || r.Used+r.Lists < size || r.Used+r.Lists > size+5000 {
+		t.Errorf("after a checkpoint: %+v", r)
+	}
+	w.run(ExitOK, []string{"cleanup", "photos"}, "left over from the log of changes, which has earlier versions of small files")
 }

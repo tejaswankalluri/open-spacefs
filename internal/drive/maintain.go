@@ -177,6 +177,34 @@ func (d *Drive) tend(e *engine, u *upkeep) {
 	d.checkpointed(e, st, u, made, err)
 }
 
+// Checkpoint makes a checkpoint if there were changes since the last one. If that is
+// younger than least, it makes none and returns how long it is until then.
+func (d *Drive) Checkpoint(ctx context.Context, least time.Duration) (wait time.Duration, err error) {
+	e, err := d.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer d.release(e)
+	ctx, done := e.within(ctx)
+	defer done()
+	if err := d.follow(ctx, e); err != nil { // others may have deleted something
+		return 0, err
+	}
+	st, ok := e.ns.(checkpointer)
+	if !ok {
+		return 0, errNoCheckpointer
+	}
+	s := st.Status()
+	if s.Position <= s.Checkpoint {
+		return 0, nil
+	}
+	// One from the future says that a clock is wrong.
+	if age := time.Since(s.CheckpointAt); s.Checkpoint > 0 && age >= 0 && age < least {
+		return least - age, nil
+	}
+	return 0, d.checkpointNow(ctx, e)
+}
+
 // wanted asks maintain for a checkpoint.
 type wanted struct {
 	e    *engine

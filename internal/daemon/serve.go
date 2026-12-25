@@ -178,6 +178,8 @@ func (d *daemon) answer(c net.Conn) {
 		r.end(d.status())
 	case control.CallSync:
 		d.sync(ctx, r, req.Wait)
+	case control.CallCheckpoint:
+		d.checkpoint(ctx, r)
 	case control.CallStop:
 		d.stop(r, req.Wait)
 	default:
@@ -208,6 +210,10 @@ func (r *replies) end(st control.Status) {
 		st.Details = nil
 		data, _ = json.Marshal(st)
 	}
+	r.result(data)
+}
+
+func (r *replies) result(data json.RawMessage) {
 	_ = r.send(control.Reply{Result: data, End: true})
 }
 
@@ -266,6 +272,40 @@ func (d *daemon) sync(ctx context.Context, r *replies, wait time.Duration) {
 			} else {
 				r.progress(r.said)
 			}
+		}
+	}
+}
+
+// checkpointEvery is how old the last checkpoint must be before a command gets another one.
+// Each costs a few writes, and what it replaces takes up space.
+const checkpointEvery = time.Minute
+
+// checkpoint makes one for a command that is about to look at the bucket.
+func (d *daemon) checkpoint(ctx context.Context, r *replies) {
+	type outcome struct {
+		wait time.Duration
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		wait, err := d.drive.Checkpoint(ctx, checkpointEvery)
+		done <- outcome{wait, err}
+	}()
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case o := <-done:
+			if o.err != nil {
+				d.Log.Info("a checkpoint for a command", "err", o.err)
+				_ = r.fail(&messages.Error{Message: messages.Explain(o.err, messages.About{Drive: d.Space})})
+				return
+			}
+			data, _ := json.Marshal(control.Checkpoint{Wait: o.wait})
+			r.result(data)
+			return
+		case <-t.C:
+			r.progress(r.said)
 		}
 	}
 }

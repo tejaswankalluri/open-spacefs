@@ -110,7 +110,7 @@ func DataMissing(e *collector.DamageError, a About) Message {
 		if i == most {
 			break
 		}
-		m.Text += "\n  " + path
+		m.Text += fmt.Sprintf("\n  %q", path)
 	}
 	if more := len(e.Files) - most + e.More; more > 0 && len(e.Files) >= most {
 		m.Text += fmt.Sprintf("\n  and %d more", more)

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -472,13 +473,34 @@ func TestCleanup(t *testing.T) {
 	c.configure()
 	c.run(0, []string{"create", "photos"})
 	c.run(0, []string{"mount", "photos", "--at", c.mnt})
-	must(t, os.WriteFile(filepath.Join(c.mnt, "a"), bytes.Repeat([]byte("0123456789abcdef"), 5000), 0o600))
-	c.run(0, []string{"sync", "photos"})
-	before := c.b.Keys("")
-	c.run(0, []string{"cleanup", "photos"}, "photos takes ", "used by files", "does not delete anything from the bucket yet")
-	c.run(0, []string{"unmount", "photos"})
-	c.run(0, []string{"--json", "cleanup", "photos"}, `"deletes": false`)
-	if after := c.b.Keys(""); !slices.Equal(before, after) {
-		t.Errorf("the bucket has %v, and before %v", after, before)
+	c.run(0, []string{"cleanup", "photos"}, "photos is empty")
+	random := make([]byte, 4<<20)
+	_, _ = rand.Read(random)
+	for _, name := range []string{"stays", "goes"} {
+		c.write(name, string(random))
+		c.run(0, []string{"sync", "photos"})
+		random[0]++
+		random = random[:3<<20]
 	}
+	must(t, os.Remove(filepath.Join(c.mnt, "goes")))
+	c.run(0, []string{"sync", "photos"})
+	const left = "MB  left over from deleted"
+	c.run(0, []string{"cleanup", "photos"}, "photos takes ", "used by files", left, "does not delete anything from the bucket yet")
+
+	// Once more, with nothing new, and with something so soon after.
+	same := func(what string, args []string, wants ...string) {
+		t.Helper()
+		before := c.b.Keys("")
+		c.run(0, args, wants...)
+		if after := c.b.Keys(""); !slices.Equal(before, after) {
+			t.Errorf("%s: the bucket has %v, and before %v", what, after, before)
+		}
+	}
+	same("again", []string{"cleanup", "photos"}, left)
+	must(t, os.Remove(filepath.Join(c.mnt, "stays")))
+	c.run(0, []string{"sync", "photos"})
+	same("too soon", []string{"cleanup", "photos"}, "still counts as used here. Run this again in ", " s to see it")
+	c.run(0, []string{"unmount", "photos"})
+	same("not mounted", []string{"cleanup", "photos"}, "or by files that were deleted or changed since ", "still counts as used here. To see it, mount the drive")
+	same("JSON", []string{"--json", "cleanup", "photos"}, `"deletes": false`, `"recent_deletions_count_as_used": true`)
 }
