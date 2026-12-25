@@ -517,11 +517,18 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   → **Done 2026-12-25**: checked with a model without layers over 1,550 histories; correct
   logs replay the same on old and new builds. For T6-13: `Settled` followed by `DropStream`
   of one stream before the next commit publishes the floor again (harmless).
-- [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
+- [x] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
   be minutes old and deletes without checking again (`pipeline/recover.go`,
   `deleteOrphans`), so mounting on one machine while another saves can delete the new
   file's blocks. Found in the T6-14 review; the same is possible in the GC of a running
   client (`refs.go`). *Fix before the next release if v1/v2 stays in use.*
+  → **Done 2026-12-26** (4fda65d, 796d641), reviewed twice. A block is deleted only if it is in no
+  manifest and was uploaded 72 h before the manifests were listed, by the server's clock; a manifest
+  is stored only within 48 h of the upload of its blocks. This comes on top of `gc_grace_seconds`.
+  The clean-up at mount ends after 10 s. **For the release notes:** all machines that share an old
+  drive need this version, and deleted data keeps its space for at least 72 h. Known gaps: a DELETE
+  that is cut off and lands later, while the same content is saved again (seconds, after 72 h
+  unused); from about 100,000 blocks on (estimate) nothing is cleaned up at mount.
 - [x] T6-D5 Write log salvage tool (`internal/wal/`, `OpenSalvage`).
   → **Done 2026-12-25**: four review rounds. Reads a damaged log without changing it, writes
   the readable records to a new log, and swaps it in with one atomic exchange or not at all
