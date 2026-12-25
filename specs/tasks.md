@@ -736,6 +736,12 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   after that it is a second copy, with an event. Proposal: ingest does not show an entry whose
   version is that of a write in the commit under way, as it does for new files already
   (`Ingest.child`). Does not hold up the merges of T6-09 and T6-15: nobody uses v3 yet.
+- [ ] T6-D36 Reading without a network. **First after v0.1, with T6-D33.** What is uploaded is not
+  put into the chunk cache, so a file that was saved here cannot be opened without a network
+  until it has been read here once (EIO). Ingest has the chunks in its hands: put them into the
+  cache when they land. Also: the first GET of a read gives up after a few seconds, long before
+  `ReadTimeout` (60 s), so a short outage of the Wi-Fi ends a build with EIO; a read should go on
+  trying for longer. Found by the soak of T6-16 (`TestV3Soak`, 2026-12-25).
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
