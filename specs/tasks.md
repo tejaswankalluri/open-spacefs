@@ -474,6 +474,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   nothing, single-row INSERTs, 40 commits). Bulk Fill for one folder with sorted entries,
   one range query for what is known, INSERTs of about 100 rows. Goal: under 4 s.
   After T6-D10.
+  2026-12-25: built and reviewed (43e3491 on t6-08): 29 % less CPU at 200,000 files, about half
+  if most names are known. No schema change, so under 4 s is dropped as a goal. Waits for a
+  full test run, then the merge; take over `TestD12Errors` and `TestD12UnknownFolder`.
 - [x] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
   folder emptied, then removed and created again twice in one segment ("directory has -1
   entries"). `Log` and the resolver use the same `layer`. Found in T6-11, round 2.
@@ -540,6 +543,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   stops when the drive becomes held; no `x.Close()` with `d.mu` held; waiting renames and
   removals behind a full write log can be cancelled; tests for the planted mistakes 02, 03, 04,
   05, 16, 17 and 18 of the review.
+- [ ] T6-D22 Today's version: if the answer of the bucket to a rename or truncate is lost, the
+  program hears of a failure although the bucket has changed, and the drive then shows
+  something else than the bucket (`internal/vfs/writes`). Look again before giving up. v3 does
+  not have this. Found in the review of T6-D19; its tests are `TestRV...Ambiguous`.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
