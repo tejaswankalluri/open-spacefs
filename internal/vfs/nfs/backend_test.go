@@ -124,7 +124,7 @@ func seedWithStore(t *testing.T, files map[string][]byte, be store.Backend) *fix
 		t.Fatal(err)
 	}
 	t.Cleanup(flusher.Close)
-	gc := pipeline.NewGC(st, 0, nil)
+	gc := pipeline.NewGC(st, 0, pipeline.NewSpaceRefs(st, "s", 10*time.Millisecond))
 	t.Cleanup(gc.Close)
 	committer, err := pipeline.NewCommitter(st, flusher, gc)
 	if err != nil {

@@ -54,9 +54,16 @@ type block struct {
 	length   int64 // valid prefix of the block
 	gen      uint32
 	state    blockState
-	key      string // uploaded content key (hex sha256), valid iff state==blockUploaded
+	stored   *Claim // of the uploaded content, set iff state==blockUploaded
 	upGen    uint32 // gen captured by the successful upload
 	resident bool
+}
+
+// become changes the state to one without an uploaded version.
+func (b *block) become(state blockState) {
+	b.state = state
+	b.stored.Release()
+	b.stored = nil
 }
 
 // Session is the staged write-state of one file. Safe for concurrent use.
@@ -266,7 +273,7 @@ func (s *Session) freeze() *FrozenView {
 	for idx, b := range s.blocks {
 		fb := FrozenBlock{Length: b.length, Gen: b.gen}
 		if b.state == blockUploaded {
-			fb.Key = b.key
+			fb.Key = b.stored.Key()
 		}
 		if b.state == blockCommitted {
 			fb.Committed = true
@@ -281,16 +288,16 @@ func (s *Session) nextGen() uint32 {
 	return s.gens
 }
 
-// uploadedKeyIfGen returns the block's uploaded key only if it is still the
-// upload made at generation gen — i.e., no rewrite/truncate touched it since.
-func (s *Session) uploadedKeyIfGen(idx int64, gen uint32) (string, bool) {
+// uploadedIfGen returns a claim to the block's uploaded version only if it is still
+// the upload made at generation gen — i.e., no rewrite/truncate touched it since.
+func (s *Session) uploadedIfGen(idx int64, gen uint32) *Claim {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.blocks[idx]
 	if b == nil || b.state != blockUploaded || b.upGen != gen {
-		return "", false
+		return nil
 	}
-	return b.key, true
+	return b.stored.again()
 }
 
 // BlockGen exposes a block's mutation generation so callers can dedupe work
@@ -490,8 +497,7 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 		b.gen = s.nextGen()
 		if b.state != blockDirty {
 			// An uploaded (or in-flight) version is no longer current.
-			b.state = blockDirty
-			b.key = ""
+			b.become(blockDirty)
 		}
 		total += int(want)
 		if off+int64(total) > s.size {
@@ -618,7 +624,7 @@ func (s *Session) UploadedKey(idx int64) (string, bool) {
 	if b == nil || b.state != blockUploaded {
 		return "", false
 	}
-	return b.key, true
+	return b.stored.Key(), true
 }
 
 // Truncate adjusts the logical size. Blocks wholly past the new size are
@@ -656,8 +662,7 @@ func (s *Session) Truncate(n int64) error {
 			b.length = cut
 			b.gen = s.nextGen()
 			if b.state != blockDirty {
-				b.state = blockDirty
-				b.key = ""
+				b.become(blockDirty)
 			}
 		}
 	}
@@ -689,6 +694,7 @@ func (s *Session) dropBlockLocked(idx int64, b *block) {
 	if b.resident {
 		s.st.give(int64(cap(b.buf)))
 	}
+	b.stored.Release()
 	delete(s.blocks, idx)
 }
 
@@ -714,8 +720,9 @@ func (s *Session) snapshot(idx int64) (data []byte, gen uint32, ok bool) {
 
 // markUploaded records a successful upload. It reports whether the block was
 // mutated while the upload ran (gen mismatch): callers must re-enqueue such
-// blocks so the object store ends up matching the newest bytes.
-func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool) {
+// blocks so the object store ends up matching the newest bytes. The session takes a
+// claim of its own.
+func (s *Session) markUploaded(idx int64, gen uint32, uploaded *Claim) (restaged bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.blocks[idx]
@@ -725,9 +732,10 @@ func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool
 	if b.gen != gen {
 		return true
 	}
-	b.state = blockUploaded
+	uploaded = uploaded.again() // before the old one ends, which can be the same
+	b.become(blockUploaded)
+	b.stored = uploaded
 	b.upGen = gen
-	b.key = key
 	return false
 }
 
@@ -744,8 +752,7 @@ func (s *Session) markCommitted(idx int64, gen uint32) bool {
 	if b == nil || b.gen != gen {
 		return false
 	}
-	b.state = blockCommitted
-	b.key = ""
+	b.become(blockCommitted)
 	return true
 }
 
@@ -774,10 +781,7 @@ func (s *Session) Release() error {
 	}
 	s.closed = true
 	for idx, b := range s.blocks {
-		if b.resident {
-			s.st.give(int64(cap(b.buf)))
-		}
-		delete(s.blocks, idx)
+		s.dropBlockLocked(idx, b)
 	}
 	var err error
 	if s.spill != nil {

@@ -249,7 +249,7 @@ func TestRewriteReDirtiesUploadedBlock(t *testing.T) {
 	if _, err := s.WriteAt(data, 0); err != nil {
 		t.Fatal(err)
 	}
-	if restaged := s.markUploaded(0, genOf(s, 0), "deadbeef"); restaged {
+	if restaged := s.markUploaded(0, genOf(s, 0), &Claim{id: blockID{key: "deadbeef"}}); restaged {
 		t.Fatal("fresh upload reported restage")
 	}
 	if k, ok := s.UploadedKey(0); !ok || k != "deadbeef" {

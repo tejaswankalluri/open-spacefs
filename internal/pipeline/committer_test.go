@@ -487,10 +487,9 @@ func TestGCRetainsReferencedBlocks(t *testing.T) {
 	waitGone(t, mem, "sp", zkey)
 }
 
-// TestGCCollectsAfterStaleSpaceRefs is the Finder-unlink regression: a warm
-// SpaceRefs snapshot still lists the deleted file's blocks, grace is short
-// (so due fires before the TTL would expire), and GC must still delete after
-// Enqueue invalidates the cache — previously candidates were dropped forever.
+// TestGCCollectsAfterStaleSpaceRefs is the Finder-unlink regression: the list of
+// SpaceRefs still has the deleted file's blocks when they are due. They must wait for the
+// next list — previously candidates were dropped forever.
 func TestGCCollectsAfterStaleSpaceRefs(t *testing.T) {
 	payload := blockPayload(t, 7, int(cbs))
 	sum := sha256.Sum256(payload)
@@ -499,8 +498,9 @@ func TestGCCollectsAfterStaleSpaceRefs(t *testing.T) {
 	mem := store.NewMemory()
 	seedRemote(t, mem, "sp", "victim", "media/victim.bin", [][]byte{payload})
 
-	refs := NewSpaceRefs(mem, "sp", time.Hour) // long TTL ⇒ stale without Invalidate
-	if !refs.Referenced(key) {
+	refs := NewSpaceRefs(mem, "sp", 100*time.Millisecond)
+	refs.read(t.Context())
+	if !refs.known[key] {
 		t.Fatal("expected key referenced before unlink")
 	}
 

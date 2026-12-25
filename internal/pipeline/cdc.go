@@ -75,6 +75,8 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 	if c.cdc == nil {
 		return nil, fmt.Errorf("pipeline: CDC commit without EnableCDC")
 	}
+	claims := claimSet{}
+	defer claims.release()
 	for attempt := 0; attempt < maxCommitAttempts; attempt++ {
 		fv := s.freeze()
 		if fv == nil {
@@ -88,7 +90,7 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 		if remote != nil {
 			baseVersion = remote.Version
 		}
-		chunks, err := c.composeCDC(blocks, s, fv, remote)
+		chunks, err := c.composeCDC(blocks, s, fv, remote, claims)
 		if err != nil {
 			if errors.Is(err, errStaleFreeze) {
 				continue
@@ -101,6 +103,7 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 		}
 		// No-op commit: composition matches what is stored.
 		if remote != nil && sameContent(man, remote) && s.sameTime(remote) {
+			c.gc.stored(remote)
 			c.markCommittedSpans(s, fv)
 			return &CommitResult{Manifest: remote}, nil
 		}
@@ -110,8 +113,10 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 		if err := c.putManifest(ctx, man); err != nil {
 			return nil, err
 		}
+		sup := supersededKeys(remote, man)
 		conf, err := c.fetchManifest(ctx, s)
 		if err != nil {
+			c.gc.Enqueue(s.Space(), sup) // the next commit does not see them any more
 			return nil, err
 		}
 		if conf == nil || conf.Version != man.Version {
@@ -120,7 +125,7 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 				"wrote", man.Version, "saw", versionOf(conf))
 			continue
 		}
-		sup := supersededKeys(remote, man)
+		c.gc.stored(man)
 		c.gc.Enqueue(s.Space(), sup)
 		c.markCommittedSpans(s, fv)
 		return &CommitResult{Manifest: man, Superseded: sup}, nil
@@ -131,8 +136,9 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 
 // composeCDC resolves every chunk of the frozen stream: base chunks outside
 // re-cut spans are reused verbatim; spans are cut fresh, uploaded, and
-// spliced in. A stale freeze (writes raced composition) aborts the attempt.
-func (c *Committer) composeCDC(ctx context.Context, s *Session, fv *FrozenView, remote *proto.Manifest) ([]cdcChunk, error) {
+// spliced in. A stale freeze (writes raced composition) aborts the attempt. All chunks
+// but those of the base are claimed in claims.
+func (c *Committer) composeCDC(ctx context.Context, s *Session, fv *FrozenView, remote *proto.Manifest, claims claimSet) ([]cdcChunk, error) {
 	var base []proto.Block
 	var remoteSize int64
 	if remote != nil {
@@ -160,7 +166,7 @@ func (c *Committer) composeCDC(ctx context.Context, s *Session, fv *FrozenView, 
 	var done []cdcChunk
 	for len(jobs) > 0 {
 		j := jobs[0]
-		pieces, err := c.cutUploadSpan(ctx, s, fv, remote, remoteSize, staged, j)
+		pieces, err := c.cutUploadSpan(ctx, s, fv, remote, remoteSize, staged, j, claims)
 		if err != nil {
 			return nil, err
 		}
@@ -312,7 +318,7 @@ func baseChunkAt(base []proto.Block, off int64) *proto.Block {
 // them, and uploads each piece (skipping keys the store already has).
 // Returned chunks carry absolute offsets incut order.
 func (c *Committer) cutUploadSpan(ctx context.Context, s *Session, fv *FrozenView,
-	remote *proto.Manifest, remoteSize int64, staged [][2]int64, j span,
+	remote *proto.Manifest, remoteSize int64, staged [][2]int64, j span, claims claimSet,
 ) ([]cdcChunk, error) {
 	dir := filepath.Join(s.st.opts.Dir, "spaces", s.space)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -340,11 +346,12 @@ func (c *Committer) cutUploadSpan(ctx context.Context, s *Session, fv *FrozenVie
 		}
 		// data aliases the chunker scan buffer and is valid only during this
 		// call; ensureChunk uploads synchronously, so no copy is needed.
-		key, err := c.ensureChunk(ctx, s, j.start+chunkOff, data)
+		chunk, err := c.ensureChunk(ctx, s, j.start+chunkOff, data)
 		if err != nil {
 			return err
 		}
-		pieces = append(pieces, cdcChunk{off: j.start + chunkOff, key: key, length: int64(len(data))})
+		claims.add(chunk)
+		pieces = append(pieces, cdcChunk{off: j.start + chunkOff, key: chunk.Key(), length: int64(len(data))})
 		return nil
 	})
 	if err != nil {
@@ -451,26 +458,29 @@ func zeroFill(w io.Writer, n int64) error {
 	return nil
 }
 
-// ensureChunk resolves a cut chunk's content key, uploading only when the
+// ensureChunk returns a claim to a cut chunk, uploading only when the
 // store lacks it. Any Stat error degrades to PUT (idempotent): a transient
 // blip costs one redundant PUT, never correctness. Actual PUTs are journaled
 // for recovery precision; skipped keys need no entry.
-func (c *Committer) ensureChunk(ctx context.Context, s *Session, ordinal int64, data []byte) (string, error) {
-	key := hashKey(data)
-	if _, err := c.b.Stat(ctx, proto.BlockKey(s.Space(), key)); err == nil {
-		return key, nil
-	}
-	key, err := c.f.PutBlock(ctx, s.Space(), data)
+func (c *Committer) ensureChunk(ctx context.Context, s *Session, ordinal int64, data []byte) (*Claim, error) {
+	chunk, err := c.gc.claim(ctx, s.Space(), hashKey(data))
 	if err != nil {
-		return "", err
+		return nil, err
+	}
+	if _, err := c.b.Stat(ctx, proto.BlockKey(s.Space(), chunk.Key())); err == nil {
+		return chunk, nil
+	}
+	if err := c.f.putClaimed(ctx, chunk, data); err != nil {
+		chunk.Release()
+		return nil, err
 	}
 	if c.f.journal != nil {
-		if jerr := c.f.journal.StageBlock(s.Space(), s.UUID(), ordinal, key); jerr != nil {
+		if jerr := c.f.journal.StageBlock(s.Space(), s.UUID(), ordinal, chunk.Key()); jerr != nil {
 			slog.Warn("pipeline: CDC journal stage_block failed",
 				"space", s.Space(), "uuid", s.UUID(), "err", jerr)
 		}
 	}
-	return key, nil
+	return chunk, nil
 }
 
 // spliceCDC merges reused base chunks (outside spans) with fresh pieces into

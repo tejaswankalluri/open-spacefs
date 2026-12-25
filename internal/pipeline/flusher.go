@@ -43,6 +43,7 @@ type Flusher struct {
 	b       store.Backend
 	journal Journal
 	workers int
+	gc      *GC // set by NewCommitter; nil if nothing is ever deleted
 
 	ch       chan job
 	wg       sync.WaitGroup
@@ -171,7 +172,7 @@ func (f *Flusher) process(j job) {
 	if !ok {
 		return // dropped/truncated before we ran
 	}
-	key, err := f.PutBlock(context.Background(), j.ses.Space(), data)
+	block, err := f.PutBlock(context.Background(), j.ses.Space(), data)
 	if err != nil {
 		f.mu.Lock()
 		f.failures++
@@ -181,7 +182,8 @@ func (f *Flusher) process(j job) {
 		return
 	}
 
-	if restaged := j.ses.markUploaded(j.idx, gen, key); restaged {
+	defer block.Release()
+	if restaged := j.ses.markUploaded(j.idx, gen, block); restaged {
 		// The block was rewritten while its upload ran; enqueue the newer
 		// bytes so storage converges to the latest content.
 		if serr := f.Submit(j.ses, j.idx); serr != nil {
@@ -195,25 +197,37 @@ func (f *Flusher) process(j job) {
 	f.mu.Unlock()
 
 	if f.journal != nil {
-		if jerr := f.journal.StageBlock(j.ses.Space(), j.ses.UUID(), j.idx, key); jerr != nil {
+		if jerr := f.journal.StageBlock(j.ses.Space(), j.ses.UUID(), j.idx, block.Key()); jerr != nil {
 			slog.Warn("pipeline: journal stage_block failed",
 				"space", j.ses.Space(), "uuid", j.ses.UUID(), "idx", j.idx, "err", jerr)
 		}
 	}
 }
 
-// PutBlock uploads one block payload synchronously and returns its content key.
+// PutBlock uploads one block payload synchronously and returns a claim to it, which the
+// caller has to release.
 // Transient failures are retried by the store adapter, not here: a second loop
 // would multiply the attempts. Shared by background jobs and by
 // Committer's merged/tail/zero-block composition. It does not touch session
 // state or the journal — callers own both.
-func (f *Flusher) PutBlock(ctx context.Context, space string, data []byte) (string, error) {
-	key := hashKey(data)
-	objKey := proto.BlockKey(space, key)
-	if err := f.put(ctx, objKey, data); err != nil {
-		return "", fmt.Errorf("pipeline: put %s: %w", objKey, err)
+func (f *Flusher) PutBlock(ctx context.Context, space string, data []byte) (*Claim, error) {
+	block, err := f.gc.claim(ctx, space, hashKey(data))
+	if err != nil {
+		return nil, err
 	}
-	return key, nil
+	if err := f.putClaimed(ctx, block, data); err != nil {
+		block.Release()
+		return nil, err
+	}
+	return block, nil
+}
+
+func (f *Flusher) putClaimed(ctx context.Context, block *Claim, data []byte) error {
+	objKey := proto.BlockKey(block.id.space, block.id.key)
+	if err := f.put(ctx, objKey, data); err != nil {
+		return fmt.Errorf("pipeline: put %s: %w", objKey, err)
+	}
+	return nil
 }
 
 func (f *Flusher) trackInflight(delta int) {
