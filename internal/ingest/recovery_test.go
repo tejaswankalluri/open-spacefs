@@ -646,3 +646,55 @@ func TestTimeIsNoInode(t *testing.T) {
 		m.lookup(root, "f")
 	})
 }
+
+// TestWrittenBeforeDone: a new file has landed, and more is written to it before
+// that is stored. Then the process dies. The WAL has the create record of the file
+// and a base. It is replayed from the first, and the other must not become content.
+func TestWrittenBeforeDone(t *testing.T) {
+	first, more := noise(1, 200), noise(2, 50)
+	want := append(bytes.Clone(first), more...)
+	var f *File
+	var self *machine
+	bubble(t, func(c *Config) {
+		c.OnEvent = func(e Event) { // between the outcome and the done record
+			if f != nil {
+				self.write(f, 200, more)
+				f = nil
+				self.gate.kill()
+			}
+		}
+	}, func(t *testing.T, b *netStore, m *machine) {
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		b.down.Store(true)
+		self, f = m, m.create(root, "f")
+		ino := f.Ino()
+		m.write(f, 0, first)
+		o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "f", Type: metalog.TypeFile, Ver: 5}})
+		b.down.Store(false)
+		time.Sleep(time.Minute)
+		m.crash()
+		var types []uint16
+		for _, r := range m.mem.Live() {
+			if id, _ := parseIDs(r.Header); id != 0 {
+				types = append(types, r.Type)
+			}
+		}
+		if !slices.Equal(types, []uint16{recCreate, recData, recBase, recData}) {
+			t.Fatalf("the write log has records of types %d", types)
+		}
+		b.down.Store(true)
+		check(t, m.start(&gate{}))
+		g, err := m.in.Open(bg, ino)
+		check(t, err)
+		if !bytes.Equal(m.readFile(g), want) {
+			t.Error("the file has another content after the restart")
+		}
+		check(t, g.Close())
+		b.down.Store(false)
+		m.flush() // for ever, if the base is released and still needed
+		if have := contents(t, b); !slices.Contains(have, string(want)) {
+			t.Errorf("the log has %.60q", have)
+		}
+	})
+}
