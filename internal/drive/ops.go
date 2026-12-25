@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
@@ -127,6 +128,9 @@ func (d *Drive) give(i *info) Attr {
 // Lookup finds a name in a folder. The caller gets a reference to the ID and has to
 // Forget it.
 func (d *Drive) Lookup(ctx context.Context, dir uint64, name string) (a Attr, err error) {
+	if err := tooLong(name); err != nil {
+		return a, err
+	}
 	err = d.do(ctx, func(ctx context.Context, e *engine) error {
 		ino, err := d.folder(dir)
 		if err != nil {
@@ -209,6 +213,15 @@ func (d *Drive) Readlink(ctx context.Context, id uint64) (target string, err err
 		return nil
 	})
 	return target, err
+}
+
+// tooLong tells a name that is too long from one that is wrong in another way,
+// for which there is another errno.
+func tooLong(name string) error {
+	if len(name) > metalog.MaxName {
+		return syscall.ENAMETOOLONG
+	}
+	return nil
 }
 
 // stale makes ErrStale of an inode that is gone.
@@ -387,6 +400,9 @@ func (d *Drive) Symlink(ctx context.Context, dir uint64, name, target string) (A
 }
 
 func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(ctx context.Context, e *engine, dir uint64, now int64) (uint64, info, error)) (a Attr, err error) {
+	if err := tooLong(name); err != nil {
+		return a, err
+	}
 	err = d.change(ctx, func(ctx context.Context, e *engine) error {
 		parent, err := d.folder(dir)
 		if err != nil {
@@ -456,6 +472,9 @@ func (d *Drive) removed(ino uint64) {
 // Rename moves an entry, over an existing one if there is one. An open file that
 // is replaced can still be used.
 func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint64, newName string) error {
+	if err := tooLong(newName); err != nil {
+		return err
+	}
 	d.names.Lock()
 	defer d.names.Unlock()
 	defer kick(d.keep)

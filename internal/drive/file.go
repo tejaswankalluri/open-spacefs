@@ -357,6 +357,9 @@ func (d *Drive) OpenFile(ctx context.Context, id uint64, flags Flags) (*Handle, 
 // Create makes a file and opens it. If the name exists and flags.Excl is not set,
 // it opens what is there. The caller gets a reference to the ID and a Handle.
 func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32, flags Flags) (a Attr, h *Handle, err error) {
+	if err := tooLong(name); err != nil {
+		return a, nil, err
+	}
 	flags.Write = true
 	err = d.change(ctx, func(ctx context.Context, e *engine) error {
 		parent, err := d.folder(dir)
