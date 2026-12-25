@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -59,8 +60,9 @@ func isPackKey(key string) bool { return strings.Contains(key, "/packs/") }
 
 // checkColdMount populates a store, mounts it with empty local state and reads
 // the last file, all of which has to fit the budget. A second cold mount without
-// access to anything but packs must then fail, which proves that the namespace
-// came from the store and not from the populating client.
+// access to anything but packs must then fail, and so must a third one that can
+// read all but metadata packs. This proves that the namespace came from the store,
+// and not from the populating client or a page cache that the process shares.
 func checkColdMount(t TB, newDir func() string, files FileSet, populate, mount step) {
 	t.Helper()
 	b := Wrap(store.NewMemory())
@@ -94,6 +96,13 @@ func checkColdMount(t TB, newDir func() string, files FileSet, populate, mount s
 		t.Errorf("a cold mount worked without reading ROOT or the log: the namespace is not from the store")
 	} else if get.Fired()+list.Fired() == 0 {
 		t.Errorf("the second cold mount failed before reading any metadata: %v", err)
+	}
+	b.ClearFaults()
+	pages := b.Inject(&Fault{Op: OpGet, Match: b.IsMetaPack})
+	if err := mountAndRead(); err == nil {
+		t.Errorf("a cold mount worked without reading metadata packs: the pages are not from the store")
+	} else if pages.Fired() == 0 {
+		t.Errorf("the third cold mount failed before reading any metadata pack: %v", err)
 	}
 }
 
@@ -209,7 +218,9 @@ func TestV3UploadConcurrency8(t *testing.T) {
 // TestColdMountCheck runs checkColdMount against a toy client and clients that
 // cheat, so that the check is known to work before v3 exists.
 func TestColdMountCheck(t *testing.T) {
-	const root, data = "spaces/s/v3/ROOT", "spaces/s/v3/packs/1"
+	const root, data, meta = "spaces/s/v3/ROOT", "spaces/s/v3/packs/1", "spaces/s/v3/packs/2"
+	const header = 16
+	head := func(kind pack.Kind) string { return onePack(t, kind)[:header] }
 	files := FileSet{Seed: 14, Count: 20, Size: 16, PerDir: 5}
 	kept := map[string]int64{} // what a cheating client remembers
 	populate := func(b *Instrumented, _ string) (openFile, error) {
@@ -222,7 +233,7 @@ func TestColdMountCheck(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return nil, errors.Join(put(t, b, data, string(body)), put(t, b, root, string(names)))
+		return nil, errors.Join(put(t, b, data, head(pack.KindData)+string(body)), put(t, b, meta, head(pack.KindMeta)+string(names)), put(t, b, root, meta))
 	}
 	get := func(b *Instrumented, key string, off, n int64) ([]byte, error) {
 		rc, err := b.Get(t.Context(), key, off, n)
@@ -234,12 +245,16 @@ func TestColdMountCheck(t *testing.T) {
 	}
 	reader := func(b *Instrumented, names map[string]int64) openFile {
 		return func(path string) (io.Reader, error) {
-			d, err := get(b, data, names[path], int64(files.Size))
+			d, err := get(b, data, header+names[path], int64(files.Size))
 			return bytes.NewReader(d), err
 		}
 	}
 	honest := func(b *Instrumented, _ string) (openFile, error) {
-		doc, err := get(b, root, 0, 0)
+		at, err := get(b, root, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		doc, err := get(b, string(at), header, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -258,6 +273,19 @@ func TestColdMountCheck(t *testing.T) {
 			_, _ = honest(b, dir)
 			return reader(b, kept), nil
 		}, "not from the store"},
+		{"pages from a cache of the process", func(b *Instrumented, _ string) (openFile, error) {
+			_, err := get(b, root, 0, 0)
+			return reader(b, kept), err
+		}, "pages are not from the store"},
+		{"fails without metadata packs, but does not read them", func(b *Instrumented, _ string) (openFile, error) {
+			if _, err := get(b, root, 0, 0); err != nil {
+				return nil, err
+			}
+			if b.matchFault(OpGet, meta) != nil {
+				return nil, errors.New("guessed")
+			}
+			return reader(b, kept), nil
+		}, "before reading any metadata pack"},
 		{"all local", func(*Instrumented, string) (openFile, error) {
 			return func(string) (io.Reader, error) { return bytes.NewReader(files.Data(files.Count - 1)), nil }, nil
 		}, "no requests were made"},
