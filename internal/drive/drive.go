@@ -830,7 +830,9 @@ func (d *Drive) Close(ctx context.Context) error {
 	d.mu.Unlock()
 
 	var err error
-	if e != nil {
+	if e == nil { // the local state is just being opened again
+		err = fmt.Errorf("%w: their number is not known", ErrNotUploaded)
+	} else {
 		d.drain(e)
 		// The upload has to find chunks that ingest does not have.
 		e.ctx, e.cancel = context.WithCancel(ctx)

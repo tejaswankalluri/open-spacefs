@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,6 +76,29 @@ func TestNothingBeforeConnect(t *testing.T) {
 			eq(t, "PUTs into another drive", n.puts.Load(), 0)
 		})
 	}
+}
+
+// TestCloseInRepair closes a drive while its local state is opened again. It cannot
+// know then what is pending, and must not say that all is uploaded.
+func TestCloseInRepair(t *testing.T) {
+	f := &flaky{Backend: newStore()}
+	c := testConfig(f, t.TempDir())
+	m := boot(t, c)
+	f.down.Store(true)
+	ok(t, m.put("pending", "pending"))
+	e, err := m.acquire(bg)
+	ok(t, err)
+	m.repair(e, errors.New("a test"))
+	time.AfterFunc(300*time.Millisecond, func() { m.release(e) }) // it takes that long
+	ctx, cancel := context.WithTimeout(bg, 100*time.Millisecond)
+	defer cancel()
+	if err := m.Close(ctx); !errors.Is(err, ErrNotUploaded) || !strings.Contains(err.Error(), "not known") {
+		t.Errorf("close with a change pending: %v", err)
+	}
+	f.down.Store(false)
+	m = boot(t, c)
+	m.flush()
+	eq(t, "after the next start", m.mustGet("pending"), "pending")
 }
 
 // TestCloseWhileWaiting closes a drive whose packs wait for the network. That must
