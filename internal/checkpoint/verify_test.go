@@ -83,6 +83,7 @@ func TestVerifyContradictions(t *testing.T) {
 		honest bool
 	}
 	set := func(table tableID, key string, val []byte) edit { return edit{table, row{key, val}, true} }
+	somePack := base.mustGlobals(t).rows(tPacks)[0]
 	moved := *file
 	moved.Name += "x"
 	loop := *dir
@@ -91,6 +92,7 @@ func TestVerifyContradictions(t *testing.T) {
 	gone.Parent = 999
 	for name, edits := range map[string][]edit{
 		"no change":                      {},
+		"only the digest":                {},
 		"entry changed, digest not":      {{tEntries, row{entryKey(file.place()), func() []byte { e := *file; e.Mode ^= 1; return e.encode() }()}, false}},
 		"entry lost, digest not":         {{tEntries, row{entryKey(file.place()), nil}, false}},
 		"index lost, digest not":         {{tInos, row{inoKey(file.Ino), nil}, false}},
@@ -104,6 +106,7 @@ func TestVerifyContradictions(t *testing.T) {
 		"payload of nobody":              {set(tInline, inoKey(12345), []byte{1})},
 		"copy of nobody":                 {set(tCopies, pairKey(5, 6), u64Val(12345))},
 		"floor changed, digest not":      {{tStreams, row{string(bytes.Repeat([]byte{9}, 16)), []byte{4}}, false}},
+		"pack changed, digest not":       {{tPacks, row{somePack.key, []byte{9, 1, 1}}, false}},
 		"folder in itself":               {set(tEntries, entryKey(dir.place()), nil), set(tEntries, entryKey(loop.place()), loop.encode()), set(tInos, inoKey(dir.Ino), placeRow(&loop).val)},
 		"folder does not exist":          {set(tEntries, entryKey(file.place()), nil), set(tEntries, entryKey(gone.place()), gone.encode()), set(tInos, inoKey(file.Ino), placeRow(&gone).val)},
 		"two places for the same number": {set(tEntries, entryKey(moved.place()), moved.encode())},
@@ -130,12 +133,15 @@ func TestVerifyContradictions(t *testing.T) {
 			}
 			check(t, wr.c.place(ctx, tab, []row{e.row}))
 		}
+		if name == "only the digest" {
+			wr.f.tables[tInos].sum.add(sum{1})
+		}
 		at := must[*metalog.Checkpoint](t)(wr.store(ctx))
 		r, err := newClient(w.b, testSpace, 0).open(ctx, root.LogID, *at)
 		if err == nil {
 			err = r.Verify(ctx)
 		}
-		if len(edits) == 0 {
+		if name == "no change" {
 			check(t, err)
 		} else {
 			if err == nil {

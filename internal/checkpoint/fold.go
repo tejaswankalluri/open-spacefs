@@ -141,7 +141,7 @@ func (f *fold) batch(ctx context.Context, segs []*metalog.Segment) error {
 	// First look at everything the records name, so that the pages for all of them
 	// come at once. What is found out does not matter here, as later segments may
 	// name what earlier ones make.
-	for {
+	for lookAhead {
 		for _, s := range segs {
 			for i := range s.Txns {
 				for _, r := range s.Txns[i].Records {
@@ -233,17 +233,27 @@ func (f *fold) hint(r metalog.Record) {
 	}
 }
 
+// lookAhead can be switched off by tests, so that all is found out by missing it.
+var lookAhead = true
+
 // look asks for what ApplySegment is going to ask for.
 func (f *fold) look(r metalog.Record) {
-	inode := func(ino uint64) {
-		if !f.made[ino] {
-			_, _ = f.Inode(ino)
+	inode := func(ino uint64) *metalog.Inode {
+		if f.made[ino] {
+			return nil
 		}
+		n, _ := f.Inode(ino)
+		return n
 	}
 	name := func(dir uint64, name string) {
 		inode(dir)
 		if !f.made[dir] {
 			_, _ = f.Child(dir, name)
+		}
+	}
+	leaves := func(n *metalog.Inode) { // it has to be empty
+		if n != nil && n.Type == metalog.TypeDir {
+			_, _ = f.ChildCount(n.Ino)
 		}
 	}
 	switch r := r.(type) {
@@ -254,10 +264,18 @@ func (f *fold) look(r metalog.Record) {
 	case *metalog.AttrRecord:
 		inode(r.Ino)
 	case *metalog.RenameRecord:
-		inode(r.Ino)
 		name(r.Parent, r.Name)
+		if r.Replaced != 0 {
+			leaves(inode(r.Replaced))
+		}
+		if n := inode(r.Ino); n != nil && n.Type == metalog.TypeDir { // it must not go into itself
+			up := inode(r.Parent)
+			for i := 0; up != nil && up.Parent != 0 && i < 1000; i++ {
+				up = inode(up.Parent)
+			}
+		}
 	case *metalog.RemoveRecord:
-		inode(r.Ino)
+		leaves(inode(r.Ino))
 	case *metalog.RelocateRecord:
 		inode(r.Ino)
 		if !f.made[r.Ino] {

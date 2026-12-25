@@ -3,10 +3,13 @@ package checkpoint
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
 	"math/rand/v2"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -384,6 +387,12 @@ func TestMountRequests(t *testing.T) {
 	if got := s.Status(); got.Position-got.Checkpoint != uint64(n) || got.Records == 0 || got.LastWriter.IsZero() {
 		t.Errorf("status is %+v", got)
 	}
+	// Without the pages there is no mount, though this process has seen them all.
+	f := b.Inject(&scaletest.Fault{Op: scaletest.OpGet, Match: b.IsMetaPack})
+	if _, _, err := Mount(ctx, Config{Store: Store{b, testSpace}, Dir: t.TempDir()}); err == nil || f.Fired() == 0 {
+		t.Errorf("mounted without pages: %v", err)
+	}
+	b.ClearFaults()
 	// Close stops what is read ahead.
 	b.SetAllLatency(time.Hour)
 	s.c = newClient(b, testSpace, 0)
@@ -516,4 +525,105 @@ func TestTruncate(t *testing.T) {
 	w.run(20)
 	writeCheckpoint(t, w)
 	check(t, openReader(t, w.b).Verify(ctx))
+}
+
+// TestMovedIntoFolder: files that were moved while a machine had neither them nor
+// the folder loaded are there when it opens the folder.
+func TestMovedIntoFolder(t *testing.T) {
+	w := newWorld(t, 33, metalog.NewMemState())
+	a := w.actors[0]
+	mkdir := func(ino, parent uint64, name string) {
+		must[metalog.Result](t)(a.commit(&metalog.Create{Inode: metalog.Inode{Ino: ino, Parent: parent, Name: name, Type: metalog.TypeDir}, ParentName: "p"}))
+	}
+	mkdir(10, 1, "from")
+	mkdir(20, 1, "to")
+	for i := range uint64(20) {
+		mkdir(100+i, 10, fmt.Sprintf("d%d", i))
+	}
+	mkdir(200, 100, "below")
+	writeCheckpoint(t, w)
+	dir := t.TempDir()
+	s := openState(t, w.b, dir)
+	for i := range uint64(20) {
+		must[metalog.Result](t)(a.commit(&metalog.Rename{Ino: 100 + i, Parent: 20, Name: fmt.Sprintf("moved%02d", i), ParentName: "to"}))
+	}
+	catchUp(t, s, w.b)
+	part := nsdb.Part{Folders: []uint64{20}}
+	if missing, err := s.DB.Fill(ctx, s.source().at.Seq, part); err != nil || len(missing) != 20 {
+		t.Fatalf("%d missing, %v; the test is for 20", len(missing), err)
+	}
+	check(t, s.loadFolder(ctx, 20))
+	if es := must[[]nsdb.Entry](t)(s.DB.ReadDir(ctx, 20, "", 100)); len(es) != 20 {
+		t.Errorf("%d entries", len(es))
+	}
+	if e := must[nsdb.Entry](t)(s.Resolve(ctx, "to/moved00/below")); e.Ino != 200 {
+		t.Errorf("found %+v", e)
+	}
+	if es := must[[]nsdb.Entry](t)(s.ReadDir(ctx, 10, "", 100)); len(es) != 0 {
+		t.Errorf("%d entries where they were", len(es))
+	}
+	same(t, s, dir, a.st.(*metalog.MemState))
+}
+
+// TestForkAtTheSameSegment: a bucket that was restored from a copy has the same
+// log id and the same numbers, but other segments.
+func TestForkAtTheSameSegment(t *testing.T) {
+	w := memWorld(t, 34)
+	base := loadEnd(t, w.b)
+	other := store.NewMemory()
+	for _, o := range must[[]store.ObjectInfo](t)(w.b.List(ctx, "")) {
+		body, _, err := newClient(w.b, testSpace, 0).read(ctx, o.Key, 0, 0)
+		check(t, err)
+		check(t, other.Put(ctx, o.Key, bytes.NewReader(body), int64(len(body))))
+	}
+	for _, b := range []*store.Memory{w.b, other} {
+		m := replayTo(t, b, base)
+		l := must[*metalog.Log](t)(metalog.Open(ctx, metalog.Config{Backend: b, Space: testSpace, Host: "x", State: m}))
+		_, err := l.Commit(ctx, metalog.Request{ID: metalog.TxnID{Stream: metalog.NewID(), N: 1}, Ops: []metalog.Op{&metalog.Create{
+			Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: 1, Name: "x" + metalog.NewID().String(), Type: metalog.TypeDir},
+		}}})
+		check(t, err)
+		check(t, l.Close(ctx))
+	}
+	_, _, err := Write(ctx, Store{other, testSpace}, WriteOptions{})
+	check(t, err)
+	dir := t.TempDir()
+	s := openState(t, w.b, dir)
+	catchUp(t, s, w.b)
+	check(t, s.Close())
+	_, err = Open(ctx, Config{Store: Store{other, testSpace}, Dir: dir})
+	wantErr(t, err, metalog.ErrForked)
+}
+
+// TestDamagedDB: a row that is damaged, but that the new segments do not touch,
+// stops the checkpoint, because the machine cannot be trusted.
+func TestDamagedDB(t *testing.T) {
+	w := memWorld(t, 35)
+	dir := t.TempDir()
+	s := openState(t, w.b, dir)
+	catchUp(t, s, w.b)
+	loadSome(t, w.r, s, -1)
+	q := must[*sql.DB](t)(sql.Open("sqlite", "file:"+filepath.Join(dir, "live", "ns.db")))
+	check(t, s.Close())
+	var still uint64 // an inode that did not change
+	was, now := replayTo(t, w.b, loadRoot(t, w.b).Checkpoint.Seq), w.actors[0].st.(*metalog.MemState)
+	for _, ino := range w.inos[1:] {
+		var a, b *metalog.Inode
+		check(t, was.View(ctx, func(v metalog.View) (err error) { a, err = v.Inode(ino); return err }))
+		check(t, now.View(ctx, func(v metalog.View) (err error) { b, err = v.Inode(ino); return err }))
+		if a != nil && reflect.DeepEqual(a, b) {
+			still = ino
+		}
+	}
+	if n := must[int64](t)(must[sql.Result](t)(q.Exec("UPDATE entries SET v = zeroblob(length(v)) WHERE ino = ?", int64(still))).RowsAffected()); n != 1 {
+		t.Fatalf("%d rows changed", n)
+	}
+	check(t, q.Close())
+	old := rootBytes(t, w.b)
+	s = openState(t, w.b, dir)
+	_, err := s.Checkpoint(ctx, nil)
+	wantErr(t, err, nsdb.ErrDamaged)
+	if rootBytes(t, w.b) != old {
+		t.Error("ROOT was changed")
+	}
 }

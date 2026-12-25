@@ -16,17 +16,15 @@ var (
 	leafTarget = 32 << 10
 	// A merge that touches leaves of at most this size, or of directFactor times the
 	// size of the changes, goes straight into the base run.
-	directBytes int64 = 256 << 10
+	directBytes  int64 = 256 << 10
+	directFactor int64 = 8
 	// The second run may grow to the larger of this size and one part of the base.
 	minChanges int64 = 1 << 20
 	// window is how many leaves are in memory at once when a whole run is read.
 	window = 256
 )
 
-const (
-	directFactor = 8
-	changesPart  = 16
-)
+const changesPart = 16
 
 // table is one of the sorted maps, with all that its map pages say.
 type table struct {
