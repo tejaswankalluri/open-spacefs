@@ -126,7 +126,7 @@ var errContent = errors.New("localstate: damaged file")
 // ReadDrive reads DriveFile.
 func ReadDrive(dir string) (Drive, error) {
 	var d Drive
-	if err := read(dir, DriveFile, &d); err != nil {
+	if err := Read(dir, DriveFile, &d); err != nil {
 		return Drive{}, err
 	}
 	if d.Format > Format {
@@ -142,7 +142,7 @@ func ReadDrive(dir string) (Drive, error) {
 // admitted.
 func ReadAdmitted(dir string) (Admitted, error) {
 	var a Admitted
-	if err := read(dir, AdmittedFile, &a); err != nil {
+	if err := Read(dir, AdmittedFile, &a); err != nil {
 		return Admitted{}, err
 	}
 	if metalog.ID(a.LogID).IsZero() {
@@ -151,7 +151,9 @@ func ReadAdmitted(dir string) (Admitted, error) {
 	return a, nil
 }
 
-func read(dir, name string, into any) error {
+// Read reads one of the other small files. For DriveFile and AdmittedFile there are
+// ReadDrive and ReadAdmitted, which also look at what is in them.
+func Read(dir, name string, into any) error {
 	data, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		return err

@@ -152,3 +152,135 @@ func DamagedEntry(drive, path string, reason error) *Error {
 		Detail: reason.Error(),
 	}}
 }
+
+// Busy is for a drive whose registry entry another ospacefs has locked for long.
+func Busy(drive string) *Error {
+	return &Error{Message{
+		Code: "busy",
+		Text: fmt.Sprintf("Another ospacefs command is working on %q.", drive),
+		Next: "Try again in a moment.",
+	}}
+}
+
+// NoLocks is for a registry on a file system that cannot lock files.
+func NoLocks(path string, reason error) *Error {
+	return &Error{Message{
+		Code:   "no-locks",
+		Text:   fmt.Sprintf("ospacefs cannot lock the file %s. It needs that so that two commands do not disturb each other.", path),
+		Next:   "Some network file systems cannot do it. Set XDG_STATE_HOME to a folder on a disk of this computer, and keep it that way.",
+		Detail: reason.Error(),
+	}}
+}
+
+// FolderInUse is for a folder at which a drive cannot be mounted, because something else
+// is mounted there or because it has files.
+func FolderInUse(dir string, mounted bool) *Error {
+	m := Message{Code: "folder-in-use", Text: "There are files in the folder " + dir + ".", Next: "Mount the drive at another folder, with --at FOLDER."}
+	if mounted {
+		m.Text = "Something else is mounted at " + dir + "."
+	}
+	return &Error{m}
+}
+
+// NoMac is for all that needs a drive of the new format on a Mac.
+func NoMac(drive string) *Error {
+	return &Error{Message{
+		Code: "no-mac",
+		Text: "ospacefs cannot use drives of the new storage format on a Mac yet.",
+		Next: fmt.Sprintf("Use %q on a computer with Linux.", drive),
+	}}
+}
+
+// BadName is for the name of a new drive.
+func BadName(name string) *Error {
+	return &Error{Message{
+		Code: "bad-name",
+		Text: fmt.Sprintf("%q cannot be the name of a drive.", name),
+		Next: "Use up to 63 characters: a to z, 0 to 9, and - between them.",
+	}}
+}
+
+// NotYet is for a command of which this build has only a part.
+func NotYet(command string) *Error {
+	return &Error{Message{Code: "not-yet", Text: "This version of ospacefs cannot do this yet: " + command + "."}}
+}
+
+// OnlyNew is for a command that a drive of the old format does not have.
+func OnlyNew(command, drive string) *Error {
+	return &Error{Message{
+		Code: "old-format",
+		Text: fmt.Sprintf("%q is a drive of the old format, and %s works only with the new one.", drive, command),
+	}}
+}
+
+// MountedOld is for a new drive whose name is in use here.
+func MountedOld(drive string) *Error {
+	return &Error{Message{
+		Code: "mounted-old",
+		Text: fmt.Sprintf("%q is mounted on this computer in the old format.", drive),
+		Next: "Choose another name. Or wait until its files are uploaded, then unmount it: ospacefs unmount " + drive,
+	}}
+}
+
+// NoAnswer is for a daemon that broke off a call. Nobody knows what it has done.
+func NoAnswer(drive string, reason error) *Error {
+	return &Error{Message{
+		Code:   "no-answer",
+		Text:   fmt.Sprintf("The ospacefsd of %q does not answer. It may be saving changes, so it was left alone.", drive),
+		Next:   "Wait a few minutes, then run the same command again. If that does not help, look at: ospacefs logs " + drive,
+		Detail: reason.Error(),
+	}}
+}
+
+// Waiting says what is not uploaded. It returns "" if there is nothing.
+func Waiting(pending maybe.Int) string {
+	switch n, known := pending.Known(); {
+	case !known:
+		return "There may be changes on this computer that are not uploaded yet."
+	case n == 0:
+		return ""
+	case n == 1:
+		return "1 change is saved on this computer and not uploaded yet."
+	default:
+		return fmt.Sprintf("%d changes are saved on this computer and not uploaded yet.", n)
+	}
+}
+
+// NotUploaded is for a sync that did not end in time.
+func NotUploaded(drive string, pending maybe.Int, online bool) *Error {
+	m := Message{Code: "not-uploaded", Text: Waiting(pending), Next: "Leave the drive mounted, and run the same command again: ospacefs sync " + drive}
+	if !online {
+		m.Text = "The bucket cannot be reached. " + m.Text
+	}
+	return &Error{m}
+}
+
+// Unsent is for a drive that cannot be forgotten.
+func Unsent(drive string, pending maybe.Int) *Error {
+	if pending.None() { // the count is old, or there is something else
+		pending = maybe.Int{}
+	}
+	return &Error{Message{
+		Code: "unsent",
+		Text: Waiting(pending) + " So nothing was removed.",
+		Next: fmt.Sprintf("To upload them, mount the drive: ospacefs mount %s. Then run: ospacefs sync %s. If they can never be uploaded, put them aside: ospacefs forget %s --keep-copy", drive, drive, drive),
+	}}
+}
+
+// Created is what to say after a drive was made.
+func Created(drive string) string {
+	return fill(`"{drive}" is ready. It uses the new storage format.
+This format is new. Keep a copy of your files elsewhere. Macs cannot open it yet.
+
+`+databases+`
+
+Mount it with: ospacefs mount {drive}`, drive)
+}
+
+// Databases is what everybody has to know who uses a drive on two computers.
+func Databases(drive string) string { return fill(databases, drive) }
+
+const databases = `Programs with a database (mail programs, photo catalogues, accounting, password files,
+browser profiles, virtual machines): never open them on two computers at once. Close the
+program, run "ospacefs sync {drive}", wait for "Everything is uploaded", and only then open
+it on the other computer. Two open copies can damage the data of the program.`

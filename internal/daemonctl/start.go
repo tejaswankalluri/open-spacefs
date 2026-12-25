@@ -26,6 +26,12 @@ type MountOpts struct {
 	// Timeout is how long the daemon may take without a word. The default is
 	// control.Silence.
 	Timeout time.Duration
+	// Careful, if set, is asked before the MountPoint is touched, but not if the space
+	// has a daemon. True is for drives of the new format: never unmount anything from
+	// the MountPoint but the remains of a dead daemon.
+	Careful func() bool
+	// Folder is the ID of the folder of the drive, for Entry.Folder.
+	Folder string
 	// OnEvent, if set, is told what the daemon does and warns about.
 	OnEvent func(control.StartEvent)
 }
@@ -39,7 +45,13 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	if err := ScrubStale(); err != nil {
 		return nil, err
 	}
-	c, err := startNew(opts)
+	// Careful may ask the bucket or look at the MountPoint, which is not to be done with the
+	// lock, and not at all if there is a daemon: if that is stuck, so is every look.
+	if err := noDaemon(opts.Space); err != nil {
+		return nil, err
+	}
+	careful := opts.Careful != nil && opts.Careful()
+	c, err := startNew(ctx, opts, careful)
 	if err != nil {
 		return nil, err
 	}
@@ -62,10 +74,11 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	if err == nil {
 		return &c.entry, nil
 	}
-	if opts.OnEvent != nil {
-		opts.OnEvent(control.StartEvent{Progress: &control.Progress{Phase: control.PhaseStop}})
-	}
-	switch stopped := c.stop(); {
+	switch stopped := c.stop(func() {
+		if opts.OnEvent != nil {
+			opts.OnEvent(control.StartEvent{Progress: &control.Progress{Phase: control.PhaseStop}})
+		}
+	}); {
 	case !stopped: // the most important thing now, and err may be why
 		return nil, messages.StartNotStopped(opts.Space, c.entry.PID, err)
 	case err == errTimeout:
@@ -75,29 +88,39 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	return nil, err
 }
 
+// noDaemon returns an error if the space has a daemon, or may have one.
+func noDaemon(space string) error {
+	e, err := LoadEntry(space)
+	switch {
+	case err != nil:
+		return err
+	case e == nil || !e.Running():
+		return nil
+	case !e.wasReady():
+		return messages.NotReady(space, e.PID)
+	}
+	return fmt.Errorf("already mounted: space %q (pid %d at %s)", space, e.PID, e.MountPoint)
+}
+
 // startNew starts a daemon if there is none for the space, and enters it into the
 // registry, so that unmount finds it whatever happens later.
-func startNew(opts MountOpts) (*starting, error) {
-	unlock, err := lockEntry(opts.Space)
+func startNew(ctx context.Context, opts MountOpts, careful bool) (*starting, error) {
+	unlock, err := lockEntry(ctx, opts.Space)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	existing, err := LoadEntry(opts.Space)
-	if err != nil {
+	if err := noDaemon(opts.Space); err != nil {
 		return nil, err
-	}
-	if existing != nil && existing.Running() && !existing.wasReady() {
-		return nil, messages.NotReady(opts.Space, existing.PID)
-	}
-	if existing != nil && existing.Running() {
-		return nil, fmt.Errorf("already mounted: space %q (pid %d at %s)",
-			opts.Space, existing.PID, existing.MountPoint)
 	}
 	if err := deleteEntry(opts.Space); err != nil {
 		return nil, err
 	}
-	if err := PrepareMountPoint(opts.MountPoint); err != nil {
+	prepare := PrepareMountPoint
+	if careful {
+		prepare = prepareCarefully
+	}
+	if err := prepare(opts.MountPoint); err != nil {
 		return nil, err
 	}
 	c, err := start(opts)
@@ -106,7 +129,7 @@ func startNew(opts MountOpts) (*starting, error) {
 	}
 	if err := SaveEntry(&c.entry); err != nil {
 		unlock() // stopping can take a while
-		if !c.stop() {
+		if !c.stop(func() {}) {
 			err = messages.StartNotStopped(opts.Space, c.entry.PID, err)
 		}
 		return nil, err
@@ -174,7 +197,7 @@ func start(opts MountOpts) (*starting, error) {
 	c := &starting{
 		process: cmd.Process, ended: make(chan struct{}), events: make(chan control.StartEvent), logFrom: logFrom,
 		entry: Entry{
-			Space: opts.Space, PID: cmd.Process.Pid, MountPoint: opts.MountPoint,
+			Space: opts.Space, Folder: opts.Folder, PID: cmd.Process.Pid, MountPoint: opts.MountPoint,
 			AdminAddr: adminAddr, LogPath: logPath, StartedAt: time.Now().UTC(),
 		},
 	}
@@ -289,13 +312,19 @@ func isReady(client *http.Client, addr string) bool {
 }
 
 // stop tells the daemon to stop and reports whether it did. It is not killed: it may
-// be saving changes.
-func (c *starting) stop() bool {
+// be saving changes. If that is not done at once, stop calls slow.
+func (c *starting) stop(slow func()) bool {
 	_ = c.process.Signal(syscall.SIGTERM)
 	go func() { // it must not wait for a reader
 		for range c.events {
 		}
 	}()
+	select {
+	case <-c.ended:
+		return true
+	case <-time.After(300 * time.Millisecond):
+		slow()
+	}
 	select {
 	case <-c.ended:
 		return true

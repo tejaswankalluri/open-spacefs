@@ -63,6 +63,8 @@ var silent = map[string]string{
 	"collector.ErrBehind":  "the next sweep comes by itself",
 	"collector.ErrForShow": "a mistake in the program",
 
+	"localstate.ErrUnsent": "forget says it with the number of changes, see Unsent",
+
 	"wal.ErrClosed":   "only at the end",
 	"wal.ErrReleased": "a mistake in the program",
 
