@@ -107,7 +107,7 @@ func run() error {
 	host, _ := os.Hostname()
 	fs := fusefs.New(fusefs.Options{Logger: l})
 	d, err := drive.Open(ctx, drive.Config{
-		Backend: b, Space: *space, Host: host, Dir: *state, Logger: l, OnChange: fs.Changed,
+		Backend: b, Space: *space, Host: host, Dir: *state, Logger: l, OnChange: fs.Changed, Admit: admit,
 		OnEvent: func(e ingest.Event) {
 			l.Warn("a change went elsewhere", "kind", e.Kind.String(), "op", e.Op, "name", e.Name, "err", e.Err)
 		},
@@ -126,6 +126,19 @@ func run() error {
 	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	return errors.Join(err, d.Close(cctx))
+}
+
+// admit refuses a drive that was imported from an old one. Whoever mounts that has to
+// close the way back first, which this program does not do. After it was refused once
+// there is no way around: without Config.Offline, Open needs the network.
+func admit(ctx context.Context, v metalog.State) error {
+	return v.View(ctx, func(v metalog.View) error {
+		st, err := importer.StatusOf(v)
+		if err == nil && st != importer.NotStarted {
+			err = errors.New("this drive was moved from the old version, and trydrive must not change it")
+		}
+		return err
+	})
 }
 
 // makeSpace makes an empty drive if there is none. The fence comes first, so that no
