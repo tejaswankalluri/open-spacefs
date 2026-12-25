@@ -93,6 +93,57 @@ func TestNumberComesBack(t *testing.T) {
 	}
 }
 
+// TestFolderComesBack: the same with a folder that had entries, which is made, used
+// and removed again.
+func TestFolderComesBack(t *testing.T) {
+	b := store.NewMemory()
+	m := newMaker(t, b, 20)
+	d := m.mkdir(1, "d")
+	m.fileIn(d, "f")
+	m.commit()
+	_, _, err := Write(ctx, Store{b, testSpace}, WriteOptions{})
+	check(t, err)
+	at := metalog.Place{Parent: 1, Name: "d"}
+	mk := &metalog.CreateRecord{Inode: metalog.Inode{Ino: d, Parent: 1, Name: "d", Type: metalog.TypeDir}}
+	rm := &metalog.RemoveRecord{Ino: d, At: at}
+	m.add(&metalog.RemoveRecord{Ino: m.files[0].Ino, At: metalog.Place{Parent: d, Name: "f"}}, rm, mk)
+	m.add(rm, mk)
+	m.fileIn(d, "g")
+	m.commit()
+	_, _, err = Write(ctx, Store{b, testSpace}, WriteOptions{})
+	check(t, err)
+	// Not with a MemState, which counts the entries of such a folder wrong if all of
+	// this is in one segment.
+	dir := t.TempDir()
+	db := must[*nsdb.DB](t)(nsdb.Open(dir))
+	defer db.Close()
+	check(t, db.Init(ctx, m.pos.LogID))
+	for n := range m.pos.Seq {
+		check(t, db.Apply(ctx, readSegment(t, b, n+1)))
+	}
+	if readerDigest(t, openReader(t, b)) != dbDigest(t, db, dir) {
+		t.Error("the checkpoint differs from the log")
+	}
+}
+
+// TestOldListing: a listing that ran beside the request for ROOT is not used later.
+func TestOldListing(t *testing.T) {
+	w := memWorld(t, 13)
+	after := metalog.SegmentKey(testSpace, 1)
+	for _, ago := range []time.Duration{0, time.Hour} {
+		h := &heat{ctx: ctx, after: after}
+		l := &listing{start: time.Now().Add(-ago), done: make(chan struct{})}
+		close(l.done)
+		h.listing.Store(l)
+		x := &warm{Backend: w.b, space: testSpace}
+		x.heat.Store(h)
+		objs := must[[]store.ObjectInfo](t)(x.ListAfter(ctx, metalog.LogPrefix(testSpace), after, 1000))
+		if fresh := len(objs) > 0; fresh != (ago > 0) {
+			t.Errorf("%v ago: %d segments", ago, len(objs))
+		}
+	}
+}
+
 // sleeper stops the machine just before one of its requests, when no other is on
 // the way, and calls fn meanwhile.
 type sleeper struct {
@@ -863,7 +914,9 @@ func TestSecondLines(t *testing.T) {
 	for _, ino := range []uint64{5, 6} {
 		f.nodes[ino] = &node{now: &entry{Inode: metalog.Inode{Ino: ino, Parent: 1, Name: "same", Type: metalog.TypeDir}}}
 	}
-	wantErr(t, f.flush(ctx), ErrMismatch)
+	if err := f.flush(ctx); !errors.Is(err, ErrMismatch) || !strings.Contains(err.Error(), "two inodes") {
+		t.Errorf("two inodes with one name: %v", err)
+	}
 
 	// An object is shorter than it should be.
 	_, _, err = r.c.read(ctx, pack.Key(testSpace, r.at.Root.Pack), 0, r.packSize+1)
