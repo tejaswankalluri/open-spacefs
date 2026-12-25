@@ -27,6 +27,11 @@ import (
 // away, daemons are killed, and the drive is unmounted and mounted. After each minute both
 // upload everything, and each must have what the other has saved.
 //
+// The bucket is in a folder. Nothing in it is ever freed yet, so a long run writes more of
+// what it has written before, see freshBytes. In a run of three hours or more nobody kills or
+// unmounts the daemon of the second computer after the first hour: its memory in the last
+// hour is compared with that in the second one.
+//
 // SOAK_SEED repeats the choices of a run, though not its timing.
 func TestV3Soak(t *testing.T) {
 	limit, err := time.ParseDuration(os.Getenv("SOAK"))
@@ -39,8 +44,18 @@ func TestV3Soak(t *testing.T) {
 		must(t, err)
 	}
 	t.Logf("SOAK_SEED=%d", seed)
-	b := s3test.New(t, "")
+	dir, err := os.MkdirTemp("", "t616-bucket-")
+	must(t, err)
+	cleanLater(t, dir)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	b := s3test.New(t, dir) // in memory it would be too large
 	users := []*user{newUser(t, b, "one", seed), newUser(t, b, "two", seed+1)}
+	for _, u := range users {
+		u.share = min(1, freshBytes/float64(limit.Minutes()*bytesPerMinute))
+		u.limitCache(256 << 20)
+	}
+	long := limit >= 3*time.Hour
+	var memory []sample
 	users[0].run(0, []string{"create", testSpace})
 	for _, u := range users {
 		u.env = append(u.env, manyCheckpoints+"=1")
@@ -87,7 +102,10 @@ func TestV3Soak(t *testing.T) {
 				t.Fatalf("round %d: the computers have different files:\n%s", round, difference(first, second))
 			}
 		}
+		all := megabytes(dir)
+		t.Logf("%v round %d: bucket %d MB", time.Since(begin).Round(time.Second), round, all)
 		for _, u := range users {
+			clear(u.loose) // all of it is uploaded, so nothing can go back any more
 			own := map[string]string{}
 			for name, sum := range first {
 				if strings.HasPrefix(name, u.name+"/") {
@@ -100,15 +118,30 @@ func TestV3Soak(t *testing.T) {
 			if st := u.status(); len(st.NeedsYou) != 0 || !st.Online || !st.Pending.None() {
 				t.Errorf("round %d: %s: %+v", round, u.name, st)
 			}
-			mb, files := u.resources()
-			t.Logf("%v round %d, %s: %d files, %d steps, %d kills, %d mounts, %d reads without a network, %d MB, %d open files", time.Since(begin).Round(time.Second), round, u.name, len(u.files), u.steps, u.kills, u.mounts, u.unread, mb, files)
+			mb, files, cached := u.resources()
+			disk := megabytes(u.dir)
+			all += disk
+			t.Logf("%v round %d, %s: %d files, %d steps, %d kills, %d mounts, %d reads without a network, %d MB, %d open files and %d of the cache, disk %d MB", time.Since(begin).Round(time.Second), round, u.name, len(u.files), u.steps, u.kills, u.mounts, u.unread, mb, files, cached, disk)
 			if mb > 800 || files > 300 {
 				t.Errorf("round %d: %s uses too much", round, u.name)
 			}
+			if u == users[1] {
+				memory = append(memory, sample{time.Since(begin), mb})
+			}
+		}
+		if all > mostDisk {
+			t.Fatalf("round %d: %d MB on the disk", round, all)
+		}
+		users[1].calm = long && time.Since(begin) > time.Hour
+	}
+	if long {
+		second, last, bad := grown(memory)
+		t.Logf("memory of %s: %d MB in the second hour, %d MB in the last one", users[1].name, second, last)
+		if bad {
+			t.Errorf("the memory of a daemon grows")
 		}
 	}
-	counts := b.Counts()
-	t.Logf("requests: %v", counts)
+	t.Logf("requests: %v", b.Counts())
 	for _, u := range users {
 		u.unmount()
 		u.run(0, []string{"forget", testSpace}, "still in the bucket")
@@ -126,6 +159,90 @@ func TestV3Soak(t *testing.T) {
 		}
 	}
 	third.unmount()
+}
+
+const (
+	// freshBytes is about how much new content a run writes at most. The log and the
+	// checkpoints take about 3.3 MB more a minute, so 12 hours make a bucket of about 4 GB.
+	freshBytes = 3 << 29
+	mostDisk   = 7000 // MB, for all together
+	// bytesPerMinute is what both write if all of it is new.
+	bytesPerMinute = 40 << 20
+)
+
+type sample struct {
+	at time.Duration
+	mb int
+}
+
+// grown compares the average of the last hour with that of the second one.
+func grown(s []sample) (second, last int, bad bool) {
+	average := func(from, to time.Duration) int {
+		sum, n := 0, 0
+		for _, x := range s {
+			if x.at > from && x.at <= to {
+				sum += x.mb
+				n++
+			}
+		}
+		return sum / max(n, 1)
+	}
+	end := s[len(s)-1].at
+	second, last = average(time.Hour, 2*time.Hour), average(end-time.Hour, end)
+	return second, last, last > second*3/2+50
+}
+
+func TestGrown(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		mb   func(minute int) int
+		bad  bool
+	}{
+		{"even", func(int) int { return 100 }, false},
+		{"up and down", func(m int) int { return 60 + m*37%120 }, false},
+		{"much in the first hour", func(m int) int { return max(100, 700-10*m) }, false},
+		{"one high value at the end", func(m int) int { return 100 + m/719*600 }, false},
+		{"20 MB more each hour", func(m int) int { return 100 + m/3 }, true},
+	} {
+		var s []sample
+		for m := range 720 {
+			s = append(s, sample{time.Duration(m) * time.Minute, c.mb(m)})
+		}
+		if second, last, bad := grown(s); bad != c.bad {
+			t.Errorf("%s: %d and %d MB: %v", c.name, second, last, bad)
+		}
+	}
+}
+
+// megabytes is what the files in dir take.
+func megabytes(dir string) int64 {
+	var sum int64
+	_ = filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // it was deleted this moment
+		}
+		if e.IsDir() && e.Name() == "mnt" {
+			return fs.SkipDir
+		}
+		var st syscall.Stat_t
+		if syscall.Lstat(p, &st) == nil {
+			sum += st.Blocks * 512
+		}
+		return nil
+	})
+	return sum >> 20
+}
+
+// limitCache is for the next mount.
+func (u *user) limitCache(bytes int64) {
+	path := filepath.Join(u.dir, "config.yaml")
+	data, err := os.ReadFile(path)
+	must(u.t, err)
+	now := strings.Replace(string(data), "cache: {", fmt.Sprintf("cache: {budget_bytes: %d, ", bytes), 1)
+	if now == string(data) {
+		u.t.Fatalf("no cache in %s", data)
+	}
+	must(u.t, os.WriteFile(path, []byte(now), 0o600))
 }
 
 // outage knows when the network was away.
@@ -171,7 +288,12 @@ type user struct {
 	// killed, since no fsync has confirmed them: all that they have been, "" for not there.
 	loose                map[string][]string
 	steps, kills, mounts int
-	unread               int // reads that failed while the network was away
+	unread               int  // reads that failed while the network was away
+	calm                 bool // nobody kills or unmounts the daemon
+	// share is how much of the content is new. The rest is from earlier contents, of which
+	// the seeds are in old.
+	share float64
+	old   []uint64
 }
 
 func newUser(t *testing.T, b *s3test.Server, name string, seed uint64) *user {
@@ -186,7 +308,7 @@ func hash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data))[:1
 func (u *user) work(end time.Time) {
 	disturb := time.Now().Add(time.Duration(10+u.rnd.IntN(20)) * time.Second)
 	for time.Now().Before(end) && !u.t.Failed() {
-		if time.Now().After(disturb) {
+		if !u.calm && time.Now().After(disturb) {
 			disturb = time.Now().Add(time.Duration(10+u.rnd.IntN(25)) * time.Second)
 			if u.rnd.IntN(3) > 0 {
 				u.kill()
@@ -251,13 +373,23 @@ func (u *user) change(name, sum string) {
 }
 
 func (u *user) content() []byte {
-	n := u.rnd.IntN(16 << 10)
-	if u.rnd.IntN(50) == 0 {
-		n = u.rnd.IntN(2 << 20)
+	var seed uint64
+	if len(u.old) < 200 || u.rnd.Float64() < u.share {
+		seed = u.rnd.Uint64()
+		if u.old = append(u.old, seed); len(u.old) > 2000 {
+			u.old = slices.Clone(u.old[1000:])
+		}
+	} else {
+		seed = u.old[u.rnd.IntN(len(u.old))]
+	}
+	rnd := rand.New(rand.NewPCG(seed, 2))
+	n := rnd.IntN(16 << 10)
+	if rnd.IntN(50) == 0 {
+		n = rnd.IntN(2 << 20)
 	}
 	data := make([]byte, n)
 	for i := range data {
-		data[i] = byte(u.rnd.Uint32())
+		data[i] = byte(rnd.Uint32())
 	}
 	return data
 }
@@ -376,8 +508,9 @@ func difference(a, b map[string]string) string {
 	return fmt.Sprintf("%s%d differences", out.String(), n)
 }
 
-// resources are the memory and the open files of the daemon.
-func (u *user) resources() (mb, files int) {
+// resources are the memory and the open files of the daemon. Those of the cache are counted
+// apart: each start leaves a few small ones, and only the budget of the cache ends them (T6-D38).
+func (u *user) resources() (mb, files, cached int) {
 	pid := u.entry().PID
 	data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	for line := range strings.Lines(string(data)) {
@@ -385,6 +518,13 @@ func (u *user) resources() (mb, files int) {
 			_, _ = fmt.Sscan(rest, &mb)
 		}
 	}
-	fds, _ := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-	return mb / 1024, len(fds)
+	fds, _ := filepath.Glob(fmt.Sprintf("/proc/%d/fd/*", pid))
+	for _, fd := range fds {
+		if to, _ := os.Readlink(fd); strings.HasPrefix(to, u.dir+"/cache/") {
+			cached++
+		} else {
+			files++
+		}
+	}
+	return mb / 1024, files, cached
 }

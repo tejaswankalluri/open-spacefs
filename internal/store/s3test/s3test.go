@@ -332,9 +332,18 @@ func (s *Server) put(r *http.Request, key string, c settings) func(http.Response
 func (s *Server) get(r *http.Request, key string, c settings) func(http.ResponseWriter) {
 	s.mu.Lock()
 	o, ok := s.objects.get(key)
+	var stored content
+	var err error
+	if ok && r.Method == http.MethodGet {
+		stored, err = o.open()
+	}
 	s.mu.Unlock()
 	if !ok {
 		return refuse(http.StatusNotFound, "NoSuchKey")
+	}
+	if err != nil {
+		s.t.Errorf("s3test: get %s: %v", key, err)
+		return refuse(http.StatusInternalServerError, "InternalError")
 	}
 	size := o.Size
 	first, last, status := int64(0), size-1, http.StatusOK
@@ -345,6 +354,7 @@ func (s *Server) get(r *http.Request, key string, c settings) func(http.Response
 			last, _ = strconv.ParseInt(hi, 10, 64)
 		}
 		if first >= size || c.strict && last >= size {
+			stored.close()
 			return refuse(http.StatusRequestedRangeNotSatisfiable, "InvalidRange")
 		}
 		last = min(last, size-1)
@@ -352,10 +362,9 @@ func (s *Server) get(r *http.Request, key string, c settings) func(http.Response
 	}
 	var data []byte
 	if r.Method == http.MethodGet {
-		var err error
-		if data, err = o.read(first, last-first+1); err != nil {
-			// Its file was replaced or deleted this moment.
-			return refuse(http.StatusServiceUnavailable, "SlowDown")
+		if data, err = stored.read(first, last-first+1); err != nil {
+			s.t.Errorf("s3test: get %s: %v", key, err)
+			return refuse(http.StatusInternalServerError, "InternalError")
 		}
 	}
 	return func(w http.ResponseWriter) {

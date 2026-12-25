@@ -162,7 +162,7 @@ func (d *daemon) answer(c net.Conn) {
 	r := &replies{conn: c}
 	if err != nil {
 		if errors.Is(err, control.ErrRequest) {
-			r.fail(messages.OtherVersion(d.Space))
+			_ = r.fail(messages.OtherVersion(d.Space))
 		}
 		return
 	}
@@ -181,7 +181,7 @@ func (d *daemon) answer(c net.Conn) {
 	case control.CallStop:
 		d.stop(r, req.Wait)
 	default:
-		r.fail(messages.NotYet(req.Call))
+		_ = r.fail(messages.NotYet(req.Call))
 	}
 }
 
@@ -192,13 +192,15 @@ type replies struct {
 	said control.Progress
 }
 
-func (r *replies) send(re control.Reply) {
+func (r *replies) send(re control.Reply) error {
 	r.last = time.Now()
 	_ = r.conn.SetWriteDeadline(r.last.Add(10 * time.Second))
-	_ = json.NewEncoder(r.conn).Encode(re)
+	return json.NewEncoder(r.conn).Encode(re)
 }
 
-func (r *replies) fail(e *messages.Error) { r.send(control.Reply{Error: &e.Message, End: true}) }
+func (r *replies) fail(e *messages.Error) error {
+	return r.send(control.Reply{Error: &e.Message, End: true})
+}
 
 func (r *replies) end(st control.Status) {
 	data, err := json.Marshal(st)
@@ -206,7 +208,7 @@ func (r *replies) end(st control.Status) {
 		st.Details = nil
 		data, _ = json.Marshal(st)
 	}
-	r.send(control.Reply{Result: data, End: true})
+	_ = r.send(control.Reply{Result: data, End: true})
 }
 
 // progress says something if there is news, or if it is time for a sign of life.
@@ -214,9 +216,9 @@ func (r *replies) progress(p control.Progress) {
 	switch {
 	case p != r.said:
 		r.said = p
-		r.send(control.Reply{Progress: &p})
+		_ = r.send(control.Reply{Progress: &p})
 	case time.Since(r.last) >= control.Heartbeat:
-		r.send(control.Reply{})
+		_ = r.send(control.Reply{})
 	}
 }
 
@@ -224,6 +226,7 @@ func (r *replies) progress(p control.Progress) {
 func (d *daemon) sync(ctx context.Context, r *replies, wait time.Duration) {
 	ctx, cancel := context.WithTimeout(ctx, min(wait, maxWait))
 	defer cancel()
+	told := d.told()
 	done := make(chan error, 1)
 	go func() {
 		if err := d.handOver(ctx); err != nil {
@@ -238,8 +241,10 @@ func (d *daemon) sync(ctx context.Context, r *replies, wait time.Duration) {
 	for {
 		select {
 		case err := <-done:
-			if n := d.notSaved(); len(n) > 0 {
-				r.fail(messages.SomeNotSaved(d.Space, n))
+			if n, last := d.notSaved(told); len(n) > 0 {
+				if r.fail(messages.SomeNotSaved(d.Space, n)) == nil {
+					d.tell(last)
+				}
 				return
 			}
 			st := d.status()
@@ -276,7 +281,7 @@ func (d *daemon) stop(r *replies, wait time.Duration) {
 		case stops <- c:
 			stops = nil
 		case no := <-c.refused:
-			r.fail(no)
+			_ = r.fail(no)
 			return
 		case <-d.ended: // whoever has asked for it
 			r.end(d.final)

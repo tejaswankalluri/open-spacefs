@@ -603,13 +603,45 @@ func TestCheckConditionalWritesRefusesSpaceData(t *testing.T) {
 	}
 }
 
+// No PUT may land after the DELETE of its key: a real bucket could not prevent that either.
+// So the check is cancelled when both keys are there and every PUT that the server has begun
+// is done. One that comes later has not arrived.
 func TestCheckConditionalWritesCleansUpAfterCancel(t *testing.T) {
 	f := newFakeS3(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	var puts atomic.Int64
-	f.Before = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
-		if r.Method == http.MethodPut && puts.Add(1) == 2 {
+	var mu sync.Mutex
+	idle := sync.NewCond(&mu)
+	begun, over := 0, false
+	f.Before = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+		if r.Method != http.MethodPut {
+			return false
+		}
+		mu.Lock()
+		late := over
+		if !late {
+			begun++
+		}
+		mu.Unlock()
+		if late {
+			<-ctx.Done()
+			s3test.Drop(w)
+		}
+		return false
+	}
+	f.After = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
+		if r.Method != http.MethodPut {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		begun--
+		idle.Broadcast()
+		if !over && len(f.Keys("")) == 2 {
+			over = true
+			for begun > 0 {
+				idle.Wait()
+			}
 			cancel()
 		}
 		return false
@@ -618,8 +650,8 @@ func TestCheckConditionalWritesCleansUpAfterCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConditionalWritesUnsupported) {
 		t.Fatalf("err = %v, want context.Canceled and no verdict", err)
 	}
-	if n := len(f.Keys("")); n != 0 {
-		t.Fatalf("left %d objects behind", n)
+	if keys := f.Keys(""); len(keys) != 0 {
+		t.Fatalf("left behind: %v", keys)
 	}
 }
 
