@@ -70,7 +70,7 @@ func TestNewDrive(t *testing.T) {
 				NeedsYou: []messages.Message{{Text: "1 change cannot be uploaded.", Next: "See it."}},
 				Events:   []control.Event{{Path: "Notes.txt", Message: messages.Message{Text: "Changed twice."}}},
 				Stored:   &control.Stored{Bytes: maybe.Exactly(int64(3_100_000_000))},
-				Details:  map[string]any{"segment": 7},
+				Details:  map[string]any{"segment": 7, "bytes": 8560524},
 			}),
 			control.CallSync: result(control.Status{Pending: maybe.Exactly(3)}),
 			control.CallStop: append([]control.Reply{left(12)}, result(control.Status{Pending: maybe.Exactly(0)})...),
@@ -87,7 +87,7 @@ func TestNewDrive(t *testing.T) {
 		"Not checked yet", "Notes.txt: Changed twice.", "3.1 GB"); strings.Contains(text, "segment") {
 		t.Error("technical values for everybody")
 	}
-	w.run(ExitOK, []string{"status", "--details"}, "segment: 7")
+	w.run(ExitOK, []string{"status", "--details"}, "segment: 7", "bytes: 8560524")
 	var out struct {
 		Mounts []struct{ Status control.Status }
 	}
@@ -249,7 +249,9 @@ func TestCrash(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	w.run(ExitOK, []string{"status"}, "ospacefsd has ended", "photos  not mounted. There may be changes")
+	if text := w.run(ExitOK, []string{"status"}, "ospacefsd has ended. There may be changes", "ospacefs mount photos"); strings.Contains(text, "photos  not mounted") {
+		t.Errorf("two entries for one drive: %s", text)
+	}
 	w.run(ExitNotMounted, []string{"sync", "photos"}, "not mounted")
 	w.run(ExitOK, []string{"unmount", "photos"}, "unmounted photos", "There may be changes")
 	if text := w.run(ExitOK, []string{"status"}, "There may be changes"); strings.Contains(text, "has ended") {
@@ -319,7 +321,7 @@ func TestCreate(t *testing.T) {
 	}{
 		{name: "new", before: spaces.Info{Kind: spaces.None}, after: fresh, made: true, says: `"photos" is ready`},
 		{name: "go on", before: spaces.Info{Kind: spaces.Begun}, after: fresh, made: true, says: `"photos" is ready`},
-		{name: "again", before: fresh, says: `"photos" is ready`},
+		{name: "again", before: fresh, says: "Nothing was saved in it yet"},
 		{name: "there", before: spaces.Info{Kind: spaces.V3}, code: ExitRuntime, says: "already"},
 		{name: "old", before: spaces.Info{Kind: spaces.Old}, code: ExitRuntime, says: "old format"},
 		{name: "gone", before: spaces.Info{Kind: spaces.Gone}, code: ExitRuntime, says: "Check the settings first"},
@@ -338,7 +340,7 @@ func TestCreate(t *testing.T) {
 				return c.after, c.createErr
 			}
 			text := w.run(c.code, []string{"create", "photos"}, c.says)
-			if made != c.made || strings.Contains(text, "is ready") != (c.code == ExitOK) {
+			if made != c.made || strings.Contains(text, "is ready") != (c.code == ExitOK && c.made) {
 				t.Errorf("made %v, want %v: %s", made, c.made, text)
 			}
 		})

@@ -29,6 +29,8 @@ type statusRow struct {
 
 	Format string          `json:"format,omitempty"`
 	Status *control.Status `json:"status,omitempty"` // only of the new format
+
+	folder string // of the entry
 }
 
 func (c *StatusCmd) Run(ctx *Context) error {
@@ -59,6 +61,7 @@ func (c *StatusCmd) Run(ctx *Context) error {
 			AdminAddr:  e.AdminAddr,
 			LogPath:    e.LogPath,
 			Format:     e.Format,
+			folder:     e.Folder,
 		}
 		if alive && e.Socket != "" {
 			row.ask(&e)
@@ -105,7 +108,13 @@ func (c *StatusCmd) Run(ctx *Context) error {
 			continue
 		}
 		if r.Format == daemonctl.FormatNew {
-			c.printNew(ctx, r)
+			// One that has ended may have left changes. That is one drive, so one entry.
+			var left *waitingRow
+			if i := slices.IndexFunc(waiting, func(w waitingRow) bool { return w.Space == r.Space && w.Folder == r.folder && !w.other }); i >= 0 && !*r.Alive {
+				w := waiting[i]
+				left, waiting = &w, slices.Delete(waiting, i, i+1)
+			}
+			c.printNew(ctx, r, left)
 			continue
 		}
 		alive := "dead"

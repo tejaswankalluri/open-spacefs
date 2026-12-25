@@ -84,6 +84,17 @@ func TestPrepareCarefully(t *testing.T) {
 	if err := prepareCarefully(dir); !errors.As(err, &e) || e.Code != "folder-in-use" {
 		t.Errorf("a mount that hangs: %v", err)
 	}
+	fakeSystem(t)
+	hangs := &Entry{Space: "photos", MountPoint: dir, PID: 1 << 30, ProcStart: "1", Format: FormatNew}
+	if err := SaveEntry(hangs); err != nil {
+		t.Fatal(err)
+	}
+	if err := hangs.CleanUp(); !errors.Is(err, errSilent) {
+		t.Errorf("a mount that hangs is said to be gone: %v", err)
+	}
+	if left, err := LoadEntry("photos"); left == nil {
+		t.Errorf("the entry of a mount that is still there is gone, %v", err)
+	}
 
 	mountInfo = filepath.Join(t.TempDir(), "none")
 	if err := prepareCarefully(t.TempDir()); err == nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -90,15 +91,18 @@ func inUse(ents []daemonctl.Entry, f localstate.Folder) (mounted, other bool) {
 	return false, other
 }
 
-// printNew shows a drive of the new format. What the daemon does not say is shown as not
-// known, and never left out.
-func (c *StatusCmd) printNew(ctx *Context, r statusRow) {
+// printNew shows a drive of the new format. left is what a daemon that has ended may have
+// left. If it matters that something is not known, it says so.
+func (c *StatusCmd) printNew(ctx *Context, r statusRow, left *waitingRow) {
 	ctx.println("%s  %s  new format", r.Space, r.MountPoint)
 	st := r.Status
 	switch {
 	case !*r.Alive:
-		// If there may be changes, there is another line for them.
-		ctx.println("  Its ospacefsd has ended. To mount it again: ospacefs mount %s", r.Space)
+		text := "Its ospacefsd has ended."
+		if left != nil {
+			text += " " + messages.Waiting(left.Pending)
+		}
+		ctx.println("  %s To mount it again: ospacefs mount %s", text, r.Space)
 		return
 	case st == nil:
 		ctx.println("  Its ospacefsd does not answer: %s", r.Error)
@@ -128,14 +132,20 @@ func (c *StatusCmd) printNew(ctx *Context, r statusRow) {
 	}
 	if bytes, known := storedBytes(st); known {
 		ctx.println("  Storage: %.1f GB, seen %s", float64(bytes)/1e9, st.Stored.At.Local().Format("2 Jan 15:04"))
-	} else {
-		ctx.println("  Storage: not known yet")
 	}
 	if c.Details {
 		for _, k := range slices.Sorted(maps.Keys(st.Details)) {
-			ctx.println("    %s: %v", k, st.Details[k])
+			ctx.println("    %s: %s", k, value(st.Details[k]))
 		}
 	}
+}
+
+// value writes numbers in full. JSON has made a float64 of each.
+func value(v any) string {
+	if f, ok := v.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return fmt.Sprint(v)
 }
 
 func storedBytes(st *control.Status) (int64, bool) {

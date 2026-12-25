@@ -172,7 +172,7 @@ func TestV3UnmountedByOthers(t *testing.T) {
 	if c.has("unsent") {
 		t.Error("not everything is uploaded")
 	}
-	c.run(0, []string{"unmount", testSpace}, "unmounted", "There may be changes")
+	c.run(0, []string{"unmount", testSpace}, "unmounted", "Everything is uploaded.")
 }
 
 // After SIGKILL the dead mount goes away, and what was saved is there.
@@ -187,6 +187,69 @@ func TestV3Killed(t *testing.T) {
 	c.mount()
 	c.want("a", []byte("a"))
 	c.unmount()
+}
+
+// After a crash all commands say the same, and what they advise works. The kernel knows the
+// whole tree here, so it could answer without the daemon.
+func TestV3AdviceAfterCrash(t *testing.T) {
+	mounted := func(c *computer) bool {
+		data, err := os.ReadFile("/proc/self/mountinfo")
+		must(t, err)
+		return strings.Contains(string(data), " "+c.mnt+" ")
+	}
+	for _, how := range []string{"mount again", "unmount FOLDER", "unmount NAME"} {
+		t.Run(how, func(t *testing.T) {
+			_, c := newMounted(t)
+			must(t, os.Mkdir(c.path("d"), 0o755))
+			for i := range 30 {
+				must(t, write(c.path(fmt.Sprintf("d/%d", i)), noise(1000+i), true))
+			}
+			must(t, os.Rename(c.path("d/1"), c.path("moved")))
+			must(t, os.Remove(c.path("d/2")))
+			for range 2 {
+				if out, err := exec.Command("ls", "-lR", c.mnt).CombinedOutput(); err != nil {
+					t.Fatalf("%v %s", err, out)
+				}
+			}
+			must(t, syscall.Kill(c.entry().PID, syscall.SIGKILL))
+			c.wantEnd(5 * time.Second)
+			if !mounted(c) {
+				t.Fatal("no dead mount, so this tests nothing")
+			}
+			if text := c.run(0, []string{"status"}, "has ended", "ospacefs mount "+testSpace); strings.Contains(text, "not mounted.") {
+				t.Errorf("two entries: %s", text)
+			}
+			switch how {
+			case "unmount FOLDER":
+				c.run(0, []string{"unmount", c.mnt}, "unmounted")
+			case "unmount NAME":
+				c.run(0, []string{"unmount", testSpace}, "unmounted")
+			}
+			if how != "mount again" && mounted(c) {
+				t.Error("it says unmounted, and the dead mount is still there")
+			}
+			c.mount()
+			c.want("moved", noise(1001))
+			c.want("d/3", noise(1003))
+			c.run(0, []string{"sync", testSpace}, "Everything is uploaded.")
+			c.unmount()
+			c.run(0, []string{"status"}, "no mounts")
+			c.run(0, []string{"forget", testSpace}, "still in the bucket")
+		})
+	}
+}
+
+func TestV3CreateAgain(t *testing.T) {
+	b := s3test.New(t, "")
+	c := newComputer(t, b)
+	c.run(0, []string{"create", testSpace}, "is ready")
+	if text := c.run(0, []string{"create", testSpace}, "already, so none was made", "Nothing was saved in it yet", "ospacefs mount "+testSpace); strings.Contains(text, "is ready") {
+		t.Error(text)
+	}
+	c.mount()
+	must(t, write(c.path("a"), []byte("a"), false))
+	c.unmount()
+	c.run(1, []string{"create", testSpace}, "already", "ospacefs mount "+testSpace)
 }
 
 // The daemon can be reached although the ospacefs that has started it was killed.

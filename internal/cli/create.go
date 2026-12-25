@@ -66,7 +66,8 @@ func (c *CreateCmd) Run(ctx *Context) error {
 	if no := messages.ForKind(info, true); no != nil {
 		return no
 	}
-	if info.Kind != spaces.V3 {
+	there := info.Kind == spaces.V3
+	if !there {
 		if info, err = parts.create(run, b, c.Drive); err != nil {
 			return explained(err, about)
 		}
@@ -77,9 +78,15 @@ func (c *CreateCmd) Run(ctx *Context) error {
 			return messages.ForKind(spaces.Info{Name: c.Drive, Kind: spaces.Begun}, false)
 		}
 	}
-	if ctx.JSON {
+	switch {
+	case ctx.JSON && there:
+		return ctx.printJSON(map[string]string{"exists": c.Drive})
+	case ctx.JSON:
 		return ctx.printJSON(map[string]string{"created": c.Drive})
+	case there: // perhaps from a create whose answer was lost, so this is no failure
+		ctx.println("%s", messages.ExistsEmpty(c.Drive))
+	default:
+		ctx.println("%s", messages.Created(c.Drive))
 	}
-	ctx.println("%s", messages.Created(c.Drive))
 	return nil
 }

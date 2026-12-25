@@ -258,16 +258,26 @@ func Unsent(drive string, pending maybe.Int) *Error {
 func Created(drive string) string {
 	return fill(`"{drive}" is ready. It uses the new storage format.
 
-This format is new. Keep a copy of your files elsewhere. What does not work yet:
+`+limits, drive)
+}
+
+// ExistsEmpty is for a drive that somebody has made before, and that was never used.
+func ExistsEmpty(drive string) string {
+	return fill(`There is a drive with the name "{drive}" already, so none was made. Nothing was saved in it yet.
+It uses the new storage format.
+
+`+limits, drive)
+}
+
+const limits = `This format is new. Keep a copy of your files elsewhere. What does not work yet:
 - Macs cannot open the drive. It needs Linux.
 - Files that you delete still take up space in the bucket.
 - Never copy the folder ~/.local/state/open-spacefs to another computer. Each computer
   makes its own when it mounts the drive.
 
-`+databases+`
+` + databases + `
 
-Mount it with: ospacefs mount {drive}`, drive)
-}
+Mount it with: ospacefs mount {drive}`
 
 // Databases is what everybody has to know who uses a drive on two computers.
 func Databases(drive string) string { return fill(databases, drive) }

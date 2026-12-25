@@ -56,8 +56,8 @@ func (e *Entry) CleanUp() error {
 	}
 	return e.remove(func() error {
 		err := clearDead(e.MountPoint)
-		if errors.As(err, new(*messages.Error)) { // a mount of somebody else is no reason to keep the entry
-			return nil
+		if errors.As(err, new(*messages.Error)) && !errors.Is(err, errSilent) {
+			return nil // a mount of somebody else is no reason to keep the entry
 		}
 		return err
 	})
@@ -81,6 +81,10 @@ func prepareCarefully(dir string) error {
 	return nil
 }
 
+// errSilent: there is a mount of an ospacefs, and it is neither dead nor does it answer. So
+// it may be the one that should go.
+var errSilent = errors.New("the mount does not answer")
+
 // clearDead unmounts what a dead daemon has left at dir. Anything else that is mounted
 // there is an error.
 func clearDead(dir string) error {
@@ -88,8 +92,14 @@ func clearDead(dir string) error {
 	if err != nil || !mounted {
 		return err
 	}
-	if !ours || !errors.Is(statMount(dir), syscall.ENOTCONN) {
+	if !ours {
 		return messages.FolderInUse(dir, true)
+	}
+	switch err := statMount(dir); {
+	case err == nil: // the daemon of this one is alive
+		return messages.FolderInUse(dir, true)
+	case !errors.Is(err, syscall.ENOTCONN):
+		return fmt.Errorf("%w\n%w: %w", messages.FolderInUse(dir, true), errSilent, err)
 	}
 	_ = ForceUnmount(dir)
 	if _, mounted, err = mountedAt(dir); err == nil && mounted {

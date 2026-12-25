@@ -10,6 +10,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
@@ -78,7 +79,33 @@ func (c *UnmountCmd) unmountNew(ctx *Context, e *daemonctl.Entry) error {
 	if err := e.CleanUp(); err != nil {
 		return err
 	}
+	if _, known := st.Pending.Known(); !known { // it has ended by itself, and has left a note
+		if f, ok := folderOf(e); ok {
+			st.Pending = lastStatus(f).Pending
+			if f.Unsent == maybe.No {
+				st.Pending = maybe.Exactly(0)
+			}
+		}
+	}
 	return c.unmounted(ctx, e, st)
+}
+
+// folderOf returns the folder that a daemon of the new format works with.
+func folderOf(e *daemonctl.Entry) (localstate.Folder, bool) {
+	state, err := daemonctl.StateDir()
+	if err != nil {
+		return localstate.Folder{}, false
+	}
+	folders, err := localstate.List(state)
+	if err != nil {
+		return localstate.Folder{}, false
+	}
+	for _, f := range folders {
+		if f.Space == e.Space && f.ID() == e.Folder {
+			return f, true
+		}
+	}
+	return localstate.Folder{}, false
 }
 
 // unmounted says what is left.
