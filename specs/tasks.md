@@ -767,10 +767,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   and a GET that a reader waits for is repeated until `ReadTimeout`. Soak with network cuts: no
   failed read in 8 minutes, before 370 in 20 minutes.
 - [ ] T6-D37 Follow-ups for the daemon of v3 from its review (none loses data in normal use):
-  1. Two `sync` at the same time: only one names the files that were not saved, the other can say
-     "Everything is uploaded."
+  1. → **Done 2026-12-25** (81dc408): each of two `sync` at the same time names every file that nobody
+     had been told of when it began. Gap: `ospacefs` dies after the answer and before it prints it.
   2. `mount` of an unknown name makes a drive of the old format. Say "run `ospacefs create` first"
-     instead, once v3 has replaced it.
+     instead, in T6-18.
   3. Drive also visible through a bind mount: a daemon that hangs after a kill is not freed.
   4. `/debug/pprof` can be read by other users of the computer (no secrets found).
   5. After a failed mount the text can speak of changes that may not be uploaded, with none left;
@@ -779,9 +779,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      by statfs only, planted mistakes for the new code, CRASH_FULL=1, a disk that is really full,
      kernels before 6.15. Delete trydrive when nothing uses it.
   7. The review findings under T6-16 that can wait.
-  8. The soak keeps the bucket in memory, about 65 MB more each minute, so one run cannot last
-     longer than about an hour. For the 12-hour soak s3test needs a bucket on disk. In the night of
-     2026-12-25 it runs in pieces of 40 minutes, each with a new seed.
+  8. → **Done 2026-12-25** (f126c61, db682b8): the bucket is on disk, about 4 GB in 12 hours. From
+     3 hours on it compares the memory of one daemon in the last hour with the second. First 12-hour
+     run: begun 2026-12-25 23:45. It does not see a leak below about 8 MB an hour, and only logs the
+     open cache files, 2 to 3 more with each start (T6-D38).
 - [ ] T6-D38 Follow-ups for the fast reading (T6-D33) from its review, none loses data:
   1. The short last chunk of a large file counts as a small file: reading the start and end of
      60 photos of 3 MB fetched 220 MB instead of 65 MB, with 72 requests instead of 120.
