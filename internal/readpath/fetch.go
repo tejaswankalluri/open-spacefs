@@ -33,6 +33,7 @@ type chunk struct {
 	urgent   bool // a reader waited for it or used it
 	inserted bool // offered to the cache
 	marked   bool // the cache was told that the chunk was read
+	cached   bool // the data is from the cache
 }
 
 // fetch is a group of chunks on their way: first while their places are looked
@@ -172,6 +173,9 @@ func (r *Fetcher) finish(c *chunk, data []byte, err error) {
 		if r.ctx.Err() == nil {
 			r.stats.Failed++
 		}
+		return
+	}
+	if c.cached {
 		return
 	}
 	r.stats.BytesWanted += int64(len(data))
