@@ -14,9 +14,10 @@ import (
 // oldestFormat is the oldest that this build can read.
 //
 //	1  the first; folders without a file with the number are of this
+//	2  done and intent records of ingest carry the ID of the write log
 const (
-	stateFormat  = 1
-	oldestFormat = 1
+	stateFormat  = 2
+	oldestFormat = 2
 )
 
 const (

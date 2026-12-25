@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -12,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 )
 
 func TestFormat(t *testing.T) {
@@ -19,25 +22,46 @@ func TestFormat(t *testing.T) {
 	m := boot(t, c)
 	ok(t, m.put("a", "a"))
 	m.halt(time.Second)
-	file := filepath.Join(c.Dir, formatFile)
-	set := func(s string) { ok(t, os.WriteFile(file, []byte(s), 0o600)) }
-	set(formatPrefix + "99\n")
-	for _, s := range []string{formatPrefix + "99\n", "", "junk"} {
-		set(s)
-		if _, err := Open(bg, c); !errors.Is(err, ErrOtherVersion) {
-			t.Fatalf("%q: %v", s, err)
-		}
-	}
-	ok(t, os.Remove(file)) // as the first build left it
-	if err := checkFormat(c.Dir, 2, 2); !errors.Is(err, ErrOtherVersion) || !strings.Contains(err.Error(), "until all is uploaded") {
-		t.Fatalf("too old: %v", err)
-	}
 	m = boot(t, c)
 	eq(t, "a", m.mustGet("a"), "a")
-	if err := checkFormat(c.Dir, 2, 2); !errors.Is(err, ErrOtherVersion) {
-		t.Fatalf("too old, with a mark: %v", err)
+	m.halt(time.Second)
+
+	file := filepath.Join(c.Dir, formatFile)
+	all := func() string {
+		var s strings.Builder
+		ok(t, filepath.WalkDir(c.Dir, func(p string, e os.DirEntry, err error) error {
+			if err != nil || e.IsDir() {
+				return err
+			}
+			b, err := os.ReadFile(p)
+			i, _ := e.Info()
+			fmt.Fprintf(&s, "%s %v %x\n", p, i.ModTime(), sha256.Sum256(b))
+			return err
+		}))
+		return s.String()
 	}
-	ok(t, checkFormat(t.TempDir(), 2, 2))
+	for _, x := range []struct{ mark, says string }{
+		{formatPrefix + "99\n", "use a newer build"},
+		{"", "not readable"},
+		{"junk", "not readable"},
+		{formatPrefix + "1\n", "until all is uploaded"},
+		{"none", "until all is uploaded"}, // as the first build left it
+	} {
+		if x.mark == "none" {
+			ok(t, os.Remove(file))
+		} else {
+			ok(t, os.WriteFile(file, []byte(x.mark), 0o600))
+		}
+		before := all()
+		_, err := Open(bg, c)
+		if !errors.Is(err, ErrOtherVersion) || !strings.Contains(err.Error(), c.Dir) || !strings.Contains(err.Error(), x.says) {
+			t.Fatalf("%q: %v", x.mark, err)
+		}
+		if all() != before {
+			t.Fatalf("%q: the folder was changed", x.mark)
+		}
+	}
+	ok(t, checkFormat(t.TempDir(), 3, 3))
 }
 
 // TestNothingLost lets machines append words to the same files, make them, and move
@@ -190,54 +214,130 @@ func TestNothingLost(t *testing.T) {
 	}
 }
 
-// TestWriteOverUnseen shows what happens to a program that has read a file, does
-// not notice that another machine saves a new version, and writes. Today its write
-// is put on top of the new version. It should become a conflict copy that is based
-// on what the program has read, unless it has read something since.
+// TestWriteOverUnseen has a program that has read a file, does not notice that
+// another machine saves a new version, and writes. Its write must become a conflict
+// copy that is based on what it has read, unless it has read something since.
 func TestWriteOverUnseen(t *testing.T) {
-	t.Skip("needs ingest.OpenBase, see the package doc")
-	b := newStore()
-	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(b, t.TempDir()))
-	for _, again := range []bool{false, true} {
-		name := fmt.Sprint(again)
-		ok(t, o.put(name, "version 1"))
-		o.flush()
-		ok(t, m.ask())
-		h, err := m.open(name, Flags{Write: true})
+	const theirs = "644 VERSION 2"
+	write := func(t *testing.T, h *Handle, s string, off int64) {
+		t.Helper()
+		_, err := h.WriteAt(bg, []byte(s), off)
 		ok(t, err)
-		_, err = readAll(h)
-		ok(t, err)
-		ok(t, o.put(name, "VERSION 2"))
-		o.flush()
-		ok(t, m.ask())
-		want := "Xersion 1"
-		if again {
-			s, err := readAll(h)
-			ok(t, err)
-			eq(t, "read again", s, "VERSION 2")
-			want = "XERSION 2"
-		}
-		_, err = h.WriteAt(bg, []byte("X"), 0)
-		ok(t, err)
+	}
+	sees := func(t *testing.T, h *Handle, want string) {
+		t.Helper()
 		s, err := readAll(h)
 		ok(t, err)
 		eq(t, "the program sees", s, want)
-		ok(t, h.Close())
-		m.flush()
-		n := 0
-		for p, s := range m.tree() {
-			if strings.HasPrefix(p, name) {
-				n++
-				if p == name && !again {
-					eq(t, p, s, "644 VERSION 2")
-				} else {
-					eq(t, p, s, "644 "+want)
+	}
+	rw, app := Flags{Write: true}, Flags{Write: true, Append: true}
+	for _, c := range []struct {
+		name   string
+		flags  Flags // of the second handle; the first is for reading and writing
+		do     func(t *testing.T, m *machine, a, b *Handle)
+		x      string // what is in the file in the end
+		copied string // and in the copy, "" for none
+	}{
+		{"write", rw, func(t *testing.T, m *machine, a, b *Handle) {
+			write(t, a, "X", 0)
+			sees(t, a, "Xersion 1")
+		}, theirs, "644 Xersion 1"},
+		{"read again", rw, func(t *testing.T, m *machine, a, b *Handle) {
+			sees(t, a, "VERSION 2")
+			write(t, a, "X", 0)
+			sees(t, a, "XERSION 2")
+		}, "644 XERSION 2", ""},
+		{"goes on with the copy", rw, func(t *testing.T, m *machine, a, b *Handle) {
+			write(t, a, "X", 0)
+			ok(t, a.Sync(bg))
+			sees(t, a, "Xersion 1")
+			m.flush()
+			m.settled() // nothing is local any more
+			sees(t, a, "Xersion 1")
+			write(t, a, "Y", 1)
+			ok(t, a.Sync(bg))
+			sees(t, a, "XYrsion 1")
+			m.flush()
+			write(t, a, "Z", 2)
+			sees(t, a, "XYZsion 1")
+			m.flush()
+			m.settled()
+			write(t, a, "!", 9)
+			sees(t, a, "XYZsion 1!")
+		}, theirs, "644 XYZsion 1!"},
+		{"open twice", rw, func(t *testing.T, m *machine, a, b *Handle) {
+			write(t, a, "X", 0)
+			write(t, b, "Y", 1)
+			m.flush()
+			m.settled()
+			sees(t, b, "XYrsion 1")
+			write(t, b, "Z", 2)
+			m.flush()
+			write(t, a, "A", 3)
+			sees(t, a, "XYZAion 1")
+			sees(t, b, "XYZAion 1")
+		}, theirs, "644 XYZAion 1"},
+		{"append", app, func(t *testing.T, m *machine, a, b *Handle) {
+			write(t, b, " more", 9)
+		}, theirs + " more", ""},
+		{"write only", Flags{Write: true, WriteOnly: true}, func(t *testing.T, m *machine, a, b *Handle) {
+			write(t, b, "X", 0)
+		}, "644 XERSION 2", ""},
+		{"truncate", rw, func(t *testing.T, m *machine, a, b *Handle) {
+			ok(t, a.Truncate(bg, 3))
+			sees(t, a, "ver")
+		}, theirs, "644 ver"},
+		{"truncate by name", rw, func(t *testing.T, m *machine, a, b *Handle) {
+			n := int64(3)
+			_, err := m.SetAttr(bg, a.ID(), SetAttr{Size: &n})
+			ok(t, err)
+			sees(t, a, "VER")
+		}, "644 VER", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newStore()
+			o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(b, t.TempDir()))
+			ok(t, o.put("x", "version 1"))
+			o.flush()
+			ok(t, m.ask())
+			h, err := m.open("x", rw)
+			ok(t, err)
+			h2, err := m.open("x", c.flags)
+			ok(t, err)
+			sees(t, h, "version 1")
+			if !c.flags.WriteOnly {
+				sees(t, h2, "version 1")
+			}
+			ok(t, o.put("x", "VERSION 2"))
+			o.flush()
+			ok(t, m.ask())
+			c.do(t, m, h, h2)
+			ok(t, h.Close())
+			ok(t, h2.Close())
+			m.flush()
+			m.atRest()
+			ok(t, o.ask())
+			for _, m := range []*machine{m, o} {
+				tree, copied := m.tree(), ""
+				eq(t, "x", tree["x"], c.x)
+				delete(tree, "x")
+				for _, s := range tree {
+					copied = s
+				}
+				if copied != c.copied || len(tree) > 1 {
+					t.Fatalf("copies: %v, want %q", tree, c.copied)
 				}
 			}
-		}
-		if (n == 2) == again {
-			t.Fatalf("%d files", n)
-		}
+			n := 0
+			for _, ev := range m.events {
+				if ev.Kind == ingest.Conflict {
+					n++
+				}
+			}
+			if n > 1 || (n == 1) != (c.copied != "") {
+				t.Errorf("%d events of a conflict", n)
+			}
+		})
 	}
 }
 

@@ -116,9 +116,24 @@
 // Once all changes are in the log, the keeper closes the ingest.File and the handles
 // are back at "committed". So a program that keeps a file open for days sees what
 // others write, and its next write builds on that instead of making a copy each
-// time. The other side: a program that writes a part of a file, based on what it had
-// read before a change of another machine arrived, writes into the newer version.
-// That is what happens between two programs on one machine.
+// time.
+//
+// # Writing over what was not seen
+//
+// A program reads a file, another machine saves a new version, and the program, which
+// has not noticed, writes a part of what it read. In the new version that part can
+// be somewhere else. So the write is based on the version that was read, and becomes
+// a conflict copy (ingest.OpenBase). The program goes on with the copy, and so do
+// all who have the file open here.
+//
+// What was read is known per file, not per handle: a kernel answers most reads from
+// one cache for all, so the drive cannot see who has read. It is the version that
+// was given out last, or was there when a handle that can read was opened, as the
+// kernel may still have that. So if one program here has read the new version,
+// another one that has not writes into it, as between two programs on any computer.
+//
+// Not based on it are writes at the end by handles that append, those by handles that
+// cannot read, and a truncate by name. They mean the file as it is.
 //
 // If another machine removes a file that is open here, reading goes on. A write
 // fails with ErrStale, because it would be lost without anybody noticing.

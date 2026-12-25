@@ -312,6 +312,19 @@ func (m *machine) atRest() {
 	})
 }
 
+// settled waits until nothing is local any more, also of files that are open.
+func (m *machine) settled() {
+	m.t.Helper()
+	eventually(m.t, "settled", func() error {
+		m.Drive.mu.Lock()
+		defer m.Drive.mu.Unlock()
+		if len(m.dirty) != 0 || len(m.places) != 0 || m.unsure {
+			return fmt.Errorf("%d dirty, %d places, unsure %t", len(m.dirty), len(m.places), m.unsure)
+		}
+		return nil
+	})
+}
+
 func object(t testing.TB, b store.Backend, key string) []byte {
 	t.Helper()
 	r, err := b.Get(bg, key, 0, 0)

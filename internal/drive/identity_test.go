@@ -223,6 +223,7 @@ func testNotOurs(t *testing.T, newer bool, when string) {
 				eq(t, "saving into another drive", Errno(err), syscall.EROFS)
 			}
 		} else {
+			_, _ = m.get("d/pending") // may have begun to wait for the repair
 			start := time.Now()
 			_, err := m.get("d/pending")
 			if err == nil {

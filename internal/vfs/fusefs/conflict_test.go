@@ -202,3 +202,69 @@ func TestEditors(t *testing.T) {
 	want(t, "files", m.names("."), "doc")
 	want(t, "events", len(ev.es), 0)
 }
+
+// TestStaleWriter has a program that read a file before another machine saved it
+// again, and writes a part of it then. It must not end up in the new version. After
+// a conflict copy was made the program goes on with that.
+func TestStaleWriter(t *testing.T) {
+	b := newStore()
+	var ev events
+	m := start(t, b, t.TempDir(), tune{})
+	o := start(t, b, t.TempDir(), tune{drive: func(c *drive.Config) { c.OnEvent = ev.add }})
+	copies := func(x *mount) []string {
+		var s []string
+		es, err := os.ReadDir(x.dir)
+		ok(t, err)
+		for _, e := range es {
+			if e.Name() != "f" {
+				s = append(s, x.read(e.Name()))
+			}
+		}
+		return s
+	}
+	m.write("f", "version 1")
+	m.flush()
+	within(t, "version 1", func() error { _, err := os.Stat(o.path("f")); return err })
+	want(t, "f", o.read("f"), "version 1") // now the kernel has it
+	var fs [2]*os.File
+	for i := range fs {
+		f, err := os.OpenFile(o.path("f"), os.O_RDWR, 0)
+		ok(t, err)
+		defer f.Close()
+		p := make([]byte, 9)
+		_, err = f.ReadAt(p, 0) // answered by the kernel
+		ok(t, err)
+		fs[i] = f
+	}
+	m.write("f", "VERSION 2")
+	m.flush()
+	ok(t, o.d.Flush(context.Background()))
+	time.Sleep(time.Second) // it has arrived, but the program does not look
+	_, err := fs[0].WriteAt([]byte("X"), 0)
+	ok(t, err)
+	ok(t, fs[0].Sync())
+	o.flush()
+	time.Sleep(300 * time.Millisecond)
+	_, err = fs[1].WriteAt([]byte("Y"), 1)
+	ok(t, err)
+	ok(t, fs[1].Sync())
+	o.flush()
+	_, err = fs[0].WriteAt([]byte("Z"), 2)
+	ok(t, err)
+	for _, f := range fs {
+		p := make([]byte, 9)
+		_, err = f.ReadAt(p, 0)
+		ok(t, err)
+		want(t, "in the program", string(p), "XYZsion 1")
+	}
+	o.flush()
+	for _, x := range []*mount{m, o} {
+		within(t, "one copy", func() error {
+			if f, c := x.read("f"), copies(x); f != "VERSION 2" || len(c) != 1 || c[0] != "XYZsion 1" {
+				return fmt.Errorf("f %q, copies %q", f, c)
+			}
+			return nil
+		})
+	}
+	want(t, "events", ev.count(ingest.Conflict), 1)
+}

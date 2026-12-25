@@ -303,6 +303,14 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 			}
 			n := int64(*op.Size)
 			s.Size = &n
+			if op.Handle != nil { // the drive knows what was read through it
+				if h, err := fs.file(*op.Handle); err == nil {
+					if err := h.Truncate(ctx, n); err != nil {
+						return err
+					}
+					s.Size = nil
+				}
+			}
 		}
 		v := d.Version()
 		a, err := d.SetAttr(ctx, uint64(op.Inode), s)
@@ -343,7 +351,7 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		v := d.Version()
 		fl := uint32(op.OpenFlags)
 		a, h, err := d.Create(ctx, uint64(op.Parent), op.Name, fromMode(op.Mode), drive.Flags{
-			Append: fl&syscall.O_APPEND != 0, Excl: fl&syscall.O_EXCL != 0, Trunc: fl&syscall.O_TRUNC != 0,
+			WriteOnly: fl&syscall.O_ACCMODE == syscall.O_WRONLY, Append: fl&syscall.O_APPEND != 0, Excl: fl&syscall.O_EXCL != 0, Trunc: fl&syscall.O_TRUNC != 0,
 		})
 		if err != nil {
 			return err
@@ -381,7 +389,7 @@ func (fs *FS) handle(ctx context.Context, op any) error {
 		fl := uint32(op.OpenFlags)
 		op.KeepPageCache = fs.keep(uint64(op.Inode))
 		h, err := d.OpenFile(ctx, uint64(op.Inode), drive.Flags{
-			Write: fl&syscall.O_ACCMODE != syscall.O_RDONLY, Append: fl&syscall.O_APPEND != 0,
+			Write: fl&syscall.O_ACCMODE != syscall.O_RDONLY, WriteOnly: fl&syscall.O_ACCMODE == syscall.O_WRONLY, Append: fl&syscall.O_APPEND != 0,
 		})
 		if err == nil {
 			op.Handle = fs.addHandle(h)

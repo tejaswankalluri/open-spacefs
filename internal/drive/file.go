@@ -31,8 +31,27 @@ type file struct {
 	// content is a committed version, if have is set.
 	content metalog.Content
 	have    bool
+	ver     uint64 // that of content
 	last    info
-	lost    bool // removed while there was no handle
+	// seen is the committed version that programs here have read last, or could have
+	// read from the cache of the kernel. nil: something local, or nothing.
+	seen atomic.Pointer[version]
+	lost bool // removed while there was no handle
+}
+
+type version struct {
+	ver     uint64
+	content metalog.Content
+}
+
+// saw notes that a program gets content now. f.mu is held.
+func (f *file) saw() {
+	if f.ing != nil || f.kept != nil || !f.have {
+		return
+	}
+	if v := f.seen.Load(); v == nil || v.ver != f.ver {
+		f.seen.Store(&version{f.ver, f.content})
+	}
 }
 
 // hold returns the file of n. writer says that it is going to be changed.
@@ -136,7 +155,7 @@ func (f *file) load(ctx context.Context, e *engine) error {
 	i, err := e.ns.Inode(ctx, ino)
 	switch {
 	case err == nil:
-		f.content, f.have = i.Content, true
+		f.content, f.ver, f.have = i.Content, i.Ver, true
 		f.last = info{ino: ino, typ: i.Type, mode: i.Mode, mtime: i.Mtime, size: i.Content.Size}
 	case !isGone(err):
 		f.stale.Store(true)
@@ -201,7 +220,10 @@ func (d *Drive) letGo(ctx context.Context, e *engine, f *file) (bool, error) {
 			c.inode(ino, !same)
 			defer d.changed(&c)
 		}
-		f.content = i.Content
+		f.content, f.ver = i.Content, i.Ver
+		if same {
+			f.saw() // the programs here have written it
+		}
 	} else if !isGone(err) {
 		f.stale.Store(true)
 	}
@@ -229,8 +251,9 @@ func sameContent(a, b *metalog.Content) bool {
 var errKept = errors.New("drive: file was removed")
 
 // modify runs fn with an open ingest.File. If alone is set nobody else reads or
-// writes meanwhile.
-func (f *file) modify(ctx context.Context, e *engine, alone bool, fn func(*ingest.File) error) error {
+// writes meanwhile. reader says that the change is made by somebody who may have
+// read the file, see "Writing over what was not seen".
+func (f *file) modify(ctx context.Context, e *engine, alone, reader bool, fn func(*ingest.File) error) error {
 	for {
 		lock, unlock := f.mu.RLock, f.mu.RUnlock
 		if alone {
@@ -249,7 +272,7 @@ func (f *file) modify(ctx context.Context, e *engine, alone bool, fn func(*inges
 		unlock()
 
 		f.mu.Lock()
-		if err := f.openIngest(ctx, e); err != nil {
+		if err := f.openIngest(ctx, e, reader); err != nil {
 			f.mu.Unlock()
 			return err
 		}
@@ -258,7 +281,7 @@ func (f *file) modify(ctx context.Context, e *engine, alone bool, fn func(*inges
 }
 
 // openIngest makes ingest the source. f.mu is held for writing.
-func (f *file) openIngest(ctx context.Context, e *engine) error {
+func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 	if f.ing != nil || f.kept != nil {
 		return nil
 	}
@@ -267,19 +290,26 @@ func (f *file) openIngest(ctx context.Context, e *engine) error {
 	}
 	ino := f.d.ino(f.n)
 	f.d.touchIno(ino)
-	x, err := e.ing.Open(ctx, ino)
+	var x *ingest.File
+	var err error
+	if v := f.seen.Load(); v != nil && reader {
+		x, err = e.ing.OpenBase(ctx, ino, v.ver, v.content)
+	} else {
+		x, err = e.ing.Open(ctx, ino)
+	}
 	if err != nil {
 		return stale(err)
 	}
 	f.ing, f.have = x, false
+	f.seen.Store(nil)
 	kick(f.d.keep)
 	return nil
 }
 
-func (f *file) truncate(ctx context.Context, size int64) error {
+func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 	now := time.Now().UnixNano()
 	err := f.d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
-		return f.modify(ctx, e, false, func(x *ingest.File) error { return x.Truncate(ctx, size, now) })
+		return f.modify(ctx, e, false, reader, func(x *ingest.File) error { return x.Truncate(ctx, size, now) })
 	})
 	if !errors.Is(err, errKept) {
 		return err
@@ -302,10 +332,11 @@ func (d *Drive) changeFile(ctx context.Context, f *file, fn func(context.Context
 
 // Flags say what a Handle is for.
 type Flags struct {
-	Write  bool
-	Append bool // writes go to the end, wherever that is by now
-	Excl   bool // Create fails if the name exists
-	Trunc  bool // Create empties a file that exists
+	Write     bool
+	WriteOnly bool // nothing is going to be read; Write has to be set as well
+	Append    bool // writes go to the end, wherever that is by now
+	Excl      bool // Create fails if the name exists
+	Trunc     bool // Create empties a file that exists
 }
 
 // Handle is an open file. It is safe for concurrent use.
@@ -336,6 +367,9 @@ func (d *Drive) OpenFile(ctx context.Context, id uint64, flags Flags) (*Handle, 
 	f := d.hold(n, flags.Write)
 	f.mu.RLock()
 	ok := f.kept != nil || f.ing != nil || f.have && !f.stale.Load()
+	if ok && !flags.WriteOnly {
+		f.saw() // the kernel may have it, and not ask when it is read
+	}
 	f.mu.RUnlock()
 	if !ok {
 		err = d.do(ctx, func(ctx context.Context, e *engine) error {
@@ -344,7 +378,11 @@ func (d *Drive) OpenFile(ctx context.Context, id uint64, flags Flags) (*Handle, 
 			if f.kept != nil || f.ing != nil {
 				return nil
 			}
-			return f.load(ctx, e)
+			err := f.load(ctx, e)
+			if err == nil && !flags.WriteOnly {
+				f.saw()
+			}
+			return err
 		})
 	}
 	if err != nil {
@@ -449,7 +487,7 @@ func (h *Handle) Truncate(ctx context.Context, size int64) error {
 	if !h.flags.Write {
 		return ErrNotWritable
 	}
-	return h.f.truncate(ctx, size)
+	return h.f.truncate(ctx, size, !h.flags.WriteOnly)
 }
 
 // WriteAt writes p at off. For a Handle that appends, off is where the caller
@@ -471,7 +509,7 @@ func (h *Handle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) 
 	}
 	asked := off
 	err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
-		return f.modify(ctx, e, atEnd, func(x *ingest.File) error {
+		return f.modify(ctx, e, atEnd, !atEnd && !h.flags.WriteOnly, func(x *ingest.File) error {
 			if atEnd && !placed { // not again if a part was written and this is tried again
 				off, placed = x.Stat().Size, true
 			}
@@ -559,6 +597,7 @@ func (f *file) quick(s *source, p []byte, off int64) (ok bool, err error) {
 	case f.kept != nil:
 		return true, f.kept.read(s, p, off)
 	case f.ing == nil && f.have && !f.stale.Load():
+		f.saw()
 		s.committed(&f.content, p, off)
 		return true, nil
 	}
@@ -585,9 +624,11 @@ func (f *file) read(ctx context.Context, e *engine, s *source, p []byte, off int
 		return err
 	}
 	if f.have {
+		f.saw()
 		s.committed(&f.content, p, off)
 		return nil
 	}
+	f.seen.Store(nil)
 	// Something is pending, but nobody writes. An ingest.File that stays open would
 	// delay the upload.
 	x, err := e.ing.Open(ctx, f.d.ino(f.n))

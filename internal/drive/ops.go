@@ -548,7 +548,7 @@ func (d *Drive) SetAttr(ctx context.Context, id uint64, s SetAttr) (Attr, error)
 			return Attr{}, ingest.ErrIsDir
 		}
 		f := d.hold(n, true)
-		err := f.truncate(ctx, *s.Size)
+		err := f.truncate(ctx, *s.Size, false)
 		d.unhold(f, true)
 		if err != nil {
 			return Attr{}, err
