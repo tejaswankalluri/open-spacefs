@@ -662,18 +662,18 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D34 Limits seen with npm, for the README: no hard links (EPERM; esbuild falls back to its
   start script); a file watcher does not notice changes of another computer, the files are
   right. Later: can the kernel be told so that inotify reports them?
-- [ ] T6-D35 Two programs and a brand-new conflict copy. **Before real files.** Found in the
-  review of T6-15 (`TestRVApplyGap` with repair, .git/review-artifacts/t6-15), fails every time
-  when the gap is forced. Another machine's save turns the open version of program A into a
-  copy; before ingest has taken over that outcome, program B opens the copy and writes, and A
-  writes too; then the local state is opened again before the upload. A's handle goes on in B's
-  version. No write is lost, but A's are spread over two files. Proposal, not tried: ingest
-  does not show an entry whose version is that of a write in the commit under way, as it
-  does for new files already (`Ingest.child`). A crash or restart does not lead there, as no
-  file stays open (8 variants, 3 times each, state folder as after kill -9; no power failure).
-  But then B's change has no name until it is uploaded, which can be long without a network;
-  after that it is a second copy, with an event. Same cause, same fix. Did not hold up the merge: four rare things at
-  once, nothing lost, and the fix is in ingest.
+- [ ] T6-D35 Two programs and a brand-new conflict copy. **In work since 2026-12-25 (t6-d35); before
+  real files.** Found in the review of T6-15 (`TestRVApplyGap`, `TestRVGapNoRepair` in
+  .git/review-artifacts/t6-15), fails every time when the gap is forced. Another machine's save
+  turns the open version of program A into a copy; before ingest has taken over that outcome,
+  program B opens the copy and writes, and A writes too. After a repair, or when one handle of A
+  is closed and another stays open, A goes on in B's version. No write is lost, but A's are
+  spread over two files. The gap was 0.1-34 ms in tests, but it can last as long as a network
+  failure if the log splits the group over two segments (by reading). A crash or restart does
+  not lead there, as no file stays open, but B's change then has no name until it is uploaded;
+  after that it is a second copy, with an event. Proposal: ingest does not show an entry whose
+  version is that of a write in the commit under way, as it does for new files already
+  (`Ingest.child`). Does not hold up the merges of T6-09 and T6-15: nobody uses v3 yet.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
