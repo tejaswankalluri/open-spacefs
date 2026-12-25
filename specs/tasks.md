@@ -481,6 +481,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   times while offline is uploaded once per save: 200 saves of 1 MiB through a temporary
   file and rename took 200 MiB and 31 minutes, 2 MiB and 25 s when saved in place. Drop
   versions in between that were never sent. After T6-09. Found in its second review (N9).
+- [ ] T6-D17 Ingest and packs that the collector has refused or deleted (`internal/ingest/`).
+  **Before deletion of packs is switched on (T6-13).** After a refusal keep the packs that
+  were accepted, or a slow upload starts over again and again (repro in the T6-13 design
+  review); an event after several refusals; a complete later save replaces a parked change
+  of the same file; list, save elsewhere and discard parked changes.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
