@@ -14,7 +14,7 @@ var (
 	// leafTarget is the size a leaf gets when it is written. A smaller one costs
 	// less for each change and more in map pages.
 	leafTarget = 32 << 10
-	// A merge that touches leaves of at most this size, or of directFactor times the
+	// A merge that touches stored leaves of at most this size, or of directFactor times the
 	// size of the changes, goes straight into the base run.
 	directBytes  int64 = 256 << 10
 	directFactor int64 = 8
@@ -346,8 +346,17 @@ func (c *client) place(ctx context.Context, t *table, changes []row) error {
 		size += int64(rowSize(r))
 	}
 	base, second := bytesOf(t.runs[runBase]), bytesOf(t.runs[runChanges])
+	// A leaf that this writer made and has not stored yet costs nothing to change. That
+	// goes for the payload of small files, which foldInline moves into packs: without this
+	// it would be stored once more, below markers that say it is gone.
+	var hit int64
+	for _, l := range touched(t.runs[runBase], changes) {
+		if l.data == nil {
+			hit += l.size()
+		}
+	}
 	var err error
-	switch hit := bytesOf(touched(t.runs[runBase], changes)); {
+	switch {
 	case hit <= max(directBytes, directFactor*size):
 		// The base gets the newest rows, so the second run must not hide them.
 		if err = c.merge(ctx, t, runBase, changes); err == nil {
