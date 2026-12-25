@@ -537,46 +537,46 @@ func TestOldCopyIsFree(t *testing.T) {
 }
 
 // TestNewCopyAppend: a second program shortens the copy, and the ID with which it waited is
-// given up. The first one has not heard of the size, and its next append is at the end.
+// given up just before. The first one has not heard of the size, and its next append is at
+// the end all the same.
 func TestNewCopyAppend(t *testing.T) {
 	t.Parallel()
-	for i := range 6 {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			t.Parallel()
-			m, a, name, goOn := newCopy(t)
-			h1, err := m.OpenFile(bg, a.ID(), Flags{Write: true, Append: true})
-			ok(t, err)
-			_, err = h1.WriteAt(bg, []byte("++"), 16)
-			ok(t, err)
-			h, err := m.open(name, Flags{Write: true})
-			ok(t, err)
-			_, err = readAll(h)
-			ok(t, err)
-			done := make(chan error, 1)
-			go func() { done <- h.Truncate(bg, 12) }()
-			for m.landings.Load() == 0 {
-				time.Sleep(time.Millisecond)
-			}
-			goOn()
-			ok(t, <-done)
-			for range 100 { // it gives the ID up
-				if h.Err() != nil {
-					break
-				}
-				if a, err := m.Lookup(bg, RootID, name); err == nil {
-					m.Forget(a.ID, 1)
-				}
-				time.Sleep(time.Millisecond)
-			}
-			t.Logf("retired %v", h.Err() != nil)
-			_, err = h1.WriteAt(bg, []byte("BBBB"), 18)
-			ok(t, err)
-			ok(t, errors.Join(h.Close(), h1.Close(), a.Close()))
-			m.flush()
-			m.settled()
-			m.hasFiles("AAAA........BBBB")
-		})
+	m, a, name, goOn := newCopy(t)
+	h1, err := m.OpenFile(bg, a.ID(), Flags{Write: true, Append: true})
+	ok(t, err)
+	_, err = h1.WriteAt(bg, []byte("++"), 16)
+	ok(t, err)
+	h, err := m.open(name, Flags{Write: true})
+	ok(t, err)
+	_, err = readAll(h)
+	ok(t, err)
+	done := make(chan error, 1)
+	go func() { done <- h.Truncate(bg, 12) }()
+	for m.landings.Load() == 0 {
+		time.Sleep(time.Millisecond)
 	}
+	var busy atomic.Bool
+	look := func(bool) {
+		if busy.CompareAndSwap(false, true) { // not for the lookup itself
+			if a, err := m.Lookup(bg, RootID, name); err == nil {
+				m.Forget(a.ID, 1)
+			}
+			busy.Store(false)
+		}
+	}
+	m.looking.Store(&look)
+	goOn()
+	ok(t, <-done)
+	m.looking.Store(nil)
+	if h.Err() == nil {
+		t.Error("the ID is not given up, so this tests nothing")
+	}
+	_, err = h1.WriteAt(bg, []byte("BBBB"), 18)
+	ok(t, err)
+	ok(t, errors.Join(h.Close(), h1.Close(), a.Close()))
+	m.flush()
+	m.settled()
+	m.hasFiles("AAAA........BBBB")
 }
 
 // hasFiles checks that for each of begins a file begins so, and that x is as it was.
