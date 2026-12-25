@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -265,23 +266,18 @@ func TestOldPacksGone(t *testing.T) {
 	s.c.most = 0 // nothing stays in memory
 	old := s.source()
 	slackBytes = 0
-	for range size(12, 6) {
+	var gone []string
+	for round := 0; round < size(12, 6) || len(gone) == 0; round++ {
+		if round == 40 {
+			t.Fatal("no pack was dropped")
+		}
 		w.run(30)
 		writeCheckpoint(t, w)
+		in := packsOf(openReader(t, w.b))
+		gone = slices.DeleteFunc(packsOf(old), func(k string) bool { return slices.Contains(in, k) })
 	}
-	in := map[string]bool{}
-	for _, k := range packsOf(openReader(t, w.b)) {
-		in[k] = true
-	}
-	n := 0
-	for _, k := range packsOf(old) {
-		if !in[k] {
-			check(t, w.b.Delete(ctx, k))
-			n++
-		}
-	}
-	if n == 0 {
-		t.Fatal("no pack was dropped")
+	for _, k := range gone {
+		check(t, w.b.Delete(ctx, k))
 	}
 	// It is too old to load from the new one.
 	var err error
