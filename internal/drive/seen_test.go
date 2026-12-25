@@ -1082,3 +1082,190 @@ func TestLandedAfterWrite(t *testing.T) {
 		}
 	}
 }
+
+// TestTwoIDsSeen writes through one of two IDs of a file that has not seen what came
+// through the other, or what was read there. That is one computer, so the write goes into
+// it, as between two programs that have the file open.
+func TestTwoIDsSeen(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		do   func(t *testing.T, o, m *machine, down *atomic.Bool, h, h2 *Handle)
+		want string // in x, after h2 has written into the last slot
+	}{
+		{"landed", func(t *testing.T, o, m *machine, down *atomic.Bool, h, _ *Handle) {
+			_, err := h.WriteAt(bg, []byte("mine"), 0)
+			ok(t, err)
+			m.flush()
+			m.settled()
+		}, "mine........last"},
+		{"landed, open in ingest", func(t *testing.T, o, m *machine, down *atomic.Bool, h, _ *Handle) {
+			_, err := h.WriteAt(bg, []byte("mine"), 0)
+			ok(t, err)
+			m.flush()
+		}, "mine........last"},
+		{"pending", func(t *testing.T, o, m *machine, down *atomic.Bool, h, _ *Handle) {
+			down.Store(true)
+			_, err := h.WriteAt(bg, []byte("mine"), 0)
+			ok(t, err)
+		}, "mine........last"},
+		{"pending after a repair", func(t *testing.T, o, m *machine, down *atomic.Bool, h, _ *Handle) {
+			down.Store(true)
+			_, err := h.WriteAt(bg, []byte("mine"), 0)
+			ok(t, err)
+			m.reopen()
+		}, "mine........last"},
+		{"of another machine", func(t *testing.T, o, m *machine, down *atomic.Bool, h, _ *Handle) {
+			ok(t, o.put("x", "....they........"))
+			o.flush()
+			ok(t, m.ask())
+			s, err := readAll(h)
+			ok(t, err)
+			eq(t, "what the first reads", s, "....they........")
+		}, "....they....last"},
+		{"of another machine, after ours", func(t *testing.T, o, m *machine, down *atomic.Bool, h, _ *Handle) {
+			_, err := h.WriteAt(bg, []byte("mine"), 0)
+			ok(t, err)
+			m.flush()
+			m.settled()
+			ok(t, o.ask())
+			ok(t, o.put("x", "mine....they...."))
+			o.flush()
+			ok(t, m.ask())
+			s, err := readAll(h)
+			ok(t, err)
+			eq(t, "what the first reads", s, "mine....they....")
+		}, "mine....theylast"},
+		{"of another machine, while the second is still open in ingest", func(t *testing.T, o, m *machine, down *atomic.Bool, h, h2 *Handle) {
+			_, err := h2.WriteAt(bg, []byte("mine"), 0)
+			ok(t, err)
+			h2.f.mu.RLock() // so that the keeper does not close it before the write
+			defer h2.f.mu.RUnlock()
+			eq(t, "open in ingest", h2.f.ing != nil, true)
+			m.flush()
+			ok(t, o.ask())
+			ok(t, o.put("x", "mine....they...."))
+			o.flush()
+			ok(t, m.ask())
+			s, err := readAll(h)
+			ok(t, err)
+			eq(t, "what the first reads", s, "mine....they....")
+		}, "mine....theylast"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			b := newStore()
+			f := &noCommit{Backend: b}
+			o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
+			ok(t, m.put("x", "................"))
+			m.flush()
+			m.settled()
+			ok(t, o.ask())
+			h, h2 := twins(t, m, "x")
+			c.do(t, o, m, &f.down, h, h2)
+			_, err := h2.WriteAt(bg, []byte("last"), 12)
+			ok(t, err)
+			for i, h := range []*Handle{h, h2} {
+				s, err := readAll(h)
+				ok(t, err)
+				eq(t, fmt.Sprintf("handle %d", i+1), s, c.want)
+			}
+			f.down.Store(false)
+			m.flush()
+			m.settled()
+			ok(t, o.ask())
+			for _, m := range []*machine{m, o} {
+				if d := diffTrees(m.tree(), map[string]string{"x": "644 " + c.want}); d != "" {
+					t.Error(d)
+				}
+			}
+			eq(t, "events", len(m.events), 0)
+		})
+	}
+}
+
+// twins opens a file twice, with two IDs, and reads it through both.
+func twins(t *testing.T, m *machine, name string) (h, h2 *Handle) {
+	t.Helper()
+	h, err := m.open(name, Flags{Write: true})
+	ok(t, err)
+	t.Cleanup(func() { h.Close() })
+	d := m.Drive
+	d.mu.Lock()
+	n := d.know(1<<40, metalog.TypeFile, h.f.n.place)
+	d.move(n, h.f.n.ino)
+	d.mu.Unlock()
+	h2, err = m.OpenFile(bg, n.id, Flags{Write: true})
+	ok(t, err)
+	t.Cleanup(func() { h2.Close() })
+	eq(t, "two files", h.f != h2.f, true)
+	for _, h := range []*Handle{h, h2} {
+		_, err := readAll(h)
+		ok(t, err)
+	}
+	return h, h2
+}
+
+// TestTwoIDsNewest has the first ID write, and another machine save after that, which
+// nobody here has seen. A write through the second ID is then based on what the first
+// wrote, and not on the older version that was read through the second.
+func TestTwoIDsNewest(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(b, t.TempDir()))
+	ok(t, m.put("x", "................"))
+	m.flush()
+	m.settled()
+	h, h2 := twins(t, m, "x")
+	_, err := h.WriteAt(bg, []byte("mine"), 0)
+	ok(t, err)
+	m.flush()
+	m.settled()
+	ok(t, o.ask())
+	ok(t, o.put("x", "....they........"))
+	o.flush()
+	ok(t, m.ask())
+	_, err = h2.WriteAt(bg, []byte("last"), 12)
+	ok(t, err)
+	for range 2 {
+		for i, h := range []*Handle{h, h2} {
+			s, err := readAll(h)
+			ok(t, err)
+			eq(t, fmt.Sprintf("handle %d", i+1), s, "mine........last")
+		}
+		m.flush()
+		m.settled()
+	}
+	tree := m.tree()
+	eq(t, "files", len(tree), 2)
+	for p, s := range tree {
+		if want := map[bool]string{true: "644 ....they........", false: "644 mine........last"}[p == "x"]; s != want {
+			t.Errorf("%s: %q, want %q", p, s, want)
+		}
+	}
+	eq(t, "events", m.conflicts(), 1)
+}
+
+// TestTwoIDsOneGone has the first of two IDs go on with a conflict copy. What was seen
+// through it is in the copy, so it does not count for the file that the second stays with.
+func TestTwoIDsOneGone(t *testing.T) {
+	m := boot(t, testConfig(newStore(), t.TempDir()))
+	ok(t, m.put("x", "x"))
+	m.flush()
+	m.settled()
+	h, h2 := twins(t, m, "x")
+	d := m.Drive
+	x := d.ino(h.f.n)
+	h.f.mu.Lock()
+	h.f.local()
+	h.f.mu.Unlock()
+	h2.f.mu.Lock()
+	defer h2.f.mu.Unlock()
+	s, _ := h2.f.known(x, nil)
+	eq(t, "seen through the first", s, h.f.seen.Load())
+	d.mu.Lock()
+	d.goOn(h.f, 1<<41)
+	d.mu.Unlock()
+	s, _ = h2.f.known(x, nil)
+	eq(t, "seen here", s, h2.f.seen.Load())
+}

@@ -169,7 +169,8 @@
 // one cache for all, so the drive cannot see who has read. It is the version that
 // was given out last, or was there when a handle that can read was opened, as the
 // kernel may still have that. So if one program here has read the new version,
-// another one that has not writes into it, as between two programs on any computer.
+// another one that has not writes into it, as between two programs on any computer. If the
+// file has two IDs, what was read through either counts (file.known).
 //
 // What was read can also be ours and not be in the log yet. Then the version it becomes
 // counts, and if that is a conflict copy, the file goes on there. Ingest tells which
