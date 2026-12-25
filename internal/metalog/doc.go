@@ -127,6 +127,16 @@
 // a refusal of a Resubmit request takes a number, if need be with an empty
 // segment: only then can the old PUT not succeed any more.
 //
+// Before each attempt ROOT is read again if it is RootMaxAge old. If the drive is
+// being removed, is gone or was made again, or ROOT cannot be read, nothing is
+// sent: a segment from before would be a stray one there, and nobody could read a
+// new drive beyond it. That does not settle an earlier attempt. The segment stays
+// pending, its transactions stay ErrOutcomeUnknown, and nothing else is written.
+// This needs RootMaxAge to be much shorter than the time between marking a drive
+// as removed and deleting its first segment. It does not help if all clocks of the
+// machine stood still, or if it sleeps between the check and the PUT. The commit
+// is then not reported as done, but the segment can be left behind.
+//
 // # Log truncation
 //
 // Once a checkpoint covers them, old segments are deleted. A writer that slept
@@ -426,7 +436,8 @@
 //
 // A commit without competition is one PUT and, at the same time, one GET, however
 // many transactions are in it. A lost race adds one of each and a few GETs. HasNew
-// is one HEAD. All calls read ROOT once an hour.
+// is one HEAD. All calls read ROOT once an hour; sending a pending segment again
+// adds nothing to that.
 //
 // CatchUp asks for the next segment, then for the next 2, then for the next 4, and
 // stops at the first that does not exist. Without news that is one GET, and one
