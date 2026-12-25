@@ -883,6 +883,7 @@ func (m *machine) sweep() *Plan {
 	w.n.deleted += rep.Deleted
 	w.n.retired += rep.Retired
 	w.n.givenUp += rep.GivenUp
+	w.n.barred += rep.Barred
 	var lease *LeaseError
 	switch {
 	case err == nil:
@@ -901,10 +902,6 @@ func (m *machine) sweep() *Plan {
 	default:
 		w.t.Fatalf("run: %v", err)
 	}
-	if err != nil || !order.Act {
-		return rep.Plan
-	}
-	m.carryOut(rep.Plan)
 	return rep.Plan
 }
 
@@ -949,45 +946,6 @@ func (w *world) compare(p *Plan) {
 			w.t.Fatalf("pack %s is in use and not in the plan", id)
 		}
 	}
-}
-
-// carryOut does what the plan says, or a part of it, if the machine crashes.
-func (m *machine) carryOut(p *Plan) {
-	for _, s := range must[[]Step](m.w.t)(p.Steps()) {
-		if !m.w.noFaults && m.w.r.IntN(25) == 0 {
-			return
-		}
-		if s.Do == Bar {
-			m.bar(s.Pack)
-		}
-	}
-}
-
-// bar takes a pack out of the way that nobody names: first ROOT changes, so that no
-// checkpoint can be published that is based on an older one, then the lists are read
-// again, and then the log gets it.
-func (m *machine) bar(x Pack) {
-	w := m.w
-	root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
-	root, err := metalog.UpdateRoot(ctx, w.b, testSpace, root, func(r *metalog.Root) error {
-		r.GC = &metalog.Lease{Owner: m.stream, Epoch: root.Rev, Expires: root.At.Add(7 * day).UnixMilli()}
-		return nil
-	})
-	check(w.t, err)
-	if root.Checkpoint != nil {
-		lists := must[*checkpoint.Lists](w.t)(must[*checkpoint.Reader](w.t)(checkpoint.OpenReader(ctx, w.store(), root, 0)).Walk(ctx, nil))
-		if slices.Contains(lists.Own, x.ID) || slices.ContainsFunc(lists.Dropped, func(d checkpoint.Dropped) bool { return d.ID == x.ID }) {
-			return
-		}
-	}
-	ops := []metalog.Op{&metalog.AddPack{Pack: x.ID, Size: x.Size, Kind: pack.KindData}}
-	for s := metalog.PackRetiring; s <= metalog.PackBarred; s++ {
-		ops = append(ops, &metalog.SetPackState{Pack: x.ID, State: s})
-	}
-	if _, err := m.commit(ops...); err != nil && !errors.Is(err, metalog.ErrPackExists) {
-		w.t.Fatal(err)
-	}
-	w.n.barred++
 }
 
 // delete deletes a pack after it has looked whether anybody could need it.
