@@ -343,6 +343,9 @@ func outside(folder string, e *daemonctl.Entry) (string, error) {
 		return "", err
 	}
 	top, err := filepath.EvalSymlinks(e.MountPoint)
+	if errors.Is(err, os.ErrNotExist) { // unmounted, and somebody has deleted the folder
+		return folder, nil
+	}
 	if err != nil {
 		return "", err
 	}
