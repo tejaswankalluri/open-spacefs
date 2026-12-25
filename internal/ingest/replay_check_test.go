@@ -46,8 +46,10 @@ import (
 //   - A new file that could not be read for a while, and was renamed since, is created
 //     under its last name here. After a restart it can be created under the old one and
 //     renamed, if something else about that name is in order through it. There it gets a
-//     conflict name if the old one is in use, until the rename. In the end it is the
-//     same file under the same name (folded).
+//     conflict name if the old one is in use, until the rename. What was written after
+//     the rename is a step of its own then. In the end it is the same file under the
+//     same name, with the same content. The other way round it is the same: the file
+//     that was in the way is gone by now, see also below (folded).
 //   - A change can wait for more here than after a restart: what was before something
 //     that has ended by now, or that was dropped. So a rename of a new file is a step of
 //     its own more often here than there, see renameUnsent, and a commit with a part of
@@ -78,7 +80,8 @@ import (
 //     process in which that happened, see renameUnsent (left).
 //   - What an earlier process has given another name because of a newer file is looked
 //     at again, and by then the newer one can be gone. So can the State. A commit has
-//     the name in it, so nothing depends on this (beside).
+//     the name in it, so nothing depends on this. The same goes if it was renamed since:
+//     then only the name differs under which it is created before the rename (beside).
 func checkReplay(g *Ingest) {
 	checkOrder(g)
 	checkTouch(g)
@@ -233,7 +236,7 @@ type pendingNode struct {
 
 // same reports whether n, which is m after a restart, has the same changes.
 func (n *pendingNode) same(m *pendingNode) bool {
-	return n.text == m.text || n.folded != "" && n.folded == m.folded && len(m.steps) < len(n.steps)
+	return n.text == m.text || n.folded != "" && n.folded == m.folded && len(m.steps) != len(n.steps)
 }
 
 // waits reports whether all that n waits for after a restart holds up m, which is n in
@@ -445,7 +448,7 @@ func pendingOf(g *Ingest) *pendingState {
 		if base.size = 0; n.firstWrite() == nil {
 			view.size = 0 // is that of the base
 		}
-		if strings.Contains(view.name, "(conflict set aside ") {
+		if strings.Contains(view.name, "(conflict set aside ") || n.created() && strings.Contains(base.name, "(conflict set aside ") {
 			out.loose = true
 		}
 		fmt.Fprintf(&b, "%s, gone %v; shows %s\n", at(&base), n.gone && !(n.dead && n.firstWrite() != nil), at(&view))
@@ -505,13 +508,18 @@ func pendingOf(g *Ingest) *pendingState {
 		if n.created() && n.base.typ != metalog.TypeDir && !slices.ContainsFunc(n.steps, func(s *step) bool {
 			return in[s] != 0 || s.held != nil || s.other != nil || s.node != n
 		}) {
-			var made []uint64
-			for _, s := range n.steps {
-				switch s.kind {
-				case stepCreate, stepRename:
+			var made, seqs []uint64
+			for i, s := range n.steps {
+				if s.kind == stepCreate || s.kind == stepRename {
 					made = append(made, s.seqs...)
-				default:
-					out.folded += fmt.Sprintf("; %v %v", s.kind, s.seqs)
+					continue
+				}
+				// Without the renames between them, two writes are one.
+				seqs = append(seqs, s.seqs...)
+				rest := n.steps[i+1:]
+				if j := slices.IndexFunc(rest, func(x *step) bool { return x.kind != stepRename }); j < 0 || !merges(s, rest[j], in) {
+					out.folded += fmt.Sprintf("; %v %v", s.kind, seqs)
+					seqs = nil
 				}
 			}
 			slices.Sort(made)
