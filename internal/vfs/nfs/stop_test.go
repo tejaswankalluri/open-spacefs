@@ -3,6 +3,7 @@ package nfs
 // What happens with changes that are not uploaded when the daemon ends.
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -49,14 +51,19 @@ func change(t *testing.T, fx *fixture, path string, off int64, data string) {
 	rpcRound(t, fx, path, os.O_RDWR, off, io.SeekStart, []byte(data))
 }
 
-// stopInBackground returns a channel that is closed when Stop has returned.
+// stopInBackground returns when Stop has begun. The channel is closed when it is done.
 func stopInBackground(fx *fixture, o writes.StopOptions) chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		fx.b.w.Stop(o)
 	}()
-	return done
+	for {
+		if _, err := fx.b.w.OpenWrite("/no such file", os.O_RDWR); errors.Is(err, syscall.EIO) {
+			return done
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func within(t *testing.T, done <-chan struct{}, d time.Duration) {
