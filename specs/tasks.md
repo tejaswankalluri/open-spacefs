@@ -559,7 +559,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
   and the speed comparison that were postponed.
-- [ ] T6-D26 **Loses data in today's version.** Blocks of a deleted or changed file are deleted from
+- [x] T6-D26 **Loses data in today's version.** Blocks of a deleted or changed file are deleted from
   the bucket although a new file uses them. A delete queues the blocks for 5 s (an edit for
   300 s); `ensureChunk` finds such a block still there and doesn't upload it; the GC then asks
   `SpaceRefs`, whose list of manifests is up to 30 s old, or the new file has no manifest yet.
@@ -568,6 +568,18 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   .git/review-artifacts/t6-d19). Fix within one daemon: a commit takes the key off the GC's list
   before it skips or uploads a block, and waits if it is just being deleted, in `ensureChunk`
   and `Flusher.PutBlock`; also for the forced clean-up at the end. Two machines: see T6-D11.
+  → **Done 2026-12-25**: claims in `internal/pipeline/claims.go`, a list of manifests that is begun
+  after the key was queued; 1,000 deletes cost about 6,000 requests instead of 242,000. An upload
+  of old content could count for a file that was emptied and written anew; fixed as well.
+- [ ] T6-D30 Follow-ups of T6-D26 (tests in .git/review-artifacts/t6-d26):
+  1. **Before drives are moved to v3:** a block can be longer than its manifest says (write 100
+     bytes, longer by truncate, sync, shorter again). Reading is right, but the importer leaves
+     the file out with `WrongBlockSize` (`TestRV14LongerAndShorter`).
+  2. A DELETE without an answer that arrives after the block was uploaded again loses the block.
+     Use the client without repeats (`once`) for blocks, and look again after the manifest.
+  3. Tests for planted mistakes that lose content and that nothing catches: "no list" counts as
+     "not in use"; a list counts for longer than 30 s; a write only raises the block's own number.
+  4. A block that nobody needs can stay until the next mount if the list gets too old in between.
 - [ ] T6-D27 Follow-ups of T6-D19 (tests in .git/review-artifacts/t6-d19):
   1. Soon: a program that reads a file while it is deleted or replaced can get an I/O error
      (`TestRV8ReaderSlowManifest`); for `rm` this is new since T6-D19.
