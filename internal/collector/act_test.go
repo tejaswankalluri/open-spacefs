@@ -242,6 +242,24 @@ func TestNothingCanBeDeleted(t *testing.T) {
 	}
 }
 
+// TestInterrupted: the drive is closed right after the last DELETE. The run is not
+// complete, so the next one comes soon.
+func TestInterrupted(t *testing.T) {
+	w, m, ids := givenUp(t, 57, 1)
+	w.write()
+	stop, cancel := context.WithCancel(ctx)
+	b := &deletes{Backend: w.b, do: func(int) error { return nil }}
+	o := m.options(b)
+	b.do = func(int) error { cancel(); return nil }
+	c := open(t, o)
+	if _, err := c.Run(stop, Order{Act: true}); !errors.Is(err, context.Canceled) || w.left(ids) != 0 {
+		t.Errorf("%v, %d left", err, w.left(ids))
+	}
+	if next := time.UnixMilli(c.known().Next).Sub(w.now()); next > retryFirst {
+		t.Errorf("the next one comes in %v", next)
+	}
+}
+
 // TestOneStuckObject: one object can never be deleted. All later files are.
 func TestOneStuckObject(t *testing.T) {
 	w, m, ids := givenUp(t, 56, 1)
