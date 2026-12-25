@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/store/s3test"
 )
 
 // timed calls do and returns the server's time of the answer.
@@ -91,18 +93,18 @@ func TestS3ServerTimeFromDate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.hook = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
+			f.Before = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
 				w.Header()["Date"] = c.date
 				return false
 			}
-			f.take()
+			f.Take()
 			all := answers(b, etag)
 			for _, name := range []string{"create", "create 412", "replace", "get", "get 404", "stat", "stat 404"} {
 				if at, _ := timed(t.Context(), all[name]); !at.Equal(c.want) {
 					t.Errorf("%s: %v, want %v", name, at, c.want)
 				}
 			}
-			if n := len(f.take()); n != 7 {
+			if n := len(f.Take()); n != 7 {
 				t.Errorf("%d requests for 7 calls", n)
 			}
 		})
@@ -115,13 +117,13 @@ func TestS3ServerTimeIsOfLastRequest(t *testing.T) {
 	f := newFakeS3(t)
 	b := f.open("")
 	put(t, b, "k", "v")
-	f.take()
+	f.Take()
 	old := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
 	n := 0
-	f.hook = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
+	f.Before = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
 		if n++; n == 1 {
 			w.Header().Set("Date", old)
-			fakeError(w, http.StatusServiceUnavailable, "SlowDown")
+			s3test.Error(w, http.StatusServiceUnavailable, "SlowDown")
 			return true
 		}
 		return false
@@ -131,20 +133,20 @@ func TestS3ServerTimeIsOfLastRequest(t *testing.T) {
 	if err != nil || time.Since(at) > time.Minute {
 		t.Errorf("after a repeat: %v, %v", at, err)
 	}
-	if got := f.take(); !slices.Equal(got, []string{"GET k", "GET k"}) {
+	if got := f.Take(); !slices.Equal(got, []string{"GET k", "GET k"}) {
 		t.Errorf("requests %q", got)
 	}
 
 	// An unconditional request that is cut off after an answer to an earlier attempt.
 	ctx, cancel := context.WithCancel(t.Context())
 	n = 0
-	f.hook = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
+	f.Before = func(w http.ResponseWriter, _ *http.Request, _ string) bool {
 		if n++; n == 1 {
 			w.Header().Set("Date", old)
-			fakeError(w, http.StatusServiceUnavailable, "SlowDown")
+			s3test.Error(w, http.StatusServiceUnavailable, "SlowDown")
 		} else {
 			cancel()
-			dropConn(w)
+			s3test.Drop(w)
 		}
 		return true
 	}
@@ -153,8 +155,8 @@ func TestS3ServerTimeIsOfLastRequest(t *testing.T) {
 	}
 
 	// The conditional PUT is stored, but its answer is lost.
-	f.hook = nil
-	f.afterPut = func(w http.ResponseWriter, _ string) bool { dropConn(w); return true }
+	f.Before = nil
+	f.After = afterPut(func(w http.ResponseWriter, _ string) bool { s3test.Drop(w); return true })
 	if at, err := timed(t.Context(), answers(b, "")["create"]); err == nil || !at.IsZero() {
 		t.Errorf("lost answer: %v, %v", at, err)
 	}
