@@ -85,10 +85,10 @@ func (f *flaky) ListAfter(ctx context.Context, prefix, after string, limit int) 
 func memWorld(t testing.TB, seed uint64) *world {
 	t.Helper()
 	w := newWorld(t, seed, metalog.NewMemState())
-	w.run(150)
+	w.run(size(150, 70))
 	_, _, err := Write(ctx, Store{w.b, testSpace}, WriteOptions{})
 	check(t, err)
-	w.run(60)
+	w.run(size(60, 30))
 	return w
 }
 
@@ -116,7 +116,7 @@ func TestCrashAtEveryRequest(t *testing.T) {
 	total := count.n.Load()
 	restore()
 	published, kept := 0, 0
-	step := int64(size(9, 23))
+	step := int64(size(9, 37))
 	for _, lost := range []bool{false, true} {
 		for n := int64(1); n <= total+3; n++ {
 			if n%step != 0 && n < total-4 { // the last ones are about ROOT

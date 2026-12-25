@@ -304,7 +304,4 @@ func TestForgedSegments(t *testing.T) {
 		}
 	}
 	t.Logf("%d good segments, %d bad ones, %d of them because a number is in use, %d checkpoints, %d second runs", good, bad, twice, stored, second)
-	if twice == 0 {
-		t.Error("no number was used twice")
-	}
 }

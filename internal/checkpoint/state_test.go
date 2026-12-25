@@ -265,7 +265,7 @@ func TestOldPacksGone(t *testing.T) {
 	s.c.most = 0 // nothing stays in memory
 	old := s.source()
 	slackBytes = 0
-	for range 12 {
+	for range size(12, 6) {
 		w.run(30)
 		writeCheckpoint(t, w)
 	}

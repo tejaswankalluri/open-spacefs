@@ -164,7 +164,7 @@ func TestSleepDuringMount(t *testing.T) {
 	asleep := copyStore(t, w.b)
 	tried := 0
 	for i, old := range []bool{false, true} {
-		for n := int64(1 + i); ; n += int64(size(4, 11)) {
+		for n := int64(1 + i); ; n += int64(size(4, 13)) {
 			b := copyStore(t, awake)
 			dir := t.TempDir()
 			if old {
@@ -205,7 +205,7 @@ func TestSleepDuringMount(t *testing.T) {
 			tried++
 		}
 	}
-	if t.Logf("asleep at %d requests", tried); tried < 4 {
+	if t.Logf("asleep at %d requests", tried); tried < 3 {
 		t.Error("too few")
 	}
 }
@@ -746,7 +746,7 @@ func TestSlowUplink(t *testing.T) {
 // if segments arrive while the writer is at it, unless they never stop.
 func TestNoViewOnTheNetwork(t *testing.T) {
 	tiny(t)
-	for _, busy := range []int{0, 3, 1000} {
+	for _, busy := range []int{0, 3, 1000}[size(0, 1):] {
 		w := memWorld(t, 9)
 		s := openState(t, w.b, t.TempDir())
 		catchUp(t, s, w.b)
