@@ -1,67 +1,77 @@
 # Open-SpaceFS
 
-**A cloud-native virtual filesystem for data-intensive workflows.**
+Open-SpaceFS shows a bucket of Cloudflare R2, AWS S3 or a similar service as a folder on your computer. Files are there at once, and only what a program reads is downloaded. What you save is uploaded in the background.
 
-Open-SpaceFS mounts S3-compatible object storage (Cloudflare R2, AWS S3, Wasabi, MinIO) as a native local drive on **Linux and macOS**. Files appear instantly with zero download; applications read only the byte ranges they need. Built in Go.
+**This is an early version, for Linux. Use it only for files that you also have somewhere else.** What does not work yet is listed [below](#what-does-not-work-yet).
 
-Inspired by the workflow needs of video editors (DaVinci Resolve, Premiere), 3D artists (Blender), and AI pipelines — see [spacefs.com](https://spacefs.com/) for the original concept.
+## Install
 
----
+You need Linux on an amd64 or arm64 computer, the package `fuse3` (`sudo apt install fuse3` on Debian and Ubuntu), and a bucket with an access key that may read and write objects. Then choose one way. Each gives you one program, `ospacefs`.
 
-## Features
+**With Go** (1.21 or newer):
 
-- **Zero footprint mount** — full folder hierarchy appears immediately; nothing is downloaded up front.
-- **Byte-range streaming** — app seeks are served by fetching only the required 4 MiB blocks.
-- **Sparse block caching** — accessed blocks land in a local sparse file with LRU eviction.
-- **Pipelined uploads** — writes stream to storage block-by-block before close, so collaborators can preview files mid-upload.
+```bash
+go install github.com/tejaswankalluri/open-spacefs/cmd/ospacefs@latest
+```
 
-## Installation
+It is in `~/go/bin` then. That folder must be in your PATH.
 
-Currently, Open-SpaceFS is built from source. Ensure you have Go 1.23+ installed.
+**As a download**, into `~/.local/bin`, without root:
+
+```bash
+curl -fsSL https://github.com/tejaswankalluri/open-spacefs/releases/latest/download/install.sh | sh
+```
+
+The script checks the download against its checksum. You can also take the archive from the [releases](https://github.com/tejaswankalluri/open-spacefs/releases) yourself, and put the program `ospacefs` where you like.
+
+**From source**:
 
 ```bash
 git clone https://github.com/tejaswankalluri/open-spacefs.git
 cd open-spacefs
-make build
+make build        # makes bin/ospacefs
 ```
 
-This will produce the `ospacefs` CLI binary in the `bin/` directory. You can move this to your `$PATH` for easier access.
-
-## Quick Start
-
-1. **Configure Object Storage**: 
-   Set up your S3 or R2 credentials. If using the default environment flow:
-   ```bash
-   cp deploy/dev/env.example .env   # Add your R2/S3 credentials here
-   ```
-2. **Verify Configuration**:
-   ```bash
-   ospacefs config verify
-   ```
-3. **Mount a Space**:
-   ```bash
-   ospacefs spaces list
-   ospacefs mount my-space-name  # Mounts to ~/OpenSpaceFS/my-space-name
-   ```
-   On Linux, a new drive is made with `ospacefs create NAME` first, see [below](#drives-of-the-new-storage-format).
-4. **Check Status & Unmount**:
-   ```bash
-   ospacefs status
-   ospacefs unmount my-space-name
-   ```
-
-## Drives of the new storage format
-
-`ospacefs create NAME` makes a drive of the new storage format (v3). Then `mount`, `status` and `unmount` work as with any other drive. It uploads many small files much faster, and you can go on saving files without a network.
+## Start
 
 ```bash
-ospacefs create trial
-ospacefs mount trial      # at ~/OpenSpaceFS/trial
-ospacefs sync trial       # waits until everything is uploaded
-ospacefs unmount trial    # what is not uploaded yet stays on this computer until the next mount
+ospacefs setup            # asks for the endpoint, the bucket and the access key, and checks them
+ospacefs create photos    # makes a drive with the name photos in the bucket
+ospacefs mount photos     # it is at ~/OpenSpaceFS/photos now
 ```
 
-**This format is new. Keep a copy of your files elsewhere.** What does not work yet:
+Work with the folder as with any other. Then:
+
+```bash
+ospacefs status           # what is mounted, and what is not uploaded yet
+ospacefs sync photos      # waits until everything is uploaded
+ospacefs unmount photos   # what is not uploaded yet stays on this computer until the next mount
+```
+
+After a restart of the computer nothing mounts a drive by itself. `ospacefs status` says if changes still wait to be uploaded.
+
+To use the drive on a second computer, install ospacefs there, run `ospacefs setup` with the same bucket, and mount it. Do not create it again.
+
+## Update
+
+Unmount your drives first: `ospacefs unmount NAME`. Then install again in the same way as before, and mount them. `ospacefs version` says which version you have.
+
+If you forget to unmount, nothing breaks: a mounted drive goes on with the old version until you unmount it.
+
+Before version 0.1.0 there was a second program, `ospacefsd`. It is not needed any more. You can delete it when all drives are unmounted.
+
+## Remove everything
+
+1. Run `ospacefs status`. If changes wait to be uploaded, mount that drive and run `ospacefs sync NAME`. If it names a folder with files that did not get into the bucket, copy them first.
+2. Unmount all drives: `ospacefs unmount NAME`.
+3. Delete the program: `~/.local/bin/ospacefs` or `~/go/bin/ospacefs`.
+4. Delete what it has kept on this computer: `~/.config/open-spacefs` (the settings, with the access key), `~/.local/state/open-spacefs`, `~/.cache/open-spacefs`, and the empty folder `~/OpenSpaceFS`.
+
+Your files stay in the bucket. To delete them too, delete the folder `spaces/NAME` on the page of your storage service.
+
+## What does not work yet
+
+This storage format is new. **Keep a copy of your files elsewhere.**
 
 - It needs Linux. Macs cannot open such a drive.
 - Files that you delete still take up space in the bucket.
@@ -76,7 +86,9 @@ ospacefs unmount trial    # what is not uploaded yet stays on this computer unti
 
 If two computers change a file at the same time, both versions stay: one of them gets a name with "conflict" in it. `ospacefs status NAME` shows that, and everything else that needs you. With `--details` it also shows how many requests were sent since the mount, in the two groups that Cloudflare R2 has free limits for.
 
-After a restart of the computer nothing mounts a drive by itself. `ospacefs status` says if changes still wait to be uploaded.
+## Drives of the old format, and Macs
+
+Versions before 0.1.0 had another storage format. Such drives still work: mount them as before. On Linux no new ones are made; `mount` of a name that is not in the bucket says so. On a Mac there is only the old format, which has to be built from source and is not tested at the moment: there `ospacefs mount NAME` makes a drive if there is none.
 
 ## CLI Usage
 
@@ -112,7 +124,9 @@ Commands:
   version          Print version
 ```
 
-## When is a file in the bucket?
+## When is a file of an old drive in the bucket?
+
+This is about the old format. A drive of the new one keeps what you save on this computer first, and uploads it in the background.
 
 - **Linux**: when a program closes or syncs a file, it is uploaded, and the program gets an error if that fails. The same goes for renaming, and for truncating a file by its path.
 - **macOS**: the drive reports data as saved while it is only in the memory of `ospacefsd`. It is uploaded when nothing was written to the file for 3 seconds.
@@ -134,7 +148,7 @@ Open-SpaceFS is one program, `ospacefs`. For each mounted drive it starts itself
 
 Configuration is persistent and managed via the CLI, saving to `~/.config/open-spacefs/config.yaml` (mode 0600). Environment variables prefixed with `SPACEFS_*` can also be used to override settings (ideal for CI/CD or temporary overrides).
 
-### 1. Using the CLI (Recommended)
+### 1. In the file
 
 `ospacefs setup` asks for the values and checks them. In a script, set them one by one, in this order:
 
@@ -146,11 +160,9 @@ ospacefs config set storage.endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.c
 ospacefs config verify
 ```
 
-This will automatically create and populate the `config.yaml` file.
+### 2. In variables
 
-### 2. Using Environment Variables
-
-Alternatively, you can export these as environment variables:
+They count more than the file, and are never written into it. A file `.env` in the current folder is read too:
 
 ```bash
 export SPACEFS_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
