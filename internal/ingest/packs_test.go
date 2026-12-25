@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,53 +51,65 @@ func TestOnlyTheRest(t *testing.T) {
 					o := newOther(t, b)
 					defer o.log.Close(bg)
 					before := noise(2, 3<<20)
-					var lost pack.ID
-					if which == "known before" {
-						b.onPut = func(key string) {
-							if id, ok := packOf(t, key); ok {
-								lost = id
-							}
-						}
-						m.save(root, "before", before)
-						m.flush()
-					}
-					was := b.packPuts.Load()
+					var mu sync.Mutex // two uploads run at once; not held while anything waits
+					var lost []pack.ID
 					n := 0
 					at := map[string]int{"first": 2, "last": packs, "first two": 3, "known before": 2}[which]
 					var ids []pack.ID
+					began := false // with the large file
 					b.onPut = func(key string) {
 						id, ok := packOf(t, key)
 						if !ok {
 							return
 						}
-						ids = append(ids, id)
-						if n++; n != at {
+						mu.Lock()
+						if !began {
+							lost = []pack.ID{id}
+							mu.Unlock()
 							return
 						}
-						switch which {
-						case "first":
-							lost = ids[0]
-						case "last":
-							lost = id
+						ids = append(ids, id)
+						n++
+						now := n == at
+						if now {
+							switch which {
+							case "first":
+								lost = ids[:1:1]
+							case "last":
+								lost = []pack.ID{id}
+							case "first two":
+								lost = ids[:2:2]
+							}
 						}
-						if which == "first two" {
-							lost = ids[0]
-							o.bar(ids[1], 100)
+						gone := lost
+						mu.Unlock()
+						if !now {
+							return
 						}
-						if which == "known before" {
-							o.do(&metalog.SetPackState{Pack: lost, State: metalog.PackRetiring})
-						} else {
-							o.bar(lost, 100)
+						for _, id := range gone {
+							if which == "known before" {
+								o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+							} else {
+								o.bar(id, 100)
+							}
 						}
 						if heard {
 							check(t, m.log.CatchUp(bg))
 						}
 					}
-					writes := 0
+					if which == "known before" {
+						m.save(root, "before", before)
+						m.flush()
+					}
+					was := b.packPuts.Load()
+					mu.Lock()
+					began = true
+					mu.Unlock()
+					var writes atomic.Int64
 					m.onSubmit = func(r *metalog.Request) {
 						for _, op := range r.Ops {
 							if _, ok := op.(*metalog.Write); ok {
-								writes++
+								writes.Add(1)
 							}
 						}
 					}
@@ -111,12 +126,14 @@ func TestOnlyTheRest(t *testing.T) {
 					if n := b.packPuts.Load() - was; n != packs+again {
 						t.Errorf("%d packs were uploaded, want %d", n, packs+again)
 					}
-					if want := map[bool]int{false: 2, true: 1}[heard]; writes != want {
-						t.Errorf("the content was sent %d times, want %d", writes, want)
+					if n, want := writes.Load(), map[bool]int64{false: 2, true: 1}[heard]; n != want {
+						t.Errorf("the content was sent %d times, want %d", n, want)
 					}
+					mu.Lock()
+					defer mu.Unlock()
 					// None is in the log without a use.
 					for _, id := range ids {
-						bad := id == lost || which == "first two" && id == ids[1]
+						bad := slices.Contains(lost, id)
 						if p := o.pack(id); p == nil || (p.State == metalog.PackLive) == bad {
 							t.Errorf("pack %s: %+v", id, p)
 						}
@@ -140,8 +157,13 @@ func TestSlowUpload(t *testing.T) {
 			bubble(t, func(c *Config) { c.Uploads = 1 }, func(t *testing.T, b *netStore, m *machine) {
 				o := newOther(t, b)
 				defer o.log.Close(bg)
-				b.slowPack = func(int64) time.Duration { return perPack }
+				var slow atomic.Int64
+				slow.Store(int64(perPack))
+				b.slowPack = func(int64) time.Duration { return time.Duration(slow.Load()) }
 				stored, unused := map[pack.ID]time.Time{}, map[pack.ID]int{}
+				// The object is as good as deleted, or this test needs much memory. It is not
+				// gone, as checkedLog wants all that is announced to be there.
+				empty := func(key string) { check(t, b.Backend.Put(bg, key, strings.NewReader(""), 0)) }
 				collect := func() {
 					check(t, o.log.CatchUp(bg))
 					objs, err := b.Backend.ListAfter(bg, "spaces/"+space+"/v3/packs/", "", 1000)
@@ -154,10 +176,12 @@ func TestSlowUpload(t *testing.T) {
 						switch p := o.pack(id); {
 						case p == nil && time.Since(stored[id]) >= 14*day:
 							o.bar(id, x.Size)
+							empty(x.Key)
 						case p != nil && p.State == metalog.PackLive && m.in.Stats().Pending > 0:
 							// It has no use yet. The second look at such a pack retires it.
 							if unused[id]++; unused[id] == 2 {
-								o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+								o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring}, &metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
+								empty(x.Key)
 							}
 						}
 					}
@@ -185,7 +209,7 @@ func TestSlowUpload(t *testing.T) {
 				if st := m.in.Stats(); st.Pending == 0 || st.Parked != 0 || !errors.Is(st.LastErr, ErrPacksLost) {
 					t.Errorf("%+v", st)
 				}
-				b.slowPack = nil
+				slow.Store(0)
 				want := m.seen()
 				m.flush()
 				if s := diff(logTree(t, b), want); s != "" {
@@ -207,18 +231,19 @@ func TestKeptIsReleased(t *testing.T) {
 				defer o.log.Close(bg)
 				m.save(root, "big", []byte("old"))
 				m.flush()
-				n := 0
+				var packs, slow atomic.Int64
+				b.slowPack = func(int64) time.Duration { return time.Duration(slow.Load()) }
 				b.onPut = func(key string) {
 					id, ok := packOf(t, key)
 					if !ok {
 						return
 					}
-					if n++; n == 1 {
+					switch packs.Add(1) {
+					case 1:
 						o.bar(id, 100)
 						check(t, m.log.CatchUp(bg))
-					}
-					if n == 3 { // the first one again
-						b.slowPack = func(int64) time.Duration { return time.Hour }
+					case 3: // the first one again
+						slow.Store(int64(time.Hour))
 						b.down.Store(true)
 					}
 				}
@@ -226,15 +251,15 @@ func TestKeptIsReleased(t *testing.T) {
 				m.write(f, 0, noise(1, 20<<20))
 				check(t, f.Close())
 				for range 1000 {
-					if time.Sleep(time.Second); n == 3 {
+					if time.Sleep(time.Second); packs.Load() == 3 {
 						break
 					}
 				}
 				time.Sleep(time.Second)
-				if n != 3 {
+				if n := packs.Load(); n != 3 {
 					t.Fatalf("%d packs", n)
 				}
-				b.slowPack = nil
+				slow.Store(0)
 				switch how {
 				case "deleted":
 					check(t, m.in.Remove(bg, root, "big", false))
@@ -397,16 +422,18 @@ func TestLaterSave(t *testing.T) {
 					if when == "offline, then a crash" {
 						b.down.Store(true)
 					}
-					died := false
+					var died atomic.Bool
+					var mu sync.Mutex
 					var sent []metalog.Content
 					m.onSubmit = func(r *metalog.Request) {
 						for _, op := range r.Ops {
 							if w, ok := op.(*metalog.Write); ok {
+								mu.Lock()
 								sent = append(sent, w.Content)
+								mu.Unlock()
 							}
 						}
-						if when == "crash in the commit" && !died {
-							died = true
+						if when == "crash in the commit" && !died.Swap(true) {
 							m.gate.kill()
 						}
 					}
@@ -419,7 +446,7 @@ func TestLaterSave(t *testing.T) {
 						m.restart()
 						b.down.Store(false)
 					}
-					if died {
+					if died.Load() {
 						m.restart()
 					}
 					time.Sleep(time.Minute)
@@ -444,6 +471,8 @@ func TestLaterSave(t *testing.T) {
 					tree := m.seen()
 					m.flush()
 					if when != "offline, then a crash" { // then the next process tries each as it was
+						mu.Lock()
+						defer mu.Unlock()
 						for _, c := range sent {
 							if !reflect.DeepEqual(c.Chunks, sent[len(sent)-1].Chunks) {
 								t.Error("a mix of old and new content was sent")
