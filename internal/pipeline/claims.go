@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
@@ -17,7 +18,7 @@ import (
 //
 // The GC passes over a claimed block. If no stored version has it when the last claim
 // ends, it gets back on the GC's list then. A claim that never ends costs a block until
-// the next mount, and nobody waits for it.
+// the next mount, and nobody waits for it. For other machines see BlockAge.
 
 type blockID struct{ space, key string }
 
@@ -33,6 +34,8 @@ type claimed struct {
 type Claim struct {
 	gc *GC // nil if there is none
 	id blockID
+	// uploaded is when the upload began, by the wall clock.
+	uploaded time.Time
 }
 
 // Key returns the content key of the block.
@@ -77,7 +80,7 @@ func (c *Claim) again() *Claim {
 		defer c.gc.mu.Unlock()
 		c.gc.claims[c.id].users++
 	}
-	return &Claim{gc: c.gc, id: c.id}
+	return &Claim{gc: c.gc, id: c.id, uploaded: c.uploaded}
 }
 
 // Release ends the claim. It may be nil.
@@ -102,7 +105,10 @@ func (c *Claim) Release() {
 type claimSet map[string]*Claim
 
 func (s claimSet) add(c *Claim) {
-	if s[c.id.key] != nil {
+	if old := s[c.id.key]; old != nil {
+		if old.uploaded.Before(c.uploaded) {
+			old.uploaded = c.uploaded
+		}
 		c.Release()
 		return
 	}

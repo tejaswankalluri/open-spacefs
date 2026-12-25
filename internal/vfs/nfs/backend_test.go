@@ -139,7 +139,7 @@ func mountTree(t *testing.T, st store.Backend, tree *fscore.Tree, mdb *meta.DB, 
 		t.Fatal(err)
 	}
 	t.Cleanup(flusher.Close)
-	gc := pipeline.NewGC(st, grace, pipeline.NewSpaceRefs(st, "s", every))
+	gc := pipeline.NewGC(st, grace, pipeline.NewSpaceRefs(st, "s", every, 0))
 	t.Cleanup(gc.Close)
 	committer, err := pipeline.NewCommitter(st, flusher, gc)
 	if err != nil {

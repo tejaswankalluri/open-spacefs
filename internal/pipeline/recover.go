@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +29,8 @@ type RecoverStats struct {
 // RecoverOpts tunes a sweep; zero values are production defaults.
 type RecoverOpts struct {
 	MaxOrphanDeletes int64            // bound deletions per sweep (default 1000)
+	MinAge           time.Duration    // of an orphan; 0 means BlockAge, and less than 0 any (tests)
+	OrphanTime       time.Duration    // for the whole orphan scan (default 10 s)
 	Now              func() time.Time // injectable clock (tests)
 	Log              *slog.Logger     // nil → slog.Default()
 }
@@ -42,13 +46,20 @@ type RecoverOpts struct {
 //     nothing to redo (block PUTs are idempotent, manifest commits atomic),
 //     only evidence to discard.
 //  2. Throttled orphan scan: block objects not referenced by any current
-//     manifest are deleted up to MaxOrphanDeletes; leftovers wait for the
-//     next mount.
+//     manifest are deleted up to MaxOrphanDeletes, if they are old enough that no
+//     machine can be about to store a manifest with them, see BlockAge. The mount
+//     waits for this, so it ends after OrphanTime. Leftovers wait for the next mount.
 func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 	space, stagingDir string, opts RecoverOpts,
 ) (*RecoverStats, error) {
 	if opts.MaxOrphanDeletes <= 0 {
 		opts.MaxOrphanDeletes = 1000
+	}
+	if opts.MinAge == 0 {
+		opts.MinAge = BlockAge
+	}
+	if opts.OrphanTime <= 0 {
+		opts.OrphanTime = 10 * time.Second
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -69,14 +80,14 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 			"space", space, "files", kept, "in", dir)
 	}
 
-	manifestUUIDs, referenced, err := storageIndex(ctx, b, space)
+	stored, err := storageIndex(ctx, b, space, nil)
 	if err != nil {
 		return stats, err
 	}
 	// Meta rows whose manifest is absent from storage are ghosts of writes
 	// that never committed: LoadSpace would otherwise resurrect them as files
 	// pointing at nonexistent manifests. Storage is the source of truth.
-	ghosts, gerr := reconcileRows(db, space, manifestUUIDs)
+	ghosts, gerr := reconcileRows(db, space, stored.files)
 	if gerr != nil {
 		return stats, gerr
 	}
@@ -85,7 +96,7 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 		return stats, err
 	}
 
-	orphans, err := deleteOrphans(ctx, b, space, referenced, opts.MaxOrphanDeletes)
+	orphans, err := deleteOrphans(ctx, b, space, stored, opts)
 	if err != nil {
 		return stats, err
 	}
@@ -148,12 +159,33 @@ func replayJournal(db *meta.DB, space string, entries, interrupted *int) error {
 	return nil
 }
 
-// storageIndex lists the space's manifests concurrently and returns the set
-// of file UUIDs they cover plus every block key they reference.
-func storageIndex(ctx context.Context, b store.Backend, space string) (map[string]bool, map[string]bool, error) {
-	objs, err := b.List(ctx, fmt.Sprintf("spaces/%s/files/", space))
+// index is what the manifests of a space say.
+type index struct {
+	files  map[string]bool   // UUIDs
+	blocks map[string]bool   // content keys
+	etags  map[string]string // of the manifests, by object key
+	// at is when the listing began, by the server's clock, or zero if it did not say.
+	at time.Time
+}
+
+// storageIndex lists the space's manifests and reads them concurrently. It does not read
+// again what has not changed since old, which can be nil. What old knew stays in the
+// result: in doubt a block is in use.
+func storageIndex(ctx context.Context, b store.Backend, space string, old *index) (*index, error) {
+	var at store.ServerTime
+	began := wallClock()
+	objs, err := b.List(store.WithServerTime(ctx, &at), fmt.Sprintf("spaces/%s/files/", space))
 	if err != nil {
-		return nil, nil, fmt.Errorf("pipeline: recover list manifests: %w", err)
+		return nil, fmt.Errorf("pipeline: recover list manifests: %w", err)
+	}
+	ix := &index{files: map[string]bool{}, blocks: map[string]bool{}, etags: map[string]string{}}
+	if !at.Time().IsZero() { // that of the last page; the machine can have slept since the first
+		ix.at = at.Time().Add(-max(wallClock().Sub(began), 0))
+	}
+	if old != nil {
+		maps.Copy(ix.files, old.files)
+		maps.Copy(ix.blocks, old.blocks)
+		maps.Copy(ix.etags, old.etags)
 	}
 	prefix := fmt.Sprintf("spaces/%s/files/", space)
 
@@ -166,7 +198,7 @@ func storageIndex(ctx context.Context, b store.Backend, space string) (map[strin
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	for i, o := range objs {
-		if !isManifestKey(o.Key, prefix) {
+		if !isManifestKey(o.Key, prefix) || o.ETag != "" && ix.etags[o.Key] == o.ETag {
 			continue
 		}
 		wg.Add(1)
@@ -191,8 +223,6 @@ func storageIndex(ctx context.Context, b store.Backend, space string) (map[strin
 	}
 	wg.Wait()
 
-	keys := make(map[string]bool)
-	uuidSet := make(map[string]bool)
 	for i, r := range results {
 		if r.err != nil {
 			// List/get race after unlink: List may briefly return a key whose
@@ -201,16 +231,17 @@ func storageIndex(ctx context.Context, b store.Backend, space string) (map[strin
 			if store.IsNotFound(r.err) {
 				continue
 			}
-			return nil, nil, fmt.Errorf("pipeline: recover fetch %s: %w", objs[i].Key, r.err)
+			return nil, fmt.Errorf("pipeline: recover fetch %s: %w", objs[i].Key, r.err)
 		}
 		if r.uuid != "" {
-			uuidSet[r.uuid] = true
+			ix.files[r.uuid] = true
+			ix.etags[objs[i].Key] = objs[i].ETag
 		}
 		for _, blk := range r.blocks {
-			keys[blk.Key] = true
+			ix.blocks[blk.Key] = true
 		}
 	}
-	return uuidSet, keys, nil
+	return ix, nil
 }
 
 // reconcileRows deletes local meta rows whose manifest is absent from
@@ -240,30 +271,109 @@ func isManifestKey(key, prefix string) bool {
 	return uuid != "" && !strings.Contains(uuid, "/") && strings.HasSuffix(uuid, ".manifest.json")
 }
 
-// deleteOrphans removes unreferenced block objects up to the bound.
-func deleteOrphans(ctx context.Context, b store.Backend, space string,
-	referenced map[string]bool, maxDeletes int64,
-) (int, error) {
-	objs, err := b.List(ctx, fmt.Sprintf("spaces/%s/blocks/", space))
+// deleteOrphans removes unreferenced block objects up to the bound, and for OrphanTime at
+// most. Reading stored can have taken long, and the machine can have slept since, so it
+// looks at the manifests once more before the first block goes, and at the age of each
+// block right before that one goes.
+func deleteOrphans(ctx context.Context, b store.Backend, space string, stored *index, opts RecoverOpts) (int, error) {
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, opts.OrphanTime)
+	defer cancel()
+	timeUp := func() bool { return ctx.Err() != nil && parent.Err() == nil }
+	unfinished := func(deleted int64) {
+		slog.Warn("pipeline: the clean-up of unused blocks is not finished; the next mount goes on",
+			"space", space, "deleted", deleted)
+	}
+
+	prefix := proto.BlockKey(space, "")
+	var at store.ServerTime
+	objs, err := b.List(store.WithServerTime(ctx, &at), prefix)
 	if err != nil {
+		if timeUp() {
+			unfinished(0)
+			return 0, nil
+		}
 		return 0, fmt.Errorf("pipeline: orphan scan list: %w", err)
 	}
-	deleted := 0
+	var orphans []string
+	young := 0
 	for _, o := range objs {
-		key := o.Key[len(fmt.Sprintf("spaces/%s/blocks/", space)):]
-		if referenced[key] {
-			continue
+		switch key := o.Key[len(prefix):]; {
+		case stored.blocks[key]:
+		case oldEnough(o.ModTime, at.Time(), opts.MinAge):
+			orphans = append(orphans, key)
+		default:
+			young++
 		}
-		if int64(deleted) >= maxDeletes {
-			slog.Warn("pipeline: orphan sweep bound reached; leftovers deferred",
-				"space", space, "remaining", len(objs)-deleted)
-			break
-		}
-		if derr := b.Delete(ctx, o.Key); derr != nil && !store.IsNotFound(derr) {
-			slog.Error("pipeline: orphan delete failed", "key", o.Key, "err", derr)
-			continue
-		}
-		deleted++
 	}
-	return deleted, nil
+	if young > 0 {
+		slog.Info("pipeline: unused blocks are left for a later mount, another machine may be saving a file with them",
+			"space", space, "blocks", young, "min_age", opts.MinAge)
+	}
+	if len(orphans) == 0 {
+		return 0, nil
+	}
+	if stored, err = storageIndex(ctx, b, space, stored); err != nil {
+		if timeUp() {
+			unfinished(0)
+			return 0, nil
+		}
+		return 0, err
+	}
+	orphans = slices.DeleteFunc(orphans, func(key string) bool { return stored.blocks[key] })
+
+	var (
+		mu               sync.Mutex
+		next             int   // of orphans
+		running, deleted int64 // together never more than the bound
+		wg               sync.WaitGroup
+	)
+	for range min(orphanWorkers, len(orphans)) {
+		wg.Go(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for next < len(orphans) && running+deleted < opts.MaxOrphanDeletes && ctx.Err() == nil {
+				key := orphans[next]
+				next++
+				running++
+				mu.Unlock()
+				gone, err := deleteOrphan(ctx, b, space, key, stored.at, opts.MinAge)
+				mu.Lock()
+				running--
+				if gone {
+					deleted++
+				} else if err != nil && ctx.Err() == nil {
+					slog.Error("pipeline: unused block is left", "key", key, "err", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err := parent.Err(); err != nil {
+		return int(deleted), err
+	}
+	if next < len(orphans) || timeUp() {
+		unfinished(deleted)
+	}
+	return int(deleted), nil
+}
+
+const orphanWorkers = 8
+
+// deleteOrphan deletes a block that is in no manifest that was listed at that time, if it
+// is old enough.
+func deleteOrphan(ctx context.Context, b store.Backend, space, key string, listed time.Time, minAge time.Duration) (bool, error) {
+	if minAge > 0 {
+		uploaded, _, err := uploadTime(ctx, b, space, key)
+		if store.IsNotFound(err) || err == nil && !oldEnough(uploaded, listed, minAge) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := b.Delete(ctx, proto.BlockKey(space, key)); err != nil && !store.IsNotFound(err) {
+		return false, err
+	}
+	return true, nil
 }

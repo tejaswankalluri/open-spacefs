@@ -152,7 +152,7 @@ func TestRecoverSweepsOrphansKeepsReferenced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stats, err := Recover(context.Background(), mem, db, "sp", staging, RecoverOpts{})
+	stats, err := Recover(context.Background(), mem, db, "sp", staging, RecoverOpts{MinAge: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestRecoverRespectsOrphanBound(t *testing.T) {
 		}
 	}
 	stats, err := Recover(context.Background(), mem, db, "sp", t.TempDir(),
-		RecoverOpts{MaxOrphanDeletes: 2})
+		RecoverOpts{MaxOrphanDeletes: 2, MinAge: -1})
 	if err != nil {
 		t.Fatal(err)
 	}

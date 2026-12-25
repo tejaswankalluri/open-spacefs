@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
@@ -60,6 +61,7 @@ type bucket struct {
 	objects map[string][]byte
 	down    bool          // no answers: connections break
 	delay   time.Duration // what every PUT of a block takes
+	hang    bool          // no answer to HEAD of a block, ever
 }
 
 func newBucket(t *testing.T) *bucket {
@@ -78,8 +80,12 @@ func (b *bucket) set(down bool, delay time.Duration) {
 func (b *bucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	b.mu.Lock()
-	down, delay := b.down, b.delay
+	down, delay, hang := b.down, b.delay, b.hang
 	b.mu.Unlock()
+	if hang && r.Method == http.MethodHead && strings.Contains(key, "/blocks/") {
+		<-r.Context().Done()
+		return
+	}
 	if down {
 		if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
 			c.Close()
@@ -667,5 +673,49 @@ func TestLongName(t *testing.T) {
 	}
 	if !bytes.HasSuffix(kept, []byte("more")) {
 		t.Errorf("kept: %d files, %d bytes\n%s", len(got), len(kept), r.log())
+	}
+}
+
+// A bucket that does not answer while the mount cleans up holds it up for some seconds
+// only, and the next mount cleans up.
+func TestMountWithUnusedBlocks(t *testing.T) {
+	r := newRig(t)
+	set := func(hang bool) {
+		r.b.mu.Lock()
+		defer r.b.mu.Unlock()
+		r.b.hang = hang
+	}
+	left := func() (n int) {
+		r.b.mu.Lock()
+		defer r.b.mu.Unlock()
+		for key := range r.b.objects {
+			if strings.Contains(key, "/blocks/") {
+				n++
+			}
+		}
+		return n
+	}
+	r.b.mu.Lock()
+	for i := range 50 {
+		data := fmt.Append(nil, "block ", i)
+		r.b.objects[proto.BlockKey(testSpace, fmt.Sprintf("%x", sha256.Sum256(data)))] = data
+	}
+	r.b.mu.Unlock()
+
+	for _, hang := range []bool{true, false} {
+		set(hang)
+		began := time.Now()
+		if out, code := r.run("mount", testSpace, "--at", r.mnt); code != 0 {
+			t.Fatalf("mount: code %d after %v\n%s\n%s", code, time.Since(began), out, r.log())
+		}
+		if took := time.Since(began); took > 30*time.Second {
+			t.Errorf("the mount took %v", took)
+		}
+		if n := left(); (n == 50) != hang || !hang && n != 0 {
+			t.Errorf("%d blocks are left, hang %v", n, hang)
+		}
+		if out, code := r.run("unmount", testSpace); code != 0 {
+			t.Fatalf("unmount: code %d\n%s", code, out)
+		}
 	}
 }

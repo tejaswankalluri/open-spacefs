@@ -3,14 +3,18 @@
 package drive_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -50,6 +54,69 @@ func look(p []byte) (s string, fault bool) {
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	defer func() { fault = recover() != nil }()
 	return string(p), false
+}
+
+const mapperEnv = "DRIVE_TEST_MAP"
+
+// mapper is another process that maps a file into its memory. This one serves the mount
+// and must not touch such memory, nor start a process while a file of the mount is open,
+// see "Programs that use their own mount" in the doc of fusefs. So start it before all that.
+type mapper struct {
+	in  io.WriteCloser
+	out *bufio.Reader
+	end func() // the file is not mapped any more
+}
+
+func newMapper(t *testing.T) *mapper {
+	t.Helper()
+	c := exec.Command("/proc/self/exe")
+	c.Env = append(os.Environ(), mapperEnv+"=1")
+	c.Stderr = os.Stderr
+	in, err := c.StdinPipe()
+	ok(t, err)
+	out, err := c.StdoutPipe()
+	ok(t, err)
+	ok(t, c.Start())
+	m := &mapper{in: in, out: bufio.NewReader(out)}
+	m.end = sync.OnceFunc(func() { _ = in.Close(); _ = c.Wait() })
+	t.Cleanup(m.end)
+	return m
+}
+
+// ask sends the path of the file to map, or nothing to look at it again.
+func (m *mapper) ask(t *testing.T, path string) (s string, fault bool) {
+	t.Helper()
+	_, err := fmt.Fprintf(m.in, "%q\n", path)
+	ok(t, err)
+	if _, err := fmt.Fscanf(m.out, "%q %t\n", &s, &fault); err != nil {
+		t.Fatalf("no answer from the process that maps the file: %v", err)
+	}
+	return s, fault
+}
+
+func init() {
+	if os.Getenv(mapperEnv) == "" {
+		return
+	}
+	var mem []byte
+	for in := bufio.NewReader(os.Stdin); ; {
+		var path string
+		if _, err := fmt.Fscanf(in, "%q\n", &path); err != nil {
+			os.Exit(0)
+		}
+		if path != "" {
+			f, err := os.Open(path)
+			if err == nil {
+				mem, err = syscall.Mmap(int(f.Fd()), 0, 16, syscall.PROT_READ, syscall.MAP_SHARED)
+				_ = f.Close()
+			}
+			if err != nil {
+				panic(err)
+			}
+		}
+		s, fault := look(mem)
+		fmt.Printf("%q %t\n", s, fault)
+	}
 }
 
 // TestRetiredMount is TestRetired as a program sees it, through the kernel: it has opened
@@ -96,10 +163,12 @@ func TestRetiredMount(t *testing.T) {
 	d := open(b, fs.Changed)
 	defer d.Close(ctx)
 	dir := t.TempDir()
+	mapped := newMapper(t)
 	m, err := fs.Mount(dir, d)
 	ok(t, err)
 	var files []*os.File
 	defer func() {
+		mapped.end()
 		for _, f := range files {
 			_ = f.Close()
 		}
@@ -153,14 +222,11 @@ func TestRetiredMount(t *testing.T) {
 
 	// The others open the copy by its name.
 	w, silent, reader := file(name, os.O_RDWR), file(name, os.O_RDWR), file(name, os.O_RDONLY)
-	mapped, err := syscall.Mmap(int(reader.Fd()), 0, 16, syscall.PROT_READ, syscall.MAP_SHARED)
-	ok(t, err)
-	defer syscall.Munmap(mapped)
 	buf := make([]byte, 16)
 	_, err = reader.ReadAt(buf, 0)
 	ok(t, err)
-	if string(buf) != "AAAA............" || string(mapped) != string(buf) {
-		t.Fatalf("the copy has %q, mapped %q", buf, mapped)
+	if s, _ := mapped.ask(t, reader.Name()); string(buf) != "AAAA............" || s != string(buf) {
+		t.Fatalf("the copy has %q, mapped %q", buf, s)
 	}
 	b.down.Store(true)
 	_, err = w.WriteAt([]byte("BBBB"), 12)
@@ -177,7 +243,7 @@ func TestRetiredMount(t *testing.T) {
 	stale("ftruncate", w.Truncate(1))
 	// The kernel is told by another goroutine. For any error of a read it says EIO.
 	soon("a read gives an error", func() bool { _, err := reader.ReadAt(buf, 0); return errors.Is(err, syscall.EIO) })
-	if s, fault := look(mapped); !fault {
+	if s, fault := mapped.ask(t, ""); !fault {
 		t.Errorf("the mapped page still has %q", s)
 	}
 	stale("close", w.Close())

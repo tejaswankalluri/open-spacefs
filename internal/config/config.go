@@ -51,7 +51,7 @@ type Cache struct {
 
 	StagingPoolBytes int64 `yaml:"staging_pool_bytes"` // RAM cap for dirty blocks (ADR-014)
 	FlushConcurrency int   `yaml:"flush_concurrency"`  // parallel block uploads (ADR-014)
-	GcGraceSeconds   int   `yaml:"gc_grace_seconds"`   // delay before superseded blocks are deleted (ADR-015)
+	GcGraceSeconds   int   `yaml:"gc_grace_seconds"`   // delay before superseded blocks are deleted (ADR-015); new ones stay for pipeline.BlockAge
 }
 
 type Mount struct {

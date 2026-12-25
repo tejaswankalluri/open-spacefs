@@ -274,7 +274,7 @@ func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan stru
 		if err != nil {
 			return err
 		}
-		refs := pipeline.NewSpaceRefs(backend, opts.Space, 30*time.Second)
+		refs := pipeline.NewSpaceRefs(backend, opts.Space, 30*time.Second, pipeline.BlockAge)
 		gc := pipeline.NewGC(backend,
 			time.Duration(cfg.Cache.GcGraceSeconds)*time.Second, refs)
 		committer, err := pipeline.NewCommitter(backend, flusher, gc)
