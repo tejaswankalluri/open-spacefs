@@ -22,6 +22,13 @@ func readPieces(t testing.TB, f *File, from, to int) {
 	}
 }
 
+// steady begins a sequential read of f whose speed is never measured, so that a
+// busy machine does not make the window smaller.
+func steady(t testing.TB, f *File) {
+	readPieces(t, f, 0, 128*kib)
+	f.run.markAt = time.Now().Add(time.Hour)
+}
+
 // TestReadaheadIsNotEvicted reads with a cache that keeps nothing. Each byte must
 // still arrive only once.
 func TestReadaheadIsNotEvicted(t *testing.T) {
@@ -68,6 +75,7 @@ func TestFailedReadahead(t *testing.T) {
 	b := scaletest.Wrap(newBigFile(1, 20))
 	s := newSetup(t, func(o *Options) { o.Backend = b })
 	f := s.open(newBigFile(1, 20).content())
+	steady(t, f)
 	at := 2 * mib
 	readPieces(t, f, 0, at)
 	s.settle()
@@ -178,6 +186,7 @@ func aheadSetup(t *testing.T) (*setup, *bigFile, *File, func()) {
 func TestStrayRead(t *testing.T) {
 	s := newSetup(t, func(o *Options) { o.Backend = newBigFile(1, 100) })
 	f := s.open(newBigFile(1, 100).content())
+	steady(t, f)
 	readPieces(t, f, 0, 30*mib)
 	rn := f.run
 	readPieces(t, f, 20*mib, 20*mib+256*kib)
@@ -369,6 +378,7 @@ func TestTightBudget(t *testing.T) {
 // is idle, and expects a new one.
 func TestWindowTakenAway(t *testing.T) {
 	s, f, b := aheadCase(t, 128, func(o *Options) { o.InsertQueue = 1 })
+	steady(t, f)
 	readPieces(t, f, 0, 30*mib)
 	s.settle()
 	s.mu.Lock()
@@ -395,6 +405,7 @@ func TestWindowTakenAway(t *testing.T) {
 // neither the window nor the readahead after it.
 func TestJumpInsideWindow(t *testing.T) {
 	s, f, b := aheadCase(t, 300)
+	steady(t, f)
 	readPieces(t, f, 0, 24*mib)
 	s.settle()
 	rn := *f.run
@@ -421,6 +432,7 @@ func TestJumpInsideWindow(t *testing.T) {
 // TestMostlyRead skips a quarter of the file, which is no reason not to read ahead.
 func TestMostlyRead(t *testing.T) {
 	_, f, b := aheadCase(t, 100)
+	steady(t, f)
 	for off := 0; off < 100*mib; off += 4 * mib {
 		readPieces(t, f, off, off+2*mib+512*kib)
 	}
@@ -448,6 +460,7 @@ func TestPageIsReadAhead(t *testing.T) {
 	b := scaletest.Wrap(&metaBeside{g, g.Backend})
 	s := newSetup(t, func(o *Options) { o.Backend = b })
 	f := s.open(c)
+	steady(t, f)
 	for off := 0; off < 40*mib; off += mib {
 		readPieces(t, f, off, off+mib)
 		s.settle()
@@ -464,6 +477,7 @@ func TestPageIsReadAhead(t *testing.T) {
 func TestShares(t *testing.T) {
 	s, f, _ := aheadCase(t, 200, func(o *Options) { o.Readahead = 32 * mib; o.idleAfter = time.Hour })
 	g := s.open(newBigFile(1, 200).content())
+	steady(t, f)
 	readPieces(t, f, 0, 20*mib)
 	readPieces(t, g, 100*mib, 120*mib)
 	readPieces(t, f, 20*mib, 40*mib)
