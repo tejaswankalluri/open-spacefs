@@ -99,13 +99,15 @@ func TestReplayAfterRefusal(t *testing.T) {
 				m.tune = func(c *Config) {
 					c.OnEvent = func(e Event) { // between the outcome and its done record
 						if f := open.Load(); f != nil {
-							_, wrote = f.WriteAt(bg, []byte("more"), 3, 9)
+							_, wrote = f.WriteAt(bg, []byte("more"), 4, 9)
 							m.gate.kill()
 						}
 					}
 				}
 				check(t, m.start(&gate{}))
-				open.Store(m.open(root, "log"))
+				f := m.open(root, "log")
+				m.write(f, 0, []byte("held"))
+				open.Store(f)
 				o := newOther(t, b)
 				defer o.log.Close(bg)
 				if how == "remove" {
@@ -123,7 +125,7 @@ func TestReplayAfterRefusal(t *testing.T) {
 				check(t, m.start(&gate{}))
 				m.flush()
 				all := contents(t, b)
-				if !slices.Contains(all, "x") || !slices.ContainsFunc(all, func(s string) bool { return strings.HasSuffix(s, "more") }) {
+				if !slices.Contains(all, "x") || !slices.Contains(all, "heldmore") {
 					t.Errorf("%q", all)
 				}
 			})
@@ -273,6 +275,13 @@ func TestLargeOutcome(t *testing.T) {
 				}
 				if crash {
 					m.restart()
+					m.in.mu.Lock()
+					for _, n := range m.in.nodes { // as nothing says yet that the newer ones count
+						if n.intro > m.in.lastDone && m.mem.recs[n.intro].Type == recNext {
+							t.Error("a base without a done record is used")
+						}
+					}
+					m.in.mu.Unlock()
 				}
 				want := m.seen()
 				m.flush()
@@ -429,6 +438,13 @@ func TestDiskFullOnce(t *testing.T) {
 					time.Sleep(5 * time.Minute)
 					if st := m.in.Stats(); st.Pending > 0 || st.Stopped != nil {
 						t.Errorf("minutes after there was room again: %+v", st)
+					}
+					for _, f := range fs {
+						check(t, f.Close())
+					}
+					m.flush()
+					if live := m.mem.Live(); len(live) > 2 {
+						t.Errorf("records are left: %+v", live)
 					}
 					if d.hits.Load() == 0 && skip == 0 {
 						t.Error("the disk was never full")
@@ -642,6 +658,190 @@ func TestUnreadable(t *testing.T) {
 	}
 }
 
+// TestOldStreams: the streams of earlier processes are settled, and their records
+// go.
+func TestOldStreams(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		for i := range 5 {
+			m.save(root, fmt.Sprint(i), []byte("x"))
+			m.flush()
+			m.restart()
+		}
+		for i := range 3 { // an end is only known once a later commit has told it
+			m.save(root, fmt.Sprint("more ", i), []byte("x"))
+			m.flush()
+		}
+		if live := m.mem.Live(); len(live) > 2 {
+			t.Errorf("%+v", live)
+		}
+		check(t, m.st.View(bg, func(v metalog.View) error {
+			for id := range m.mem.intents {
+				if n, err := v.Floor(id.Stream); err != nil || n < lastN && id.Stream != m.in.stream {
+					t.Errorf("stream %s has floor %d, %v", id.Stream, n, err)
+				}
+			}
+			return nil
+		}))
+	})
+}
+
+// TestLostDone: a power loss brings back released records, and the done record
+// that says so cannot be read. None of them may be uploaded once more.
+func TestLostDone(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, "f", []byte("x"))
+		m.mkdir(root, "d")
+		m.flush()
+		check(t, m.in.Remove(bg, root, "f", false))
+		check(t, m.in.Remove(bg, root, "d", true))
+		m.flush()
+		m.crash()
+		for seq, r := range m.mem.zombies {
+			m.mem.recs[seq] = r
+		}
+		for _, r := range m.mem.recs {
+			if r.Type == recDone {
+				r.data[0]++
+			}
+		}
+		check(t, m.start(&gate{}))
+		m.save(root, "new", []byte("y"))
+		time.Sleep(time.Minute)
+		if tr := logTree(t, b); len(tr) != 1 {
+			t.Errorf("%v", tr)
+		}
+		if len(m.takeEvents()) == 0 {
+			t.Error("nobody was told")
+		}
+	})
+}
+
+// TestRemoveUnknown: a removal is refused, but the log has forgotten the outcome
+// when it is submitted again. The change before it must not get lost.
+func TestRemoveUnknown(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, "doc", []byte("v1"))
+		m.flush()
+		m.stop()
+		m.tune = func(c *Config) { c.OnEvent = func(Event) { m.gate.kill() } }
+		check(t, m.start(&gate{}))
+		f := m.open(root, "doc")
+		m.write(f, 0, []byte("v2"))
+		check(t, f.Close())
+		check(t, m.in.Remove(bg, root, "doc", false))
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		o.edit(o.at("doc"), "theirs")
+		stream := m.in.stream
+		for !m.gate.isDead() {
+			time.Sleep(time.Second)
+			stream = m.in.stream
+		}
+		m.crash()
+		o.log.Settled(stream, lastN)
+		o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "d", Type: metalog.TypeDir}})
+		m.tune = nil
+		check(t, m.start(&gate{}))
+		m.flush()
+		if all := contents(t, b); !slices.Contains(all, "theirs") || !slices.Contains(all, "v2") {
+			t.Errorf("%q", all)
+		}
+	})
+}
+
+// TestRefusedInFlight: a content is on its way, and the user goes on with the name
+// of its file. Then the content is refused for its pack and sent again. What came
+// after it has to wait for that, whatever was dropped in between.
+func TestRefusedInFlight(t *testing.T) {
+	mode := uint32(0o700)
+	for name, next := range map[string]func(t *testing.T, m *machine){
+		"replaced": func(t *testing.T, m *machine) {
+			check(t, m.in.Rename(bg, root, "other", root, "a"))
+		},
+		"replaced after a new one": func(t *testing.T, m *machine) {
+			check(t, m.in.Remove(bg, root, "a", false))
+			m.save(root, "a", []byte("in between"))
+			check(t, m.in.Rename(bg, root, "other", root, "a"))
+		},
+		"dropped": func(t *testing.T, m *machine) {
+			check(t, m.in.Remove(bg, root, "a", false))
+			d := m.mkdir(root, "a")
+			check(t, m.in.Rename(bg, root, "a", root, "b"))
+			m.save(root, "a", []byte("new"))
+			check(t, m.in.SetAttr(bg, d, &mode, nil))
+			check(t, m.in.Remove(bg, root, "b", true))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bubble(t, func(c *Config) { c.InlineBytes = 1 }, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "a", noise(1, 1<<20)) // takes longer to make again than a commit
+				m.save(root, "other", []byte("other"))
+				m.flush()
+				time.Sleep(5 * time.Second)
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				b.latency = time.Second
+				barred := false
+				b.onPut = func(key string) {
+					if !strings.Contains(key, "/packs/") || barred {
+						return
+					}
+					barred = true
+					id, err := pack.ParseID(key[len(key)-32:])
+					check(t, err)
+					o.do(&metalog.AddPack{Pack: id, Size: 100, Kind: pack.KindData}, &metalog.SetPackState{Pack: id, State: metalog.PackRetiring},
+						&metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
+				}
+				f := m.open(root, "a")
+				m.write(f, 0, []byte("NEW"))
+				check(t, f.Close())
+				for !m.in.isOpen() {
+					time.Sleep(time.Millisecond)
+				}
+				next(t, m)
+				want := m.seen()
+				m.flush()
+				if s := diff(logTree(t, b), want); s != "" || !barred {
+					t.Errorf("%v: %s", barred, s)
+				}
+				m.noEvents()
+			})
+		})
+	}
+}
+
+// TestMergedRename: a new file that was renamed before it was sent is created
+// under its last name. Its old name stays free for this user until it is there.
+func TestMergedRename(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		f := m.create(root, "tmp") // is not sent while it is open
+		m.write(f, 0, []byte("x"))
+		sub := m.mkdir(root, "sub")
+		check(t, m.in.Rename(bg, root, "tmp", sub, "doc"))
+		theirs := metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "tmp", Type: metalog.TypeFile, Mode: 0o644, Ver: metalog.NewVersion()}
+		o.do(&metalog.Create{Inode: theirs})
+		check(t, m.log.CatchUp(bg))
+		if s, err := m.in.Lookup(bg, root, "tmp"); !errors.Is(err, ErrNotExist) {
+			t.Errorf("tmp is %+v, %v", s, err)
+		}
+		check(t, f.Close())
+		before := b.commits.Load()
+		m.flush()
+		if n := b.commits.Load() - before; n != 1 {
+			t.Errorf("%d commits, want 1", n)
+		}
+		if m.lookup(root, "tmp").Ino != theirs.Ino {
+			t.Error("the file of the other machine is hidden")
+		}
+		if s := diff(m.seen(), logTree(t, b)); s != "" {
+			t.Error(s)
+		}
+		m.noEvents()
+	})
+}
+
 // TestSolo: something in a transaction of several operations is refused that is
 // not the content. The operations are sent again one by one.
 func TestSolo(t *testing.T) {
@@ -790,6 +990,7 @@ func TestRetiredBase(t *testing.T) {
 						}
 					}
 				}
+				b.slowPack = func(size int64) time.Duration { return time.Duration(size) * 10 * time.Microsecond } // the chunk list is larger
 				f = m.open(root, "f")
 				m.write(f, size-10, []byte("edit"))
 				check(t, f.Close())
@@ -887,6 +1088,29 @@ func TestSpent(t *testing.T) {
 			t.Errorf("moved to %d, spent %v", to, s.node.spent)
 		}
 		m.in.mu.Unlock()
+		m.gate.kill()
+	})
+	// Replay gives up on a transaction because it cannot read all that it covers.
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		b.down.Store(true)
+		f := m.create(root, "a")
+		check(t, f.Truncate(bg, 5, 1))
+		check(t, f.Close())
+		for !m.in.isOpen() {
+			time.Sleep(time.Millisecond)
+		}
+		m.crash()
+		for _, r := range m.mem.Live() {
+			if r.Type == recTruncate {
+				m.mem.recs[r.Seq].data[0]++
+			}
+		}
+		check(t, m.start(&gate{}))
+		m.in.mu.Lock()
+		defer m.in.mu.Unlock()
+		if len(m.in.open) != 0 || !m.in.nodes[f.n.base.id].spent {
+			t.Error("the number may be used again")
+		}
 		m.gate.kill()
 	})
 }

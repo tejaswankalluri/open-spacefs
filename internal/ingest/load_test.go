@@ -114,21 +114,31 @@ func TestCredit(t *testing.T) {
 			}
 		})
 	})
-	t.Run("crash loop", func(t *testing.T) {
-		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
-			start := time.Now()
-			for i := range 200 {
-				m.save(root, fmt.Sprint(i), []byte("x"))
-				time.Sleep(3 * time.Second)
-				m.restart()
-			}
-			most := 20 + int64(time.Since(start)/(10*time.Second)) + 2
-			t.Logf("%d commits in %v", b.commits.Load(), time.Since(start))
-			if n := b.commits.Load(); n > most {
-				t.Errorf("%d commits, want at most %d", n, most)
-			}
+	for _, early := range []bool{false, true} { // before the outcome is known
+		t.Run(fmt.Sprint("crash loop, early ", early), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				b.latency = 100 * time.Millisecond
+				if early {
+					m.onSubmit = func(r *metalog.Request) {
+						if !r.Resubmit {
+							time.AfterFunc(50*time.Millisecond, m.gate.kill)
+						}
+					}
+				}
+				start := time.Now()
+				for i := range 200 {
+					m.save(root, fmt.Sprint(i), []byte("x"))
+					time.Sleep(3 * time.Second)
+					m.restart()
+				}
+				most := 20 + int64(time.Since(start)/(10*time.Second)) + 2
+				t.Logf("%d commits in %v", b.commits.Load(), time.Since(start))
+				if n := b.commits.Load(); n > most {
+					t.Errorf("%d commits, want at most %d", n, most)
+				}
+			})
 		})
-	})
+	}
 	t.Run("clock", func(t *testing.T) {
 		now := time.Unix(1e9, 0)
 		c := credit{size: 20, every: 10 * time.Second}

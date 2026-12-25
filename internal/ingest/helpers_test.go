@@ -337,6 +337,8 @@ type checkedLog struct {
 	mu   sync.Mutex
 	sent map[metalog.TxnID]bool   // must have Resubmit from now on
 	made map[uint64]metalog.TxnID // contents without an outcome yet
+	// packs have been announced by this process.
+	packs map[pack.ID]bool
 }
 
 func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
@@ -373,6 +375,20 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 		if p, ok := op.(*metalog.AddPack); ok {
 			if _, err := l.m.b.Backend.Stat(bg, pack.Key(space, p.Pack)); err != nil {
 				l.m.t.Errorf("pack %s is announced before it is stored", p.Pack)
+			}
+			l.packs[p.Pack] = true
+		}
+		if w, ok := op.(*metalog.Write); ok {
+			for _, c := range w.Content.Chunks {
+				if ref, ok := c.Ref(); ok && !l.packs[ref.Pack] && !r.Resubmit {
+					check(l.m.t, l.m.st.State.View(bg, func(v metalog.View) error {
+						p, err := v.Pack(ref.Pack)
+						if p == nil && err == nil {
+							l.m.t.Errorf("%s uses pack %s, which the log does not know", r.ID, ref.Pack)
+						}
+						return err
+					}))
+				}
 			}
 		}
 	}
@@ -430,7 +446,8 @@ type netStore struct {
 	packBytes, logBytes, packPuts atomic.Int64
 	inFlight, mostInFlight        atomic.Int64
 	onPut                         func(key string)
-	nsdb                          bool // machines keep their State in the real one
+	slowPack                      func(size int64) time.Duration // more latency
+	nsdb                          bool                           // machines keep their State in the real one
 
 	late_ sync.WaitGroup
 }
@@ -475,6 +492,9 @@ func (s *netStore) travel(ctx context.Context, n int64) error {
 func hit(chance int) bool { return chance > 0 && rand.IntN(100) < chance }
 
 func (s *netStore) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if s.slowPack != nil {
+		time.Sleep(s.slowPack(size))
+	}
 	s.packs.Add(1)
 	n := s.inFlight.Add(1)
 	defer s.inFlight.Add(-1)
@@ -765,7 +785,7 @@ func (m *machine) start(g *gate) error {
 		return err
 	}
 	m.reader = &chunkReader{b: m.b.Backend, st: m.st}
-	checked := &checkedLog{Log: l, m: m, sent: map[metalog.TxnID]bool{}, made: map[uint64]metalog.TxnID{}}
+	checked := &checkedLog{Log: l, m: m, sent: map[metalog.TxnID]bool{}, made: map[uint64]metalog.TxnID{}, packs: map[pack.ID]bool{}}
 	for _, r := range m.wal.Live() {
 		if r.Type == recIntent { // whatever is known of them
 			b, err := m.wal.Read(r.Location)

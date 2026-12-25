@@ -259,6 +259,7 @@ func TestDiskSyncFails(t *testing.T) {
 		m.write(f, 0, []byte("data"))
 		m.mem.set(func() { m.mem.syncErr = wal.ErrSyncFailed })
 		wantErr(t, f.Sync(bg), wal.ErrSyncFailed)
+		wantErr(t, m.in.Stats().WALErr, wal.ErrSyncFailed)
 		_, err := f.WriteAt(bg, []byte("more"), 0, 1)
 		wantErr(t, err, wal.ErrSyncFailed)
 		check(t, f.Close())
