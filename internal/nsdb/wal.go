@@ -226,7 +226,9 @@ func (d *DB) checkpoint(c *conn) error {
 	if err := d.mark(frames); err != nil {
 		return err
 	}
-	if frames < d.maxFrames {
+	// A Check reads for long. It would be waited for in vain, again and again, so let
+	// the WAL grow until stopCheck ends it.
+	if frames < d.maxFrames || len(d.checking) > 0 && frames <= 4*d.maxFrames {
 		_, _, _, err = c.wal(sWalCopy)
 		return err
 	}

@@ -1,6 +1,7 @@
 package nsdb
 
 import (
+	"database/sql/driver"
 	"encoding/binary"
 	"fmt"
 	"maps"
@@ -15,7 +16,8 @@ import (
 // in memory: directories, packs and streams.
 //
 // Unlike a view it does not confirm that something is missing: whoever wrote the
-// segment has done so.
+// segment has done so. So a row that is missing and should not be makes the segment
+// not fit, which is noticed, but for what sure is used for.
 type tx struct {
 	view
 	dirs    map[uint64]*metalog.Inode
@@ -357,7 +359,21 @@ func (t *tx) drop(old *row) error {
 // have to see that, so it does not wait for flush, which adds the segment.
 func (t *tx) markGone(ino uint64) error {
 	t.touch(ino, removed)
-	return t.putDir(ino, dirRemoved, 0)
+	return t.changeDir(ino, dirRemoved, 0)
+}
+
+// changeDir is putDir for a segment. While something is not loaded, it first checks
+// the page: SQLite leaves out rows that it does not see when it splits or joins
+// pages, and after that nothing would tell that a removed inode was forgotten.
+func (t *tx) changeDir(ino, state, seq uint64) error {
+	if partial, err := t.isPartial(); err != nil {
+		return err
+	} else if partial {
+		if err := t.sure(func() error { return t.aroundDir(ino) }); err != nil {
+			return err
+		}
+	}
+	return t.putDir(ino, state, seq)
 }
 
 // noEntries refuses to remove a folder of which an entry is known, although it is
@@ -411,7 +427,7 @@ func (t *tx) flush() error {
 				state = dirUnloaded
 			}
 		}
-		if err := t.putDir(ino, state, pos.Seq); err != nil {
+		if err := t.changeDir(ino, state, pos.Seq); err != nil {
 			return err
 		}
 	}
@@ -419,7 +435,8 @@ func (t *tx) flush() error {
 	return t.completed()
 }
 
-// completed notes when nothing is missing any more.
+// completed notes when nothing is missing any more. After that, what is not found
+// does not exist, so it reads all of dirs once.
 func (t *tx) completed() error {
 	if partial, err := t.isPartial(); err != nil || !partial {
 		return err
@@ -427,14 +444,32 @@ func (t *tx) completed() error {
 	if r, err := t.row(sUnloaded, 1); err != nil || r != nil {
 		return err
 	}
-	if r, err := t.row(sUnloadedScan, 1); err != nil {
+	unloaded, err := t.checkDirs()
+	if err != nil {
 		return err
-	} else if r != nil {
+	}
+	if unloaded {
 		return damaged("an unloaded directory is not in the index of them")
 	}
-	partial := false
-	t.partial = &partial
 	return t.setNumber(metaPartial, 0)
+}
+
+// checkDirs checks the pages and all rows of dirs, and reports whether a folder is
+// not loaded.
+func (t *tx) checkDirs() (unloaded bool, err error) {
+	if err := t.integrity("dirs"); err != nil {
+		return false, err
+	}
+	err = t.each(sAllDirs, 4, func(r []driver.Value) error {
+		ino, err := num(r[0])
+		if err != nil {
+			return err
+		}
+		state, _, err := dirRow(ino, r[1:])
+		unloaded = unloaded || state == dirUnloaded
+		return err
+	})
+	return unloaded, err
 }
 
 func (t *tx) putDir(ino, state, seq uint64) error {

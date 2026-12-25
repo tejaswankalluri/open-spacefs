@@ -86,6 +86,12 @@ type DB struct {
 	tried            int64 // size of the WAL at the last try
 	walFrames        atomic.Int64
 
+	// For Check.
+	checking chan struct{} // full while one runs
+	checked  atomic.Int64  // how many found nothing wrong
+	awaited  atomic.Int32  // how many callers want one
+	due      atomic.Bool   // the database was not closed, and what it says is too old
+
 	stop    context.CancelFunc // ends watch
 	watched chan struct{}      // watch has ended
 
@@ -124,7 +130,7 @@ func Open(dir string) (*DB, error) {
 	}
 	d := &DB{
 		dir: dir, writer: make(chan *conn, 1), points: make(chan struct{}, maxPoint), every: checkpointEvery, maxFrames: maxFrames,
-		watched: make(chan struct{}), reads: map[*conn]time.Time{},
+		watched: make(chan struct{}), checking: make(chan struct{}, 1), reads: map[*conn]time.Time{},
 	}
 	d.quiet.L = &d.mu
 	if d.lock, err = lockFile(filepath.Join(dir, "lock")); err != nil {
@@ -143,7 +149,8 @@ func Open(dir string) (*DB, error) {
 	d.writer <- c
 	ctx, stop := context.WithCancel(context.Background())
 	d.stop = stop
-	go d.watch(ctx, clean, checkDelay, checkEvery, checkRetry)
+	d.due.Store(!clean)
+	go d.watch(ctx, checkDelay, checkEvery, checkRetry)
 	return d, nil
 }
 
@@ -231,7 +238,8 @@ func (d *DB) create() error {
 	}
 	if err == nil {
 		t := newTx(c)
-		err = errors.Join(t.setNumber(metaChecked, uint64(time.Now().Unix())), t.setNumber(metaPartial, 0))
+		err = errors.Join(t.SetPosition(metalog.Position{}), t.setNumber(metaBase, 0), t.setNumber(metaPartial, 0),
+			t.setNumber(metaChecked, uint64(time.Now().Unix())))
 		if err == nil && d.suspect != (metalog.Position{}) {
 			err = t.setPosition(metaSuspect, d.suspect)
 		}

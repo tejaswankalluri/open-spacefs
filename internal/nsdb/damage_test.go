@@ -24,7 +24,7 @@ import (
 
 var (
 	flips = flag.Int("flips", size(60, 10), "damaged databases for TestBitFlips")
-	full  = flag.Bool("full", false, "TestHeader and TestLostWAL try everything and not only a sample")
+	full  = flag.Bool("full", false, "TestHeader, TestLostWAL and TestHiddenCells try everything and not only a sample")
 )
 
 // saveDB returns the bytes of a closed database with the whole history.
@@ -82,7 +82,7 @@ func TestDamagedAtOpen(t *testing.T) {
 		"text":                     file(dbFile, []byte("hello")),
 		"garbage after the header": file(dbFile, append(append([]byte(nil), good[:100]...), garbage...)),
 		"other application":        sql(`PRAGMA application_id = 1`),
-		"newer version":            sql(`PRAGMA user_version = 4`),
+		"newer version":            sql(`PRAGMA user_version = 5`),
 		"older version":            sql(`PRAGMA user_version = 0`),
 		"table missing":            sql(`DROP TABLE copies`),
 		"table added":              sql(`CREATE TABLE more (x)`),
@@ -360,15 +360,6 @@ func TestHeader(t *testing.T) {
 	}
 }
 
-// varint is how SQLite stores the key of a table, for numbers below 1<<56.
-func varint(n uint64) []byte {
-	b := []byte{byte(n & 0x7f)}
-	for n >>= 7; n > 0; n >>= 7 {
-		b = append([]byte{byte(n) | 0x80}, b...)
-	}
-	return b
-}
-
 // TestHiddenRows damages keys, so that a lookup does not find the row. A view must
 // not say then that there is no such thing.
 func TestHiddenRows(t *testing.T) {
@@ -423,7 +414,7 @@ func TestHiddenRows(t *testing.T) {
 	}())
 	probes := map[string]probe{
 		"any transaction": {be(uint64(order(uint64(4_000_000+7*39))), 8), func(v metalog.View) (bool, error) { return v.HasTxn(other, 4_000_000+7*39) }},
-		"alias":           {varint(uint64(3_000_000 + 7*k)), func(v metalog.View) (bool, error) { return is(v.Alias(uint64(3_000_000 + 7*k))) }},
+		"alias":           {be(uint64(3_000_000+7*k), 3), func(v metalog.View) (bool, error) { return is(v.Alias(uint64(3_000_000 + 7*k))) }},
 		"stream of a transaction": {append([]byte{streamN}, be(uint64(order(uint64(4_000_000+7*k))), 8)...), func(v metalog.View) (bool, error) {
 			return is(v.TxnSeq(metalog.TxnID{Stream: other, N: uint64(4_000_000 + 7*k)}))
 		}},
@@ -650,11 +641,13 @@ func TestAsides(t *testing.T) {
 		{[]string{"20991231T235959-999", "20991231T235959-1000"}, []string{"20991231T235959-1000", "20991231T235959-1001"}},
 		{[]string{"20991231T235959-2", "20991231T235959-10", "20991231T235959"}, []string{"20991231T235959-10", "20991231T235959-011"}},
 		{[]string{"zzz", "", "20991231T235959-007"}, []string{"20991231T235959-007", "20991231T235959-008"}},
+		// The number is above all that fit, so the next one is taken.
+		{[]string{"20991231T235959-9999999999999999999", "20991231T235959--9223372036854775808"}, []string{"20991231T235959-9999999999999999999", "20991231T235959--9223372036854775807"}},
 		{[]string{"20991231T235959-007", "20991231T235959-7x"}, []string{"20991231T235959-007", "20991231T235959-008"}},
 	} {
 		dir := t.TempDir()
 		for _, name := range c.have {
-			check(t, os.Mkdir(filepath.Join(dir, asidePrefix+name), 0o700))
+			check(t, os.MkdirAll(filepath.Join(dir, asidePrefix+name, "live"), 0o700))
 		}
 		d := openDB(t, dir)
 		check(t, d.Condemn(errors.New("test")))
@@ -756,7 +749,7 @@ func TestStaleValues(t *testing.T) {
 	t.Run("changes to an inode that is not loaded", func(t *testing.T) {
 		d, m := newMadeDB(t, t.TempDir())
 		check(t, d.Apply(ctx, m.segment([][]metalog.Record{{mkfile(2, 1, "f")}})))
-		newPartly(t, d, dump(t, d), func() bool { return false })
+		newPartly(t, d, dump(t, d), noFolder)
 		mode := uint32(7)
 		check(t, d.Apply(ctx, m.segment([][]metalog.Record{{&metalog.AttrRecord{Ino: 2, At: metalog.Place{Parent: 1, Name: "f"}, Mode: &mode}}})))
 		check(t, d.Check(ctx))

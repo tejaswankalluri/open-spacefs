@@ -1,7 +1,12 @@
 package nsdb
 
 import (
+	"bytes"
+	"cmp"
 	"database/sql/driver"
+	"encoding/binary"
+	"encoding/json"
+	"slices"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -16,17 +21,23 @@ type view struct {
 	quick bool
 	// confirm makes sure of a miss, see neighbours.
 	confirm bool
+	// whole are the pages that checkPage has seen. In one transaction it is enough to
+	// look once: nobody else changes them, and SQLite writes only whole ones. The
+	// value is the type.
+	whole map[uint64]byte
+	// rest is called now and then by a Check that has time.
+	rest func()
+}
+
+// sure calls fn with confirm set.
+func (v *view) sure(fn func() error) error {
+	defer func(old bool) { v.confirm = old }(v.confirm)
+	v.confirm = true
+	return fn()
 }
 
 func (v *view) isPartial() (bool, error) {
 	if v.partial == nil {
-		body, err := v.meta(metaPartial)
-		if err != nil {
-			return false, err
-		}
-		if body == nil {
-			return false, damaged("value %d is not in meta", metaPartial)
-		}
 		n, err := v.metaNumber(metaPartial)
 		if err != nil {
 			return false, err
@@ -88,21 +99,28 @@ func (v *view) neighbours(tree string, before, after stmtID, cols int, look func
 }
 
 func (v *view) checkRoot(tree string) error {
-	r, err := v.row(sRoot, 1, tree)
-	if err != nil {
-		return err
-	}
-	if r == nil {
-		return damaged("%s is missing", tree)
-	}
-	n, err := num(r[0])
+	n, err := v.root(tree)
 	if err != nil {
 		return err
 	}
 	return v.checkPage(tree, n)
 }
 
+func (v *view) root(tree string) (page uint64, err error) {
+	r, err := v.row(sRoot, 1, tree)
+	if err != nil {
+		return 0, err
+	}
+	if r == nil {
+		return 0, damaged("%s is missing", tree)
+	}
+	return num(r[0])
+}
+
 func (v *view) checkPage(tree string, n uint64) error {
+	if v.whole[n] != 0 {
+		return nil
+	}
 	r, err := v.row(sPage, 1, int64(n))
 	if err != nil {
 		return err
@@ -110,15 +128,98 @@ func (v *view) checkPage(tree string, n uint64) error {
 	if r == nil {
 		return damaged("page %d is missing", n)
 	}
-	if b, _ := r[0].([]byte); !wholePage(b) {
+	b, _ := r[0].([]byte)
+	return v.isWhole(tree, n, b)
+}
+
+func (v *view) isWhole(tree string, n uint64, b []byte) error {
+	if !wholePage(b) {
 		return damaged("page %d of %s does not add up", n, tree)
 	}
+	if v.whole == nil {
+		v.whole = map[uint64]byte{}
+	}
+	v.whole[n] = b[0]
 	return nil
+}
+
+// checkRange checks all pages of entries with rows of a folder from one name to
+// another, and the inner ones above them. It goes down the tree by itself, and reads
+// the pages of a level at once: to ask for the page of each row, or for one page
+// after the other, would add much to the cost of a listing.
+func (v *view) checkRange(dir uint64, from, to []byte) error {
+	if v.entries == 0 {
+		var err error
+		if v.entries, err = v.root("entries"); err != nil {
+			return err
+		}
+	}
+	level := []uint64{v.entries}
+	for range maxDepth {
+		if level = slices.DeleteFunc(level, func(n uint64) bool { return v.whole[n] == pageIndexLeaf }); len(level) == 0 {
+			return nil
+		}
+		list, err := json.Marshal(level)
+		if err != nil {
+			return err
+		}
+		var below []uint64
+		found := 0
+		if err := v.each(sPages, 2, func(r []driver.Value) error {
+			n, err := num(r[0])
+			if err != nil {
+				return err
+			}
+			b, _ := r[1].([]byte)
+			if err := v.isWhole("entries", n, b); err != nil {
+				return err
+			}
+			found++
+			if b[0] == pageIndexInner {
+				below, err = pagesBelow(below, b, dir, from, to)
+			}
+			return err
+		}, string(list)); err != nil {
+			return err
+		}
+		if found != len(level) {
+			return damaged("%d pages of entries are missing", len(level)-found)
+		}
+		level = below
+	}
+	return damaged("entries has too many levels")
+}
+
+// pagesBelow adds the pages below an inner page of entries that may have such rows.
+func pagesBelow(pages []uint64, b []byte, dir uint64, from, to []byte) ([]uint64, error) {
+	for i := range int(binary.BigEndian.Uint16(b[3:])) {
+		at := int(binary.BigEndian.Uint16(b[12+2*i:]))
+		parent, name, ok := entryKey(b, at+4)
+		if !ok {
+			return nil, damaged("a key in an inner page of entries")
+		}
+		if compareKeys(parent, name, dir, from) <= 0 {
+			continue
+		}
+		pages = append(pages, uint64(binary.BigEndian.Uint32(b[at:])))
+		if compareKeys(parent, name, dir, to) > 0 {
+			return pages, nil
+		}
+	}
+	return append(pages, uint64(binary.BigEndian.Uint32(b[8:]))), nil
+}
+
+// compareKeys compares as SQLite does, for which inodes have a sign.
+func compareKeys(dir uint64, name []byte, dir2 uint64, name2 []byte) int {
+	return cmp.Or(cmp.Compare(int64(dir), int64(dir2)), bytes.Compare(name, name2))
 }
 
 // meta returns a value of meta without its checksum, or nil.
 func (v *view) meta(k uint64) ([]byte, error) {
 	r, err := v.row(sMetaGet, 1, int64(k))
+	if err == nil && r == nil && alwaysThere(k) {
+		err = damaged("value %d is not in meta", k)
+	}
 	if err != nil || r == nil {
 		return nil, err
 	}
@@ -155,27 +256,46 @@ func (v *view) metaNumber(k uint64) (uint64, error) {
 	return n, nil
 }
 
-func (v *view) Position() (metalog.Position, error) {
-	p, err := v.metaPosition(metaPosition)
-	if err == nil && p == (metalog.Position{}) { // or has meta, which is one page, lost rows?
-		if _, err = v.isPartial(); err == nil {
-			err = v.checkRoot("meta")
-		}
-	}
-	return p, err
-}
+func (v *view) Position() (metalog.Position, error) { return v.metaPosition(metaPosition) }
 
-// dir returns the row of dirs, or dirNone.
+// dir returns the row of dirs, or dirNone. That must be right: while something is
+// not loaded, dirs is all that knows of a removed inode.
 func (v *view) dir(ino uint64) (state, changed uint64, err error) {
 	r, err := v.row(sDir, 3, int64(ino))
-	if err != nil || r == nil {
+	if err != nil {
 		return dirNone, 0, err
 	}
+	if r == nil {
+		return dirNone, 0, v.aroundDir(ino)
+	}
+	return dirRow(ino, r)
+}
+
+func dirRow(ino uint64, r []driver.Value) (state, changed uint64, err error) {
 	n, err := nums(newSum(tagDir).num(ino), r)
 	if err == nil && n[0] > dirRemoved {
 		err = damaged("directory %d has state %d", ino, n[0])
 	}
 	return n[0], n[1], err
+}
+
+// aroundDir checks the neighbourhood of a row of dirs, which may be there or not.
+func (v *view) aroundDir(ino uint64) error {
+	return v.neighbours("dirs", sDirBefore, sDirAfter, 1, func(r []driver.Value) error {
+		other, err := num(r[0])
+		if err != nil {
+			return err
+		}
+		r, err = v.row(sDir, 3, int64(other))
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			return damaged("directory %d is not found", other)
+		}
+		_, _, err = dirRow(other, r)
+		return err
+	}, int64(ino))
 }
 
 // entry returns the row of an inode, which may be one that is only known by name,
@@ -227,6 +347,12 @@ func (v *view) noInode(ino uint64) error {
 		}
 		return &metalog.NotLoadedError{Ino: ino}
 	}
+	return v.noRow(ino)
+}
+
+// noRow makes sure that no entry has the inode, not even as one that is only known
+// by name.
+func (v *view) noRow(ino uint64) error {
 	return v.neighbours("entries_ino", sInoBefore, sInoAfter, 3, func(r []driver.Value) error {
 		// The table is read by its own key, because SQLite skips an entry of the
 		// index that leads nowhere.
@@ -317,6 +443,51 @@ func (v *view) noEntry(dir uint64, name string) error {
 		_, err := scanRow(r)
 		return err
 	}, int64(dir), []byte(name))
+}
+
+// list calls fn for the entries of a folder after a name, in order, and makes sure
+// that none is hidden: the pages of all of them are checked, and those of the rows
+// around them, see neighbours.
+func (v *view) list(dir uint64, after string, limit int64, fn func(r *row) error) error {
+	look := func(r []driver.Value, err error) error {
+		if err != nil || r == nil {
+			return err
+		}
+		at, err := num(r[0])
+		if err != nil {
+			return err
+		}
+		if _, err := scanRow(r[1:]); err != nil {
+			return err
+		}
+		return v.checkPage("entries", at/pageSize+1)
+	}
+	if err := look(v.row(sEntryUpTo, 5, int64(dir), []byte(after))); err != nil {
+		return err
+	}
+	last, n := []byte(after), int64(0)
+	var r row // here, so that not each one is allocated
+	if err := v.each(sList, 3, func(c []driver.Value) error {
+		name, _ := c[0].([]byte)
+		ino, err := num(c[1])
+		if err != nil {
+			return err
+		}
+		r, err = decodeRow(dir, name, ino, c[2])
+		if err != nil {
+			return err
+		}
+		last, n = name, n+1
+		return fn(&r)
+	}, int64(dir), []byte(after), limit); err != nil {
+		return err
+	}
+	if n < limit {
+		if err := look(v.row(sEntryAfter, 5, int64(dir), last)); err != nil {
+			return err
+		}
+	}
+	return v.checkRange(dir, []byte(after), last)
 }
 
 // data returns the encoded content or the target of r.
@@ -445,6 +616,29 @@ func (v *view) checkCopy(r []driver.Value) error {
 	return damaged("copy of %d has no inode", origin)
 }
 
+// noCopy makes sure that an inode is no conflict copy.
+func (v *view) noCopy(ino uint64) error {
+	return v.neighbours("copies_ino", sCopyInoBefore, sCopyInoAfter, 3, func(r []driver.Value) error {
+		other, err := num(r[0])
+		if err != nil {
+			return err
+		}
+		origin, err := num(r[1])
+		if err != nil {
+			return err
+		}
+		ver, err := num(r[2])
+		if err != nil {
+			return err
+		}
+		got, err := v.copyOf(origin, ver)
+		if err == nil && (got != other || got == ino) {
+			err = damaged("inode %d is a copy in the index only", other)
+		}
+		return err
+	}, int64(ino))
+}
+
 func (v *view) alias(ino uint64) (uint64, error) {
 	r, err := v.row(sAlias, 2, int64(ino))
 	if err != nil || r == nil {
@@ -523,8 +717,11 @@ func (v *view) checkPack(r []driver.Value) error {
 
 func (v *view) Remap(from pack.ID, h pack.Hash) (*pack.Ref, error) {
 	r, err := v.row(sRemap, 1, from[:], h[:])
-	if err != nil || r == nil {
+	if err != nil {
 		return nil, err
+	}
+	if r == nil {
+		return nil, v.neighbours("remaps", sRemapBefore, sRemapAfter, 2, v.checkRemap, from[:], h[:])
 	}
 	body, sum, err := unseal(r[0])
 	if err != nil {
@@ -537,6 +734,22 @@ func (v *view) Remap(from pack.ID, h pack.Hash) (*pack.Ref, error) {
 		return nil, damaged("checksum of the remap of chunk %s", h)
 	}
 	return &ref, nil
+}
+
+func (v *view) checkRemap(r []driver.Value) error {
+	from, _ := r[0].([]byte)
+	h, _ := r[1].([]byte)
+	if len(from) != len(pack.ID{}) || len(h) != len(pack.Hash{}) {
+		return damaged("key of a remap")
+	}
+	var to *pack.Ref
+	defer func(old bool) { v.confirm = old }(v.confirm)
+	v.confirm = false // this one is there, or else it is damage
+	to, err := v.Remap(pack.ID(from), pack.Hash(h))
+	if err == nil && to == nil {
+		err = damaged("a remap from pack %s is not found", pack.ID(from))
+	}
+	return err
 }
 
 // stream is a row of streams. n stands for the stream in txns.

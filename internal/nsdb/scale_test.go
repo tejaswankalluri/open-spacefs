@@ -254,9 +254,44 @@ func TestScale(t *testing.T) {
 		start, before := time.Now(), cpuTime()
 		check(t, d.Check(ctx))
 		t.Logf("check %v, CPU %v, RSS %s", time.Since(start), cpuTime()-before, rss())
+		besideCheck(t, d, m, flatMax)
 	}
 	for _, table := range query(t, must[*conn](t)(d.reader(ctx)), `SELECT name, sum(pgsize), sum(unused) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 6`) {
 		t.Logf("table %-20s %5d MiB, %d MiB unused", table[0], table[1].(int64)>>20, table[2].(int64)>>20)
+	}
+}
+
+// besideCheck measures what segments take while a Check runs that nobody waits for.
+func besideCheck(t *testing.T, d *DB, m *maker, flatMax int) {
+	write := func(what string, until func() bool) {
+		var times []time.Duration
+		for start := time.Now(); !until() && time.Since(start) < 3*time.Minute; time.Sleep(5 * time.Millisecond) {
+			s, start := m.segmentOf(10, flatMax), time.Now()
+			check(t, d.Apply(ctx, s))
+			times = append(times, time.Since(start))
+		}
+		if n := len(times); n > 0 {
+			slices.Sort(times)
+			t.Logf("%d segments of 10 files, %s: p50 %v  p99 %v  max %v, WAL %d MiB", n, what, times[n/2], times[n*99/100], times[n-1], d.Stats().WALBytes>>20)
+		}
+	}
+	alone := func() func() bool {
+		start := time.Now()
+		return func() bool { return time.Since(start) > 15*time.Second }
+	}
+	write("alone", alone())
+	for _, paced := range []bool{true, false} {
+		p, done := pacer{d, time.Now()}, make(chan error, 1)
+		rest := p.rest
+		if !paced {
+			rest = nil
+		}
+		start := time.Now()
+		go func() { done <- d.check(ctx, d.checked.Load(), rest) }()
+		write(fmt.Sprintf("beside a check, with rests %v", paced), func() bool { return len(done) > 0 })
+		check(t, <-done)
+		t.Logf("that check took %v", time.Since(start))
+		write("alone", alone())
 	}
 }
 

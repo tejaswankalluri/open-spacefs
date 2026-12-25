@@ -2,7 +2,6 @@ package nsdb
 
 import (
 	"context"
-	"database/sql/driver"
 	"fmt"
 	"strings"
 
@@ -118,22 +117,13 @@ func (d *DB) ReadDir(ctx context.Context, dir uint64, after string, limit int) (
 			return lacks
 		}
 		out = make([]Entry, 0, min(limit, 1024))
-		return v.each(sList, 3, func(c []driver.Value) error {
-			name, _ := c[0].([]byte)
-			ino, err := num(c[1])
-			if err != nil {
-				return err
-			}
-			e, err := decodeRow(dir, name, ino, c[2])
-			if err != nil {
-				return err
-			}
-			if !e.known() {
+		return v.list(dir, after, int64(limit), func(r *row) error {
+			if !r.known() {
 				return lacks
 			}
-			out = append(out, e.Entry)
+			out = append(out, r.Entry)
 			return nil
-		}, int64(dir), []byte(after), int64(limit))
+		})
 	})
 	if err != nil {
 		return nil, err

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -374,6 +375,38 @@ func TestNoWriter(t *testing.T) {
 	check(t, d.Close())
 }
 
+// TestFewFiles: whatever Open cannot open for want of descriptors, it must leave the
+// WAL that the mark demands.
+func TestFewFiles(t *testing.T) {
+	src := copyMarked(t)
+	var limit syscall.Rlimit
+	check(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
+	defer func() { check(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit)) }()
+	failed, opened := 0, false
+	for more := 0; !opened && more < 60; more++ {
+		dir := t.TempDir()
+		check(t, os.CopyFS(dir, os.DirFS(src)))
+		f := must[*os.File](t)(os.Open(dir))
+		few := limit
+		few.Cur = uint64(f.Fd()) + uint64(more)
+		f.Close()
+		check(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &few))
+		d, err := Open(dir)
+		check(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
+		if opened = err == nil; !opened {
+			failed++
+			d = openDB(t, dir)
+		}
+		if d.MovedAside() != nil {
+			t.Fatalf("with %d descriptors: %v, and then %v", more, err, d.MovedAside().Reason)
+		}
+		check(t, d.Close())
+	}
+	if !opened || failed < 4 {
+		t.Errorf("%d times it failed, and in the end opened is %v", failed, opened)
+	}
+}
+
 // TestWatch lets Check run by itself.
 func TestWatch(t *testing.T) {
 	delay, every, retry := checkDelay, checkEvery, checkRetry
@@ -448,10 +481,66 @@ func TestWatch(t *testing.T) {
 	}
 }
 
+// TestLastCheck: whoever else needs a checked database can see when that was, and two
+// that want one at once do not both do it.
+func TestLastCheck(t *testing.T) {
+	delay := checkDelay
+	defer func() { checkDelay = delay }()
+	checkDelay = time.Hour
+	dir := copyLive(t)
+	d := openDB(t, dir)
+	is := func(d *DB, set bool) time.Time {
+		t.Helper()
+		at := must[time.Time](t)(d.LastCheck(ctx))
+		if at.IsZero() == set || time.Since(at) < 0 {
+			t.Errorf("the last check was at %v", at)
+		}
+		return at
+	}
+	is(d, false)
+	check(t, d.Check(ctx))
+	at := is(d, true)
+	check(t, d.Close())
+	d = openDB(t, dir)
+	if again := is(d, true); !again.Equal(at) {
+		t.Errorf("%v became %v", at, again)
+	}
+
+	d.checking <- struct{}{} // one runs
+	short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	wantErr(t, d.Check(short), context.DeadlineExceeded)
+	done := make(chan error)
+	go func() { done <- d.Check(ctx) }()
+	for d.awaited.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	p := pacer{d, time.Now().Add(-time.Hour)}
+	if p.rest(); time.Since(p.since) < time.Minute {
+		t.Error("it does not hurry")
+	}
+	raw(t, d, `INSERT INTO aliases VALUES (9, 2, 5)`) // to see whether another one runs
+	time.Sleep(10 * time.Millisecond)
+	d.checked.Add(1)
+	<-d.checking
+	check(t, <-done)
+	if d.awaited.Load() != 0 {
+		t.Error("still awaited")
+	}
+	wantErr(t, d.Check(ctx), ErrDamaged)
+	wantErr(t, second(d.LastCheck(ctx)), ErrDamaged)
+}
+
 // copyLive returns the directory of a new healthy database as a killed process
 // leaves it.
-func copyLive(t *testing.T) string {
+func copyLive(t *testing.T) string { return copyOf(t, 1000) }
+
+// copyMarked is copyLive with a mark, so that the WAL is needed.
+func copyMarked(t *testing.T) string { return copyOf(t, 1) }
+
+func copyOf(t *testing.T, every int64) string {
 	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, every, 1<<40)
 	check(t, d.Apply(ctx, m.segmentOf(10, 5)))
 	dir := t.TempDir()
 	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))

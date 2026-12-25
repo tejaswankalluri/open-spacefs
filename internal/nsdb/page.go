@@ -134,6 +134,46 @@ func wholeKey(b []byte, payload uint64) bool {
 	return uint64(at) == head && size == payload
 }
 
+// maxDepth is more than any tree has.
+const maxDepth = 20
+
+// entryKey reads the key of a row of entries, whose cell is known to be good.
+func entryKey(b []byte, at int) (parent uint64, name []byte, ok bool) {
+	_, n := pageVarint(b, at) // the size of it all
+	at += n
+	b = b[min(at, len(b)):]
+	head, at := pageVarint(b, 0)
+	kind, n := pageVarint(b, at)
+	size, _ := pageVarint(b, at+n)
+	if head > uint64(len(b)) || size < 12 || size%2 != 0 {
+		return 0, nil, false
+	}
+	b, size = b[head:], (size-12)/2
+	switch kind {
+	case 1, 2, 3, 4:
+		n = int(kind)
+	case 5:
+		n = 6
+	case 6:
+		n = 8
+	case 8, 9:
+		n, parent = 0, kind-8
+	default:
+		return 0, nil, false
+	}
+	if uint64(len(b)) < uint64(n)+size {
+		return 0, nil, false
+	}
+	for i, c := range b[:n] {
+		if i == 0 {
+			parent = uint64(int8(c))
+		} else {
+			parent = parent<<8 | uint64(c)
+		}
+	}
+	return parent, b[n:][:size], true
+}
+
 // pageVarint reads a number as SQLite writes it, and returns its length, too.
 func pageVarint(b []byte, at int) (n uint64, size int) {
 	for i := range 9 {

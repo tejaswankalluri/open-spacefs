@@ -5,32 +5,78 @@ import (
 	"database/sql/driver"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
-	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
 // Check reads the whole database and compares everything in it that is stored
 // twice. It returns ErrDamaged if something does not fit, and condemns the
 // database, as any call does that finds damage. This also finds rows that lookups
 // miss, which no single read can. It takes seconds for a million files and holds
-// a View all that time. A DB runs it by itself: soon after it was not closed
-// properly, and once a week.
+// a View all that time. A DB runs it by itself, but slower: soon after it was not
+// closed properly, and once a day.
+//
+// Only one runs at a time. If another one is running, Check waits for it, makes it
+// hurry, and takes over its result. See LastCheck to find out whether one is due.
 func (d *DB) Check(ctx context.Context) error {
-	return d.read(ctx, func(v *view) error {
-		res, err := v.texts(ctx, "PRAGMA integrity_check(5)")
-		if err != nil {
-			return err
+	ended := d.checked.Load()
+	d.awaited.Add(1)
+	defer d.awaited.Add(-1)
+	return d.check(ctx, ended, nil)
+}
+
+// LastCheck tells when the last Check ended, whoever started it, also before the
+// database was opened. That one found nothing wrong: otherwise this returns
+// ErrDamaged, as all calls do then, and the next Open starts from empty. The time is
+// zero if a Check is due because the database was not closed properly. Making a new
+// database counts as a Check. If the clock was wrong, the time is, too, and may be in
+// the future.
+func (d *DB) LastCheck(ctx context.Context) (at time.Time, err error) {
+	err = d.read(ctx, func(v *view) error {
+		n, err := v.metaNumber(metaChecked)
+		if n != 0 && !d.due.Load() {
+			at = time.Unix(int64(n), 0)
 		}
-		if len(res) != 1 || res[0] != "ok" {
-			return damaged("%s", strings.Join(res, "; "))
+		return err
+	})
+	return at, err
+}
+
+// check does nothing if another one has ended since checked was ended.
+func (d *DB) check(ctx context.Context, ended int64, rest func()) error {
+	select {
+	case d.checking <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-d.checking }()
+	if d.checked.Load() != ended {
+		_, err := d.LastCheck(ctx) // damaged or closed by now?
+		return err
+	}
+	if err := d.checkAll(ctx, rest); err != nil {
+		return err
+	}
+	d.checked.Add(1)
+	d.due.Store(false)
+	return d.setChecked(ctx, time.Now())
+}
+
+func (d *DB) checkAll(ctx context.Context, rest func()) error {
+	return d.read(ctx, func(v *view) error {
+		v.rest = rest
+		if err := v.integrity("5"); err != nil { // the most errors to report
+			return err
 		}
 		v.confirm = false // all rows are read anyway
 		if _, _, err := v.reindex(); err != nil {
 			return err
 		}
-		if _, err := v.metaPosition(metaSuspect); err != nil {
-			return err
+		for _, k := range []uint64{metaPosition, metaSuspect} {
+			if _, err := v.metaPosition(k); err != nil {
+				return err
+			}
 		}
 		for _, k := range []uint64{metaBase, metaChecked} {
 			if _, err := v.metaNumber(k); err != nil {
@@ -43,7 +89,7 @@ func (d *DB) Check(ctx context.Context) error {
 		if err := v.checkEntries(); err != nil {
 			return err
 		}
-		if err := v.each(sChunkScan, 2, func(r []driver.Value) error {
+		if err := v.scan(sChunkScan, 2, func(r []driver.Value) error {
 			key, err := num(r[0])
 			if err != nil {
 				return err
@@ -60,32 +106,49 @@ func (d *DB) Check(ctx context.Context) error {
 		}, int64(-1), int64(math.MaxInt64)); err != nil {
 			return err
 		}
-		if err := v.each(sAllRemaps, 2, func(r []driver.Value) error {
-			from, _ := r[0].([]byte)
-			h, _ := r[1].([]byte)
-			if len(from) != len(pack.ID{}) || len(h) != len(pack.Hash{}) {
-				return damaged("key of a remap")
-			}
-			_, err := v.Remap(pack.ID(from), pack.Hash(h))
-			return err
-		}); err != nil {
-			return err
-		}
 		// Reading a row the normal way checks it.
 		for _, c := range []struct {
 			id   stmtID
 			cols int
 			look func([]driver.Value) error
 		}{
-			{sAllCopies, 2, v.checkCopyRow}, {sAllDirs, 1, v.checkDir}, {sAllPacks, 1, v.checkPack},
+			{sAllRemaps, 2, v.checkRemap}, {sAllCopies, 2, v.checkCopyRow}, {sAllDirs, 4, v.checkDir}, {sAllPacks, 1, v.checkPack},
 			{sAllAliases, 1, v.checkAlias}, {sAllStreams, 1, v.checkStream},
 		} {
-			if err := v.each(c.id, c.cols, c.look); err != nil {
+			if err := v.scan(c.id, c.cols, c.look); err != nil {
 				return err
 			}
 		}
 		return v.checkTxns()
 	})
+}
+
+// integrity runs the check of SQLite: of a table, or with a number of everything.
+func (v *view) integrity(what string) error {
+	res, err := v.texts(v.ctx, "PRAGMA integrity_check("+what+")")
+	if err != nil {
+		return err
+	}
+	if len(res) != 1 || res[0] != "ok" {
+		return damaged("%s", strings.Join(res, "; "))
+	}
+	return nil
+}
+
+// scan is each with rests.
+func (v *view) scan(id stmtID, cols int, fn func(v []driver.Value) error, args ...driver.Value) error {
+	n := 0
+	return v.each(id, cols, func(r []driver.Value) error {
+		if n++; n%64 == 0 {
+			if v.rest != nil {
+				v.rest()
+			}
+			if err := v.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		return fn(r)
+	}, args...)
 }
 
 func (v *view) checkEntries() error {
@@ -95,7 +158,7 @@ func (v *view) checkEntries() error {
 	}
 	dirs := map[uint64]bool{0: true}
 	var ext, unknown int64
-	err = v.each(sWalk, 4, func(c []driver.Value) error {
+	err = v.scan(sWalk, 4, func(c []driver.Value) error {
 		r, err := scanRow(c)
 		if err != nil {
 			return err
@@ -202,7 +265,7 @@ func (v *view) checkDir(r []driver.Value) error {
 	if err != nil {
 		return err
 	}
-	state, _, err := v.dir(ino)
+	state, _, err := dirRow(ino, r[1:])
 	if err != nil {
 		return err
 	}
@@ -225,7 +288,7 @@ func (v *view) checkDir(r []driver.Value) error {
 func (v *view) checkTxns() error {
 	var before *run
 	var stream []byte
-	return v.each(sAllTxns, 5, func(r []driver.Value) error {
+	return v.scan(sAllTxns, 5, func(r []driver.Value) error {
 		x, err := decodeStreamRun(r)
 		if err != nil {
 			return err

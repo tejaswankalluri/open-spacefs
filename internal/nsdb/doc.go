@@ -69,11 +69,23 @@
 // checked, too: their cells and their free space must fill them. That takes less
 // than counting the entries of the folder, which grows with it, and unlike a second
 // index it costs nothing when files are written. The driver offers no checksums of
-// pages.
+// pages. A listing checks all pages that it comes from.
+//
+// This works because tables that are searched for what may be missing are WITHOUT
+// ROWID: their inner pages hold rows, too, so the row before a hidden subtree is in
+// the page that hides it.
+//
+// Apply does not check what it does not find. Whoever wrote the segment did, so a row
+// that is hidden here makes the segment not fit, which is noticed. Where it would not
+// be noticed, in a partly loaded database, Apply, Fill and Rebase check as well.
 //
 // What this cannot see is a page that is lost or stale as a whole, or a damaged page
-// number or key in an inner page that leads the search to another place. Check
-// finds those. It runs by itself after an unclean stop, and once a week.
+// number or key in an inner page that leads the search to another place. Check finds
+// the second kind, and the first where something is stored twice: the names and
+// inodes of entries, their contents, copies and folders. It does not notice an older
+// page of aliases, dirs of removed inodes, packs, remaps, streams, txns or meta, or
+// one of entries in which only attributes are older. It runs by itself after an
+// unclean stop, and once a day.
 //
 // A segment that does not fit means that the database or the log is wrong. The
 // first is far more likely, so Apply condemns the database and returns ErrDamaged.
@@ -92,8 +104,10 @@
 // streams are always complete.
 //
 // meta says, with a checksum, whether something is not loaded. The index that finds
-// it is only asked when a segment ends, and is compared with the table before the
-// database is called complete.
+// it is only asked when a segment ends. Before the database is called complete, all of
+// dirs is read once. Until then dirs is all that knows of a removed inode that the
+// checkpoint still has. If that were forgotten, Fill would bring it back, and this
+// machine would publish changes of it that no other one accepts.
 //
 // A partly loaded database cannot notice every segment that does not fit, but it
 // never refuses one that does.
