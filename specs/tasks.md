@@ -669,7 +669,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   writes too; then the local state is opened again before the upload. A's handle goes on in B's
   version. No write is lost, but A's are spread over two files. Proposal, not tried: ingest
   does not show an entry whose version is that of a write in the commit under way, as it
-  does for new files already (`Ingest.child`). Did not hold up the merge: four rare things at
+  does for new files already (`Ingest.child`). A crash or restart does not lead there, as no
+  file stays open (8 variants, 3 times each, state folder as after kill -9; no power failure).
+  But then B's change has no name until it is uploaded, which can be long without a network;
+  after that it is a second copy, with an event. Same cause, same fix. Did not hold up the merge: four rare things at
   once, nothing lost, and the fix is in ingest.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
