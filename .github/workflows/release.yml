@@ -38,7 +38,7 @@ jobs:
           sudo apt-get install -qy fuse3
       - name: Look at the code
         run: |
-          test -z "$(gofmt -l .)"
+          test -z "$("$(go env GOROOT)/bin/gofmt" -l .)" # that of go.mod
           go vet ./...
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./...
       - name: Test
