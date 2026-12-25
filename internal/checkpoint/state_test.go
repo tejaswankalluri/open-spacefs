@@ -566,7 +566,11 @@ func TestTruncate(t *testing.T) {
 	if at := time.UnixMilli(loadRoot(t, w.b).LogFloorAt); at.Before(start.Add(59 * time.Minute)) {
 		t.Errorf("the wait began at %v, the check at %v", at, start)
 	}
-	// ROOT changes every hour, as with a busy lease.
+	// ROOT changes every hour, as with a busy lease. Another machine takes a look
+	// once, long before it could do something.
+	second := &Truncator{Store: st, clock: tr.clock}
+	_, _, err = second.Plan(ctx)
+	check(t, err)
 	for range 47 {
 		pass(t, w.b, time.Hour)
 		must[*metalog.StoredRoot](t)(metalog.UpdateRoot(ctx, w.b, testSpace, loadRoot(t, w.b), func(*metalog.Root) error { return nil }))
@@ -575,6 +579,9 @@ func TestTruncate(t *testing.T) {
 	pass(t, w.b, time.Hour+time.Minute)
 	// One that starts now cannot know how old the floor is. This one does.
 	if _, plan, err := (&Truncator{Store: st, clock: tr.clock}).Plan(ctx); err != nil || plan.Wait == 0 {
+		t.Errorf("%+v, %v", plan, err)
+	}
+	if _, plan, err := second.Plan(ctx); err != nil || plan.DeleteBelow != ck {
 		t.Errorf("%+v, %v", plan, err)
 	}
 	step(TruncatePlan{DeleteBelow: ck}, before-ck+1)

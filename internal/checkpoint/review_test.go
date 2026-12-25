@@ -150,13 +150,14 @@ type sleeper struct {
 	flaky
 	mu    sync.RWMutex
 	at    int64
+	segs  int // if not 0: right after this many segments were read, not at a number
 	fn    func()
 	slept bool
 }
 
 func (s *sleeper) install() {
 	s.before = func(n int64, op, key string) error {
-		if n == s.at {
+		if n == s.at && s.segs == 0 {
 			s.mu.Lock()
 			s.slept = true
 			s.fn()
@@ -167,6 +168,14 @@ func (s *sleeper) install() {
 	}
 	s.after = func(_ int64, op, key string) error {
 		s.mu.RUnlock()
+		if op == "get" && strings.Contains(key, "/log/") {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.segs--; s.segs == 0 {
+				s.slept = true
+				s.fn()
+			}
+		}
 		return nil
 	}
 }
@@ -201,6 +210,8 @@ func become(t testing.TB, b *store.Memory, now store.Backend) {
 // must be there for all others. Its own clocks stand still, only that of the server
 // goes on.
 func TestSleepDuringMount(t *testing.T) {
+	defer func(n int64) { hotBytes = n }(hotBytes)
+	hotBytes = 100 // so that pages are read after the segments
 	w := newWorld(t, 1, metalog.NewMemState())
 	w.run(20)
 	early := copyStore(t, w.b) // for a local state that is a bit older than the checkpoint
@@ -213,9 +224,16 @@ func TestSleepDuringMount(t *testing.T) {
 	truncate(t, w.b)
 	w.run(5)
 	asleep := copyStore(t, w.b)
+	ck := loadRoot(t, awake).Checkpoint.Seq
+	segs := len(must[[]store.ObjectInfo](t)(awake.ListAfter(ctx, metalog.LogPrefix(testSpace), metalog.SegmentKey(testSpace, ck), 1000)))
 	tried := 0
 	for i, old := range []bool{false, true} {
-		for n := int64(1 + i); ; n += int64(size(4, 13)) {
+		// The first time it sleeps when all segments are there and only ROOT is left.
+		// What was read before must not count as new then.
+		for n := int64(0); ; n += int64(size(4, 13)) {
+			if n == int64(size(4, 13)) {
+				n = int64(1 + i)
+			}
 			b := copyStore(t, awake)
 			dir := t.TempDir()
 			if old {
@@ -228,6 +246,9 @@ func TestSleepDuringMount(t *testing.T) {
 				become(t, b, asleep)
 			}}
 			sl.Backend = b
+			if n == 0 {
+				sl.segs = segs
+			}
 			sl.install()
 			s, l, err := Mount(ctx, Config{Store: Store{sl, testSpace}, Dir: dir, Host: "laptop"})
 			sl.mu.Lock()
