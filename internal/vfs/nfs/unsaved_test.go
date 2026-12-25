@@ -533,3 +533,24 @@ func TestReadWithChanges(t *testing.T) {
 		}
 	}
 }
+
+// What was cut off does not come back when the file grows again.
+func TestCutOffBytesAreGone(t *testing.T) {
+	fx, st := seedFaulty(t, nil)
+	create(t, fx, "/a")
+	ent := write(t, fx, "/a", strings.Repeat("o", 1000))
+	flush(t, fx, ent)
+	if err := fx.b.w.Truncate(ent, 100); err != nil {
+		t.Fatal(err)
+	}
+	flush(t, fx, ent)
+	want := strings.Repeat("o", 100)
+	for _, end := range []int{500, 5000} { // within the buffer, and with a new one
+		if _, err := fx.b.w.WriteAt(ent, []byte("x"), int64(end)); err != nil {
+			t.Fatal(err)
+		}
+		flush(t, fx, ent)
+		want += strings.Repeat("\x00", end-len(want)) + "x"
+		wantStored(t, st, "a", want)
+	}
+}
