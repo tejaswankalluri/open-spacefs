@@ -104,7 +104,7 @@ func (c *LogsCmd) Run(ctx *Context) error {
 		}
 		live := make([]daemonctl.Entry, 0)
 		for _, e := range ents {
-			if daemonctl.Alive(e.PID) {
+			if e.Running() {
 				live = append(live, e)
 			}
 		}

@@ -37,7 +37,7 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		row := statusRow{
 			Space:      e.Space,
 			PID:        e.PID,
-			Alive:      daemonctl.Alive(e.PID),
+			Alive:      e.Running(),
 			MountPoint: e.MountPoint,
 			AdminAddr:  e.AdminAddr,
 			LogPath:    e.LogPath,
