@@ -159,7 +159,10 @@ func (b *bucket) keys(prefix, after string) (keys []string) {
 
 // Put stores an object without a request.
 func (s *Server) Put(key string, data []byte) Object {
-	o := newObject(slices.Clone(data), s.Now())
+	s.mu.Lock()
+	now := s.Now()
+	s.mu.Unlock()
+	o := newObject(slices.Clone(data), now)
 	s.PutObject(key, o)
 	return o
 }

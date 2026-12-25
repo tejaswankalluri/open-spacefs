@@ -6,6 +6,7 @@
 package s3test
 
 import (
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -42,11 +43,14 @@ type Server struct {
 	// error, the client does not know that its PUT has arrived.
 	Before, After Hook
 
-	Latency time.Duration // of each request
+	// Latency is between the arrival of a request and its effect. It has its effect also
+	// if the client has gone by then.
+	Latency time.Duration
 	// These are shares between 0 and 1 of all requests, chosen at random: Fail are
 	// refused with 503. Lose take effect, and then the connection breaks.
 	Fail, Lose float64
-	// Now is the clock of the server, for the time of objects and the Date header.
+	// Now is the clock of the server, for the time of objects and the Date header. It
+	// must not call the server.
 	Now func() time.Time
 
 	PageSize    int  // a listing never has more keys
@@ -62,8 +66,9 @@ type Server struct {
 	// Trace keeps the names of all requests for Take.
 	Trace bool
 
-	t    testing.TB
-	down atomic.Bool
+	t      testing.TB
+	down   atomic.Bool
+	closed chan struct{} // when the test ends
 
 	mu       sync.Mutex // for all below, and Set
 	objects  bucket
@@ -87,9 +92,10 @@ func NewUnstarted(t testing.TB, dir string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{t: t, objects: b, counts: map[string]int{}, PageSize: 1000, Now: time.Now}
+	s := &Server{t: t, objects: b, counts: map[string]int{}, PageSize: 1000, Now: time.Now, closed: make(chan struct{})}
 	s.HTTP = httptest.NewUnstartedServer(s)
 	t.Cleanup(func() {
+		close(s.closed)
 		s.HTTP.CloseClientConnections()
 		s.HTTP.Close()
 	})
@@ -156,7 +162,6 @@ type settings struct {
 	before, after       Hook
 	latency, checkWrite time.Duration
 	fail, lose          float64
-	now                 func() time.Time
 	page                int
 	strict, ignore      bool
 	noLength            bool
@@ -174,7 +179,7 @@ func (s *Server) begin(method, what string) settings {
 	}
 	s.counts[method]++
 	return settings{
-		s.Before, s.After, s.Latency, s.CheckThenWrite, s.Fail, s.Lose, s.Now, s.PageSize,
+		s.Before, s.After, s.Latency, s.CheckThenWrite, s.Fail, s.Lose, s.PageSize,
 		s.StrictRange, s.IgnoreRange, s.NoLength, s.IgnoreHeaders,
 	}
 }
@@ -190,11 +195,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		what = "?list"
 	}
 	c := s.begin(r.Method, what)
-	w.Header().Set("Date", c.now().UTC().Format(http.TimeFormat))
+	w = &dated{ResponseWriter: w, s: s}
+	// All of the request has arrived before the time that it takes. If the client dies
+	// in the middle, whoever reads the body gets that error.
+	data, err := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), failed{err}))
 	if c.latency > 0 {
 		select {
 		case <-time.After(c.latency):
-		case <-r.Context().Done():
+		case <-s.closed:
 			Drop(w)
 		}
 	}
@@ -234,6 +243,49 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	answer(w)
 }
 
+// dated sets the Date header at the moment of the answer. The Go server would use the
+// clock of the computer, and not that of the test.
+type dated struct {
+	http.ResponseWriter
+	s    *Server
+	done bool
+}
+
+func (d *dated) WriteHeader(status int) {
+	if _, set := d.Header()["Date"]; !set && !d.done { // a hook may have set or removed it
+		d.s.mu.Lock()
+		now := d.s.Now()
+		d.s.mu.Unlock()
+		d.Header().Set("Date", now.UTC().Format(http.TimeFormat))
+	}
+	d.done = true
+	d.ResponseWriter.WriteHeader(status)
+}
+
+func (d *dated) Write(data []byte) (int, error) {
+	if !d.done {
+		d.WriteHeader(http.StatusOK)
+	}
+	return d.ResponseWriter.Write(data)
+}
+
+func (d *dated) Flush() {
+	if !d.done {
+		d.WriteHeader(http.StatusOK)
+	}
+	d.ResponseWriter.(http.Flusher).Flush()
+}
+
+// failed is the end of a body, which may be an error.
+type failed struct{ err error }
+
+func (f failed) Read([]byte) (int, error) {
+	if f.err != nil {
+		return 0, f.err
+	}
+	return 0, io.EOF
+}
+
 func refuse(status int, code string) func(http.ResponseWriter) {
 	return func(w http.ResponseWriter) { Error(w, status, code) }
 }
@@ -266,7 +318,7 @@ func (s *Server) put(r *http.Request, key string, c settings) func(http.Response
 		time.Sleep(c.checkWrite)
 		s.mu.Lock()
 	}
-	o := newObject(data, c.now())
+	o := newObject(data, s.Now())
 	if err := s.objects.put(key, o); err != nil {
 		s.t.Errorf("s3test: %v", err)
 		return refuse(http.StatusInternalServerError, "InternalError")

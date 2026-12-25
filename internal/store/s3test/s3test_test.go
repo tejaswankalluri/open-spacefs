@@ -227,3 +227,57 @@ func TestCounts(t *testing.T) {
 		t.Errorf("%v", c)
 	}
 }
+
+// What has arrived takes effect, also if the client has given up meanwhile.
+func TestLateRequests(t *testing.T) {
+	for name, send := range map[string]func(context.Context, *store.S3) error{
+		"put": func(ctx context.Context, b *store.S3) error {
+			_, err := b.PutIfAbsent(ctx, "new", bytes.Repeat([]byte("x"), 1<<20))
+			return err
+		},
+		"delete": func(ctx context.Context, b *store.S3) error { return b.Delete(ctx, "old") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := s3test.New(t, "")
+			s.Put("p/old", []byte("x"))
+			s.Latency = 500 * time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			defer cancel()
+			if err := send(ctx, open(t, s)); err == nil {
+				t.Fatal("the client did not give up")
+			}
+			want := map[string][]string{"put": {"p/new", "p/old"}, "delete": nil}[name]
+			if slices.Equal(s.Keys(""), want) {
+				t.Fatal("too early")
+			}
+			for end := time.Now().Add(10 * time.Second); !slices.Equal(s.Keys(""), want); time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("%v, want %v", s.Keys(""), want)
+				}
+			}
+		})
+	}
+}
+
+// The time of an answer is that at which it is sent, by the clock of the server.
+func TestDateOfAnswer(t *testing.T) {
+	s := s3test.New(t, "")
+	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	s.Now = func() time.Time { return now }
+	s.Put("p/k", []byte("old"))
+	s.Before = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
+		if r.Method == http.MethodHead { // while the request is on its way
+			s.Set(func(*s3test.Server) { now = now.Add(time.Minute) })
+			s.Put("p/k", []byte("new"))
+		}
+		return false
+	}
+	var at store.ServerTime
+	info, err := open(t, s).Stat(store.WithServerTime(t.Context(), &at), "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !at.Time().Equal(info.ModTime) || !info.ModTime.Equal(time.Date(2030, 1, 2, 3, 5, 5, 0, time.UTC)) {
+		t.Errorf("answered at %v, object of %v", at.Time().UTC(), info.ModTime.UTC())
+	}
+}
