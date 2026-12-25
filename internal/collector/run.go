@@ -18,6 +18,8 @@ const (
 	sweepEvery = 24 * time.Hour
 	// askEvery is how often to look whether the lease or the alarm is gone.
 	askEvery = 6 * time.Hour
+	// rounds is how often AtOnce sweeps: what one round gives up, the next one deletes.
+	rounds = 3
 	// retryFirst is how long to wait after an error. It doubles up to sweepEvery, as a
 	// sweep of a large drive downloads a lot.
 	retryFirst = time.Hour
@@ -62,6 +64,11 @@ type Order struct {
 	// Act is the switch. Without it Run only looks. It writes nothing to the bucket
 	// then, but for an alarm.
 	Act bool
+	// AtOnce waits for 48 hours only, as Rules.Wait and Rules.FullWait would say. All
+	// else stays: a pack has to be unused in two sweeps on different days, and what
+	// nobody names waits for 14 days. Only a person may order it: a computer that was
+	// away for longer may be unable to upload changes of a part of a file.
+	AtOnce bool
 	// TakeLease takes the lease from another machine. Needs Act.
 	TakeLease bool
 }
@@ -70,6 +77,8 @@ type Order struct {
 type Report struct {
 	Plan *Plan // the last one, nil if there was none
 
+	Retired int   // packs that begin to wait at the next sweep
+	GivenUp int   // packs whose wait is over
 	Deleted int   // objects
 	Freed   int64 // their bytes
 }
@@ -110,6 +119,9 @@ type Collector struct {
 	o       Options
 	running chan struct{} // has room for one Run
 
+	stream metalog.ID // of the transactions, for Run
+	n      uint64
+
 	write sync.Mutex // held while the file is written
 	mu    sync.Mutex // for f; what its pointers and maps lead to never changes
 	f     file
@@ -130,7 +142,7 @@ func Open(o Options) (*Collector, error) {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
-	c := &Collector{o: o, running: make(chan struct{}, 1)}
+	c := &Collector{o: o, running: make(chan struct{}, 1), stream: metalog.NewID()}
 	f, err := loadFile(o.File, o.Store.Space)
 	if err != nil && !errors.Is(err, errDamaged) {
 		return nil, err
@@ -207,7 +219,7 @@ func (c *Collector) tell(kind NewsKind, text string, change func(*file)) error {
 	return err
 }
 
-// Run sweeps once. It may take minutes and only one runs at a time. The Report is never
+// Run sweeps once, or a few times with AtOnce. It may take minutes and only one runs at a time. The Report is never
 // nil. Whatever ends it early, a later Run goes on where this one was.
 func (c *Collector) Run(ctx context.Context, o Order) (*Report, error) {
 	rep := &Report{}
@@ -221,6 +233,10 @@ func (c *Collector) Run(ctx context.Context, o Order) (*Report, error) {
 		return rep, errors.New("collector: only who acts can take the lease")
 	}
 	err := c.round(ctx, o, rep)
+	for n, up := 1, 0; err == nil && o.Act && o.AtOnce && n < rounds && rep.GivenUp > up; n++ {
+		up = rep.GivenUp
+		err = c.round(ctx, o, rep)
+	}
 	return rep, errors.Join(err, c.finish(ctx, rep, err))
 }
 
@@ -265,6 +281,9 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 	rules, err := c.o.Rules.withDefaults()
 	if err != nil {
 		return err
+	}
+	if o.AtOnce {
+		rules.Wait, rules.FullWait = MinWait, MinWait
 	}
 	// Who only looks can do so while there is an alarm.
 	alarm := error(nil)

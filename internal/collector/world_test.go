@@ -881,6 +881,8 @@ func (m *machine) sweep() *Plan {
 	rep, err := c.Run(cctx, order)
 	m.next = time.UnixMilli(c.known().Next)
 	w.n.deleted += rep.Deleted
+	w.n.retired += rep.Retired
+	w.n.givenUp += rep.GivenUp
 	var lease *LeaseError
 	switch {
 	case err == nil:
@@ -951,31 +953,13 @@ func (w *world) compare(p *Plan) {
 
 // carryOut does what the plan says, or a part of it, if the machine crashes.
 func (m *machine) carryOut(p *Plan) {
-	w := m.w
-	state := func(x Pack, st metalog.PackState) {
-		_, err := m.commit(&metalog.SetPackState{Pack: x.ID, State: st})
-		if err != nil && !errors.Is(err, metalog.ErrPackState) { // another collector was faster
-			w.t.Fatal(err)
-		}
-	}
-	for _, s := range must[[]Step](w.t)(p.Steps()) {
-		if !w.noFaults && w.r.IntN(25) == 0 {
+	for _, s := range must[[]Step](m.w.t)(p.Steps()) {
+		if !m.w.noFaults && m.w.r.IntN(25) == 0 {
 			return
 		}
-		x := s.Pack
-		switch s.Do {
-		case Retire:
-			state(x, metalog.PackRetiring)
-			w.n.retired++
-		case GiveUp:
-			state(x, metalog.PackDeleted)
-			w.n.givenUp++
-		case Bar:
-			m.bar(x)
+		if s.Do == Bar {
+			m.bar(s.Pack)
 		}
-	}
-	if p.WantCheckpoint {
-		m.checkpoint()
 	}
 }
 
