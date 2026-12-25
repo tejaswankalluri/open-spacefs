@@ -53,6 +53,37 @@ const (
 
 var errSlow = errors.New("line is too slow to fetch whole packs")
 
+// packBuffer takes a section or an uploaded pack. At most maxSweeps+maxKeeps are in
+// use. They are used again, as otherwise they would be garbage as fast as packs come,
+// and the process would grow to several times what it uses.
+type packBuffer [sweepBytes + smallChunk]byte
+
+const keepBuffers = 10 * time.Second // after the last use
+
+func (r *Fetcher) takeBuffer() *packBuffer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n := len(r.sweeps.spare); n > 0 {
+		b := r.sweeps.spare[n-1]
+		r.sweeps.spare = r.sweeps.spare[:n-1]
+		return b
+	}
+	return new(packBuffer)
+}
+
+// giveBuffer is called with mu held.
+func (r *Fetcher) giveBuffer(b *packBuffer) {
+	r.sweeps.spare = append(r.sweeps.spare, b)
+	if r.sweeps.drop == nil {
+		r.sweeps.drop = time.AfterFunc(keepBuffers, func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.sweeps.spare = nil
+		})
+	}
+	r.sweeps.drop.Reset(keepBuffers)
+}
+
 // section is the part of a pack that one sweep fetches. Packs of up to sweepBytes
 // have only section 0.
 type section struct {
@@ -73,6 +104,7 @@ type sweep struct {
 	first   time.Time // when the first bytes came
 	over    bool      // no more bytes will come
 	waiting []*chunk  // whose bytes are still to come
+	readers int       // that copy from buf without the lock, except for the sweep itself
 }
 
 // has reports whether the bytes of ref are there.
@@ -99,6 +131,9 @@ type sweeps struct {
 	bytes   int64     // fetched since since
 	since   time.Time // reset every hour
 	pause   time.Time // none before that
+
+	spare []*packBuffer
+	drop  *time.Timer // clears spare
 }
 
 // swept takes those chunks out of groups that a sweep brings, and starts one if it
@@ -131,6 +166,7 @@ func (r *Fetcher) swept(f *fetch, groups [][]*chunk) [][]*chunk {
 			take = append(take, c)
 			if s.has(c.loc) {
 				here, from = append(here, c), append(from, s)
+				s.readers++
 			} else {
 				s.waiting = append(s.waiting, c)
 			}
@@ -147,6 +183,9 @@ func (r *Fetcher) swept(f *fetch, groups [][]*chunk) [][]*chunk {
 	r.mu.Unlock()
 	for i, c := range here {
 		r.serve(from[i], c)
+		r.mu.Lock()
+		from[i].readers--
+		r.mu.Unlock()
 	}
 	return groups
 }
@@ -201,8 +240,9 @@ func (r *Fetcher) sweep(s *sweep) {
 	r.stats.Gets++
 	r.mu.Unlock()
 	var size int64
+	space := r.takeBuffer()
 	err := guard("backend", func() (err error) {
-		size, err = r.loadSection(s)
+		size, err = r.loadSection(s, space[:])
 		return err
 	})
 
@@ -230,11 +270,14 @@ func (r *Fetcher) sweep(s *sweep) {
 	defer r.mu.Unlock()
 	delete(r.sweeps.running, s.at)
 	r.sections.Add(s.at, time.Now().Add(next))
+	if err == nil && s.readers == 0 { // nobody finds s any more
+		r.giveBuffer(space)
+	}
 }
 
 // loadSection fetches the section and hands out chunks as their bytes come. It returns
 // the size of the object. There are no further attempts: who waits sends a GET.
-func (r *Fetcher) loadSection(s *sweep) (int64, error) {
+func (r *Fetcher) loadSection(s *sweep, space []byte) (int64, error) {
 	ctx, cancel := context.WithCancel(r.ctx)
 	defer cancel()
 	limit := min(sweepStall, r.o.stallTimeout)
@@ -248,7 +291,7 @@ func (r *Fetcher) loadSection(s *sweep) (int64, error) {
 	}
 	defer body.Close()
 	in := &watched{ctx: ctx, r: body, timer: timer, limit: limit, first: func() { r.noteLatency(time.Since(start)) }}
-	buf := make([]byte, max(min(sweepBytes+smallChunk, info.Size-s.off), 0))
+	buf := space[:max(min(int64(len(space)), info.Size-s.off), 0)]
 	var first time.Time
 	for got := 0; got < len(buf); {
 		n, err := in.Read(buf[got:])
@@ -397,7 +440,7 @@ func (o objectReader) ReadAt(ctx context.Context, p []byte, off int64) (int, err
 }
 
 const (
-	maxKeeps = 2 // packs of Keep in memory
+	maxKeeps = 1 // packs of Keep in memory
 	keepWait = 2 * time.Second
 )
 
@@ -422,7 +465,8 @@ func (r *Fetcher) Keep(id pack.ID, body []byte) {
 			return
 		}
 	}
-	data := append([]byte(nil), body...)
+	space := r.takeBuffer()
+	data := append(space[:0], body...)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -434,5 +478,8 @@ func (r *Fetcher) Keep(id pack.ID, body []byte) {
 		defer r.wg.Done()
 		defer func() { <-r.keeps }()
 		_ = guard("cache", func() error { r.keepChunks(idx, data, 0, r.o.Cache.PutSaved); return nil })
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.giveBuffer(space)
 	}()
 }

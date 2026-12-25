@@ -304,6 +304,12 @@ func (r *Fetcher) Close() error {
 		close(r.fetched)
 	}
 	<-r.inserterEnd
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sweeps.drop != nil { // it would keep all of r in memory for some time
+		r.sweeps.drop.Stop()
+	}
+	r.sweeps.spare = nil
 	return nil
 }
 

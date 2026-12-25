@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -86,9 +88,10 @@ func TestFolderOfSmallFiles(t *testing.T) {
 	}
 }
 
-// TestFullCache reads the same folder with a cache that is full of other files. The
-// ones that are read often must survive, also a large upload.
+// TestFullCache reads a folder of 1,000 small files with a cache that is full of
+// others. The ones that are read often must survive, also a large upload.
 func TestFullCache(t *testing.T) {
+	const hot, old, up = 300, 2250, 4650 // files before that are of a kind
 	for _, disk := range []bool{true, false} {
 		t.Run(fmt.Sprint("disk=", disk), func(t *testing.T) {
 			o := chunkcache.Options{RAMBytes: 128 * mib}
@@ -96,54 +99,57 @@ func TestFullCache(t *testing.T) {
 				o = chunkcache.Options{Dir: t.TempDir(), DiskBytes: 128 * mib, RAMBytes: mib}
 			}
 			cache := must[*chunkcache.Cache](t)(chunkcache.Open(o))
-			s := newSetup(t, func(o *Options) { o.Cache = cache })
-			// 30 MB that are read often, and 200 MB that were read once.
-			hot, old := putFiles(t, s.mem, 300, 100*kib, 150), putFiles(t, s.mem, 2000, 100*kib, 150)
-			s.read(hot, upTo(300)...)
-			for i := range 2000 {
-				s.read(old, i)
-				s.read(hot, i%300)
+			// 30 MB that are read often, 200 MB that are read once, 240 MB to upload.
+			g := newMadeUp(t, up, 100*kib, 150)
+			s := newSetup(t, func(o *Options) { o.Backend, o.Cache = g, cache })
+			for i := range hot {
+				g.read(t, s.Fetcher, i)
+			}
+			for i := hot; i < old; i++ {
+				g.read(t, s.Fetcher, i)
+				g.read(t, s.Fetcher, i%hot)
 			}
 			s.settle()
-			evicted := func() int64 { st := cache.Stats(); return st.RAMEvictions + st.DiskEvictions }
-			if evicted() == 0 {
+			if st := cache.Stats(); st.RAMEvictions+st.DiskEvictions == 0 {
 				t.Fatal("the cache is not full")
 			}
-			kept := func(fs *smallFiles) (n int) {
-				for _, ref := range fs.refs {
+			kept := func(from, to int) (n int) {
+				for _, ref := range g.refs[from:to] {
 					if cache.Contains(ref.Hash) {
 						n++
 					}
 				}
 				return n
 			}
-			if n := kept(hot); n < 295 {
-				t.Fatalf("%d of 300 files that are read often are cached", n)
+			wantHot := func(when string) {
+				t.Helper()
+				t.Logf("%s: cached are %d hot, %d old, %d uploaded files", when, kept(0, hot), kept(hot, old), kept(old, up))
+				if n := kept(0, hot); n < hot-5 {
+					t.Errorf("%s: only %d of %d files that are read often are cached", when, n, hot)
+				}
 			}
+			wantHot("full")
 
-			fs := putFiles(t, s.mem, 1000, 4*kib, 200)
-			s.b.Reset()
-			s.read(fs, upTo(1000)...)
-			s.settle()
-			t.Logf("%d GETs; cached: %d of 300 hot and %d of 2000 old files; %+v", s.gets(), kept(hot), kept(old), cache.Stats())
-			if s.gets() > 20 {
-				t.Errorf("%d GETs for 1000 files", s.gets())
+			// Another Fetcher with the same cache.
+			s2 := &setup{t: t, mem: store.NewMemory()}
+			s2.b = scaletest.Wrap(s2.mem)
+			s2.Fetcher = must[*Fetcher](t)(New(Options{Space: space, Backend: s2.b, Cache: cache}))
+			defer s2.Close()
+			fs := putFiles(t, s2.mem, 1000, 4*kib, 200)
+			s2.read(fs, upTo(1000)...)
+			s2.settle()
+			if s2.gets() > 20 {
+				t.Errorf("%d GETs for 1000 files", s2.gets())
 			}
-			if n := kept(hot); n < 295 {
-				t.Errorf("only %d of 300 files that are read often are left", n)
-			}
+			wantHot(fmt.Sprintf("after a folder with %d GETs", s2.gets()))
 
-			up := putFiles(t, s.mem, 2400, 100*kib, 150) // 240 MB
-			for i := 0; i < 2400; i += 150 {
-				rc := must[io.ReadCloser](t)(s.mem.Get(t.Context(), pack.Key(space, up.refs[i].Pack), 0, 0))
-				s.Keep(up.refs[i].Pack, must[[]byte](t)(io.ReadAll(rc)))
+			for i := old; i < up; i += 150 {
+				p := g.packs[pack.Key(space, g.refs[i].Pack)]
+				s.Keep(g.refs[i].Pack, must[[]byte](t)(io.ReadAll(io.NewSectionReader(p, 0, p.size))))
 			}
 			eventually(t, "the uploaded chunks", func() bool { return len(s.keeps) == 0 })
-			t.Logf("after the upload: %d hot, %d old, %d uploaded files", kept(hot), kept(old), kept(up))
-			if n := kept(hot); n < 295 {
-				t.Errorf("only %d of 300 files that are read often are left after an upload", n)
-			}
-			if n := kept(up); n < 100 || n > 400 {
+			wantHot("after an upload")
+			if n := kept(old, up); n < 100 || n > 400 {
 				t.Errorf("%d uploaded files are cached, want about a tenth of the cache", n)
 			}
 		})
@@ -441,40 +447,189 @@ func TestNoSweep(t *testing.T) {
 	}
 }
 
-// largePack stores a pack larger than a Builder makes.
-func largePack(t testing.TB, b store.Backend, n, size int) *smallFiles {
+// frame returns what is before and after the chunks of a pack. It can be larger than
+// any that a Builder makes.
+func frame(t testing.TB, id pack.ID, refs []pack.Ref) (head, tail []byte) {
 	bl := must[*pack.Builder](t)(pack.NewBuilder(pack.KindData))
 	must[pack.Ref](t)(bl.Add([]byte("x")))
-	id := bl.ID()
-	frame := bytes.Clone(must[[]byte](t)(bl.Seal()))
-	obj := bytes.Clone(frame[:pack.HeaderSize])
-	fs, rng, le := &smallFiles{}, newRand(3), binary.LittleEndian
+	small, le := must[[]byte](t)(bl.Seal()), binary.LittleEndian
+	head = bytes.Clone(small[:pack.HeaderSize])
+	tail = append(tail, small[pack.HeaderSize+1], 0, 0, 0)
+	tail = le.AppendUint32(tail, uint32(len(refs)))
+	tail = append(tail, id[:]...)
+	for _, r := range refs {
+		tail = append(tail, r.Hash[:]...)
+		tail = le.AppendUint32(tail, uint32(r.Off))
+		tail = le.AppendUint32(tail, uint32(r.StoredLen))
+		tail = le.AppendUint32(tail, uint32(r.Len))
+		tail = append(tail, 0, 0, 0, 0)
+	}
+	rest := bytes.Clone(small[len(small)-pack.MinTail+sha256.Size:])
+	le.PutUint32(rest, uint32(len(tail)))
+	h := sha256.New()
+	h.Write(tail)
+	h.Write(rest)
+	return head, append(h.Sum(tail), rest...)
+}
+
+// madeUp is a store of small files in packs that takes hardly any memory: the bytes
+// are made when they are read.
+type madeUp struct {
+	store.Backend // for everything but GETs
+	base          []byte
+	perPack       int
+	refs          []pack.Ref
+	c             []metalog.Content
+	packs         map[string]*madeUpPack
+	bufs          sync.Pool
+}
+
+type madeUpPack struct {
+	g          *madeUp
+	from       int // first file
+	head, tail []byte
+	size       int64
+}
+
+func newMadeUp(t testing.TB, files, size, perPack int) *madeUp {
+	g := &madeUp{Backend: store.NewMemory(), base: randomBytes(newRand(9), size), perPack: perPack, packs: map[string]*madeUpPack{}}
+	g.bufs.New = func() any { return &[2][]byte{make([]byte, size), make([]byte, size)} }
+	buf := make([]byte, size)
+	for i := 0; i < files; i += perPack {
+		id, off := pack.NewID(), int64(pack.HeaderSize)
+		for j := range perPack {
+			g.data(i+j, buf)
+			ref := pack.Ref{Hash: pack.Sum(buf), Pack: id, Off: off, StoredLen: int64(size), Len: int64(size)}
+			off += int64(size)
+			g.refs, g.c = append(g.refs, ref), append(g.c, metalog.NewContent(metalog.PackedChunk(ref)))
+		}
+		p := &madeUpPack{g: g, from: i}
+		p.head, p.tail = frame(t, id, g.refs[i:])
+		p.size = off + int64(len(p.tail))
+		g.packs[pack.Key(space, id)] = p
+	}
+	return g
+}
+
+func (g *madeUp) data(i int, p []byte) {
+	copy(p, g.base)
+	binary.LittleEndian.PutUint64(p, uint64(i))
+}
+
+func (p *madeUpPack) ReadAt(b []byte, off int64) (n int, err error) {
+	bufs := p.g.bufs.Get().(*[2][]byte)
+	defer p.g.bufs.Put(bufs)
+	buf := bufs[0]
+	for n < len(b) && off < p.size {
+		var m int
+		size, at := int64(len(buf)), off-int64(len(p.head))
+		switch i := at / size; {
+		case at < 0:
+			m = copy(b[n:], p.head[off:])
+		case i < int64(p.g.perPack):
+			p.g.data(p.from+int(i), buf)
+			m = copy(b[n:], buf[at%size:])
+		default:
+			m = copy(b[n:], p.tail[at-size*int64(p.g.perPack):])
+		}
+		n, off = n+m, off+int64(m)
+	}
+	if n < len(b) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+func (g *madeUp) GetWithInfo(_ context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
+	p := g.packs[key]
+	return io.NopCloser(io.NewSectionReader(p, off, min(n, p.size-off))), store.ObjectInfo{Key: key, Size: p.size}, nil
+}
+
+// read reads file i whole and checks it.
+func (g *madeUp) read(t testing.TB, r *Fetcher, i int) {
+	bufs := g.bufs.Get().(*[2][]byte) // not garbage, see TestSweepMemory
+	defer g.bufs.Put(bufs)
+	want, got := bufs[0], bufs[1]
+	g.data(i, want)
+	clear(got)
+	f := must[*File](t)(r.Open(g.c[i]))
+	defer f.Close()
+	if _, err := f.ReadAt(context.Background(), got, 0); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("file %d: wrong bytes, or %v", i, err)
+	}
+}
+
+// largePack stores a pack larger than a Builder makes.
+func largePack(t testing.TB, b store.Backend, n, size int) *smallFiles {
+	id := pack.NewID()
+	fs, rng, off := &smallFiles{}, newRand(3), int64(pack.HeaderSize)
 	for range n {
 		d := randomBytes(rng, size)
-		ref := pack.Ref{Hash: pack.Sum(d), Pack: id, Off: int64(len(obj)), StoredLen: int64(size), Len: int64(size)}
+		ref := pack.Ref{Hash: pack.Sum(d), Pack: id, Off: off, StoredLen: int64(size), Len: int64(size)}
+		off += int64(size)
 		fs.data, fs.refs = append(fs.data, d), append(fs.refs, ref)
 		fs.c = append(fs.c, metalog.NewContent(metalog.PackedChunk(ref)))
-		obj = append(obj, d...)
 	}
-	foot := []byte{frame[pack.HeaderSize+1], 0, 0, 0}
-	foot = le.AppendUint32(foot, uint32(n))
-	foot = append(foot, id[:]...)
-	for _, r := range fs.refs {
-		foot = append(foot, r.Hash[:]...)
-		foot = le.AppendUint32(foot, uint32(r.Off))
-		foot = le.AppendUint32(foot, uint32(r.StoredLen))
-		foot = le.AppendUint32(foot, uint32(r.Len))
-		foot = append(foot, 0, 0, 0, 0)
-	}
-	rest := bytes.Clone(frame[len(frame)-pack.MinTail+sha256.Size:])
-	le.PutUint32(rest, uint32(len(foot)))
-	h := sha256.New()
-	h.Write(foot)
-	h.Write(rest)
-	obj = append(append(h.Sum(append(obj, foot...)), rest...), []byte(nil)...)
+	head, tail := frame(t, id, fs.refs)
+	obj := append(append(head, bytes.Join(fs.data, nil)...), tail...)
 	must[*pack.Index](t)(pack.Verify(id, obj))
 	check(t, b.Put(context.Background(), pack.Key(space, id), bytes.NewReader(obj), int64(len(obj))))
 	return fs
+}
+
+// TestSweepMemory has 16 readers in 50 packs of 16 MiB, while packs are uploaded, with
+// the limits of a daemon.
+func TestSweepMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector needs memory of its own")
+	}
+	const files, perPack = 50 * 160, 160
+	g := newMadeUp(t, files, 100*kib, perPack)
+	cache := must[*chunkcache.Cache](t)(chunkcache.Open(chunkcache.Options{Dir: t.TempDir(), DiskBytes: 1 << 30}))
+	b := scaletest.Wrap(g)
+	b.SetLatency(scaletest.OpGet, 20*time.Millisecond)
+	s := newSetup(t, func(o *Options) { o.Backend, o.Cache = b, cache })
+	up := must[[]byte](t)(io.ReadAll(io.NewSectionReader(g.packs[pack.Key(space, g.refs[0].Pack)], 0, 1<<30)))
+
+	defer debug.SetGCPercent(debug.SetGCPercent(50)) // as ospacefsd
+	debug.FreeOSMemory()
+	inUse := func() int64 {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.Sys - m.HeapReleased)
+	}
+	before, peak, stop := inUse(), int64(0), make(chan struct{})
+	var watch, readers sync.WaitGroup
+	watch.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+				peak = max(peak, inUse())
+				s.Keep(g.refs[0].Pack, up)
+			}
+		}
+	})
+	order := newRand(5).Perm(files)
+	for i := range 16 {
+		readers.Go(func() {
+			for j := i; j < files; j += 16 {
+				g.read(t, s.Fetcher, order[j])
+			}
+		})
+	}
+	readers.Wait()
+	close(stop)
+	watch.Wait()
+	t.Logf("%d MiB before, %d MiB at most; %d GETs, %d sweeps", before/mib, peak/mib, b.Snapshot().Of(scaletest.OpGet), s.Stats().Sweeps)
+	// Mostly 270: the cache has 64 and the packs 49, and as much again is garbage.
+	if peak-before > 330*mib {
+		t.Errorf("%d MiB more than before, want at most 330", (peak-before)/mib)
+	}
+	if s.Stats().Sweeps < 40 {
+		t.Errorf("%d sweeps of 50 packs", s.Stats().Sweeps)
+	}
 }
 
 func TestSweepInSections(t *testing.T) {
