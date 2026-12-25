@@ -240,11 +240,12 @@ func testNotOurs(t *testing.T, newer bool, when string) {
 		}
 	}
 	// Nothing went where it does not belong. A segment that was on its way may get
-	// into the log that a newer build has frozen, which allows for that.
+	// into the log that a newer build has frozen, which allows for that. While it is
+	// mounted, packs may go up until the log is read again. Not so after a start.
 	for k, v := range objects(t, b) {
 		if old, ok := during[k]; ok && !bytes.Equal(old, v) {
 			t.Errorf("%s has changed", k)
-		} else if !ok && !(newer && strings.HasPrefix(k, metalog.LogPrefix("s"))) && !strings.Contains(k, "/packs/") {
+		} else if !ok && !(newer && strings.HasPrefix(k, metalog.LogPrefix("s"))) && (starts || !strings.Contains(k, "/packs/")) {
 			t.Errorf("new object %s", k)
 		}
 	}

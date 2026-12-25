@@ -19,19 +19,52 @@
 // # Life cycle
 //
 // Open starts in this order: chunk cache, read path, write log, namespace, metadata
-// log with CatchUp, and only then ingest, because that begins to commit at once.
-// Nothing special is needed after a crash. The write log has what was saved, and
-// ingest goes on with it.
+// log with CatchUp, and then ingest. Nothing special is needed after a crash. The
+// write log has what was saved, and ingest goes on with it.
 //
-// If the store cannot be reached and the namespace is not empty, the drive opens
-// all the same, with what is known here. Ingest then gets a stand-in for the log
-// that lets it wait, until the log was opened and has caught up (lateLog). The
-// first Open of a space needs the network.
+// Open does not make a space (metalog.CreateRoot). Whoever does has to write the
+// fence against old clients first (importer.FenceKey).
 //
-// Close refuses new calls, waits for Flush until its context ends, and then closes
-// all parts in the opposite order. If something is not uploaded by then it says so,
-// with ErrNotUploaded. That is no loss: it is in the write log, and the next Open
-// uploads it.
+// If the store cannot be reached and the namespace has caught up once, the drive
+// opens all the same, with what is known here. If not even the checkpoint of the
+// namespace could be read, the local database is opened alone (engine.bare), and
+// all is opened again when the store answers. The first Open needs the network.
+//
+// Close refuses new calls, uploads what is pending until its context ends, at most
+// for Config.FlushLimit, and closes all parts in the opposite order. If something is
+// not uploaded by then it says so, with ErrNotUploaded. That is no loss: it is in the
+// write log, and the next Open uploads it. If Close comes during a repair, nobody
+// knows what is pending, and it says so too.
+//
+// # Nothing is sent to a drive that was not looked at
+//
+// While the store was away, the space can have been deleted and made again, changed
+// by a newer build, or imported once more. So an engine starts closed: packs
+// wait in gate, and commits in ownLog. connect opens it, once, after all of this:
+//
+//  1. the log has caught up
+//  2. it is the log that the local state is from (the file log-id, and the
+//     namespace)
+//  3. Config.Admit agrees
+//  4. the log has caught up once more, as Admit may write to it
+//
+// Only then is the mark removed that says that the drive was never shown
+// (newMark). So one that was refused does not open without a network next time.
+// Whether another one does, as long as Admit could not be asked, is for
+// Config.Offline to say.
+//
+// If the answer is no, the drive is held: it can be read, nothing is sent, the write
+// log stays, and it is asked again from time to time. At the start Open fails with a
+// StartError instead, which has a text for the user, except that a drive of a newer
+// format is shown if its names are known here. That one takes changes, too: they
+// are uploaded after the update. ROOT is read before a local database is given up,
+// since a log that does not fit may be one of these cases.
+//
+// A drive that is already mounted learns it when the log reads ROOT again
+// (metalog.RootMaxAge). Until then packs may go up, but no commit fits another log.
+//
+// Config.Dir has a number for its format. A build refuses a folder that it does not
+// know, and changes nothing in it.
 //
 // # Goroutines
 //
@@ -40,6 +73,8 @@
 //	        after errors less and less often. It also looks whether the upload has
 //	        stopped, and starts repairs.
 //	keeper  follows what became of changes: see "What is touched"
+//	maintain  makes checkpoints when Config.Policy says so, takes over newer ones of
+//	        others, and checks the whole local database once a day
 //	repair  only while the engine is being replaced
 //
 // Ingest, the log, the read path and the cache have their own.
@@ -189,6 +224,15 @@
 //
 // An interrupt ends a read, and the wait for room. It never ends a change half way.
 //
+// A checkpoint that cannot be made is no reason to stop anybody from working. It is
+// tried again later, or, if the reason lasts, no more until the next Open
+// (Status.NoCheckpoints). Changes are safe in the log without it. Only if ROOT or the
+// checkpoint is of a newer format the drive is held, until the next Open.
+//
+// A change that can never be uploaded is parked, or was set aside by ingest when it
+// opened the write log. Status.Parked names it, with its path. Flush and Close
+// return an error then.
+//
 // # Limits
 //
 //   - Folders have no time of change in the log. The Drive sets it when it sees an
@@ -199,4 +243,15 @@
 //   - Removing a file that is open copies what is pending of it to a temporary file,
 //     which takes as long as the disk does.
 //   - What is known about each inode that the kernel knows takes about 150 bytes.
+//   - The end of a file that is still being written goes up with each commit, and
+//     again when more has been written. A slow copy so uploads up to 16 MiB a second
+//     more than the file has, seldom more than one or two. The chunks that remain do
+//     not depend on it.
+//   - If another machine saves a file just after a change of ours to it has landed,
+//     and it is written to here before the keeper has noticed, that write is based on
+//     the new version, though the program has not seen it.
+//   - Two machines that use one database file at the same time, as with SQLite, get
+//     conflict copies. There are no locks between machines.
+//   - A folder without a log-id, of a build before this one, whose database is lost
+//     too, takes the log it finds for its own.
 package drive
