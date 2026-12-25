@@ -265,6 +265,14 @@ func TestGoBackTime(t *testing.T) {
 		if rep.Done != c.done {
 			t.Errorf("%+v: %+v", c, rep)
 		}
+		if c.want != nil { // the first step does not depend on the time
+			m := copyOf(t, fresh)
+			m.SetClock(func() time.Time { return start.Add(c.server) })
+			r := must[*GoBackReport](t)(GoBack(context.Background(), backOptions(t, m), GoBackOptions{}))
+			if !r.Reopened || r.CleanUp.Before(start.Add(2*metalog.RootMaxAge)) {
+				t.Errorf("%+v: %+v", c, r)
+			}
+		}
 		if !c.done {
 			wantSame(t, before, all(t, mem))
 		}
@@ -564,6 +572,7 @@ func TestGoBackReleases(t *testing.T) {
 func TestGoBackErrorsAfterStopper(t *testing.T) {
 	for nth := 1; ; nth++ {
 		mem := stoppedDrive(t)
+		blockListDebris(t, mem)
 		n, failed := 0, false
 		o := options(t, mem)
 		o.Backend = &failing{Backend: mem, fail: func(string) bool { n++; failed = failed || n == nth; return n == nth }}
@@ -577,27 +586,41 @@ func TestGoBackErrorsAfterStopper(t *testing.T) {
 // failing lets reads fail.
 type failing struct {
 	store.Backend
-	fail func(key string) bool
+	mu   sync.Mutex
+	fail func(key string) bool // one at a time
+}
+
+func (f *failing) fails(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fail(key)
 }
 
 var errNet = errors.New("no route to host")
 
 func (f *failing) ListAfter(ctx context.Context, p, a string, n int) ([]store.ObjectInfo, error) {
-	if f.fail(p) {
+	if f.fails(p) {
 		return nil, errNet
 	}
 	return f.Backend.ListAfter(ctx, p, a, n)
 }
 
 func (f *failing) GetWithInfo(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
-	if f.fail(key) {
+	if f.fails(key) {
 		return nil, store.ObjectInfo{}, errNet
 	}
 	return f.Backend.GetWithInfo(ctx, key, off, n)
 }
 
+func (f *failing) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
+	if f.fails(key) {
+		return nil, errNet
+	}
+	return f.Backend.Get(ctx, key, off, n)
+}
+
 func (f *failing) Stat(ctx context.Context, key string) (store.ObjectInfo, error) {
-	if f.fail(key) {
+	if f.fails(key) {
 		return store.ObjectInfo{}, errNet
 	}
 	return f.Backend.Stat(ctx, key)
@@ -645,6 +668,15 @@ func TestGoBackRefuses(t *testing.T) {
 		}, ErrInUse},
 		"unknown object": {func(t *testing.T, mem *store.Memory) { finished(t, mem); put(t, mem, v3+"gc/x", []byte("x")) }, ErrInUse},
 		"odd name":       {func(t *testing.T, mem *store.Memory) { finished(t, mem); put(t, mem, v3+"log/12", []byte("x")) }, ErrInUse},
+		"copy of a segment": {func(t *testing.T, mem *store.Memory) {
+			finished(t, mem)
+			put(t, mem, v3+"log/2", get(t, mem, metalog.SegmentKey(space, 2)))
+		}, ErrInUse},
+		"data without a log": {func(t *testing.T, mem *store.Memory) {
+			smallDrive(t, mem)
+			must[*metalog.StoredRoot](t)(metalog.CreateRoot(context.Background(), mem, space))
+			uploadData(t, mem)
+		}, ErrInUse},
 		"unreadable change": {func(t *testing.T, mem *store.Memory) {
 			finished(t, mem)
 			put(t, mem, metalog.SegmentKey(space, 99), []byte("x"))
@@ -805,8 +837,9 @@ func TestGoBackSleeper(t *testing.T) {
 	unused := store.NewMemory()
 	smallDrive(t, unused)
 	must[*Report](t)(Import(context.Background(), serial(t, unused)))
-	for _, second := range []bool{false, true} { // which call sleeps
-		for _, wall := range []bool{true, false} {
+	for _, c := range [][3]bool{{false, true, true}, {false, true, false}, {false, false, true}, {false, false, false}, {true, true, false}, {true, false, true}} {
+		second, wall, used := c[0], c[1], c[2] // which call sleeps; which clock shows it; the new drive
+		{
 			for nth := 1; ; nth++ {
 				mem := copyOf(t, unused)
 				o, n, fired := backOptions(t, mem), 0, false
@@ -828,8 +861,11 @@ func TestGoBackSleeper(t *testing.T) {
 						}
 						goBackNow(t, mem)
 						lock(t, mem)
-						must[*Report](t)(Import(context.Background(), serial(t, mem)))
-						use(t, mem)
+						// Of the second log the number is free that the call has in mind.
+						must[*Report](t)(Import(context.Background(), options(t, mem)))
+						if used {
+							use(t, mem)
+						}
 						after = all(t, mem)
 					}
 				}
@@ -846,7 +882,7 @@ func TestGoBackSleeper(t *testing.T) {
 					break
 				}
 				if err == nil || rep.Done {
-					t.Errorf("second %v, step %d: %+v", second, nth, rep)
+					t.Errorf("%v, step %d: %+v", c, nth, rep)
 				}
 				wantSame(t, after, all(t, mem))
 			}
@@ -996,11 +1032,15 @@ func TestGoBackBlockListDebris(t *testing.T) {
 	smallDrive(t, mem)
 	before := all(t, mem)
 	deadImport(t, mem, 4)
+	blockListDebris(t, mem)
+	goBackNow(t, mem)
+	wantSame(t, before, all(t, mem))
+}
+
+func blockListDebris(t testing.TB, mem store.Backend) {
 	b := must[*pack.Builder](t)(pack.NewBuilder(pack.KindMeta))
 	must[pack.Ref](t)(b.Add([]byte("a block list")))
 	put(t, mem, pack.Key(space, b.ID()), must[[]byte](t)(b.Seal()))
-	goBackNow(t, mem)
-	wantSame(t, before, all(t, mem))
 }
 
 // Writes of a dead import arrive while GoBack deletes.
@@ -1342,14 +1382,16 @@ func TestStraySegment(t *testing.T) {
 						key = strayAt(t, mem, lastSeq(t, mem)+1+gap)
 					}
 				}
-				finishing := false
+				var finishing atomic.Bool
 				o := serial(t, &dying{Backend: mem, nth: math.MaxInt, wrote: func(int) {
-					if when == "finish" && finishing {
+					if when == "finish" && finishing.Load() {
 						stray()
 					}
 				}})
 				o.step = func(what string) {
-					finishing = finishing || what == "finishing"
+					if what == "finishing" {
+						finishing.Store(true)
+					}
 					if what == when {
 						stray()
 					}
@@ -1455,7 +1497,7 @@ func TestGoBackNamesAll(t *testing.T) {
 // A DELETE that fails is not taken for one that worked.
 func TestGoBackDeleteFails(t *testing.T) {
 	mem := stoppedDrive(t)
-	b := noDelete{mem}
+	b := noDelete{mem, ""}
 	rep, err := GoBack(context.Background(), backOptions(t, b), GoBackOptions{})
 	wantErr(t, err, errNet)
 	if rep.Reopened || !isLocked(mem) {
@@ -1467,12 +1509,188 @@ func TestGoBackDeleteFails(t *testing.T) {
 	if rep.Done || rep.Deleted > 0 {
 		t.Errorf("%+v", rep)
 	}
+	hoursLater(mem, func(now func() time.Time) {
+		o := backOptions(t, noDelete{mem, metalog.RootKey(space)})
+		o.now = now
+		rep, err = GoBack(context.Background(), o, GoBackOptions{})
+	})
+	wantErr(t, err, errNet)
+	if rep.Done || rep.Deleted == 0 {
+		t.Errorf("%+v", rep)
+	}
 	goBackNow(t, mem)
 }
 
-type noDelete struct{ store.Backend }
+type noDelete struct {
+	store.Backend
+	key string // "" for all
+}
 
-func (noDelete) Delete(context.Context, string) error { return errNet }
+func (n noDelete) Delete(ctx context.Context, key string) error {
+	if n.key == "" || n.key == key {
+		return errNet
+	}
+	return n.Backend.Delete(ctx, key)
+}
+
+// The stopper continues the log, as metalog wants it, and stands where nothing can
+// be written any more.
+func TestStopperPlace(t *testing.T) {
+	header := func(mem store.Backend, seq uint64) metalog.Header {
+		data := get(t, mem, metalog.SegmentKey(space, seq))
+		if !isStopper(data) {
+			t.Fatalf("segment %d is not a stopper", seq)
+		}
+		return must[metalog.Header](t)(metalog.DecodeHeader(data))
+	}
+	mem := stoppedDrive(t)
+	last := lastSeq(t, mem) - 1
+	seg := must[*metalog.Segment](t)(metalog.DecodeSegment(get(t, mem, metalog.SegmentKey(space, last)), last))
+	if h := header(mem, last+1); h.Prev != seg.Nonce {
+		t.Errorf("%+v after %v", h, seg.Nonce)
+	}
+	// A segment before it is lost.
+	check(t, mem.Delete(context.Background(), metalog.SegmentKey(space, 3)))
+	rep, err := GoBack(context.Background(), options(t, mem), GoBackOptions{})
+	wantErr(t, err, ErrForeign)
+	must[*GoBackReport](t)(GoBack(context.Background(), backOptions(t, mem), GoBackOptions{Discard: rep.LostID}))
+	header(mem, 3)
+
+	mem = store.NewMemory()
+	smallDrive(t, mem)
+	deadImport(t, mem, 2)
+	root := must[*metalog.StoredRoot](t)(metalog.LoadRoot(context.Background(), mem, space))
+	stopAt(t, mem)
+	if h := header(mem, 1); h.Prev != root.LogID {
+		t.Errorf("%+v in log %v", h, root.LogID)
+	}
+}
+
+// A segment that cannot be read, in an import that was not finished.
+func TestGoBackUnreadableSegment(t *testing.T) {
+	mem := store.NewMemory()
+	smallDrive(t, mem)
+	deadImport(t, mem, 5)
+	key := metalog.SegmentKey(space, lastSeq(t, mem)+1)
+	put(t, mem, key, []byte("noise"))
+	wayOut(t, mem, ErrForeign, key)
+}
+
+// Another call has given the drive back just before.
+func TestGoBackReleaseSecond(t *testing.T) {
+	mem := stoppedDrive(t)
+	uploadData(t, mem)
+	once := false
+	b := &beforeReplace{Backend: mem, fn: func(key string) {
+		if key != metalog.RootKey(space) && !once {
+			once = true
+			_, err := GoBack(context.Background(), backOptions(t, mem), GoBackOptions{})
+			wantErr(t, err, ErrInUse)
+			commitForeign(t, mem, userFile("precious"))
+		}
+	}}
+	_, err := GoBack(context.Background(), backOptions(t, b), GoBackOptions{})
+	wantErr(t, err, ErrInUse)
+	if !once || store.IsPreconditionFailed(err) {
+		t.Error(once, err)
+	}
+	if n, _ := replicaOf(t, mem).lookup("precious"); n == nil {
+		t.Error("the file of the user is gone")
+	}
+}
+
+type beforeReplace struct {
+	store.Backend
+	fn func(key string)
+}
+
+func (b *beforeReplace) PutIfMatch(ctx context.Context, key string, body []byte, etag string) (string, error) {
+	b.fn(key)
+	return b.Backend.PutIfMatch(ctx, key, body, etag)
+}
+
+// Another call does the rest of the work, and the owner locks the old drive again.
+// That fence stays.
+func TestGoBackOvertaken(t *testing.T) {
+	mem := stoppedDrive(t)
+	must[*GoBackReport](t)(GoBack(context.Background(), backOptions(t, mem), GoBackOptions{}))
+	hoursLater(mem, func(now func() time.Time) {
+		run := func(b store.Backend) {
+			o := backOptions(t, b)
+			o.now = now
+			if rep := must[*GoBackReport](t)(GoBack(context.Background(), o, GoBackOptions{})); !rep.Done || !rep.Reopened {
+				t.Errorf("%+v", rep)
+			}
+		}
+		once := false
+		run(&beforeReplace{Backend: mem, fn: func(string) {
+			if !once {
+				once = true
+				run(mem)
+				lock(t, mem)
+			}
+		}})
+	})
+	if !isLocked(mem) {
+		t.Error("the fence of the second move is gone")
+	}
+}
+
+// A server that does not say when it stored an object.
+func TestGoBackWithoutTimes(t *testing.T) {
+	mem := stoppedDrive(t)
+	must[*GoBackReport](t)(GoBack(context.Background(), backOptions(t, mem), GoBackOptions{}))
+	before := all(t, mem)
+	o := options(t, noTimes{mem})
+	_, err := GoBack(context.Background(), o, GoBackOptions{})
+	wantErr(t, err, metalog.ErrClock)
+	wantSame(t, before, all(t, mem))
+}
+
+type noTimes struct{ store.Backend }
+
+func (n noTimes) GetWithInfo(ctx context.Context, key string, off, size int64) (io.ReadCloser, store.ObjectInfo, error) {
+	rc, info, err := n.Backend.GetWithInfo(ctx, key, off, size)
+	info.ModTime = time.Time{}
+	return rc, info, err
+}
+
+// A release that slept through a second move does not touch the ROOT of that drive.
+func TestReleaseInAnotherDrive(t *testing.T) {
+	mem := stoppedDrive(t)
+	o := options(t, mem)
+	b := must[*counted](t)(o.prepare())
+	r := &goBack{o: o, b: b, rep: &GoBackReport{}}
+	root := must[storedRoot](t)(r.root(context.Background()))
+	s := must[*found](t)(scan(context.Background(), &o, b))
+	goBackNow(t, mem)
+	must[*Report](t)(Import(context.Background(), options(t, mem)))
+	before := all(t, mem)
+	wantErr(t, r.release(context.Background(), root, s), ErrSuperseded)
+	wantSame(t, before, all(t, mem))
+}
+
+// Somebody writes after the caller has given something up. The new list has all of
+// it, once.
+func TestGoBackLostTwice(t *testing.T) {
+	mem := store.NewMemory()
+	smallDrive(t, mem)
+	deadImport(t, mem, 6)
+	commitForeign(t, mem, userFile("one"))
+	rep, err := GoBack(context.Background(), options(t, mem), GoBackOptions{})
+	wantErr(t, err, ErrForeign)
+	o := backOptions(t, mem)
+	o.step = func(what string) {
+		if what == "stopping" {
+			commitForeign(t, mem, userFile("two"))
+		}
+	}
+	rep, err = GoBack(context.Background(), o, GoBackOptions{Discard: rep.LostID})
+	wantErr(t, err, ErrForeign)
+	if len(rep.Lost) != 4 {
+		t.Errorf("lost %q", rep.Lost)
+	}
+}
 
 // A space without anything, or only with a fence, or only with an old drive.
 func TestGoBackWithoutNewDrive(t *testing.T) {
@@ -1570,20 +1788,38 @@ func TestStartInLaterSegment(t *testing.T) {
 func TestFinishWithoutDrive(t *testing.T) {
 	mem := store.NewMemory()
 	smallDrive(t, mem)
-	finishing := false
+	var finishing atomic.Bool
 	o := serial(t, &dying{Backend: mem, nth: math.MaxInt, wrote: func(int) {
-		if finishing {
+		if finishing.Swap(false) {
 			for _, obj := range must[[]store.ObjectInfo](t)(mem.List(context.Background(), metalog.Prefix(space))) {
 				if obj.Key != metalog.SegmentKey(space, lastSeq(t, mem)) {
 					_ = mem.Delete(context.Background(), obj.Key)
 				}
 			}
-			finishing = false
 		}
 	}})
-	o.step = func(what string) { finishing = what == "finishing" }
+	o.step = func(what string) { finishing.Store(what == "finishing") }
 	rep, err := Import(context.Background(), o)
-	if err == nil || rep.Finished {
-		t.Errorf("%+v, %v", rep, err)
+	wantErr(t, err, ErrGoingBack)
+	if rep.Finished {
+		t.Errorf("%+v", rep)
+	}
+}
+
+// The ID stands for the content of the files, too.
+func TestLostIDCoversVersions(t *testing.T) {
+	ids := map[string]bool{}
+	for i := range 2 {
+		mem := store.NewMemory()
+		smallDrive(t, mem)
+		putFile(t, mem, "x", "x", []byte{byte(i)}, 1)
+		must[*Report](t)(Import(context.Background(), options(t, mem)))
+		check(t, mem.Delete(context.Background(), proto.ManifestKey(space, "x")))
+		rep, err := GoBack(context.Background(), options(t, mem), GoBackOptions{})
+		wantErr(t, err, ErrOnlyCopy)
+		ids[rep.LostID] = true
+	}
+	if len(ids) != 2 {
+		t.Error("the same ID for another version")
 	}
 }

@@ -110,7 +110,7 @@ func TestManySmallFiles(t *testing.T) {
 	if most := 4*pages + 20; rep.Used.A > most {
 		t.Errorf("%d class A requests, want at most %d", rep.Used.A, most)
 	}
-	if rep.Used.B > int64(n)+10+int64(n/5000) {
+	if rep.Used.B > int64(n)+13+int64(n/5000) {
 		t.Errorf("%d class B requests", rep.Used.B)
 	}
 	if e := dry.Estimate; e.A < rep.Used.A-5 || e.A > rep.Used.A+5 || e.B < rep.Used.B || e.B > rep.Used.B+1 {

@@ -88,14 +88,14 @@ type goBack struct {
 	b   *counted
 	id  string // of this call
 	rep *GoBackReport
-
-	begun bool // there was a tombstone; another real ROOT is that of another drive
 }
 
 // run takes one step after the other. Each begins with what is in the bucket and
 // ends with one conditional PUT, so a crash or another call never leaves anything
 // between two steps. If a PUT was lost or came second, the loop looks again.
 func (r *goBack) run(ctx context.Context) error {
+	var logID metalog.ID // of the drive that this call is about
+	begun := false       // there was a tombstone
 	for n := range 20 {
 		if n > 5 {
 			if err := sleep(ctx, 4*r.o.retryDelay); err != nil {
@@ -106,11 +106,14 @@ func (r *goBack) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if n == 0 {
+			logID = root.logID
+		}
 		if root.state != "" {
-			r.begun = true
-		} else if r.begun {
-			// Another call has just removed the last of it. A fence would be that of a
-			// second move.
+			begun = true
+		} else if begun || root.logID != logID {
+			// Another call has removed that drive. What is there now, also a fence, is
+			// of a second move.
 			objs, err := listV3(ctx, &r.o, r.b)
 			if err == nil && len(objs) > 0 {
 				err = ErrSuperseded
@@ -168,7 +171,11 @@ func (r *goBack) run(ctx context.Context) error {
 			if err != nil && root.id != r.id {
 				return err
 			}
-			if early || err != nil { // done for now
+			if err != nil { // the first step is done, whatever the time
+				r.rep.CleanUp = r.o.now().Add(removalWait)
+				return nil
+			}
+			if early {
 				r.rep.CleanUp = root.written.Add(removalWait)
 				return nil
 			}
@@ -249,9 +256,19 @@ func (r *goBack) remove(ctx context.Context, etag string) error {
 	return nil
 }
 
-// delete sends a DELETE for key if ROOT is still the version etag ("" for none).
-// It is the only place that deletes anything of a bucket.
+// delete is the only place that deletes anything of a bucket.
 func (r *goBack) delete(ctx context.Context, key, etag string) error {
+	return r.guarded(ctx, etag, func(ctx context.Context) error {
+		if err := r.b.Delete(ctx, key); err != nil {
+			return fmt.Errorf("importer: go back: %w", err)
+		}
+		return nil
+	})
+}
+
+// guarded sends a request if ROOT is still the version etag ("" for none), and not
+// later than deleteTimeout after it looked.
+func (r *goBack) guarded(ctx context.Context, etag string, send func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
 	defer cancel()
 	wall, mono := r.o.now(), r.o.mono()
@@ -267,15 +284,10 @@ func (r *goBack) delete(ctx context.Context, key, etag string) error {
 	if root.etag != etag {
 		return fmt.Errorf("%w: another call is going back", ErrSuperseded)
 	}
-	select {
-	case <-ctx.Done():
-		return fmt.Errorf("importer: go back: %w", context.DeadlineExceeded)
-	default:
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("importer: going back was interrupted, do it again: %w", err)
 	}
-	if err := r.b.Delete(ctx, key); err != nil {
-		return fmt.Errorf("importer: go back: %w", err)
-	}
-	return nil
+	return send(ctx)
 }
 
 // awake is a context that looks at the clocks whenever somebody asks whether it is
@@ -386,8 +398,7 @@ func (r *goBack) move(ctx context.Context, root storedRoot, state string) error 
 	} else {
 		_, err = r.b.PutIfMatch(ctx, key, data, root.etag)
 	}
-	ok, err := landed(ctx, err)
-	r.begun = r.begun || ok
+	_, err = landed(ctx, err)
 	return err
 }
 
@@ -411,7 +422,14 @@ func (r *goBack) stop(ctx context.Context, root storedRoot, s *found) (bool, err
 	if err != nil {
 		return false, err
 	}
-	_, err = r.b.PutIfAbsent(ctx, metalog.SegmentKey(r.o.Space, s.next), data)
+	// Guarded, since the same number may be free in the log of a second move.
+	err = r.guarded(ctx, root.etag, func(ctx context.Context) error {
+		_, err := r.b.PutIfAbsent(ctx, metalog.SegmentKey(r.o.Space, s.next), data)
+		return err
+	})
+	if errors.Is(err, ErrSuperseded) {
+		return false, nil
+	}
 	return landed(ctx, err)
 }
 
@@ -420,11 +438,11 @@ func (r *goBack) stop(ctx context.Context, root storedRoot, s *found) (bool, err
 // seen the reason, can still replace it by a tombstone. Then an empty segment takes
 // the place of the stopper. It cannot hit anything else, however late it arrives.
 func (r *goBack) release(ctx context.Context, root storedRoot, s *found) error {
-	if root.etag == "" {
-		return nil // without ROOT there is no drive to give back
-	}
 	if !root.used {
 		cur, err := metalog.LoadRoot(ctx, r.b, r.o.Space)
+		if err == nil && cur.LogID != root.logID {
+			err = ErrSuperseded
+		}
 		if err == nil {
 			_, err = metalog.UpdateRoot(ctx, r.b, r.o.Space, cur, func(*metalog.Root) error { return nil })
 		}
