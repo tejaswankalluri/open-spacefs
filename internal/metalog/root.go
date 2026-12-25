@@ -447,9 +447,17 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+var errNoRoom = errors.New("metalog: no room for this object now")
+
 // readObject reads a whole object of at most limit bytes. An answer that breaks
 // off is an ordinary error, so that it is not taken for a damaged object.
 func readObject(ctx context.Context, b store.Backend, key string, limit int64) ([]byte, store.ObjectInfo, error) {
+	return readObjectIf(ctx, b, key, limit, func(int64) bool { return true })
+}
+
+// readObjectIf is readObject, but returns errNoRoom instead of reading the body
+// if room refuses its size.
+func readObjectIf(ctx context.Context, b store.Backend, key string, limit int64, room func(size int64) bool) ([]byte, store.ObjectInfo, error) {
 	rc, info, err := b.GetWithInfo(ctx, key, 0, 0)
 	if err != nil {
 		return nil, info, fmt.Errorf("metalog: read %s: %w", key, err)
@@ -457,6 +465,9 @@ func readObject(ctx context.Context, b store.Backend, key string, limit int64) (
 	defer rc.Close()
 	if info.Size > limit {
 		return nil, info, fmt.Errorf("%w: %s has %d bytes", ErrUnsupported, key, info.Size)
+	}
+	if !room(info.Size) {
+		return nil, info, errNoRoom
 	}
 	data := make([]byte, info.Size)
 	if _, err := io.ReadFull(rc, data); err != nil {

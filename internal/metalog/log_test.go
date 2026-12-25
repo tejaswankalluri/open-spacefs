@@ -35,9 +35,10 @@ func TestCommitCosts(t *testing.T) {
 	for i := range 10 {
 		m.do(newFile(RootIno, fmt.Sprint("f", i), "x"))
 	}
-	if p, g, l, s := f.puts.Load(), f.gets.Load(), f.lists.Load(), f.stats.Load(); p != 10 || g+l+s != 0 {
+	if p, g, l, s := f.puts.Load(), f.gets.Load(), f.lists.Load(), f.stats.Load(); p != 10 || g != 10 || l+s != 0 {
 		t.Errorf("10 commits cost %d PUT, %d GET, %d LIST, %d HEAD", p, g, l, s)
 	}
+	f.gets.Store(0)
 	if isNew, err := m.l.HasNew(t.Context()); isNew || err != nil || f.stats.Load() != 1 || f.gets.Load()+f.lists.Load() != 0 {
 		t.Errorf("HasNew: %v, %v", isNew, err)
 	}
