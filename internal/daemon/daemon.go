@@ -443,6 +443,7 @@ func (d *daemon) finish(limit time.Duration) {
 	get(10 * time.Second) // programs that still use the drive could go on until now
 	stop()
 	st := d.status()
+	st.Changes = d.lastChanges()
 	cerr := d.drive.Close(ctx)
 	if all { // what a program has written since the last time is lost, and nobody may say otherwise
 		get(5 * time.Second)

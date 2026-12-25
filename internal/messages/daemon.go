@@ -1,8 +1,13 @@
 package messages
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/readpath"
+	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
 // This file has what the daemon of a drive says.
@@ -67,10 +72,10 @@ func LittleSpace(free int64) Message {
 }
 
 // CannotUpload is for a change that is kept here and cannot be uploaded.
-func CannotUpload(path string, reason error) Message {
+func CannotUpload(drive, path string, reason error) Message {
 	m := Message{
 		Code: "cannot-upload", Text: "A change cannot be uploaded. It is kept on this computer.",
-		Next: "Keep a copy of the file somewhere else. Mounting the space again tries it once more.",
+		Next: "To save a copy or to give it up, see: ospacefs changes list " + drive,
 	}
 	if path != "" {
 		m.Text = fmt.Sprintf("A change of %q cannot be uploaded. It is kept on this computer.", path)
@@ -79,6 +84,34 @@ func CannotUpload(path string, reason error) Message {
 		m.Detail = reason.Error()
 	}
 	return m
+}
+
+// WhyKept says why a change cannot be uploaded.
+func WhyKept(reason error) Message {
+	m := Message{Code: "not-explained", Text: "The upload failed, and ospacefs cannot explain why."}
+	switch {
+	case reason == nil:
+		return m
+	case errors.Is(reason, readpath.ErrDeleted), errors.Is(reason, readpath.ErrMissing):
+		m = Message{Code: "rest-missing", Text: "Only a part of the file was changed, and the rest of it is not in the bucket any more."}
+	case errors.Is(reason, wal.ErrUnsupported):
+		m = Message{Code: "local-newer", Text: "A newer version of ospacefs has saved it. Update ospacefs on this computer."}
+	case errors.Is(reason, wal.ErrCorrupt):
+		m = Message{Code: "local-changes-damaged", Text: "What this computer has saved of it is damaged."}
+	case errors.As(reason, new(*metalog.RejectError)):
+		m = Message{Code: "change-refused", Text: "It does not fit what is in the bucket now."}
+	}
+	m.Detail = reason.Error()
+	return m
+}
+
+// CannotSave is for a copy of a change that could not be written.
+func CannotSave(folder string, err error) *Error {
+	return &Error{Message{
+		Code: "cannot-save", Detail: err.Error(),
+		Text: fmt.Sprintf("The copy could not be written to %q. The change is still in the list.", folder),
+		Next: "Check how much is free there and whether you may write to it, or take another folder. Then try again.",
+	}}
 }
 
 // WentElsewhere is for a change that did not go as the user meant it, because another

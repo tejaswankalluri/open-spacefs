@@ -65,6 +65,7 @@ type Root struct {
 	Create  CreateCmd  `cmd:"" help:"Make a space of the new format"`
 	Sync    SyncCmd    `cmd:"" help:"Wait until everything is uploaded"`
 	Cleanup CleanupCmd `cmd:"" help:"Show what a space takes in the bucket, and delete what is left over if you want"`
+	Changes ChangesCmd `cmd:"" help:"Changes that cannot be uploaded: show them, save copies, or give them up"`
 	Forget  ForgetCmd  `cmd:"" help:"Remove what this computer knows about a space"`
 
 	Version VersionCmd `cmd:"" help:"Print version"`

@@ -14,11 +14,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/drive"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/store/s3test"
 	"github.com/tejaswankalluri/open-spacefs/internal/testenv"
 )
@@ -524,4 +529,152 @@ func TestCleanup(t *testing.T) {
 	c.run(1, []string{"cleanup", "photos", "--take"}, "is switched off")
 	c.run(0, []string{"unmount", "photos"})
 	same("JSON", []string{"--json", "cleanup", "photos"}, `"deletes": false`, `"on": false`)
+}
+
+// replaceAndDelete is another computer that puts a new file in place of one, and cleans up
+// the bucket much later.
+func (c *computer) replaceAndDelete(name string) {
+	t := c.t
+	ctx := t.Context()
+	b, err := store.OpenS3(c.b.Storage(""))
+	must(t, err)
+	defer b.Close()
+	packs := c.b.Keys("spaces/photos/v3/packs/")
+	d, err := drive.Open(ctx, drive.Config{Backend: b, Space: "photos", Dir: t.TempDir(), CacheDir: t.TempDir()})
+	must(t, err)
+	_, h, err := d.Create(ctx, drive.RootID, "other", 0o600, drive.Flags{})
+	must(t, err)
+	_, err = h.WriteAt(ctx, []byte("theirs"), 0)
+	must(t, err)
+	must(t, h.Close())
+	must(t, d.Rename(ctx, drive.RootID, "other", drive.RootID, name))
+	must(t, d.Flush(ctx))
+	must(t, d.Close(ctx))
+	log, err := metalog.Open(ctx, metalog.Config{Backend: b, Space: "photos", Host: "collector", State: metalog.NewMemState()})
+	must(t, err)
+	defer log.Close(ctx)
+	stream, n := metalog.NewID(), uint64(0)
+	for _, k := range packs {
+		id, err := pack.ParseID(k[strings.LastIndex(k, "/")+1:])
+		must(t, err)
+		for _, state := range []metalog.PackState{metalog.PackRetiring, metalog.PackDeleted} {
+			n++
+			_, err := log.Commit(ctx, metalog.Request{ID: metalog.TxnID{Stream: stream, N: n}, Ops: []metalog.Op{&metalog.SetPackState{Pack: id, State: state}}})
+			must(t, err)
+		}
+		c.b.Delete(k)
+	}
+}
+
+// Without a network a part of a large file is changed. Meanwhile another computer has
+// replaced the file, and the rest of the old one is gone. The change is listed, also while
+// the space is not mounted, saved elsewhere and given up.
+func TestChanges(t *testing.T) {
+	needFUSE(t)
+	c := newComputer(t)
+	c.configure()
+	conf, err := os.ReadFile(c.config()) // by its name the server can tell this computer from the other one
+	must(t, err)
+	must(t, os.WriteFile(c.config(), bytes.Replace(conf, []byte("127.0.0.1"), []byte("localhost"), 1), 0o600))
+	var offline atomic.Bool
+	c.b.Set(func(s *s3test.Server) {
+		s.Before = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+			if !offline.Load() || !strings.HasPrefix(r.Host, "localhost") {
+				return false
+			}
+			s3test.Error(w, http.StatusServiceUnavailable, "ServiceUnavailable")
+			return true
+		}
+	})
+	c.run(0, []string{"create", "photos"})
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	c.run(0, []string{"changes", "list", "photos"}, "There is no change of photos that cannot be uploaded")
+	c.run(0, []string{"changes", "save", "photos", c.dir}, "There is no file to save")
+	random := make([]byte, 3<<20)
+	_, _ = rand.Read(random)
+	c.write("large", string(random))
+	c.run(0, []string{"sync", "photos"})
+	c.run(0, []string{"unmount", "photos"})
+	must(t, os.RemoveAll(c.dir+"/cache"))
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	offline.Store(true)
+	f, err := os.OpenFile(filepath.Join(c.mnt, "large"), os.O_WRONLY, 0)
+	must(t, err)
+	_, err = f.WriteAt([]byte("changed"), 5000)
+	must(t, err)
+	must(t, f.Close())
+	c.replaceAndDelete("large")
+	offline.Store(false)
+
+	var l struct {
+		Mounted bool
+		Changes []struct {
+			ID, Path    string
+			Has_content bool
+		}
+	}
+	list := func() {
+		t.Helper()
+		l.Changes = nil
+		out, err := c.cmd("--json", "changes", "list", "photos").Output()
+		must(t, err)
+		must(t, json.Unmarshal(out, &l))
+	}
+	for end := time.Now().Add(time.Minute); len(l.Changes) == 0 && time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		list()
+	}
+	if len(l.Changes) != 1 || !l.Mounted || l.Changes[0].Path != "large" || !l.Changes[0].Has_content {
+		t.Fatalf("%+v", l)
+	}
+	id := l.Changes[0].ID
+	c.run(0, []string{"status", "photos"}, `A change of "large" cannot be uploaded`, "ospacefs changes list photos")
+	c.run(0, []string{"changes", "list", "photos"}, id+`  "large", changed, 3.1 MB`, "the rest of it is not in the bucket any more", "ospacefs changes save photos FOLDER")
+
+	must(t, os.Mkdir(filepath.Join(c.mnt, "sub"), 0o700))
+	must(t, os.Symlink(filepath.Join(c.mnt, "sub"), c.dir+"/link"))
+	c.run(2, []string{"changes", "save", "photos", c.dir + "/link"}, "is in the space photos itself")
+	c.run(1, []string{"changes", "save", "photos", c.dir, "--id", "all"}, "has this ID")
+	to := filepath.Join(c.dir, "copies")
+	must(t, os.Mkdir(to, 0o500))
+	if os.Getuid() != 0 {
+		c.run(1, []string{"changes", "save", "photos", to}, "The copy could not be written to")
+	}
+	must(t, os.Chmod(to, 0o700))
+	c.run(0, []string{"changes", "save", "photos", "copies"}, `"large" was saved as "`+to+`/large"`, "NOT COMPLETE: only 7 B of 3.1 MB could be read", `What is missing: "`+to)
+	got, err := os.ReadFile(to + "/large")
+	must(t, err)
+	if len(got) != len(random) || string(got[5000:5007]) != "changed" {
+		t.Errorf("the copy has %d bytes, and %q", len(got), got[5000:5007])
+	}
+	c.run(0, []string{"--json", "changes", "save", "photos", to, "--id", id}, `"complete": false`, `large (2)`)
+
+	c.run(0, []string{"unmount", "photos", "--wait", "1s"})
+	c.run(0, []string{"changes", "list", "photos"}, "photos is not mounted. This is what was known on ", `"large"`, "ospacefs mount photos")
+	c.run(4, []string{"changes", "discard", "photos", id, "--yes"}, "is not mounted")
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	for l.Changes = nil; len(l.Changes) == 0; time.Sleep(200 * time.Millisecond) {
+		list()
+	}
+	if l.Changes[0].ID != id {
+		t.Errorf("another ID after a mount: %s, before %s", l.Changes[0].ID, id)
+	}
+	for _, answer := range []string{"n\n", "\n", "y\n"} {
+		x := c.terminal("changes", "discard", "photos", id)
+		x.expect("it cannot be undone")
+		x.expect(`"large", changed, 3.1 MB`)
+		x.expect("Afterwards it is as in the bucket, without this change.")
+		x.expect("Give up 1 change of photos? [y/N] ")
+		x.send(answer)
+		if answer == "y\n" {
+			x.expect(`Given up: "large"`)
+			x.end(0)
+		} else {
+			x.expect("Nothing was given up.")
+			x.end(1)
+		}
+	}
+	c.run(1, []string{"changes", "discard", "photos", id, "--yes"}, "has this ID")
+	c.run(0, []string{"changes", "list", "photos"}, "There is no change of photos")
+	c.run(0, []string{"sync", "photos"}, "Everything is uploaded.")
+	c.run(0, []string{"unmount", "photos"})
 }

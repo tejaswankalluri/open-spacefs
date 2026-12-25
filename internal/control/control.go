@@ -25,6 +25,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
@@ -75,7 +77,7 @@ type Ready struct {
 // Calls on the socket.
 const (
 	CallStatus  = "status"  // the Result is a Status
-	CallChanges = "changes" // the Result is a []Change
+	CallChanges = "changes" // the Result is a []Change: all that cannot be uploaded
 	CallCleanup = "cleanup" // look for data that nobody needs; deletes nothing
 
 	// CallCheckpoint writes a list of all files into the bucket if there were changes
@@ -94,8 +96,14 @@ const (
 	CallSync = "sync" // upload what was changed so far
 	CallStop = "stop" // unmount, upload, end; goes on if the connection breaks
 
+	// CallSave writes a copy of one Change, which it needs the ID of, into Folder. The
+	// Result is a Saved.
+	CallSave = "save"
+	// CallDiscard gives up the changes with these IDs for good, all or none. There is no
+	// way to say "all of them". The Result is empty.
+	CallDiscard = "discard"
+
 	// These need an ID, which says what the user has seen and agreed to.
-	CallDiscard     = "discard"      // give up one Change
 	CallClearAlarm  = "clear-alarm"  // let the collector go on after an alarm
 	CallCleanupSeen = "cleanup-seen" // stop showing what NeedsYou had about the cleanup
 )
@@ -110,6 +118,11 @@ type Request struct {
 	// on this computer.
 	Wait time.Duration `json:"wait,omitempty"`
 	ID   string        `json:"id,omitempty"`
+	// IDs is for CallDiscard.
+	IDs []string `json:"ids,omitempty"`
+	// Folder is for CallSave: a full path. It has to exist, and must not be in the drive
+	// itself.
+	Folder string `json:"folder,omitempty"`
 }
 
 // ErrRequest means that this build does not understand a Request, or that it is not
@@ -117,11 +130,12 @@ type Request struct {
 var ErrRequest = errors.New("control: unknown request")
 
 // calls says which fields each one takes.
-var calls = map[string]struct{ wait, id bool }{
+var calls = map[string]struct{ wait, id, ids, folder bool }{
 	CallStatus: {}, CallChanges: {}, CallCleanup: {}, CallCheckpoint: {},
 	CallCleanupOn: {}, CallCleanupOff: {}, CallCleanupNow: {}, CallCleanupTake: {},
 	CallSync: {wait: true}, CallStop: {wait: true},
-	CallDiscard: {id: true}, CallClearAlarm: {id: true}, CallCleanupSeen: {id: true},
+	CallSave: {id: true, folder: true}, CallDiscard: {ids: true},
+	CallClearAlarm: {id: true}, CallCleanupSeen: {id: true},
 }
 
 // ReadRequest reads a Request and refuses all that this build does not know. A newer
@@ -141,6 +155,10 @@ func ReadRequest(r io.Reader) (Request, error) {
 		return Request{}, fmt.Errorf("%w: %s with wait %v", ErrRequest, req.Call, req.Wait)
 	case (req.ID != "") != takes.id:
 		return Request{}, fmt.Errorf("%w: %s with ID %q", ErrRequest, req.Call, req.ID)
+	case (len(req.IDs) > 0) != takes.ids || slices.Contains(req.IDs, ""):
+		return Request{}, fmt.Errorf("%w: %s with IDs %q", ErrRequest, req.Call, req.IDs)
+	case (req.Folder != "") != takes.folder || takes.folder && !filepath.IsAbs(req.Folder):
+		return Request{}, fmt.Errorf("%w: %s with folder %q", ErrRequest, req.Call, req.Folder)
 	}
 	if takes.wait && req.Wait == 0 {
 		req.Wait = DefaultWait
@@ -175,6 +193,9 @@ type Status struct {
 	NeedsYou []messages.Message `json:"needs_you,omitempty"`
 	Looked   time.Time          `json:"looked,omitzero"`
 	Events   []Event            `json:"events,omitempty"`
+	// Changes are those that cannot be uploaded. They are only in the file: CallChanges
+	// has them while the drive is mounted.
+	Changes []Change `json:"changes,omitempty"`
 
 	Stored  *Stored  `json:"stored,omitempty"`
 	Cleanup *Cleanup `json:"cleanup,omitempty"`
@@ -225,11 +246,32 @@ type Event struct {
 	Message messages.Message `json:"message"`
 }
 
-// Change is one that cannot be uploaded.
+// Change is all that was done to one file or folder and cannot be uploaded.
 type Change struct {
-	ID     string           `json:"id"`
-	Path   string           `json:"path"`
-	At     time.Time        `json:"at"`
-	Size   maybe.Int        `json:"size"`
+	ID   string    `json:"id"`          // another one after any further change
+	Path string    `json:"path"`        // empty if it is not known
+	Type string    `json:"type"`        // "file", "folder" or "link"
+	Op   string    `json:"op"`          // as in ingest.Event
+	At   time.Time `json:"at,omitzero"` // of the last change
+	Size maybe.Int `json:"size"`        // of the file, if HasContent
+	// HasContent says that CallSave can do something with it.
+	HasContent bool `json:"has_content"`
+	// New says that the bucket does not have it, so it is gone after CallDiscard.
+	New bool `json:"new"`
+	// With are the IDs that CallDiscard needs together with this one.
+	With   []string         `json:"with,omitempty"`
 	Reason messages.Message `json:"reason"`
+}
+
+// Saved is the copy of a Change.
+type Saved struct {
+	File string `json:"file"`
+	Size int64  `json:"size"`
+	// Complete is false if something is missing. List is a text file that says what, and
+	// the file has zeros in these places.
+	Complete bool   `json:"complete"`
+	List     string `json:"list,omitempty"`
+	// Missing is how many bytes are missing. It is not known if there may be more than
+	// what was found.
+	Missing maybe.Int `json:"missing"`
 }

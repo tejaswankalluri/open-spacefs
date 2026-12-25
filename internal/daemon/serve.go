@@ -183,6 +183,8 @@ func (d *daemon) answer(c net.Conn) {
 		d.checkpoint(ctx, r)
 	case control.CallCleanupOn, control.CallCleanupOff, control.CallCleanupNow, control.CallCleanupTake, control.CallCleanupSeen, control.CallClearAlarm:
 		d.cleaning(ctx, r, req)
+	case control.CallChanges, control.CallSave, control.CallDiscard:
+		d.kept(ctx, r, req)
 	case control.CallStop:
 		d.stop(r, req.Wait)
 	default:
