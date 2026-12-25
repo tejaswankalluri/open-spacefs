@@ -108,6 +108,37 @@ func TestMarkBothFolders(t *testing.T) {
 	m.settled()
 }
 
+// TestNothingStays has a folder with two IDs get another number. Nothing of it may stay
+// under the old one, which can be a folder of somebody else, and both IDs must be told.
+func TestNothingStays(t *testing.T) {
+	m := boot(t, testConfig(newStore(), t.TempDir()))
+	m.settled()
+	d := m.Drive
+	const from, to = 1 << 40, 1 << 41
+	d.entered(from)
+	d.mu.Lock()
+	was := d.times[from]
+	a := d.know(from, metalog.TypeDir, metalog.Place{Parent: metalog.RootIno, Name: "a"})
+	b := d.know(from+1, metalog.TypeDir, metalog.Place{Parent: metalog.RootIno, Name: "b"})
+	d.move(b, from)
+	d.mu.Unlock()
+	c := d.around(from)
+	for _, name := range []string{"a", "b"} {
+		if p := (metalog.Place{Parent: metalog.RootIno, Name: name}); !slices.Contains(c.places, p) {
+			t.Errorf("%s is not told", name)
+		}
+	}
+	d.onNumber(from, to)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	eq(t, "a", a.ino, to)
+	eq(t, "b", b.ino, to)
+	eq(t, "time", d.times[to], was)
+	if _, ok := d.times[from]; ok || d.inos[from] != nil || len(d.twins[from]) != 0 {
+		t.Error("something is left under the old number")
+	}
+}
+
 // TestMergeMany uploads many folders that were made offline, and that another machine has
 // made as well. The time must grow like their number.
 func TestMergeMany(t *testing.T) {

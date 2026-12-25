@@ -240,9 +240,7 @@ func (d *Drive) asked(ev ingest.Event) bool {
 	d.mu.Lock()
 	for _, i := range []uint64{ev.Ino, ev.NewIno} {
 		ps := slices.Clone(d.places.of[i])
-		if n := d.inos[i]; n != nil {
-			ps = append(ps, n.place)
-		}
+		d.each(i, func(n *node) { ps = append(ps, n.place) })
 		if slices.Contains(ps, at) {
 			d.mu.Unlock()
 			return true
@@ -276,9 +274,11 @@ func (d *Drive) around(inos ...uint64) *changes {
 	defer d.mu.Unlock()
 	for _, i := range inos {
 		c.inode(i, true)
-		if n := d.inos[i]; n != nil && n.place.Name != "" {
-			c.place(n.place)
-		}
+		d.each(i, func(n *node) {
+			if n.place.Name != "" {
+				c.place(n.place)
+			}
+		})
 	}
 	for _, i := range inos {
 		for _, p := range d.places.of[i] {
@@ -438,6 +438,10 @@ func (d *Drive) renumber(n *node, to uint64) {
 // newParent moves what is known of the entries of a folder. d.mu is held.
 func (d *Drive) newParent(from, to uint64) {
 	d.places.moved(from, to)
+	if t, ok := d.times[from]; ok { // the old number may be a folder of somebody else
+		d.times[to] = max(t, d.times[to])
+		delete(d.times, from)
+	}
 	var in []*node
 	for n := range d.under[from] {
 		in = append(in, n)
