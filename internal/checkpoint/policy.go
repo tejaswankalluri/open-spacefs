@@ -11,7 +11,8 @@ import (
 type Status struct {
 	Position     uint64     // last applied segment
 	Checkpoint   uint64     // the one in use, 0 for none
-	CheckpointAt time.Time  // when this machine went over to it
+	CheckpointAt time.Time  // when it was made, by the clock of its writer
+	Files        uint64     // inodes in it
 	Records      int        // applied since then
 	LastCommit   time.Time  // when the last segment was applied
 	LastWriter   metalog.ID // of that segment
@@ -21,12 +22,18 @@ type Status struct {
 // request each, so the fewer there are the faster it is. A checkpoint costs two to
 // four PUTs and some MB, and what it replaces takes up space for days.
 type Policy struct {
-	// MinAge is the least time between two checkpoints of a machine, unless Records
-	// is reached.
-	MinAge time.Duration
-	// Segments and Records after the last checkpoint make one due.
+	// MinAge is how old the last checkpoint must be, unless Backlog or Records is
+	// reached. For a space with more than LargeFiles inodes it is LargeMinAge,
+	// because scattered changes make a checkpoint of a large space larger.
+	MinAge      time.Duration
+	LargeMinAge time.Duration
+	LargeFiles  uint64
+	// Segments after the last checkpoint make one due.
 	Segments uint64
-	Records  int
+	// Backlog is the number of segments that make one due at any age, because
+	// mounting gets slow, and Records does the same for large segments.
+	Backlog uint64
+	Records int
 	// After Quiet without a commit, IdleSegments are enough.
 	Quiet        time.Duration
 	IdleSegments uint64
@@ -36,12 +43,17 @@ type Policy struct {
 }
 
 // DefaultPolicy is made for about one commit a second at most, and the free tier
-// of R2 with one million PUTs and 10 GB a month. In the worst case, a drive that
-// is written to day and night, it makes 144 checkpoints a day. That is 0.6 % more
-// PUTs. A drive that was in use for a while and is quiet again has fewer than 32
-// segments after its checkpoint.
+// of R2 with one million PUTs and 10 GB a month. A drive in normal use makes at
+// most 48 checkpoints a day, a large one 24. One that gets a commit each second, day
+// and night, reaches Backlog every 17 minutes. A drive that was in use for a while
+// and is quiet again has fewer than 32 segments after its checkpoint half an hour
+// later.
+//
+// A mount gets 40 segments at a time, so a backlog of 1000 is 25 round trips: 2.5
+// seconds at 100 ms each. More than that nobody should have to wait.
 var DefaultPolicy = Policy{
-	MinAge: 10 * time.Minute, Segments: 256, Records: 200_000,
+	MinAge: 30 * time.Minute, LargeMinAge: time.Hour, LargeFiles: 500_000,
+	Segments: 256, Backlog: 1000, Records: 200_000,
 	Quiet: 2 * time.Minute, IdleSegments: 32, Spread: time.Minute,
 }
 
@@ -53,9 +65,16 @@ func (p Policy) Due(s Status, now time.Time, mine bool) (due bool, wait time.Dur
 		return false, 0
 	}
 	behind := s.Position - s.Checkpoint
-	old := s.Checkpoint == 0 || now.Sub(s.CheckpointAt) >= p.MinAge
+	least := p.MinAge
+	if s.Files > p.LargeFiles {
+		least = p.LargeMinAge
+	}
+	// If it seems to be from the future, a clock is wrong. Do not wait for that time.
+	age := now.Sub(s.CheckpointAt)
+	old := s.Checkpoint == 0 || age >= least || age < -least
 	switch {
 	case s.Records >= p.Records: // an import: its segments are large
+	case behind >= p.Backlog:
 	case old && behind >= p.Segments:
 	case old && behind >= p.IdleSegments && now.Sub(s.LastCommit) >= p.Quiet:
 	default:

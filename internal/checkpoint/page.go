@@ -27,6 +27,10 @@ const (
 	MaxPage = pack.MaxChunkLen
 	// MaxKey is the longest key of a row.
 	MaxKey = 512
+	// MaxKeys is how many bytes all keys of a page may have together, once those
+	// that they share are written out. Without it a page of 4 MiB could take up
+	// hundreds.
+	MaxKeys = 4 << 20
 	// partSize is how much of an encoded content one row of tContents holds.
 	partSize = 1 << 20
 	// maxShort is the longest encoded content that is kept in the entry itself.
@@ -94,8 +98,9 @@ func appendHeader(b []byte, kind pageKind, table tableID, run int) []byte {
 
 // decoder reads a page. The first error sticks and everything after it is zero.
 type decoder struct {
-	b   []byte
-	err error
+	b    []byte
+	keys int // bytes in keys so far
+	err  error
 }
 
 func (d *decoder) fail(format string, args ...any) {
@@ -211,6 +216,10 @@ func (d *decoder) key(before string, first bool) string {
 	}
 	tail := d.take(rest)
 	if d.err != nil {
+		return ""
+	}
+	if d.keys += int(shared + rest); d.keys > MaxKeys {
+		d.fail("keys of more than %d bytes", MaxKeys)
 		return ""
 	}
 	k := before[:shared] + string(tail)
@@ -426,7 +435,7 @@ type droppedPack struct {
 // topPage is the page that ROOT names.
 type topPage struct {
 	pos     metalog.Position
-	created int64 // Unix milliseconds by the clock of the writer, for people only
+	created int64 // Unix milliseconds by the clock of the writer; only Policy uses it
 	writer  metalog.ID
 	tables  [lastTable + 1]topTable // without 0
 	packs   []usedPack              // sorted; without the one this page is in

@@ -24,6 +24,8 @@ const (
 	aheadBytes = 4 << 20
 	// maxRounds bounds how often a load may find that it needs something else.
 	maxRounds = 10_000
+	// checkEvery is how often Checkpoint runs the full Check of the DB.
+	checkEvery = 24 * time.Hour
 )
 
 // Config is for Open and Mount.
@@ -55,6 +57,7 @@ type State struct {
 	loading map[uint64]*loading
 	ahead   bool // something is being read ahead
 	status  Status
+	checked time.Time // when Checkpoint last ran the full Check
 }
 
 // loading is a folder that is being loaded.
@@ -79,19 +82,20 @@ var (
 //
 // Uploads that are still open are not part of the State. After Open their
 // transactions are submitted again as after any restart.
-func Open(ctx context.Context, cfg Config) (*State, error) {
-	root, err := metalog.LoadRoot(ctx, cfg.Backend, cfg.Space)
-	if err != nil {
-		return nil, err
-	}
-	s, pos, err := newState(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.attach(ctx, root, pos); err != nil {
-		return nil, errors.Join(err, s.Close())
-	}
-	return s, nil
+func Open(ctx context.Context, cfg Config) (s *State, err error) {
+	err = again(ctx, cfg.Store, func(root *metalog.StoredRoot) error {
+		var pos metalog.Position
+		if s, pos, err = newState(ctx, cfg); err != nil {
+			return err
+		}
+		if err := s.attach(ctx, root, pos); err != nil {
+			err = errors.Join(err, s.Close())
+			s = nil
+			return err
+		}
+		return nil
+	})
+	return s, err
 }
 
 func newState(ctx context.Context, cfg Config) (*State, metalog.Position, error) {
@@ -126,8 +130,9 @@ func (s *State) attach(ctx context.Context, root *metalog.StoredRoot, pos metalo
 		if pos.Seq == 0 || ck.Seq-pos.Seq > maxReplay || pos.Seq+1 < root.LogFloor {
 			return s.replace(ctx, r)
 		}
-		// ROOT was read a moment ago, so these segments are still those of the
-		// history, see "Log truncation" in metalog.
+		// If the machine slept since it has read ROOT, some of these segments may be
+		// deleted. Then this fails, or they do not lead to the checkpoint, which is
+		// checked below; and Open tries again with the new ROOT.
 		if err := s.c.segments(ctx, pos.Seq, ck.Seq, func(segs []*metalog.Segment) error {
 			for _, seg := range segs {
 				if err := s.DB.Apply(ctx, seg); err != nil {
@@ -162,8 +167,8 @@ func (s *State) move(ctx context.Context, r *Reader) error {
 // setSource needs s.mu.
 func (s *State) setSource(r *Reader) {
 	s.src = r
-	s.status.Checkpoint, s.status.CheckpointAt, s.status.Records = r.at.Seq, time.Now(), 0
-	s.status.Position = max(s.status.Position, r.at.Seq)
+	s.status.Checkpoint, s.status.CheckpointAt, s.status.Records = r.at.Seq, time.UnixMilli(r.top.created), 0
+	s.status.Position, s.status.Files = max(s.status.Position, r.at.Seq), r.Files()
 }
 
 func (s *State) source() *Reader {
@@ -318,7 +323,8 @@ func (s *State) Advance(ctx context.Context) (bool, error) {
 
 func (s *State) advance(ctx context.Context, root *metalog.StoredRoot) (bool, error) {
 	ck, src := root.Checkpoint, s.source()
-	if ck == nil || src != nil && src.at == *ck {
+	// This ROOT may be a little older than the one that another call has read.
+	if ck == nil || src != nil && src.at.Seq >= ck.Seq {
 		return true, nil
 	}
 	pos, err := s.DB.Position(ctx)
@@ -349,7 +355,20 @@ func (s *State) advance(ctx context.Context, root *metalog.StoredRoot) (bool, er
 
 // Checkpoint calls Write with the DB and goes over to the new checkpoint. After
 // ErrSuperseded it goes over to that of the other machine, if it can.
+//
+// The first one after Open, and then one a day, runs the full Check of the DB
+// before. It takes seconds for a million files, and Write compares all that it
+// publishes in any case. That also covers a stop that was not clean, as a new
+// process follows on it.
 func (s *State) Checkpoint(ctx context.Context, commit func(context.Context, []metalog.Op) error) (*Stats, error) {
+	s.mu.Lock()
+	checked := s.checked
+	s.mu.Unlock()
+	if checked.IsZero() || longerThan(checked, checkEvery) {
+		if err := s.fullCheck(ctx); err != nil {
+			return nil, err
+		}
+	}
 	root, stats, err := Write(ctx, s.st, WriteOptions{DB: s.DB, Commit: commit, Cache: s.c.most})
 	if errors.Is(err, ErrSuperseded) {
 		_, aerr := s.Advance(ctx)
@@ -360,6 +379,17 @@ func (s *State) Checkpoint(ctx context.Context, commit func(context.Context, []m
 	}
 	_, err = s.advance(ctx, root)
 	return stats, err
+}
+
+func (s *State) fullCheck(ctx context.Context) error {
+	start := time.Now()
+	if err := s.DB.Check(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checked = start
+	return nil
 }
 
 // Load implements metalog.Loader.
@@ -633,11 +663,32 @@ const (
 	Stop
 )
 
-// Recovery says what to do about an error of a Log, a State or Write.
+// Examine is Recovery for an error that this State, its Log or its Checkpoint
+// returned, and prepares what it says. ErrMismatch and ErrDiverged are a suspicion
+// against the local database. So before it is given up, Examine runs the full
+// Check, which tells whether it is damaged; the result is part of the error, for
+// the user and the log file. Then it is condemned, so that the next Open rebuilds
+// it, even if the Check has found nothing: it still does not agree with the log. If
+// the same error comes back after that, the log is at fault. Then stop.
 //
-// ErrMismatch and ErrDiverged stand for a suspicion against the local database.
-// Call DB.Condemn before the rebuild then. If the same error comes back after a
-// rebuild, stop.
+// The action is Retry if the Check could not run.
+func (s *State) Examine(ctx context.Context, err error) (Action, error) {
+	a := Recovery(err)
+	if a != Rebuild || errors.Is(err, nsdb.ErrDamaged) || errors.Is(err, metalog.ErrForked) {
+		return a, err
+	}
+	switch cerr := s.fullCheck(ctx); {
+	case errors.Is(cerr, nsdb.ErrDamaged):
+		return a, errors.Join(err, cerr) // which has condemned it
+	case cerr != nil:
+		return Retry, errors.Join(err, cerr)
+	}
+	return a, errors.Join(fmt.Errorf("checkpoint: the local database is intact, but: %w", err), s.DB.Condemn(err))
+}
+
+// Recovery says what to do about an error of a Log, a State or Write. If it says
+// Rebuild and there is a State, call State.Examine first. If the same error comes
+// back after a rebuild, stop.
 func Recovery(err error) Action {
 	switch {
 	case errors.Is(err, metalog.ErrNeedCheckpoint):

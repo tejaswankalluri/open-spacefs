@@ -26,10 +26,9 @@ const (
 	fetchParallel = 24
 	// Pages that are at most maxGap apart are read together, up to maxRange. With
 	// fetchParallel reads of that size, both bound the memory a load takes.
-	maxGap      = 128 << 10
-	maxRange    = 2 << 20
-	attempts    = 5
-	readTimeout = 2 * time.Minute
+	maxGap   = 128 << 10
+	maxRange = 2 << 20
+	attempts = 5
 
 	// DefaultCache is how many bytes of pages a client keeps in memory.
 	DefaultCache = 32 << 20
@@ -38,6 +37,14 @@ const (
 // retryDelay is the wait before the second attempt. It doubles each time. Tests
 // change it.
 var retryDelay = 200 * time.Millisecond
+
+// An attempt may take tryTime, and in addition the time that its bytes need at
+// slowest bytes a second. So a pack of 16 MiB gets half an hour, and three of them
+// at once still arrive over an uplink of 0.2 Mbit/s. Tests change it.
+var (
+	tryTime       = 2 * time.Minute
+	slowest int64 = 8 << 10
+)
 
 // client reads and writes the packs of a space. Pages go through a cache, whose
 // key is the hash: a page that two checkpoints share is there once.
@@ -103,13 +110,23 @@ func transient(ctx context.Context, err error) bool {
 	return err != nil && ctx.Err() == nil && !store.IsNotFound(err) && !errors.Is(err, store.ErrOutOfRange) && !errors.Is(err, ErrCorrupt)
 }
 
-// retry calls fn until it succeeds or fails for good.
-func retry(ctx context.Context, fn func(context.Context) error) error {
+// retry calls fn until it succeeds or fails for good. fn calls size once it knows
+// how many bytes are going to be sent.
+func retry(ctx context.Context, fn func(ctx context.Context, size func(int64)) error) error {
 	delay := retryDelay
 	for n := 1; ; n++ {
-		try, cancel := context.WithTimeout(ctx, readTimeout)
-		err := fn(try)
-		cancel()
+		try, cancel := context.WithCancelCause(ctx)
+		late := time.AfterFunc(tryTime, func() { cancel(context.DeadlineExceeded) })
+		err := fn(try, func(n int64) {
+			if late.Stop() {
+				late.Reset(tryTime + time.Duration(float64(n)/float64(slowest)*float64(time.Second)))
+			}
+		})
+		late.Stop()
+		if err != nil && ctx.Err() == nil && context.Cause(try) == context.DeadlineExceeded {
+			err = fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+		}
+		cancel(nil)
 		if n == attempts || !transient(ctx, err) {
 			return err
 		}
@@ -133,7 +150,7 @@ func (c *client) read(ctx context.Context, key string, off, n int64) (data []byt
 		return nil, 0, ctx.Err()
 	}
 	defer func() { <-c.slots }()
-	err = retry(ctx, func(ctx context.Context) error {
+	err = retry(ctx, func(ctx context.Context, expect func(int64)) error {
 		rc, info, err := c.b.GetWithInfo(ctx, key, off, n)
 		if err != nil {
 			return err
@@ -147,6 +164,7 @@ func (c *client) read(ctx context.Context, key string, off, n int64) (data []byt
 		if want < 0 || want > pack.MaxPackSize {
 			return corrupt("%s has %d bytes", key, size)
 		}
+		expect(want)
 		data = make([]byte, want)
 		_, err = io.ReadFull(rc, data)
 		return err
@@ -225,7 +243,8 @@ func (c *client) put(ctx context.Context, id pack.ID, body []byte) error {
 		return fmt.Errorf("checkpoint: own pack: %w", err)
 	}
 	key := pack.Key(c.space, id)
-	if err := retry(ctx, func(ctx context.Context) error {
+	if err := retry(ctx, func(ctx context.Context, size func(int64)) error {
+		size(int64(len(body)))
 		return c.b.Put(ctx, key, bytes.NewReader(body), int64(len(body)))
 	}); err != nil {
 		return fmt.Errorf("checkpoint: store %s: %w", key, err)

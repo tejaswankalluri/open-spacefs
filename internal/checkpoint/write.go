@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -56,6 +57,15 @@ const (
 	maxDropped = 20_000
 
 	uploads = 3
+
+	// agreeAttempts is how often a writer tries to catch up with the DB before it
+	// does the rest in a View, which then may take viewTime.
+	agreeAttempts = 8
+	viewTime      = 5 * time.Minute
+
+	// goneAtOnce is how many of the oldest dropped packs are looked for at once.
+	goneAtOnce = 8
+	maxGone    = 512
 )
 
 // These are no part of the format. Tests change them.
@@ -79,10 +89,11 @@ type Store struct {
 
 // WriteOptions are for Write. Only DB should always be set.
 type WriteOptions struct {
-	// DB is the local state. Write runs its full Check first, goes as far as its
-	// position, and publishes nothing if it does not agree with it. It may be
-	// partly loaded: then only what it has is compared. Without a DB, the
-	// checkpoint goes up to the end of the log.
+	// DB is the local state. Write goes as far as its position, compares all that
+	// has changed since the last checkpoint, and publishes nothing if they do not
+	// agree. It may be partly loaded: then only what it has is compared. Without a
+	// DB, the checkpoint goes up to the end of the log. Write does not run the full
+	// Check of the DB, see State.Checkpoint.
 	DB *nsdb.DB
 	// Commit commits a transaction through the machine's metalog.Log and waits for
 	// the outcome. It is used to replace payload in the log by places in packs. If
@@ -128,9 +139,22 @@ func Write(ctx context.Context, st Store, o WriteOptions) (*metalog.StoredRoot, 
 	w := &writer{o: o, c: newClient(st.Backend, st.Space, o.Cache), start: time.Now(), stats: &Stats{}}
 	root, err := w.run(ctx)
 	if err != nil {
+		if w.overtaken(ctx, err) {
+			err = fmt.Errorf("%w (%v)", ErrSuperseded, err)
+		}
 		return nil, nil, err
 	}
 	return root, w.stats, nil
+}
+
+// overtaken reports whether err comes from the deletion of what Write was reading.
+// This happens if the machine sleeps for days meanwhile.
+func (w *writer) overtaken(ctx context.Context, err error) bool {
+	if w.root == nil || !errors.Is(err, ErrGone) && !errors.Is(err, metalog.ErrGap) && !errors.Is(err, metalog.ErrDiverged) && !errors.Is(err, metalog.ErrForked) {
+		return false
+	}
+	now, rerr := metalog.LoadRoot(ctx, w.c.b, w.c.space)
+	return rerr == nil && !sameCheckpoint(now, w.root)
 }
 
 type writer struct {
@@ -149,11 +173,6 @@ func (w *writer) run(ctx context.Context) (*metalog.StoredRoot, error) {
 	var err error
 	if w.root, err = metalog.LoadRoot(ctx, w.c.b, w.c.space); err != nil {
 		return nil, err
-	}
-	if w.o.DB != nil {
-		if err := w.o.DB.Check(ctx); err != nil {
-			return nil, err
-		}
 	}
 	if ck := w.root.Checkpoint; ck != nil {
 		if w.base, err = w.c.open(ctx, w.root.LogID, *ck); err != nil {
@@ -182,7 +201,7 @@ func (w *writer) run(ctx context.Context) (*metalog.StoredRoot, error) {
 		}
 	}
 	if w.o.DB != nil {
-		err = w.o.DB.View(ctx, func(v metalog.View) error { return w.compare(ctx, v) })
+		err = w.agree(ctx)
 	} else {
 		err = w.f.flush(ctx)
 	}
@@ -233,14 +252,19 @@ func (c *client) segments(ctx context.Context, after, end uint64, fn func([]*met
 		for i := range segs {
 			g.Go(func() error {
 				seq := from + uint64(i)
-				b, _, err := c.read(gctx, metalog.SegmentKey(c.space, seq), 0, 0)
-				if errors.Is(err, ErrGone) {
-					return fmt.Errorf("%w: segment %d", metalog.ErrGap, seq)
+				for try := 1; ; try++ {
+					b, _, err := c.read(gctx, metalog.SegmentKey(c.space, seq), 0, 0)
+					if errors.Is(err, ErrGone) {
+						return fmt.Errorf("%w: segment %d", metalog.ErrGap, seq)
+					}
+					if err != nil {
+						return err
+					}
+					// What is damaged may be so only on the way, and it stops everything.
+					if segs[i], err = metalog.DecodeSegment(b, seq); err == nil || try == 2 {
+						return err
+					}
 				}
-				if err == nil {
-					segs[i], err = metalog.DecodeSegment(b, seq)
-				}
-				return err
 			})
 		}
 		if err := g.Wait(); err != nil {
@@ -277,6 +301,41 @@ func (w *writer) apply(ctx context.Context, end uint64) error {
 		}
 		return nil
 	})
+}
+
+// agree brings the fold to the position of the DB and compares them. While a View
+// is open the WAL of the DB cannot start anew, so all that needs the network
+// happens before. If segments keep coming faster than that, the View has to wait
+// for the last few of them.
+func (w *writer) agree(ctx context.Context) error {
+	for try := 1; ; try++ {
+		end, err := w.end(ctx)
+		if err != nil {
+			return err
+		}
+		if err := w.apply(ctx, end); err != nil {
+			return err
+		}
+		if err := w.f.flush(ctx); err != nil {
+			return err
+		}
+		if err := w.o.at("compare"); err != nil {
+			return err
+		}
+		behind := false
+		vctx, cancel := context.WithTimeout(ctx, viewTime)
+		err = w.o.DB.View(vctx, func(v metalog.View) error {
+			pos, err := v.Position()
+			if behind = err == nil && pos.Seq > w.f.pos.Seq && try < agreeAttempts; err != nil || behind {
+				return err
+			}
+			return w.compare(vctx, v)
+		})
+		cancel()
+		if err != nil || !behind {
+			return err
+		}
+	}
 }
 
 // compare brings the fold to the position of v and compares all that has changed
@@ -517,6 +576,7 @@ func (w *writer) store(ctx context.Context) (*metalog.Checkpoint, error) {
 	if err := w.compact(ctx); err != nil {
 		return nil, err
 	}
+	dropped := w.stillThere(ctx)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(uploads)
 	b, err := pack.NewBuilder(pack.KindMeta)
@@ -575,7 +635,7 @@ func (w *writer) store(ctx context.Context) (*metalog.Checkpoint, error) {
 	}
 	live := map[pack.ID]int64{}
 	eachRef(top, w.f.tables, func(r pack.Ref) { live[r.Pack] += r.StoredLen })
-	w.list(top, live, sizes, b.ID())
+	w.list(top, dropped, live, sizes, b.ID())
 	page := encodeTop(top)
 	if b.Count() > 0 && !b.Fits(len(page)) {
 		// The lists name the pack the top page is in. The maps are not in front of it
@@ -583,7 +643,7 @@ func (w *writer) store(ctx context.Context) (*metalog.Checkpoint, error) {
 		if err := next(); err != nil {
 			return nil, errors.Join(err, g.Wait())
 		}
-		w.list(top, live, sizes, b.ID())
+		w.list(top, dropped, live, sizes, b.ID())
 		page = encodeTop(top)
 	}
 	ref, err := b.Add(page)
@@ -669,15 +729,14 @@ func (w *writer) addMaps(top *topPage, add func([]byte) (pack.Ref, error)) error
 }
 
 // list fills in the lists of packs. own is the pack of the top page.
-func (w *writer) list(top *topPage, live, sizes map[pack.ID]int64, own pack.ID) {
-	top.packs, top.dropped = nil, nil
+func (w *writer) list(top *topPage, dropped []droppedPack, live, sizes map[pack.ID]int64, own pack.ID) {
+	top.packs, top.dropped = nil, slices.Clone(dropped)
 	known := map[pack.ID]int64{}
 	if w.base != nil {
 		for _, p := range w.base.top.packs {
 			known[p.ID] = p.Size
 		}
 		known[w.base.at.Root.Pack] = w.base.packSize
-		top.dropped = slices.Clone(w.base.top.dropped)
 	}
 	for id, n := range sizes {
 		known[id] = n
@@ -697,6 +756,43 @@ func (w *writer) list(top *topPage, live, sizes map[pack.ID]int64, own pack.ID) 
 	slices.SortFunc(gone, func(a, b droppedPack) int { return bytes.Compare(a.ID[:], b.ID[:]) })
 	top.dropped = append(top.dropped, gone...)
 	top.dropped = top.dropped[max(0, len(top.dropped)-maxDropped):]
+}
+
+// stillThere returns the list of dropped packs without the oldest ones, as far as
+// they do not exist any more. Only the collector (T6-13) deletes packs, so it is
+// done with those. The time says nothing here: a pack that is long due may still
+// be there, and must stay in the list. If nothing was deleted this costs a few
+// HEADs.
+func (w *writer) stillThere(ctx context.Context) []droppedPack {
+	if w.base == nil {
+		return nil
+	}
+	list := w.base.top.dropped
+	for looked := 0; looked < maxGone && len(list) > 0; looked += goneAtOnce {
+		some := list[:min(goneAtOnce, len(list))]
+		gone := make([]bool, len(some))
+		var wg sync.WaitGroup
+		for i, p := range some {
+			wg.Go(func() {
+				ctx, cancel := context.WithTimeout(ctx, tryTime)
+				defer cancel()
+				_, err := w.c.b.Stat(ctx, pack.Key(w.c.space, p.ID))
+				gone[i] = store.IsNotFound(err)
+			})
+		}
+		wg.Wait()
+		if slices.Contains(gone, false) {
+			var out []droppedPack
+			for i, p := range some {
+				if !gone[i] {
+					out = append(out, p)
+				}
+			}
+			return append(out, list[len(some):]...)
+		}
+		list = list[len(some):]
+	}
+	return list
 }
 
 // compact marks the pages for writing that are in packs with much out of use.
@@ -780,13 +876,13 @@ func (w *writer) publish(ctx context.Context, at *metalog.Checkpoint) (*metalog.
 			return nil, corrupt("table %d is not what was written", id)
 		}
 	}
-	base := w.root.Checkpoint
+	base := w.root
 	for {
 		if err := w.o.at("publish"); err != nil {
 			return nil, err
 		}
-		if wall := time.Now().Round(0).Sub(w.start.Round(0)); time.Since(w.start) > maxWriteTime || wall > maxWriteTime || wall < -time.Minute {
-			return nil, fmt.Errorf("checkpoint: it took %v since ROOT was read, start again", wall)
+		if longerThan(w.start, maxWriteTime) {
+			return nil, errors.New("checkpoint: it took too long since ROOT was read, start again")
 		}
 		root, err := metalog.UpdateRoot(ctx, w.c.b, w.c.space, w.root, func(r *metalog.Root) error {
 			r.Checkpoint = at
@@ -800,7 +896,7 @@ func (w *writer) publish(ctx context.Context, at *metalog.Checkpoint) (*metalog.
 		if w.root, err = metalog.LoadRoot(ctx, w.c.b, w.c.space); err != nil {
 			return nil, err
 		}
-		if now := w.root.Checkpoint; (now == nil) != (base == nil) || now != nil && *now != *base {
+		if !sameCheckpoint(w.root, base) {
 			return nil, ErrSuperseded
 		}
 	}
