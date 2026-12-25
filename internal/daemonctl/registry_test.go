@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +16,12 @@ import (
 func TestMountsAtOnce(t *testing.T) {
 	at := fakeSystem(t)
 	t.Setenv(childEnv, "serve")
+	// Between the look at the entry and the start of the daemon there is time for others.
+	slow := "#!/bin/sh\nsleep 0.1\necho x on " + at + " type fuse\n"
+	bin, _, _ := strings.Cut(os.Getenv("PATH"), ":")
+	if err := os.WriteFile(filepath.Join(bin, "mount"), []byte(slow), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	type result struct {
 		e   *Entry
 		err error
@@ -32,6 +39,9 @@ func TestMountsAtOnce(t *testing.T) {
 		r := <-results
 		switch {
 		case r.err != nil:
+			if !strings.Contains(r.err.Error(), "already mounted") { // it has started a daemon, too
+				t.Error(r.err)
+			}
 		case mounted != nil:
 			t.Errorf("daemons %d and %d", mounted.PID, r.e.PID)
 			_ = syscall.Kill(r.e.PID, syscall.SIGKILL)
