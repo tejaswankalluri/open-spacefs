@@ -1,0 +1,167 @@
+package daemonctl
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
+)
+
+// Several mounts of one drive at once: one of them starts a daemon, and that one is known.
+func TestMountsAtOnce(t *testing.T) {
+	at := fakeSystem(t)
+	t.Setenv(childEnv, "serve")
+	type result struct {
+		e   *Entry
+		err error
+	}
+	const n = 6
+	results := make(chan result, n)
+	for range n {
+		go func() {
+			e, err := SpawnAndWait(t.Context(), MountOpts{Space: "photos", MountPoint: at})
+			results <- result{e, err}
+		}()
+	}
+	var mounted *Entry
+	for range n {
+		r := <-results
+		switch {
+		case r.err != nil:
+		case mounted != nil:
+			t.Errorf("daemons %d and %d", mounted.PID, r.e.PID)
+			_ = syscall.Kill(r.e.PID, syscall.SIGKILL)
+		default:
+			mounted = r.e
+		}
+	}
+	if mounted == nil {
+		t.Fatal("none has mounted it")
+	}
+	defer syscall.Kill(mounted.PID, syscall.SIGKILL)
+	if left, err := LoadEntry("photos"); err != nil || left == nil || *left != *mounted || !left.Running() {
+		t.Errorf("mounted by %+v, registered %+v, %v", mounted, left, err)
+	}
+	if err := Unmount(mounted); err != nil || mounted.Running() {
+		t.Errorf("unmount: %v", err)
+	}
+}
+
+// Whoever is late must not touch the entry or the mount of the next daemon.
+func TestEntryOfAnotherDaemon(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	old := &Entry{Space: "photos", PID: 1 << 30, ProcStart: "1", Format: FormatOld}
+	next := &Entry{Space: "photos", PID: 1 << 30, ProcStart: "2", Format: FormatOld}
+	if err := SaveEntry(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.update(); !errors.Is(err, errReplaced) {
+		t.Errorf("update: %v", err)
+	}
+	if err := old.remove(func() error { t.Error("cleaned up"); return nil }); err != nil {
+		t.Error(err)
+	}
+	if left, err := LoadEntry("photos"); err != nil || left == nil || *left != *next {
+		t.Errorf("left %+v, %v", left, err)
+	}
+
+	// Without an entry the mount may still be there: somebody has only scrubbed.
+	if err := next.remove(nil); err != nil {
+		t.Fatal(err)
+	}
+	cleaned := false
+	if err := old.remove(func() error { cleaned = true; return nil }); err != nil || !cleaned {
+		t.Errorf("cleaned %v, %v", cleaned, err)
+	}
+	if err := old.update(); !errors.Is(err, errReplaced) {
+		t.Errorf("update without an entry: %v", err)
+	}
+	if left, _ := LoadEntry("photos"); left != nil {
+		t.Error("a late update has brought the entry back")
+	}
+}
+
+// An entry that cannot be read is not the same as none.
+func TestDamagedEntry(t *testing.T) {
+	at := fakeSystem(t)
+	t.Setenv(childEnv, "serve")
+	state, err := EnsureDirs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := entryPath(state, "photos")
+	for _, data := range []string{"", "{", `{"pid":"x"}`} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, find := FindByMountOrSpace("photos")
+		_, findAt := FindByMountOrSpace(at)
+		e, mount := SpawnAndWait(t.Context(), MountOpts{Space: "photos", MountPoint: at})
+		if mount == nil {
+			_ = syscall.Kill(e.PID, syscall.SIGKILL)
+		}
+		for name, err := range map[string]error{"find": find, "find by folder": findAt, "mount": mount, "scrub, then remove": (&Entry{Space: "photos"}).remove(nil)} {
+			var said *messages.Error
+			if !errors.As(err, &said) || said.Code != "damaged-entry" {
+				t.Errorf("%q, %s: %v", data, name, err)
+			}
+		}
+		if err := ScrubStale(); err != nil {
+			t.Error(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != data {
+			t.Errorf("%q became %q, %v", data, got, err)
+		}
+		if _, err := FindByMountOrSpace("music"); err == nil || errors.As(err, new(*messages.Error)) {
+			t.Errorf("another drive: %v", err)
+		}
+	}
+}
+
+func TestSaveEntryLeavesNothing(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	state, err := EnsureDirs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(entryPath(state, "photos"), 0o700); err != nil { // it cannot be replaced
+		t.Fatal(err)
+	}
+	if err := SaveEntry(&Entry{Space: "photos"}); err == nil {
+		t.Error("no error")
+	}
+	if err := SaveEntry(&Entry{Space: "music"}); err != nil {
+		t.Error(err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(mountsDir(state), "*.new")); len(left) > 0 {
+		t.Errorf("left %v", left)
+	}
+}
+
+func TestLockEntry(t *testing.T) {
+	defer func(d time.Duration) { lockWait = d }(lockWait)
+	lockWait = 100 * time.Millisecond
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	unlock, err := lockEntry("photos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockEntry("photos"); err == nil {
+		t.Error("locked twice")
+	}
+	other, err := lockEntry("music")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
+	unlock()
+	again, err := lockEntry("photos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again()
+}

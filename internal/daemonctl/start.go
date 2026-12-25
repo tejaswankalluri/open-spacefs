@@ -39,11 +39,49 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	if err := ScrubStale(); err != nil {
 		return nil, err
 	}
-	if existing, _ := LoadEntry(opts.Space); existing != nil && existing.Running() {
+	c, err := startNew(opts)
+	if err != nil {
+		return nil, err
+	}
+	err = c.wait(ctx, opts)
+	if err == nil && !IsMountPoint(c.entry.MountPoint) {
+		err = fmt.Errorf("daemon ready but %s is not a mountpoint", c.entry.MountPoint)
+	}
+	if err == nil {
+		err = c.entry.update()
+	}
+	if err == nil {
+		return &c.entry, nil
+	}
+	stopped := c.stop()
+	if stopped {
+		_ = c.entry.remove(nil)
+	}
+	if err == errTimeout {
+		return nil, messages.StartTimeout(opts.Space, stopped)
+	}
+	return nil, err
+}
+
+// startNew starts a daemon if there is none for the space, and enters it into the
+// registry, so that unmount finds it whatever happens later.
+func startNew(opts MountOpts) (*starting, error) {
+	unlock, err := lockEntry(opts.Space)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	existing, err := LoadEntry(opts.Space)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil && existing.Running() {
 		return nil, fmt.Errorf("already mounted: space %q (pid %d at %s)",
 			opts.Space, existing.PID, existing.MountPoint)
 	}
-	_ = DeleteEntry(opts.Space)
+	if err := deleteEntry(opts.Space); err != nil {
+		return nil, err
+	}
 	if err := PrepareMountPoint(opts.MountPoint); err != nil {
 		return nil, err
 	}
@@ -51,27 +89,14 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Kept from the beginning, so that unmount finds the daemon whatever happens here.
-	if err = SaveEntry(&c.entry); err == nil {
-		err = c.wait(ctx, opts)
+	if err := SaveEntry(&c.entry); err != nil {
+		unlock() // stopping can take a while
+		if !c.stop() {
+			err = errors.Join(err, messages.StillRunning(opts.Space))
+		}
+		return nil, err
 	}
-	if err == nil && !IsMountPoint(c.entry.MountPoint) {
-		err = fmt.Errorf("daemon ready but %s is not a mountpoint", c.entry.MountPoint)
-	}
-	if err == nil {
-		err = SaveEntry(&c.entry)
-	}
-	if err == nil {
-		return &c.entry, nil
-	}
-	stopped := c.stop()
-	if stopped {
-		_ = DeleteEntry(opts.Space)
-	}
-	if err == errTimeout {
-		return nil, messages.StartTimeout(opts.Space, stopped)
-	}
-	return nil, err
+	return c, nil
 }
 
 var errTimeout = errors.New("the daemon is not ready in time")
@@ -173,7 +198,7 @@ func (c *starting) wait(ctx context.Context, opts MountOpts) error {
 		silence.Reset(opts.Timeout)
 		if c.entry.Format == "" { // unmount must know it, whatever happens here
 			c.entry.Format = FormatNew
-			if err := SaveEntry(&c.entry); err != nil {
+			if err := c.entry.update(); err != nil {
 				return false, err
 			}
 		}

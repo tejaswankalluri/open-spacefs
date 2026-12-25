@@ -14,6 +14,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
 // MountCmd mounts a space by supervising ospacefsd.
@@ -82,7 +83,7 @@ type UnmountCmd struct {
 func (c *UnmountCmd) Run(ctx *Context) error {
 	e, err := daemonctl.FindByMountOrSpace(c.Target)
 	if err != nil {
-		return exitf(ExitNotMounted, "%v", err)
+		return notFound(err)
 	}
 	if err := daemonctl.Unmount(e); err != nil {
 		return err
@@ -92,6 +93,15 @@ func (c *UnmountCmd) Run(ctx *Context) error {
 	}
 	ctx.println("unmounted %s", e.Space)
 	return nil
+}
+
+// notFound is for an error of FindByMountOrSpace.
+func notFound(err error) error {
+	var said *messages.Error // that nobody can tell is not the same as "not mounted"
+	if errors.As(err, &said) {
+		return err
+	}
+	return exitf(ExitNotMounted, "%v", err)
 }
 
 // LogsCmd tails a daemon log.

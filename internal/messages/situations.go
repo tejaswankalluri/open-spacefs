@@ -116,3 +116,14 @@ func ForKind(info spaces.Info, create bool) *Error {
 	m.Text, m.Next = fill(m.Text, info.Name), fill(m.Next, info.Name)
 	return &Error{m}
 }
+
+// DamagedEntry is for a file of the registry of daemons that cannot be read. Then nobody
+// knows whether the drive is mounted.
+func DamagedEntry(drive, path string, reason error) *Error {
+	return &Error{Message{
+		Code:   "damaged-entry",
+		Text:   fmt.Sprintf("ospacefs cannot tell whether %q is mounted: the file %s cannot be read.", drive, path),
+		Next:   "Look whether an ospacefsd is running for it: pgrep -af ospacefsd. If there is one, wait until its files are uploaded and stop it: kill, with its number. When there is none, delete the file.",
+		Detail: reason.Error(),
+	}}
+}

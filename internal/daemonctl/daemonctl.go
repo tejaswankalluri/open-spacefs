@@ -103,123 +103,6 @@ func EnsureDirs() (state string, err error) {
 	return state, nil
 }
 
-// LoadEntry reads a registry entry; missing file returns (nil, nil).
-func LoadEntry(space string) (*Entry, error) {
-	state, err := StateDir()
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(entryPath(state, space))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var e Entry
-	if err := e.decode(data); err != nil {
-		return nil, err
-	}
-	return &e, nil
-}
-
-// SaveEntry writes a registry entry.
-func SaveEntry(e *Entry) error {
-	if e.Format == "" { // builds that know only the old format leave it out
-		unknown := *e
-		unknown.Format = formatUnknown
-		e = &unknown
-	}
-	state, err := EnsureDirs()
-	if err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(e, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(entryPath(state, e.Space), data, 0o600)
-}
-
-// DeleteEntry removes a registry entry.
-func DeleteEntry(space string) error {
-	state, err := StateDir()
-	if err != nil {
-		return err
-	}
-	err = os.Remove(entryPath(state, space))
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
-}
-
-// ListEntries returns all registry entries (including stale).
-func ListEntries() ([]Entry, error) {
-	state, err := StateDir()
-	if err != nil {
-		return nil, err
-	}
-	dir := mountsDir(state)
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var out []Entry
-	for _, de := range ents {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, de.Name()))
-		if err != nil {
-			continue
-		}
-		var e Entry
-		if e.decode(data) != nil {
-			continue
-		}
-		out = append(out, e)
-	}
-	return out, nil
-}
-
-// ScrubStale deletes registry entries whose daemon is not running any more.
-func ScrubStale() error {
-	ents, err := ListEntries()
-	if err != nil {
-		return err
-	}
-	for _, e := range ents {
-		if !e.Running() {
-			_ = DeleteEntry(e.Space)
-		}
-	}
-	return nil
-}
-
-// FindByMountOrSpace resolves a registry entry by space name or mountpoint path.
-func FindByMountOrSpace(ref string) (*Entry, error) {
-	ents, err := ListEntries()
-	if err != nil {
-		return nil, err
-	}
-	abs, _ := filepath.Abs(ref)
-	for i := range ents {
-		e := &ents[i]
-		if e.Space == ref {
-			return e, nil
-		}
-		mp, _ := filepath.Abs(e.MountPoint)
-		if mp == abs || e.MountPoint == ref {
-			return e, nil
-		}
-	}
-	return nil, fmt.Errorf("not mounted: %s", ref)
-}
-
 // FreePort binds 127.0.0.1:0 and returns the allocated address string.
 func FreePort() (string, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -275,10 +158,13 @@ func Unmount(e *Entry) error {
 	if err := e.stop(); err != nil {
 		return err
 	}
-	if IsMountPoint(e.MountPoint) {
-		_ = ForceUnmount(e.MountPoint)
-	}
-	return DeleteEntry(e.Space)
+	// Somebody may have mounted the drive again since the daemon has ended.
+	return e.remove(func() error {
+		if IsMountPoint(e.MountPoint) {
+			_ = ForceUnmount(e.MountPoint)
+		}
+		return nil
+	})
 }
 
 // PrepareMountPoint creates the directory and recovers poisoned NFS mountpoints.

@@ -32,7 +32,7 @@ func TestRegistryRoundTrip(t *testing.T) {
 	if err != nil || len(ents) != 1 {
 		t.Fatalf("list: %v %v", ents, err)
 	}
-	if err := DeleteEntry("demo"); err != nil {
+	if err := got.remove(nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err = LoadEntry("demo")
