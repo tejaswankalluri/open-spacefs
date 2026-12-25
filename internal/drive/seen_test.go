@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -697,4 +698,95 @@ func TestLandedTwice(t *testing.T) {
 	}
 	m.flush()
 	eq(t, "conflicts", m.conflicts(), 1)
+}
+
+// TestTwoIDs opens a conflict copy by its name before the open file has been moved there.
+// Then two IDs lead to one file, and what is written through one has to be seen by the
+// other, also by a kernel. When the first is forgotten, the second still hears of changes.
+func TestTwoIDs(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &noCommit{Backend: b}
+	c := testConfig(f, t.TempDir())
+	var mu sync.Mutex
+	heard := map[Change]int{}
+	c.OnChange = func(cs []Change) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range cs {
+			heard[c]++
+		}
+	}
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, c)
+	ok(t, o.put("x", "version 0"))
+	o.flush()
+	eventually(t, "the file", func() error { _, err := m.Resolve(bg, "x"); return err })
+	h, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	f.down.Store(true)
+	_, err = h.WriteAt(bg, []byte("mine"), 0)
+	ok(t, err)
+	ok(t, o.put("x", "VERSION 1"))
+	o.flush()
+	h.f.mu.RLock() // so that it is not moved yet
+	f.down.Store(false)
+	m.flush()
+	var h2 *Handle
+	name := ""
+	eventually(t, "the copy", func() error {
+		for p := range m.tree() {
+			if p != "x" {
+				name = p
+				h2, err = m.open(p, Flags{Write: true})
+				return err
+			}
+		}
+		return errors.New("none")
+	})
+	s, err := readAll(h2)
+	ok(t, err)
+	eq(t, "the copy", s, "mineion 0")
+	h.f.mu.RUnlock()
+	m.settled()
+	eq(t, "two IDs for one file", h.ID() != h2.ID() && m.ino(h.f.n) == m.ino(h2.f.n), true)
+
+	hs := []*Handle{h, h2}
+	for i, s := range []string{"one", "TWO", "thr", "FOU"} {
+		w, r := hs[i%2], hs[1-i%2]
+		told := Change{ID: r.ID(), Data: true}
+		mu.Lock()
+		before := heard[told]
+		mu.Unlock()
+		_, err := w.WriteAt(bg, []byte(s), 0)
+		ok(t, err)
+		mu.Lock()
+		eq(t, "the front end is told about the other ID", heard[told] > before, true)
+		mu.Unlock()
+		for range 2 { // before and after it is in the log
+			got, err := readAll(r)
+			ok(t, err)
+			eq(t, "through the other", got, s+"eion 0")
+			m.flush()
+			m.settled()
+		}
+	}
+	ok(t, h.Truncate(bg, 3))
+	got, err := readAll(h2)
+	ok(t, err)
+	eq(t, "after truncate", got, "FOU")
+
+	id := h.ID()
+	ok(t, h.Close())
+	m.Forget(id, 1<<30)
+	m.flush()
+	ok(t, o.ask())
+	ok(t, o.put(name, "from elsewhere"))
+	o.flush()
+	eventually(t, "the change of another machine", func() error {
+		if s, err := readAll(h2); s != "from elsewhere" {
+			return fmt.Errorf("%q, %v", s, err)
+		}
+		return nil
+	})
+	ok(t, h2.Close())
 }

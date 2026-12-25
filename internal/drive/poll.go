@@ -371,13 +371,14 @@ next:
 // takes over a new number.
 func (d *Drive) settled(ctx context.Context, e *engine, ino uint64) (bool, error) {
 	d.mu.Lock()
-	n := d.inos[ino]
-	var f *file
-	if n != nil {
-		f = n.file
-	}
+	var fs []*file
+	d.each(ino, func(n *node) {
+		if n.file != nil {
+			fs = append(fs, n.file)
+		}
+	})
 	d.mu.Unlock()
-	if f != nil {
+	for _, f := range fs {
 		if ok, err := d.letGo(ctx, e, f); !ok {
 			return false, err
 		}

@@ -2,6 +2,7 @@ package drive
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
@@ -128,19 +129,15 @@ func (d *Drive) onLanded(l ingest.Landing) {
 		d.told = map[uint64]bool{}
 	}
 	d.told[l.Ver] = true
-	var fs [2]*file
-	if n := d.inos[l.Ino]; n != nil {
-		fs[0] = n.file
-	}
-	if f := d.copies[l.Ino]; f != fs[0] {
-		fs[1] = f
-	}
-	for _, f := range fs {
-		if f == nil {
-			continue
+	fs := slices.Clone(d.copies[l.Ino])
+	d.each(l.Ino, func(n *node) {
+		if n.file != nil && !slices.Contains(fs, n.file) {
+			fs = append(fs, n.file)
 		}
-		if l.Now != l.Ino && l.Now != 0 {
-			d.copies[l.Now] = f
+	})
+	for _, f := range fs {
+		if l.Now != l.Ino && l.Now != 0 && !slices.Contains(d.copies[l.Now], f) {
+			d.copies[l.Now] = append(d.copies[l.Now], f)
 		}
 		f.own.Store(&landing{version{l.Ver, l.Content}, l.Now})
 		f.news.Add(1)

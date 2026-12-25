@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -137,7 +138,9 @@ func (d *Drive) unhold(f *file, writer bool) {
 		f.n.file = nil
 		d.drop(f.n)
 		for i, c := range d.copies {
-			if c == f {
+			if c = slices.DeleteFunc(c, func(o *file) bool { return o == f }); len(c) > 0 {
+				d.copies[i] = c
+			} else {
 				delete(d.copies, i)
 			}
 		}
@@ -543,6 +546,7 @@ func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 		f.d.mu.Lock()
 		f.n.told, f.n.olds = size, nil
 		f.d.mu.Unlock()
+		f.d.tellTwins(f)
 	}
 	if !errors.Is(err, errKept) {
 		return err
@@ -795,6 +799,7 @@ func (h *Handle) write(ctx context.Context, p []byte, off int64, page bool) (int
 	f.n.wrote(asked+int64(len(p)), atEnd)
 	ino := f.n.ino
 	d.mu.Unlock()
+	d.tellTwins(f)
 	if off != asked {
 		var c changes
 		c.inode(ino, true)

@@ -158,6 +158,8 @@ type Drive struct {
 
 	ids  map[uint64]*node // by ID
 	inos map[uint64]*node // by number in the log
+	// twins are more nodes of the same number, see each.
+	twins map[uint64][]*node
 	// What ingest may know more about, see "What is touched".
 	gen    uint64
 	dirty  map[uint64]uint64 // inode to gen
@@ -167,7 +169,7 @@ type Drive struct {
 	// streams are those of our own transactions.
 	streams map[metalog.ID]bool
 	// copies are conflict copies of open files that go on with them, see onLanded.
-	copies map[uint64]*file
+	copies map[uint64][]*file
 	// renamed has the numbers that onNumber was told of.
 	renamed map[uint64]uint64
 	moves   atomic.Uint64 // see numbers.go
@@ -238,7 +240,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, busy: map[uint64]int{}, places: map[metalog.Place]*touch{}, unsure: true,
-		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}),
+		streams: map[metalog.ID]bool{}, copies: map[uint64][]*file{}, twins: map[uint64][]*node{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
 	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())

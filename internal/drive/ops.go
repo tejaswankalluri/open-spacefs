@@ -562,9 +562,7 @@ func (d *Drive) entered(dirs ...uint64) {
 	defer d.mu.Unlock()
 	for _, i := range dirs {
 		d.times[i] = now
-		if n := d.inos[i]; n != nil {
-			n.seq++ // a listing that runs now may miss it
-		}
+		d.each(i, func(n *node) { n.seq++ }) // a listing that runs now may miss it
 	}
 }
 
@@ -661,12 +659,17 @@ func (d *Drive) removed(ino uint64, n *node) {
 	if n == nil {
 		n = d.inos[ino]
 	}
-	if n != nil {
-		n.gone = true
-		n.place = metalog.Place{}
-		if d.inos[n.ino] == n {
-			delete(d.inos, n.ino)
-		}
+	if n == nil {
+		return
+	}
+	var all []*node
+	d.each(n.ino, func(o *node) { all = append(all, o) })
+	if !slices.Contains(all, n) {
+		all = append(all, n)
+	}
+	for _, n := range all {
+		n.gone, n.place = true, metalog.Place{}
+		d.unlink(n)
 	}
 }
 

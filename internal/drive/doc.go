@@ -113,8 +113,9 @@
 // the new number. For a folder all names in it are reported as changed then.
 //
 // Should a caller have looked up the new number just before that, there are two IDs
-// for one file for a while. Both work. Nothing about them may be cached
-// (Attr.Cache).
+// for one file for a while. Both work, and hear of what is written through the other
+// (tellTwins). Nothing about them may be cached (Attr.Cache). If the file is removed
+// here, only one of them keeps the content for the handles that are open.
 //
 // # What is touched
 //

@@ -87,6 +87,7 @@ func (d *Drive) know(ino uint64, typ metalog.FileType, at metalog.Place) *node {
 	n := d.inos[ino]
 	if n != nil && n.typ != typ { // cannot be: a number is used once
 		n.twin = true
+		d.twins[ino] = append(d.twins[ino], n)
 		n = nil
 	}
 	if n == nil {
@@ -108,8 +109,58 @@ func (d *Drive) drop(n *node) {
 	if d.ids[n.id] == n {
 		delete(d.ids, n.id)
 	}
+	d.unlink(n)
+}
+
+// each calls fn for all nodes of an inode. That is one, or none, unless something got the
+// number of something else that was known already. d.mu is held.
+func (d *Drive) each(ino uint64, fn func(*node)) {
+	if n := d.inos[ino]; n != nil {
+		fn(n)
+	}
+	for _, n := range d.twins[ino] {
+		fn(n)
+	}
+}
+
+// unlink takes n away from its number. d.mu is held.
+func (d *Drive) unlink(n *node) {
+	t := slices.DeleteFunc(d.twins[n.ino], func(o *node) bool { return o == n })
 	if d.inos[n.ino] == n {
-		delete(d.inos, n.ino)
+		if delete(d.inos, n.ino); len(t) > 0 {
+			d.inos[n.ino], t = t[0], t[1:]
+		}
+	}
+	if len(t) > 0 {
+		d.twins[n.ino] = t
+	} else {
+		delete(d.twins, n.ino)
+	}
+}
+
+// tellTwins says that the content of f has changed through it to the callers that know
+// the same file by another ID.
+func (d *Drive) tellTwins(f *file) {
+	var out []Change
+	d.mu.Lock()
+	if f.n.twin {
+		d.each(f.n.ino, func(o *node) {
+			if o == f.n {
+				return
+			}
+			o.seq++
+			if o.file != nil {
+				o.file.stale.Store(true)
+			}
+			out = append(out, Change{ID: o.id, Data: true})
+		})
+	}
+	if len(out) > 0 {
+		d.version.Add(1)
+	}
+	d.mu.Unlock()
+	if len(out) > 0 {
+		d.tell(out)
 	}
 }
 
@@ -186,11 +237,11 @@ func (d *Drive) touchPlace(p metalog.Place, inos ...uint64) {
 	}
 	t.gen = d.gen
 	t.inos = append(t.inos, inos...)
-	if n := d.inos[p.Parent]; n != nil {
+	d.each(p.Parent, func(n *node) {
 		for _, l := range n.lists {
 			l.note(p.Name)
 		}
-	}
+	})
 }
 
 // begin notes that a change begins, like touchIno and touchPlace. It may have to wait,
@@ -254,12 +305,11 @@ func (d *Drive) move(n *node, to uint64) {
 	if n.ino == to {
 		return
 	}
-	if d.inos[n.ino] == n {
-		delete(d.inos, n.ino)
-	}
+	d.unlink(n)
 	n.ino = to
 	if o := d.inos[to]; o != nil {
 		o.twin, n.twin = true, true
+		d.twins[to] = append(d.twins[to], n)
 		return
 	}
 	d.inos[to] = n
@@ -287,29 +337,29 @@ func (d *Drive) changed(c *changes) {
 	now := time.Now().UnixNano()
 	d.mu.Lock()
 	for _, ino := range c.moved {
-		if n := d.inos[ino]; n != nil && n.file != nil {
-			n.file.stale.Store(true)
-		}
-	}
-	for _, p := range c.places {
-		d.times[p.Parent] = now
-		if n := d.inos[p.Parent]; n != nil {
-			n.seq++
-			out = append(out, Change{ID: n.id, Name: p.Name}, Change{ID: n.id, Data: true})
-		}
-	}
-	for _, i := range c.inos {
-		n := d.inos[i.ino]
-		if n == nil {
-			continue
-		}
-		if i.data {
-			n.seq++
+		d.each(ino, func(n *node) {
 			if n.file != nil {
 				n.file.stale.Store(true)
 			}
-		}
-		out = append(out, Change{ID: n.id, Data: i.data})
+		})
+	}
+	for _, p := range c.places {
+		d.times[p.Parent] = now
+		d.each(p.Parent, func(n *node) {
+			n.seq++
+			out = append(out, Change{ID: n.id, Name: p.Name}, Change{ID: n.id, Data: true})
+		})
+	}
+	for _, i := range c.inos {
+		d.each(i.ino, func(n *node) {
+			if i.data {
+				n.seq++
+				if n.file != nil {
+					n.file.stale.Store(true)
+				}
+			}
+			out = append(out, Change{ID: n.id, Data: i.data})
+		})
 	}
 	d.version.Add(1)
 	d.mu.Unlock()
