@@ -100,7 +100,7 @@ type gcRig struct {
 func newGCRig(t *testing.T, cdc bool) *gcRig {
 	t.Helper()
 	r := &gcRig{t: t, b: &hooked{Backend: store.NewMemory()}, st: newTestStaging(t, 1<<24), cdc: cdc}
-	r.gc = NewGC(r.b, time.Hour, NewSpaceRefs(r.b, "sp", time.Hour))
+	r.gc = NewGC(r.b, time.Hour, NewSpaceRefs(r.b, "sp", time.Hour, 0))
 	var err error
 	if r.f, err = NewFlusher(r.b, 2, nil); err != nil {
 		t.Fatal(err)
@@ -548,7 +548,7 @@ func TestLastRoundDuringCommit(t *testing.T) {
 func TestKeysWaitForTheList(t *testing.T) {
 	const every = 300 * time.Millisecond
 	b := &hooked{Backend: store.NewMemory()}
-	refs := NewSpaceRefs(b, "sp", every)
+	refs := NewSpaceRefs(b, "sp", every, 0)
 	gc := NewGC(b, 0, refs)
 	defer gc.Close()
 	started := time.Now()
@@ -583,7 +583,7 @@ func TestListCannotBeRead(t *testing.T) {
 		}
 		return errors.New("network away")
 	}, nil)
-	gc := NewGC(b, 0, NewSpaceRefs(b, "sp", every))
+	gc := NewGC(b, 0, NewSpaceRefs(b, "sp", every, 0))
 	defer gc.Close()
 	f, err := NewFlusher(b, 1, nil)
 	if err != nil {

@@ -194,11 +194,11 @@ func TestOldProgramDoesNotMount(t *testing.T) {
 // It cleans up before it finds out that it cannot mount the drive.
 func TestOldProgramDeletesNothing(t *testing.T) {
 	sweep := func(t *testing.T, b store.Backend) error {
-		_, err := pipeline.Recover(context.Background(), b, openDB(t), space, t.TempDir(), pipeline.RecoverOpts{})
+		_, err := pipeline.Recover(context.Background(), b, openDB(t), space, t.TempDir(), pipeline.RecoverOpts{MinAge: -1})
 		return err
 	}
 	collect := func(t *testing.T, b store.Backend, hash string) {
-		gc := pipeline.NewGC(b, 0, pipeline.NewSpaceRefs(b, space, time.Minute))
+		gc := pipeline.NewGC(b, 0, pipeline.NewSpaceRefs(b, space, time.Minute, 0))
 		gc.EnqueueUnlink(space, []string{hash})
 		gc.Close() // looks at what is waiting
 	}

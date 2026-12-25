@@ -103,6 +103,9 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 		if err := blocks.Err(); err != nil {
 			return nil, err
 		}
+		if claims.stale(remote) {
+			continue // the machine has slept; compose uploads them again
+		}
 
 		if err := c.putManifest(ctx, man); err != nil {
 			return nil, err
@@ -124,8 +127,9 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 		c.gc.stored(man)
 		c.gc.Enqueue(s.Space(), sup)
 		for idx, fb := range fv.Blocks {
-			if fb.Key == "" { // was dirty at freeze time
-				if k, ok := keys[idx]; ok {
+			// It was dirty at freeze time, or it is the same, perhaps uploaded again.
+			if k := keys[idx]; fb.Key == "" || fb.Key == k {
+				if claims[k] != nil {
 					// A true return value means the block was rewritten while
 					// we committed; it stays dirty for the next round.
 					_ = s.markUploaded(idx, fb.Gen, claims[k])
@@ -162,11 +166,16 @@ func (c *Committer) compose(ctx context.Context, s *Session, fv *FrozenView,
 		fb, staged := fv.Blocks[idx]
 		if staged && fb.Key != "" && fb.Length == wantLen {
 			if cur := s.uploadedIfGen(idx, fb.Gen); cur != nil {
-				claims.add(cur)
-				out[idx] = cur.Key()
-				continue
+				stored := base != nil && idx < int64(len(base.Blocks)) && base.Blocks[idx].Key == cur.Key()
+				if stored || !cur.stale() {
+					claims.add(cur)
+					out[idx] = cur.Key()
+					continue
+				}
+				cur.Release()
 			}
-			// Rewritten or truncated after upload: treat as dirty data below.
+			// Rewritten or truncated after upload, or uploaded too long ago: treat as
+			// dirty data below.
 		} else if !staged && base != nil && idx < int64(len(base.Blocks)) &&
 			base.Blocks[idx].Len == wantLen {
 			// Untouched block fully covered by the committed version.

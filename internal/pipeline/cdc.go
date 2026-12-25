@@ -110,6 +110,9 @@ func (c *Committer) CommitCDCWhile(ctx, blocks context.Context, s *Session) (*Co
 		if err := blocks.Err(); err != nil {
 			return nil, err
 		}
+		if claims.stale(remote) {
+			continue // the machine has slept; composeCDC uploads them again
+		}
 		if err := c.putManifest(ctx, man); err != nil {
 			return nil, err
 		}
@@ -459,15 +462,17 @@ func zeroFill(w io.Writer, n int64) error {
 }
 
 // ensureChunk returns a claim to a cut chunk, uploading only when the
-// store lacks it. Any Stat error degrades to PUT (idempotent): a transient
-// blip costs one redundant PUT, never correctness. Actual PUTs are journaled
-// for recovery precision; skipped keys need no entry.
+// store lacks it, or has had it for long and may be deleting it, see BlockAge.
+// Any Stat error degrades to PUT (idempotent): a transient blip costs one
+// redundant PUT, never correctness. Actual PUTs are journaled for recovery
+// precision; skipped keys need no entry.
 func (c *Committer) ensureChunk(ctx context.Context, s *Session, ordinal int64, data []byte) (*Claim, error) {
 	chunk, err := c.gc.claim(ctx, s.Space(), hashKey(data))
 	if err != nil {
 		return nil, err
 	}
-	if _, err := c.b.Stat(ctx, proto.BlockKey(s.Space(), chunk.Key())); err == nil {
+	if at, now, err := uploadTime(ctx, c.b, s.Space(), chunk.Key()); err == nil && now.Sub(at) < reuseLimit {
+		chunk.uploaded = wallClock().Add(-max(now.Sub(at), 0))
 		return chunk, nil
 	}
 	if err := c.f.putClaimed(ctx, chunk, data); err != nil {

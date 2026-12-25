@@ -23,14 +23,17 @@ type gcItem struct {
 	queued   time.Time
 	due      time.Time
 	attempts int
+	young    bool // due is when the block is old enough
 }
 
 // GC deletes superseded block objects asynchronously. A block goes if
 //
 //   - its grace window is over, since readers may still have the old manifest,
-//   - nobody claims it, see Claim, and
+//   - nobody claims it, see Claim,
 //   - the RefChecker does not know a manifest with it. SpaceRefs works from a list that
-//     was begun after the key was queued, so a key can wait for the next list.
+//     was begun after the key was queued, so a key can wait for the next list, and
+//   - with SpaceRefs, it is so old that no other machine can be about to use it, see
+//     BlockAge.
 //
 // What it cannot delete is left for the mount-time orphan scan (architecture §5.3).
 type GC struct {
@@ -195,13 +198,25 @@ func (g *GC) processDue() {
 			continue
 		}
 		if g.list != nil {
+			if ok, _ := g.list.look(it.queued); !ok { // the list is not read for a new block
+				if wait, err := g.list.youngFor(g.stop, it.key, false); err == nil && wait > 0 {
+					it.due, it.young = time.Now().Add(wait), true
+					later = append(later, it)
+					continue
+				}
+			}
 			if ok, wait := g.list.ready(g.stop, it.queued); !ok {
 				it.due = time.Now().Add(wait)
 				later = append(later, it)
 				continue
 			}
 		}
-		if err := g.collect(it.blockID); err != nil {
+		wait, err := g.collect(it.blockID)
+		if wait > 0 {
+			it.due, it.young = time.Now().Add(wait), true
+			later = append(later, it)
+		}
+		if err != nil {
 			it.attempts++
 			slog.Error("pipeline: gc delete failed", "key", it.key, "attempts", it.attempts, "err", err)
 			if it.attempts < maxGCAttempts {
@@ -223,11 +238,26 @@ func (g *GC) processDue() {
 // no readers any more, but the other conditions hold.
 func (g *GC) drain() {
 	due := g.takeDue(true)
+	young := 0
+	defer func() {
+		if young > 0 {
+			slog.Info("pipeline: gc leaves blocks for a later mount, they are too new to be deleted", "blocks", young)
+		}
+	}()
 	for i, it := range due {
+		if it.young && it.due.After(time.Now()) {
+			young++
+			continue
+		}
 		if g.list != nil {
 			ok, _ := g.list.look(it.queued)
 			if !ok { // now it is never too early
 				ctx, cancel := context.WithTimeout(context.Background(), lastListLimit)
+				if wait, err := g.list.youngFor(ctx, it.key, false); err == nil && wait > 0 {
+					cancel()
+					young++
+					continue
+				}
 				g.list.read(ctx)
 				cancel()
 				ok, _ = g.list.look(it.queued)
@@ -237,25 +267,35 @@ func (g *GC) drain() {
 				return
 			}
 		}
-		if err := g.collect(it.blockID); err != nil {
+		wait, err := g.collect(it.blockID)
+		if err != nil {
 			slog.Warn("pipeline: gc leaves blocks for the next mount", "blocks", len(due)-i, "err", err)
 			return
+		}
+		if wait > 0 {
+			young++
 		}
 	}
 }
 
-// collect deletes a block unless somebody needs it.
-func (g *GC) collect(id blockID) error {
+// collect deletes a block unless somebody needs it. wait is more than 0 if the block is
+// too new for that.
+func (g *GC) collect(id blockID) (wait time.Duration, err error) {
 	g.mu.Lock()
 	if e := g.claims[id]; e != nil {
 		e.loose = true
 		g.mu.Unlock()
-		return nil
+		return 0, nil
 	}
 	g.current, g.taken = id, false
 	g.mu.Unlock()
 
+	ctx, cancel := context.WithTimeout(context.Background(), deleteLimit)
+	defer cancel()
 	needed := g.refs != nil && g.refs.Referenced(id.key)
+	if !needed && g.list != nil {
+		wait, err = g.list.youngFor(ctx, id.key, true)
+	}
 
 	g.mu.Lock()
 	if needed || g.taken { // who has claimed it meanwhile sees to it
@@ -264,23 +304,26 @@ func (g *GC) collect(id blockID) error {
 		}
 		g.current = blockID{}
 		g.mu.Unlock()
-		return nil
+		return 0, nil
+	}
+	if wait > 0 || err != nil {
+		g.current = blockID{}
+		g.mu.Unlock()
+		return wait, err
 	}
 	g.deleting = make(chan struct{})
 	g.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), deleteLimit)
-	defer cancel()
-	err := g.b.Delete(ctx, proto.BlockKey(id.space, id.key))
+	err = g.b.Delete(ctx, proto.BlockKey(id.space, id.key))
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	close(g.deleting)
 	g.current, g.deleting = blockID{}, nil
 	if store.IsNotFound(err) {
-		return nil
+		return 0, nil
 	}
-	return err
+	return 0, err
 }
 
 // Close stops the loop after a last round over the pending queue.
