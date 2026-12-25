@@ -956,11 +956,18 @@ func (l *Log) settle(ctx context.Context) (won bool, err error) {
 		var sent time.Time // the last attempt: an outage says nothing about the usual time
 		var ahead chan fetched
 		_, at, open, err := putDecided(ctx, l.retry, func(pctx context.Context) (string, error) {
+			stop()
+			// Hours may lie between two attempts, and the drive may have been removed
+			// or made again since. Our segment would then be a stray one, which can
+			// make a new drive unreadable. An error here says nothing about earlier
+			// attempts, so p stays pending if it was open.
+			if err := l.checkRoot(pctx, p.seg.Seq, time.Time{}); err != nil {
+				return "", err
+			}
 			// If the segment that belongs here was lost, the PUT succeeds, but nobody
 			// who has read the log further will see ours. The segment after it shows
 			// that. It was there before, so it can be asked for at the same time. Each
-			// attempt asks again, since hours may lie between them.
-			stop()
+			// attempt asks again.
 			actx, cancel := context.WithCancel(ctx)
 			answer, ended := make(chan fetched, 1), make(chan struct{})
 			ahead, stop = answer, func() { cancel(); <-ended }
