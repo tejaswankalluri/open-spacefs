@@ -249,6 +249,11 @@ func sameLog(ctx context.Context, st checkpoint.Store, root *metalog.StoredRoot,
 	if err != nil {
 		return old, err
 	}
+	if seg.Nonce != old.EndNonce && old.End < root.LogFloor {
+		// Most likely it was truncated, and a machine that slept in the middle of its PUT has
+		// put one in its place, which nobody reads. The user must not be told of a loss then.
+		return old.restart(), nil
+	}
 	if seg.Nonce != old.EndNonce {
 		return old, fmt.Errorf("%w: segment %d is another one", ErrHistory, old.End)
 	}

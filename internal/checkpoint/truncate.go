@@ -24,10 +24,17 @@ const (
 	// fruitless is how often ROOT may be too old already when it arrives.
 	fruitless = 3
 	listPage  = 1000
+	// maxFailed is how many DELETEs in a row may fail before Run stops. Those that fail
+	// each time soon follow one another, so this is also how many of them there may be. If
+	// the store can't be reached, reading ROOT after the first one ends it.
+	maxFailed = 20
 )
 
+// errStuck means that some segments could not be deleted, but all others were.
+var errStuck = errors.New("checkpoint: the other old segments are deleted")
+
 // TruncatePlan says what may be done about the log at one moment, by the rules of
-// ADR-023 §4. At most one of RaiseTo and DeleteBelow is set.
+// ADR-023 §4. Plan sets at most one of RaiseTo and DeleteBelow.
 type TruncatePlan struct {
 	// DeleteBelow says that the segments below it may be deleted, 0 for none.
 	DeleteBelow uint64
@@ -121,6 +128,11 @@ func planTruncate(root, earlier *metalog.StoredRoot, stale bool, local time.Time
 // Plan reads ROOT and the start of the log and says what may be done. It returns
 // metalog.ErrClock if the server's time is not known for sure.
 func (t *Truncator) Plan(ctx context.Context) (*metalog.StoredRoot, TruncatePlan, error) {
+	return t.plan(ctx, false)
+}
+
+// plan with tried does not ask for segments to be deleted.
+func (t *Truncator) plan(ctx context.Context, tried bool) (*metalog.StoredRoot, TruncatePlan, error) {
 	root, err := metalog.LoadRoot(ctx, t.Store.Backend, t.Store.Space)
 	if err != nil {
 		return nil, TruncatePlan{}, err
@@ -131,7 +143,7 @@ func (t *Truncator) Plan(ctx context.Context) (*metalog.StoredRoot, TruncatePlan
 	if err != nil {
 		return nil, TruncatePlan{}, fmt.Errorf("checkpoint: list segments: %w", err)
 	}
-	stale := len(objs) > 0 && objs[0].Key < metalog.SegmentKey(t.Store.Space, root.LogFloor)
+	stale := !tried && len(objs) > 0 && objs[0].Key < metalog.SegmentKey(t.Store.Space, root.LogFloor)
 	plan, err := planTruncate(root, t.Oldest(), stale, local)
 	if err == nil && plan.RaiseTo > 0 && t.Keep > metalog.TruncateGrace {
 		plan.RaiseTo, err = t.oldEnough(ctx, root)
@@ -184,6 +196,9 @@ func (t *Truncator) check(root *metalog.StoredRoot) error {
 // days later, deletes the segments below the floor. Before it raises the floor it reads
 // the whole checkpoint, because from then on nothing else holds what the old
 // segments said. After metalog.ErrRootChanged call it again.
+//
+// If a segment can't be deleted, it goes on with the others. Then it also raises the
+// floor, as that one would stop all truncation for good otherwise. The error says so.
 func (t *Truncator) Run(ctx context.Context) (TruncatePlan, error) {
 	if !t.Delete {
 		return TruncatePlan{}, ErrDeletionOff
@@ -196,7 +211,15 @@ func (t *Truncator) Run(ctx context.Context) (TruncatePlan, error) {
 		return plan, t.raise(ctx, root, plan.RaiseTo)
 	case plan.DeleteBelow > 0:
 		err = t.deleteBelow(ctx, root, plan.DeleteBelow, &plan)
-		return plan, err
+		if !errors.Is(err, errStuck) {
+			return plan, err
+		}
+		root, next, perr := t.plan(ctx, true)
+		if perr == nil && next.RaiseTo > 0 {
+			plan.RaiseTo = next.RaiseTo
+			perr = t.raise(ctx, root, next.RaiseTo)
+		}
+		return plan, errors.Join(err, perr)
 	}
 	return plan, nil
 }
@@ -246,45 +269,55 @@ func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor u
 // the local clocks. These may stand still while the machine sleeps, or it may sleep
 // while a DELETE is on its way; the server's time in the answer shows that. Then
 // this one may have hit the new log, but no other does. It counts in did.
-func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, floor uint64, did *TruncatePlan) error {
+func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, floor uint64, did *TruncatePlan) (err error) {
+	after, failed := "", 0
 	b, prefix, end := t.Store.Backend, metalog.LogPrefix(t.Store.Space), metalog.SegmentKey(t.Store.Space, floor)
 	for tries := 0; ; tries++ {
 		if tries == fruitless {
-			return fmt.Errorf("checkpoint: nothing deleted, as reading root takes longer than %v", rootTrust)
+			return errors.Join(err, fmt.Errorf("checkpoint: nothing deleted, as reading root takes longer than %v", rootTrust))
 		}
-		// Always from the start, where a machine that slept may have left one.
-		objs, err := b.ListAfter(ctx, prefix, "", deleteBatch)
-		if err != nil {
-			return fmt.Errorf("checkpoint: list segments: %w", err)
+		// Always from the start, where a machine that slept may have left one, or from the
+		// last one that can't be deleted.
+		objs, lerr := b.ListAfter(ctx, prefix, after, deleteBatch)
+		if lerr != nil {
+			return errors.Join(err, fmt.Errorf("checkpoint: list segments: %w", lerr))
 		}
 		if len(objs) == 0 || objs[0].Key >= end {
+			if err != nil {
+				return errors.Join(err, errStuck)
+			}
 			return nil
 		}
 		// If the space was deleted and made again, these may be segments of the new one.
 		// So this comes after the listing.
 		start := t.now()
-		now, err := metalog.LoadRoot(ctx, b, t.Store.Space)
-		if err != nil {
-			return err
+		now, rerr := metalog.LoadRoot(ctx, b, t.Store.Space)
+		if rerr != nil {
+			return errors.Join(err, rerr)
 		}
 		if now.LogID != root.LogID || now.LogFloor < floor {
-			return fmt.Errorf("%w: the space now has log %s", metalog.ErrForked, now.LogID)
+			return errors.Join(err, fmt.Errorf("%w: the space now has log %s", metalog.ErrForked, now.LogID))
 		}
-		if err := t.check(now); err != nil {
-			return err
+		if cerr := t.check(now); cerr != nil {
+			return errors.Join(err, cerr)
 		}
 		for _, x := range objs {
 			if x.Key >= end {
-				return nil
+				break
 			}
 			if passed(start, t.now(), rootTrust) {
 				break
 			}
 			var at store.ServerTime
-			if err := b.Delete(store.WithServerTime(ctx, &at), x.Key); err != nil {
-				return fmt.Errorf("checkpoint: delete %s: %w", x.Key, err)
+			if derr := b.Delete(store.WithServerTime(ctx, &at), x.Key); derr != nil {
+				err = errors.Join(err, fmt.Errorf("checkpoint: delete %s: %w", x.Key, derr))
+				if failed++; failed == maxFailed || ctx.Err() != nil {
+					return err
+				}
+				tries, after = -1, x.Key
+				break // the answer had no time, so ROOT is read again
 			}
-			tries = -1
+			tries, failed = -1, 0
 			did.Deleted++
 			did.Bytes += x.Size
 			if at.Time().IsZero() || at.Time().Sub(now.At).Abs() > rootTrust {

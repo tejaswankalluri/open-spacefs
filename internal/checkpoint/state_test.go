@@ -631,6 +631,42 @@ func TestKeep(t *testing.T) {
 	}
 }
 
+// TestKeepPages: the listing has more than one page, and one segment without a time.
+func TestKeepPages(t *testing.T) {
+	w := memWorld(t, 33)
+	const day = 24 * time.Hour
+	pass(t, w.b, 13*day)
+	next := loadEnd(t, w.b) + 1
+	w.run(20)
+	writeCheckpoint(t, w)
+	for _, n := range []int{1, 3, 7} {
+		p := &paged{w.b, n, ""}
+		tr := &Truncator{Store: Store{p, testSpace}, Delete: true, Clock: serverClock(t, w.b), Keep: 14 * day}
+		for _, want := range []uint64{next, 3} {
+			if _, plan, err := tr.Plan(ctx); err != nil || plan.RaiseTo != want {
+				t.Errorf("pages of %d: %+v, want %d; %v", n, plan, want, err)
+			}
+			p.noTime = metalog.SegmentKey(testSpace, 3)
+		}
+	}
+}
+
+type paged struct {
+	store.Backend
+	n      int
+	noTime string
+}
+
+func (p *paged) ListAfter(ctx context.Context, prefix, after string, n int) ([]store.ObjectInfo, error) {
+	objs, err := p.Backend.ListAfter(ctx, prefix, after, min(n, p.n))
+	for i := range objs {
+		if objs[i].Key == p.noTime {
+			objs[i].ModTime = time.Time{}
+		}
+	}
+	return objs, err
+}
+
 // lacking leaves out the keys from from to to in a listing.
 type lacking struct {
 	store.Backend
@@ -641,6 +677,34 @@ func (l *lacking) ListAfter(ctx context.Context, prefix, after string, n int) ([
 	objs, err := l.Backend.ListAfter(ctx, prefix, after, n)
 	return slices.DeleteFunc(objs, func(x store.ObjectInfo) bool { return x.Key >= l.from && x.Key < l.to }), err
 }
+
+// TestNothingCanBeDeleted: then it soon gives up, and the floor stays.
+func TestNothingCanBeDeleted(t *testing.T) {
+	w := memWorld(t, 35)
+	n := 0
+	f := &flaky{Backend: w.b, before: func(_ int64, op, _ string) error {
+		if op == "delete" {
+			n++
+			return errRefused
+		}
+		return nil
+	}}
+	tr := &Truncator{Store: Store{f, testSpace}, Delete: true, Clock: serverClock(t, w.b)}
+	must[TruncatePlan](t)(tr.Run(ctx))
+	w.run(20)
+	writeCheckpoint(t, w)
+	pass(t, w.b, metalog.TruncateGrace+time.Minute)
+	floor := loadRoot(t, w.b).LogFloor
+	if floor <= maxFailed {
+		t.Fatalf("the floor is %d, this test needs more", floor)
+	}
+	did, err := tr.Run(ctx)
+	if wantErr(t, err, errRefused); n != maxFailed || did.Deleted > 0 || did.RaiseTo > 0 || loadRoot(t, w.b).LogFloor != floor {
+		t.Errorf("%d requests, %+v", n, did)
+	}
+}
+
+var errRefused = errors.New("test: access denied")
 
 // TestTruncateNewSpace: the space is deleted and made again while the segments of
 // the old one are being deleted.

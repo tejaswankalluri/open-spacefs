@@ -1,9 +1,11 @@
 package collector
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,14 @@ func (w *world) first() uint64 {
 			w.t.Fatal(err)
 		}
 	}
+}
+
+func (w *world) logBytes() (n int64) {
+	w.t.Helper()
+	for _, x := range must[[]store.ObjectInfo](w.t)(w.b.List(ctx, metalog.LogPrefix(testSpace))) {
+		n += x.Size
+	}
+	return n
 }
 
 // daily is a world in which m saves something each day, and the first segment of each
@@ -75,7 +85,11 @@ func TestSegmentsWait(t *testing.T) {
 				w.write()
 				seen := w.first()
 				last := must[store.ObjectInfo](t)(w.b.Stat(ctx, metalog.SegmentKey(testSpace, seen)))
+				before := w.logBytes()
 				rep := run(t, open(t, o), tt.order)
+				if gone := before - w.logBytes(); rep.Deleted == 0 && rep.Freed != gone {
+					t.Errorf("day %d: %d bytes are gone, the report says %d", n, gone, rep.Freed)
+				}
 				freed, segments = freed+rep.Freed, segments+rep.Segments
 				if rep.Segments > 0 && w.storedRoot().LogFloor <= w.first() {
 					t.Errorf("day %d: the floor was not raised after the deletion", n)
@@ -322,6 +336,78 @@ func TestKilledAtEachRequest(t *testing.T) {
 	}
 	if runs < 20 {
 		t.Errorf("only %d requests", runs)
+	}
+}
+
+// TestLeftoverAtTheOldEnd: the segment at which the last sweep of a machine has ended is
+// truncated, and one of a sleeper lands in its place. Nothing is lost, so nobody is told
+// so, but the waits begin again.
+func TestLeftoverAtTheOldEnd(t *testing.T) {
+	w, m, _ := daily(t, 121, 3)
+	i, ids := m.file("removed", 1)
+	m.remove(i)
+	w.write()
+	o := m.options(w.b)
+	run(t, open(t, o), Order{})
+	end := open(t, o).known().Memory.End
+	b := w.machines[1]
+	for range 25 {
+		b.file("x", 1)
+		w.write()
+		w.ahead += day + time.Minute
+		tr := &checkpoint.Truncator{Store: w.store(), Delete: true, Clock: w.now}
+		must[checkpoint.TruncatePlan](t)(tr.Run(ctx))
+	}
+	if w.first() <= end || !w.exists(ids[0]) {
+		t.Fatalf("this test needs a truncated end: %d, %d", w.first(), end)
+	}
+	seg := *w.h.segs[end-1]
+	seg.Nonce = metalog.NewID()
+	data := must[[]byte](t)(seg.Encode())
+	check(t, w.b.Put(ctx, metalog.SegmentKey(testSpace, end), bytes.NewReader(data), int64(len(data))))
+	m.catchUp()
+	o.Log = m.log
+	c := open(t, o)
+	expect(t, "after 25 days", run(t, c, Order{}).Plan.of(ids[0]), Unused, Keep)
+	if news := c.Status().News; len(news) != 0 {
+		t.Errorf("news: %+v", news)
+	}
+}
+
+// refusing never deletes these segments.
+type refusing struct {
+	store.Backend
+	keys []string
+}
+
+func (r *refusing) Delete(ctx context.Context, key string) error {
+	if slices.Contains(r.keys, key) {
+		return errWrite
+	}
+	return r.Backend.Delete(ctx, key)
+}
+
+// TestStuckSegments: some segments can't be deleted for ever. All others are, also those
+// that come later, and each run says what is wrong.
+func TestStuckSegments(t *testing.T) {
+	w, m, _ := daily(t, 118, 5)
+	b := &refusing{w.b, []string{metalog.SegmentKey(testSpace, 1), metalog.SegmentKey(testSpace, 4), metalog.SegmentKey(testSpace, 5)}}
+	o := m.options(b)
+	said := 0
+	for range 40 {
+		m.file("b", 1)
+		w.write()
+		if _, err := open(t, o).Run(ctx, Order{Act: true}); errors.Is(err, errWrite) {
+			said++
+		} else {
+			check(t, err)
+		}
+		w.wellRead()
+		w.ahead += day + time.Minute
+	}
+	objs := must[[]store.ObjectInfo](t)(w.b.List(ctx, metalog.LogPrefix(testSpace)))
+	if objs[0].Key != b.keys[0] || objs[1].Key != b.keys[1] || objs[2].Key != b.keys[2] || w.now().Sub(objs[3].ModTime) > 19*day || said < 10 {
+		t.Errorf("%d segments, the 4th is %v old, %d errors", len(objs), w.now().Sub(objs[3].ModTime), said)
 	}
 }
 
