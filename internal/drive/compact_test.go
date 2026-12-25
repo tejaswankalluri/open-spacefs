@@ -11,13 +11,24 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
 // TestCompacted: photos were uploaded together, and all but two of them are deleted. The
-// collector moves these, on a machine that has loaded nothing but the top of the tree. A
-// machine that has both of them open, and one of them changed, notices nothing.
+// collector moves these: that of a drive, or one on a machine that has loaded nothing but
+// the top of the tree. A machine that has both of them open, and one of them changed,
+// notices nothing.
 func TestCompacted(t *testing.T) {
 	t.Parallel()
+	for _, own := range []bool{true, false} {
+		t.Run(fmt.Sprint(own), func(t *testing.T) {
+			t.Parallel()
+			testCompacted(t, own)
+		})
+	}
+}
+
+func testCompacted(t *testing.T, own bool) {
 	b := newStore()
 	f := &flaky{Backend: b}
 	o := boot(t, testConfig(b, t.TempDir()))
@@ -70,19 +81,12 @@ func TestCompacted(t *testing.T) {
 	o.flush()
 	c.checkpoint()
 
-	st := checkpoint.Store{Backend: b, Space: "s"}
-	ns, err := checkpoint.Open(bg, checkpoint.Config{Store: st, Dir: t.TempDir(), Host: "c"})
-	ok(t, err)
-	defer ns.Close()
-	l, err := metalog.Open(bg, metalog.Config{Backend: b, Space: "s", State: ns})
-	ok(t, err)
-	defer l.Close(bg)
-	col, err := collector.Open(collector.Options{
-		Store: st, Log: l, State: ns, File: filepath.Join(t.TempDir(), "collector.json"), Generation: "1",
-		Checkpoint: func(context.Context) error { c.checkpoint(); return nil },
-	})
-	ok(t, err)
-	rep, err := col.Run(bg, collector.Order{Act: true})
+	var rep *collector.Report
+	if own {
+		rep, err = o.Collect(bg, collector.Order{Act: true})
+	} else {
+		rep, err = collectFromTop(t, b, c)
+	}
 	ok(t, err)
 	if rep.Moved != 2 || rep.Emptied != 1 {
 		t.Fatalf("%+v", rep)
@@ -107,4 +111,21 @@ func TestCompacted(t *testing.T) {
 		eq(t, p+" on a new machine", n.mustGet(p) == s, true)
 	}
 	eq(t, "events", len(m.events), 0)
+}
+
+// collectFromTop runs a collector whose state has only what a checkpoint loads at first.
+func collectFromTop(t *testing.T, b store.Backend, c *cleaner) (*collector.Report, error) {
+	st := checkpoint.Store{Backend: b, Space: "s"}
+	ns, err := checkpoint.Open(bg, checkpoint.Config{Store: st, Dir: t.TempDir(), Host: "c"})
+	ok(t, err)
+	defer ns.Close()
+	l, err := metalog.Open(bg, metalog.Config{Backend: b, Space: "s", State: ns})
+	ok(t, err)
+	defer l.Close(bg)
+	col, err := collector.Open(collector.Options{
+		Store: st, Log: l, State: ns, File: filepath.Join(t.TempDir(), "collector.json"), Generation: "1",
+		Checkpoint: func(context.Context) error { c.checkpoint(); return nil },
+	})
+	ok(t, err)
+	return col.Run(bg, collector.Order{Act: true})
 }
