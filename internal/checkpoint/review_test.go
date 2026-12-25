@@ -150,14 +150,14 @@ type sleeper struct {
 	flaky
 	mu    sync.RWMutex
 	at    int64
-	segs  int // if not 0: right after this many segments were read, not at a number
+	segs  int // with at 0: right after this many segments were read
 	fn    func()
 	slept bool
 }
 
 func (s *sleeper) install() {
 	s.before = func(n int64, op, key string) error {
-		if n == s.at && s.segs == 0 {
+		if n == s.at {
 			s.mu.Lock()
 			s.slept = true
 			s.fn()
