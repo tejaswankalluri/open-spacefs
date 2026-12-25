@@ -621,6 +621,15 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   (B14, B16, B19, B20: second copies, a file in the wrong folder, a lost change). Each is fixed
   for itself; this closes the kind. Must also cover a copy taken while the drive is in use, and
   must not lose what is only in the copy. Input: the report of T6-09.
+  Also open there: an editor saves twice while offline over a file that is in the log already, and
+  the number of the first save is taken. Then the first save gets the name and the newest one
+  lands beside it as a conflict copy, with an event (`TestReplacedNumberTaken`). If this task
+  doesn't cover that, the whole chain has to go into one transaction.
+- [ ] T6-D32 `Rename.resolve` in `internal/metalog`: a target that is not a file must never match a
+  `ReplaceSeen` other than 0. Today a rename over one of our own new files whose number belongs
+  to somebody else's symlink replaces that symlink. **Before real files go on a v3 drive**: this
+  rule decides how each machine replays the log, so machines with different builds would come
+  to different trees. Needs a note in ADR-023 and a test with an old and a new log.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
