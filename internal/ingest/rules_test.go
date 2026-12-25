@@ -194,7 +194,7 @@ func TestInoIndex(t *testing.T) {
 
 		m.crash()
 		for i := range 2 {
-			r := intentRec{id: metalog.TxnID{Stream: metalog.ID{1}, N: uint64(i + 1)}, ops: second().ops}
+			r := intentRec{wal: m.mem.id, id: metalog.TxnID{Stream: metalog.ID{1}, N: uint64(i + 1)}, ops: second().ops}
 			data, err := r.encode()
 			check(t, err)
 			m.mem.onAppend = nil
@@ -204,7 +204,7 @@ func TestInoIndex(t *testing.T) {
 		m.st.freeze.Lock()
 		check(t, m.start(&gate{}))
 		synctest.Wait()
-		if n := len(m.in.open); n != 0 { // it covers nothing, so not even the first
+		if n := len(m.in.open); n != 0 { // not even the first, as nobody knows which is right
 			t.Errorf("%d transactions are open", n)
 		}
 		m.st.freeze.Unlock()

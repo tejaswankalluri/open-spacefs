@@ -33,8 +33,7 @@
 //	grouped   its transaction is stored in the WAL (an intent record), synced, and
 //	          submitted to the metadata log
 //	settled   there is an outcome. It landed, or it was refused and reported
-//	parked    it cannot be uploaded, or not even read. It stays in the WAL, see
-//	          Parked
+//	parked    it cannot be uploaded. It stays in the WAL, see Parked
 //
 // Refused content goes back to pending. The commit goroutine takes one group of
 // steps at a time through this:
@@ -66,22 +65,44 @@
 //
 // # What cannot be read
 //
-// Damage, a record of a newer build, or one that does not fit the others must not
-// keep the user from everything else that is pending. Open fails only if the WAL
-// is closed, or above its own limits (ErrSmallWAL). It isolates such a record: it
-// is reported, stays in the WAL, and is a parked step of its file. Later changes
-// of that file, and those inside if it is a new folder, wait for it. A build that
-// can read it goes on from there.
+// Damage, a record of a newer build, one that refers to another WAL, or one that
+// does not fit the others must not keep the user from everything else that is
+// pending. Open fails only if the WAL is closed, or above its own limits
+// (ErrSmallWAL). For the rest there are three rules. They rather send something
+// twice, or leave something undone, than lose or mix anything.
 //
-//   - Header.File has the id of the inode in every record about one, so it is known
-//     whom an unreadable record concerns.
-//   - An intent that cannot be read, or does not match the changes it covers, is not
-//     submitted. The changes are sent again as new ones, with new inode numbers. At
-//     worst there is a second copy. Its stream is not settled.
-//   - If a done record cannot be read, nobody knows which older records are finished.
-//     All of them are isolated.
-//   - The version of a data record is checked when the data is used, as Open does not
-//     read it.
+//  1. An inode is replayed as a whole or not at all. If one record about it
+//     cannot be used, all of its records are set aside, and those of each inode
+//     that it replaces or is replaced by, and of all that was put into it if it is
+//     a new folder. This process does nothing with them: it shows the inode as the
+//     log has it, does not add to those records, and does not finish them. It
+//     tells the user (Parked), and Flush fails. Every process decides this anew.
+//     So a build that can read all of them goes on with them, as if another
+//     machine had been offline meanwhile: content is based on the version it was
+//     made for, and becomes a conflict copy if there is a newer one.
+//  2. A change that was set aside once is late, for good. It can come after
+//     others that the user made without it. So a late rename, removal or change of
+//     attributes of an inode in the log is not carried out, only reported
+//     (Refused), and a late rename does not replace a file that is in the log.
+//     Late content is sent. Thus nothing late can remove anything.
+//  3. If something is set aside, or a commit (type 9) cannot be used, no commit that
+//     is open is submitted again. All changes up to there are sent as new ones, new
+//     files with new inode numbers. What had landed is there twice.
+//
+// Rules 2 and 3 are stored in a done record (late, sent) before anything is
+// changed or sent. If a done record itself cannot be read, nobody knows which older
+// records are finished. All inodes with a record before it are set aside, and
+// nothing before it is ever finished by this process, whatever other done records
+// say. It counts no more once a later done record does not list it, as that was
+// written by a process that could read it.
+//
+// The bytes of a data record are not read by Open. If they are damaged, the change
+// is parked when it is used, and later ones of the file wait for it.
+//
+// wal.Salvage makes a new WAL of a damaged one. There the records have other
+// numbers. So done records and commits have the ID of their WAL inside, and count
+// as unreadable in any other. Adopt translates them, and marks each inode of which
+// something may be missing with a record of type 12, which no build can read.
 //
 // # Order
 //
@@ -122,8 +143,8 @@
 //   - The done record that finishes the first attempt has the new number too, so
 //     there is no moment at which a restart could use the old one again.
 //   - No intent is stored that creates an inode which another one in the WAL
-//     creates (Ingest.creates). Should Open find two all the same, it does not
-//     submit the second.
+//     creates (Ingest.creates). Should Open find two all the same, it submits
+//     none of them, see "What cannot be read".
 //
 // The caller keeps the number it got first. The pending changes of the file, and
 // those inside a folder, are resolved through Ingest.moved when they are sent.
@@ -202,15 +223,17 @@
 //
 // The WAL identifies a record by its log ID and Seq; nothing here is kept outside
 // of the WAL, so Seq alone is enough. Every payload begins with a version byte, 1.
-// Integers are uvarints, times and only times are 8 bytes, little-endian, in
-// nanoseconds. A str is its length and bytes. A flag is one byte, 0 or 1. seqs are
+// Integers are uvarints. Only a u64 and a time are 8 bytes, little-endian; times are
+// in nanoseconds. A str is its length and bytes. A flag is one byte, 0 or 1. seqs are
 // a count and ascending numbers, each as the difference to the one before.
 //
 // Header.File is u64 id | u64 other, little-endian. id is the inode the record is
 // about, 0 for types 1, 9 and 10. other is the time of the write in types 3 and 4,
 // the id of the replaced inode in type 7, and otherwise 0. No later format may
-// change that, or an old build could not isolate its records. Header.Offset is 0
-// where nothing else is said.
+// change that, or an old build could not set its records aside: a new type about an
+// inode has the id, and an inode that must not be used without it as other. An
+// older build that finds a new type without an id reports it, keeps it, and goes
+// on. Header.Offset is 0 where nothing else is said.
 //
 //	 1 stream    16 bytes: a TxnID.Stream, stored before its first use
 //	 2 base      info: what the pending changes of an inode build on
@@ -222,8 +245,8 @@
 //	 7 rename    id | old parent | str old name | parent | str name |
 //	             str name of the parent | id of the inode that had the name, or 0
 //	 8 remove    id | parent | str name
-//	 9 intent    16 bytes stream | N | time credit | seqs of the records it
-//	             covers |
+//	 9 intent    u64 ID of the WAL | 16 bytes stream | N | time credit | seqs of the
+//	             records it covers |
 //	             count of operations, each after its u8 kind:
 //	               1 create    inode | u8 type | parent | str name | str name of the
 //	                           parent | mode | time | version | str target | content
@@ -234,11 +257,17 @@
 //	                           str name of the parent | replaced inode | its version
 //	               5 remove    inode | seen
 //	               6 add pack  16 bytes pack | size | u8 kind
-//	10 done      time credit | seqs of the older records that are still needed |
+//	10 done      u64 ID of the WAL | time credit | sent | seqs of the older records
+//	             that are still needed | seqs of those of them that are late |
 //	             count of new inode numbers, each: old | new
 //	11 next      info, that takes the place of the base from the next done record on
+//	12 lost      nothing. A change of this inode is missing. Every build has to
+//	             treat this as a record that it cannot read
 //
 //	credit   when it will be full again, 0 if it always was
+//	sent     no commit up to this Seq is submitted again, and any change up to it
+//	         may have landed
+//	late     see "What cannot be read"
 //
 //	info     id | u8 type | parent | str name | str name of the parent | mode | time |
 //	         size | inode | version | flag in log | flag [content]

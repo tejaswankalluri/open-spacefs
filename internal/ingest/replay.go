@@ -1,8 +1,11 @@
 package ingest
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -10,281 +13,574 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
-// replayer rebuilds the pending state from the WAL.
-//
-// A record that does not fit must not keep all others from the user. So it is
-// isolated: it stays in the WAL, is reported as Parked, and is a parked step of
-// its file, which the later changes of that file wait for. Nothing is ever
-// uploaded that was built without knowing all of it.
+// replayer rebuilds the pending state from the WAL. The package doc has the rules
+// for what cannot be read.
 type replayer struct {
 	g    *Ingest
-	ids  map[uint64]*node
-	txns map[uint64]*txn // by the seq of the intent
-	// barrier is the last done record that cannot be read. It is not known which of
-	// the records before it are finished and what the others build on, so all of
-	// them are isolated.
+	recs []entry // that are still needed, ascending
+	// barrier is the last done record that cannot be read.
 	barrier uint64
+	// aside are the inodes that this process leaves alone, and why. It only grows.
+	aside map[uint64]error
+	known map[uint64]bool // the inodes that recs are about
+	was   uint64          // g.sent as the done records had it
+	fresh bool            // g.late has something new
+	// void is set if an intent cannot be trusted, and why.
+	void error
+	// landed are the folders in the State whose creation is not known to have an
+	// outcome.
+	landed map[uint64]*metalog.Inode
+
+	// Of the inodes that are not set aside:
+	ids     map[uint64]*node
+	txns    []*txn
+	refused []refusal
 }
+
+// refusal is a change that is not carried out because it was set aside once.
+type refusal struct {
+	seqs []uint64 // its record, and that of the base if nothing else needs it
+	kind stepKind
+	node *node
+}
+
+// entry is a record and what was read of it.
+type entry struct {
+	wal.Record
+	id uint64 // the inode it is about, or 0
+	op any    // *info, *createRec, *attrRec, *renameRec, *removeRec or *intentRec
+}
+
+// voidIntent is the step.intent of changes that a transaction may have covered
+// that is not known any more.
+const voidIntent = math.MaxUint64
+
+var (
+	errBarrier = fmt.Errorf("%w: what says whether it is finished is lost", errRecord)
+	errTied    = fmt.Errorf("%w: it belongs to a change that cannot be read", errRecord)
+)
 
 // replay runs before any other goroutine knows g. An error means that the WAL
 // cannot be read at all at the moment.
 func (g *Ingest) replay() error {
 	g.replaying = true
 	defer func() { g.replaying = false }()
-	r := &replayer{g: g, ids: map[uint64]*node{}, txns: map[uint64]*txn{}}
-	recs, err := r.unfinished()
-	if err != nil {
+	r := &replayer{g: g, aside: map[uint64]error{}, known: map[uint64]bool{}}
+	if err := r.outcomes(); err != nil {
+		return err
+	}
+	if err := r.read(); err != nil {
+		return err
+	}
+	if err := r.look(); err != nil {
 		return err
 	}
 
-	// What pending changes are based on, and the transactions that may have landed.
-	covers := map[uint64]uint64{}
-	var order []*txn
-	lost := map[uint64]wal.Record{} // the last base of an inode, if unreadable
-	why := map[uint64]error{}
-	guess := false
-	creates := map[uint64]bool{}
-	for _, rec := range recs {
-		switch rec.Type {
-		case recCreate:
-			id, _ := parseDataHeader(rec.Header)
-			creates[id] = true
-			continue
-		case recBase, recNext, recIntent, recStream:
-		default:
-			continue
-		}
-		b, err := g.cfg.WAL.Read(rec.Location)
-		if errors.Is(err, wal.ErrClosed) {
-			return err
-		}
-		switch rec.Type {
-		case recBase, recNext:
-			var n info
-			id, _ := parseDataHeader(rec.Header)
-			if creates[id] {
-				// The process ended when the inode had landed, but not yet the done record
-				// that would say so. It is known from the beginning.
-				g.finish(rec.Seq)
-				continue
-			}
-			if err == nil {
-				if n, err = decodeBase(b); err == nil && n.id != id {
-					err = fmt.Errorf("%w: base of inode %d for %d", errRecord, n.id, id)
-				}
-			}
-			if err == nil && rec.Seq < r.barrier {
-				err = errBarrier
-			}
-			if old, ok := lost[id]; ok {
-				g.finish(old.Seq) // this one replaces it
-				delete(lost, id)
-			}
-			if err != nil {
-				lost[id], why[id] = rec, err
-				continue
-			}
-			x := r.ids[id]
-			if x == nil {
-				x = &node{}
-				r.ids[id] = x
-			}
-			x.base = n
-			x.refresh()
-			g.setIntro(x, rec.Seq)
-		case recIntent:
-			var i intentRec
-			if err == nil {
-				i, err = decodeIntent(b)
-			}
-			if err != nil {
-				// What it covers may have landed, or not. It is sent again as new changes,
-				// with new inode numbers.
-				guess = true
-				r.report(rec, "commit", 0, err)
-				continue
-			}
-			g.credit.restore(i.credit, time.Now())
-			t := &txn{id: i.id, seq: rec.Seq, ops: i.ops, resubmit: true}
-			// It may have been submitted, so its numbers are taken.
-			if err := g.holdCreates(i.id, i.ops, rec.Seq); err != nil {
-				r.report(rec, "commit", 0, err)
-				t.err = err
-			}
-			r.txns[rec.Seq], order = t, append(order, t)
-			for _, seq := range i.covers {
-				covers[seq] = rec.Seq
-			}
-		case recStream:
-			var id metalog.ID
-			if err == nil {
-				id, err = decodeStream(b)
-			}
-			if err != nil {
-				r.report(rec, stepUnread.String(), 0, err)
-				continue
-			}
-			g.old = append(g.old, oldStream{id: id, seq: rec.Seq, next: lastN})
+	// What does not fit shows only when it is applied. Then all begins again
+	// without it.
+	finished, moved, callers := slices.Clone(g.finished), maps.Clone(g.moved), maps.Clone(g.callers)
+	for {
+		g.reset()
+		g.finished, g.moved, g.callers = slices.Clone(finished), maps.Clone(moved), maps.Clone(callers)
+		r.spread()
+		r.decide()
+		n, void := len(r.aside), r.void
+		r.apply()
+		if len(r.aside) == n && r.void == void {
+			break
 		}
 	}
-	for id, rec := range lost {
-		r.ids[id] = nil
-		r.isolate(rec, id, why[id])
-	}
-
-	for _, rec := range recs {
-		g.replayIntent = covers[rec.Seq]
-		id, _ := parseDataHeader(rec.Header)
-		err := r.op(rec, id)
-		if errors.Is(err, wal.ErrClosed) {
-			return err
-		}
-		if err != nil {
-			r.isolate(rec, id, err)
-		}
-	}
-	g.replayIntent = 0
-
-	for _, s := range g.steps {
-		if t := r.txns[s.intent]; t != nil && s.state != stepSettled {
-			t.steps = append(t.steps, s)
-		}
-	}
-	for _, t := range order {
-		if t.err != nil || !t.fits() {
-			r.abandon(t)
-			continue
-		}
-		g.open = append(g.open, t)
-		for _, s := range t.steps {
-			if s.w != nil {
-				s.w.frozen = true
-			}
-			if s.kind == stepCreate {
-				g.setIno(s.node, t.ops[0].(*metalog.Create).Inode.Ino, true)
-				s.node.spent = true
-			}
-		}
-	}
-	if guess {
-		for i := range g.old {
-			g.old[i].next = 1
-		}
-	}
-	for _, n := range r.ids {
-		g.forget(n) // unless it has steps
-	}
-	for _, s := range g.steps {
-		if s.state == stepSettled {
-			continue
-		}
-		if guess && s.kind == stepCreate {
-			s.node.spent = true
-		}
-		// Of two nodes of one file the newer one counts, the other is about to end.
-		if !s.node.unknown {
-			g.nodes[s.node.base.logIno] = s.node
-		}
-	}
-	if g.pending == 0 {
+	r.open()
+	r.report()
+	if g.pending == 0 && len(r.aside) == 0 && r.barrier == 0 {
 		clear(g.moved)
 		clear(g.callers)
 	}
 	return nil
 }
 
-var errBarrier = fmt.Errorf("%w: a later one that says whether it is finished is lost", errRecord)
-
-// unfinished returns the records that are still needed. The last done record says
-// which. That matters after a power loss, which can bring back released records.
-// Older done records are finished themselves, unless one could not be read before
-// and now can; what they say is true for good.
-func (r *replayer) unfinished() ([]wal.Record, error) {
+// outcomes reads the done records and finds the records that are still needed.
+// The last done record says which. That matters after a power loss, which can
+// bring back released records. An older one that it says is finished was taken
+// over into it. Others are from before one that some process could not read, and
+// count too.
+func (r *replayer) outcomes() error {
 	g := r.g
-	recs := g.cfg.WAL.Live()
 	type done struct {
 		doneRec
 		seq uint64
 	}
 	var dones []done
+	finished := func(seq uint64) bool {
+		return slices.ContainsFunc(dones, func(d done) bool { return seq < d.seq && !d.isLive(seq) })
+	}
+	recs := g.cfg.WAL.Live()
 	for _, rec := range slices.Backward(recs) {
 		g.opened = max(g.opened, rec.Seq)
-		if rec.Type != recDone {
+		if rec.Type != recDone || finished(rec.Seq) {
 			continue
 		}
 		var d doneRec
 		b, err := g.cfg.WAL.Read(rec.Location)
 		if errors.Is(err, wal.ErrClosed) {
-			return nil, err
+			return err
 		}
 		if err == nil {
 			d, err = decodeDone(b)
 		}
+		if err == nil {
+			err = g.isOurs(d.wal)
+		}
 		if err != nil {
-			r.barrier = max(r.barrier, rec.Seq)
-			r.report(rec, stepUnread.String(), 0, err)
+			if r.barrier == 0 {
+				r.barrier = rec.Seq
+			}
+			r.note(rec, err)
 			continue
 		}
-		if g.lastDone == 0 {
-			g.lastDone = rec.Seq
-			g.credit.restore(d.credit, time.Now())
-			for _, m := range d.moved {
+		dones = append(dones, done{d, rec.Seq})
+		r.was = max(r.was, d.sent)
+		for _, seq := range d.late {
+			g.late[seq] = struct{}{}
+		}
+		g.credit.restore(d.credit, time.Now())
+		for _, m := range d.moved {
+			if _, ok := g.moved[m.from]; !ok { // or else a newer one knows better
 				g.moved[m.from], g.callers[m.to] = m.to, m.from
 			}
 		}
-		dones = append(dones, done{d, rec.Seq})
-	}
-	var live []wal.Record
-	for _, rec := range recs {
-		g.live = append(g.live, rec.Seq)
-		finished := slices.ContainsFunc(dones, func(d done) bool { return rec.Seq < d.seq && !d.isLive(rec.Seq) })
-		switch {
-		case finished, rec.Type == recNext && rec.Seq > max(g.lastDone, r.barrier): // the done record it was for is missing
-			g.finish(rec.Seq)
-		case rec.Type == recDone:
-			if rec.Seq != g.lastDone && slices.ContainsFunc(dones, func(d done) bool { return d.seq == rec.Seq }) {
-				g.finish(rec.Seq)
-			}
-		default:
-			live = append(live, rec)
+		if g.lastDone == 0 && rec.Seq > r.barrier {
+			g.lastDone = rec.Seq
 		}
 	}
-	return live, nil
+	for _, rec := range recs {
+		g.live = append(g.live, rec.Seq)
+		id, _ := parseIDs(rec.Header)
+		switch {
+		case rec.Seq <= r.barrier:
+			// Nothing of this is finished here, not even what another done record says
+			// is: it was so already for whoever can read this one.
+			if id != 0 {
+				r.aside[id] = errBarrier
+			}
+		case finished(rec.Seq),
+			rec.Type == recNext && rec.Seq > g.lastDone: // the done record it was for is missing
+			g.finish(rec.Seq)
+			continue
+		case rec.Type == recDone:
+			if rec.Seq != g.lastDone {
+				g.finish(rec.Seq)
+			}
+			continue
+		}
+		r.recs = append(r.recs, entry{Record: rec, id: id})
+		r.known[id] = true
+	}
+	return nil
 }
 
-// report tells the user about a record that is kept but not used.
-func (r *replayer) report(rec wal.Record, op string, id uint64, err error) {
+// isOurs refuses what refers to records of another WAL.
+func (g *Ingest) isOurs(id uint64) error {
+	if id != g.cfg.WAL.ID() {
+		return fmt.Errorf("%w: made for write log %x, this is %x", errRecord, id, g.cfg.WAL.ID())
+	}
+	return nil
+}
+
+// read decodes all records but those of data, and sets aside the inodes of which
+// one cannot be used.
+func (r *replayer) read() error {
+	g := r.g
+	created, based := map[uint64]bool{}, map[uint64]int{}
+	for i := range r.recs {
+		e := &r.recs[i]
+		if e.Type == recCreate && created[e.id] {
+			r.setAside(e.id, fmt.Errorf("%w: inode %d is created twice", errRecord, e.id))
+		}
+		created[e.id] = created[e.id] || e.Type == recCreate
+	}
+	for i := range r.recs {
+		e := &r.recs[i]
+		if e.Seq <= r.barrier {
+			continue
+		}
+		switch e.Type {
+		case recBase, recNext:
+			if created[e.id] {
+				// The process ended when the inode had landed, but not yet the done record
+				// that would say so. It is known from the beginning.
+				continue
+			}
+			based[e.id] = i
+		case recData:
+			if e.Length < 1 || e.Header.Offset < 0 || e.Header.Offset > MaxFileSize-e.Length {
+				r.setAside(e.id, errRecord)
+			}
+			continue // that would be too much; build and ReadAt check it
+		}
+		b, err := g.cfg.WAL.Read(e.Location)
+		if errors.Is(err, wal.ErrClosed) {
+			return err
+		}
+		if err == nil {
+			err = r.decode(e, b)
+		}
+		switch {
+		case err == nil:
+		case e.Type == recIntent:
+			r.void = err
+		case e.id == 0: // for a newer build
+			r.note(e.Record, err)
+		default:
+			r.setAside(e.id, err)
+		}
+	}
+	for _, e := range r.recs {
+		if _, ok := based[e.id]; e.id != 0 && !ok && !created[e.id] {
+			r.setAside(e.id, fmt.Errorf("%w: nothing is known about inode %d", errRecord, e.id))
+		}
+	}
+	return nil
+}
+
+// look finds the new folders that are in the State. An inode number is used for one
+// transaction only, so they have landed.
+func (r *replayer) look() error {
+	r.landed = map[uint64]*metalog.Inode{}
+	return r.g.cfg.State.View(r.g.ctx, func(v metalog.View) error {
+		for _, e := range r.recs {
+			if op, ok := e.op.(*createRec); ok && op.typ == metalog.TypeDir {
+				if i, err := r.g.follow(v, r.g.logIno(e.id)); err != nil && !errors.Is(err, metalog.ErrNotLoaded) {
+					return err
+				} else if i != nil {
+					r.landed[e.id] = i
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (r *replayer) decode(e *entry, b []byte) error {
+	g := r.g
+	id := e.id
+	var err error
+	switch e.Type {
+	case recStream:
+		var s metalog.ID
+		if s, err = decodeStream(b); err == nil {
+			g.old = append(g.old, oldStream{id: s, seq: e.Seq})
+		}
+	case recIntent:
+		var x intentRec
+		if x, err = decodeIntent(b); err == nil {
+			if err = g.isOurs(x.wal); err == nil {
+				g.credit.restore(x.credit, time.Now())
+			}
+		}
+		e.op = &x
+	case recBase, recNext:
+		var x info
+		x, err = decodeBase(b)
+		e.op, id = &x, x.id
+	case recCreate:
+		var x createRec
+		x, err = decodeCreate(b)
+		e.op, id = &x, x.id
+	case recAttr:
+		var x attrRec
+		x, err = decodeAttr(b)
+		e.op, id = &x, x.id
+	case recRename:
+		var x renameRec
+		x, err = decodeRename(b)
+		e.op, id = &x, x.id
+	case recRemove:
+		var x removeRec
+		x, err = decodeRemove(b)
+		e.op, id = &x, x.id
+	case recTruncate:
+		if err = dataVersion(b); err == nil && (len(b) != 1 || e.Header.Offset < 0 || e.Header.Offset > MaxFileSize) {
+			err = errRecord
+		}
+	default:
+		err = fmt.Errorf("%w: unknown type", errRecord)
+	}
+	if err == nil && id != e.id {
+		err = fmt.Errorf("%w: change of inode %d for %d", errRecord, id, e.id)
+	}
+	return err
+}
+
+func (r *replayer) setAside(id uint64, err error) {
+	if r.aside[id] == nil {
+		r.aside[id] = err
+	}
+}
+
+// spread sets aside all that belongs to what is: both inodes of a rename that
+// replaces one, and what was put into a new folder.
+func (r *replayer) spread() {
+	g := r.g
+	for more := true; more; {
+		more = false
+		folders := map[uint64]bool{} // by their numbers in the log
+		for _, e := range r.recs {
+			if e.Type == recCreate && r.aside[e.id] != nil {
+				folders[g.logIno(e.id)] = true
+			}
+		}
+		for _, e := range r.recs {
+			if e.id == 0 {
+				continue
+			}
+			bad := r.aside[e.id] != nil
+			var into uint64
+			switch op := e.op.(type) {
+			case *createRec:
+				into = op.parent
+			case *renameRec:
+				into = op.parent
+			}
+			_, other := parseIDs(e.Header)
+			if e.Type == recData || e.Type == recTruncate {
+				other = 0 // it is a time
+			}
+			if !bad && (other != 0 && r.aside[other] != nil || into != 0 && folders[g.logIno(into)]) {
+				r.aside[e.id], bad, more = errTied, true, true
+				if e.Type == recCreate {
+					folders[g.logIno(e.id)] = true
+				}
+			}
+			if bad && other != 0 && r.aside[other] == nil && r.known[other] {
+				r.aside[other], more = errTied, true
+			}
+		}
+	}
+}
+
+// decide notes for good what this process does not know. If it is something new,
+// no transaction is submitted again that a process before has left open: they
+// build on each other, and it is not known which changes the lost one covered, or
+// what a later process would make of those that were set aside.
+func (r *replayer) decide() {
+	g := r.g
+	fresh := r.fresh || r.void != nil || r.barrier > r.was
+	for _, e := range r.recs {
+		if r.aside[e.id] == nil || e.id == 0 {
+			continue
+		}
+		fresh = fresh || e.Seq > r.was
+		switch e.Type {
+		case recBase, recNext, recCreate, recData, recTruncate:
+		default:
+			if _, ok := g.late[e.Seq]; !ok {
+				g.late[e.Seq], r.fresh = struct{}{}, true
+			}
+		}
+	}
+	fresh = fresh || r.fresh
+	if g.sent = r.was; fresh {
+		g.sent, g.unsaved = g.opened, true
+	}
+}
+
+// apply makes the pending state of all that is not set aside. If it finds more to
+// set aside, or an intent that does not fit, the result is of no use.
+func (r *replayer) apply() {
+	g := r.g
+	r.ids, r.txns, r.refused = map[uint64]*node{}, nil, nil
+	at := func(seq uint64) *entry {
+		i, ok := slices.BinarySearchFunc(r.recs, seq, func(e entry, seq uint64) int { return cmp.Compare(e.Seq, seq) })
+		if !ok {
+			return nil
+		}
+		return &r.recs[i]
+	}
+	covers := map[uint64]uint64{}
+	for _, e := range r.recs {
+		if e.Type != recIntent || e.Seq <= r.barrier {
+			continue
+		}
+		if e.Seq <= g.sent {
+			g.finish(e.Seq)
+			continue
+		}
+		i := e.op.(*intentRec)
+		t := &txn{id: i.id, seq: e.Seq, ops: i.ops, resubmit: true}
+		for _, seq := range i.covers {
+			c := at(seq)
+			if c == nil {
+				r.void = fmt.Errorf("%w: transaction of a change that is not there", errRecord)
+				return
+			}
+			covers[seq] = e.Seq
+		}
+		// It may have been submitted, so its numbers are taken.
+		if err := g.holdCreates(i.id, i.ops, e.Seq); err != nil {
+			r.void = fmt.Errorf("%w: %w", errRecord, err)
+			return
+		}
+		r.txns = append(r.txns, t)
+	}
+
+	// What the changes are based on: the last base of each inode.
+	based := map[uint64]uint64{}
+	for _, e := range r.recs {
+		if r.aside[e.id] != nil {
+			continue
+		}
+		switch e.Type {
+		case recCreate:
+			based[e.id] = 0
+		case recBase, recNext:
+			if seq, ok := based[e.id]; ok && seq == 0 {
+				g.finish(e.Seq) // see read
+				continue
+			}
+			x := r.ids[e.id]
+			if x == nil {
+				x = &node{}
+				r.ids[e.id] = x
+			}
+			x.base = *e.op.(*info)
+			x.refresh()
+			g.setIntro(x, e.Seq)
+			if e.Type == recBase {
+				based[e.id] = e.Seq
+			}
+		}
+	}
+	for _, e := range r.recs {
+		if e.id == 0 || r.aside[e.id] != nil {
+			continue
+		}
+		g.replayIntent = covers[e.Seq]
+		if g.replayIntent == 0 && e.Seq <= g.sent {
+			g.replayIntent = voidIntent
+			if (e.Type == recData || e.Type == recTruncate) && e.Seq < based[e.id] {
+				// A base in the middle is stored with the first write after all others had
+				// their outcome, so it has this one. To write it again on top of that would
+				// make a content that never was.
+				g.finish(e.Seq)
+				continue
+			}
+		}
+		if err := r.op(e); err != nil {
+			r.setAside(e.id, err)
+		}
+	}
+	g.replayIntent = 0
+
+	txns := map[uint64]*txn{}
+	for _, t := range r.txns {
+		txns[t.seq] = t
+	}
+	for _, s := range g.steps {
+		if t := txns[s.intent]; t != nil && s.state != stepSettled {
+			t.steps = append(t.steps, s)
+		}
+	}
+	for _, t := range r.txns {
+		if !t.fits() {
+			r.void = fmt.Errorf("%w: transaction that does not fit its changes", errRecord)
+			return
+		}
+	}
+}
+
+// open puts the result of apply to use.
+func (r *replayer) open() {
+	g := r.g
+	for _, t := range r.txns {
+		g.open = append(g.open, t)
+		for _, s := range t.steps {
+			if s.w != nil {
+				s.w.frozen = true
+			}
+			if s.kind == stepCreate {
+				g.setIno(s.node, t.ops[0].(*metalog.Create).Inode.Ino, s.node.base.typ == metalog.TypeDir) // see below
+				s.node.spent = true
+			}
+		}
+	}
+	for _, s := range g.steps {
+		if s.intent == voidIntent && s.state != stepSettled {
+			// It may have landed all the same. At worst there is a second copy.
+			s.state, s.intent = stepPending, 0
+			if s.kind == stepCreate {
+				s.node.spent = true
+				if s.node.base.typ != metalog.TypeDir {
+					// The first copy, if there is one, is a file of its own, so the numbers
+					// must not be the same for the caller. Those of folders are, because
+					// the changes inside have the old one.
+					s.node.spent = false
+					g.setIno(s.node, metalog.NewIno(), false)
+				}
+			}
+			if s.w != nil {
+				s.w.frozen = true
+			}
+		}
+	}
+	for i := range slices.Backward(r.refused) {
+		if x := &r.refused[i]; len(x.node.steps) == 0 && x.node.intro != 0 {
+			x.seqs = append(x.seqs, x.node.intro) // the last one needs it until it is reported
+			x.node.intro = 0
+		}
+	}
+	for _, n := range r.ids {
+		g.forget(n) // unless it has steps
+	}
+	for _, s := range g.steps {
+		// Of two nodes of one file the newer one counts, the other is about to end.
+		if s.state != stepSettled {
+			g.nodes[s.node.base.logIno] = s.node
+		}
+	}
+}
+
+// report tells the user what was set aside, once for each inode.
+func (r *replayer) report() {
+	g := r.g
+	if r.void != nil {
+		g.lastErr = r.void
+		g.tell(Event{Kind: Parked, Op: "commit", Err: r.void})
+	}
+	for _, x := range r.refused {
+		g.notices = append(g.notices, notice{g.event(Refused, &step{kind: x.kind, node: x.node}, errLate), x.seqs})
+	}
+	told := map[uint64]bool{}
+	for _, e := range r.recs {
+		err := r.aside[e.id]
+		if e.id == 0 || err == nil || told[e.id] {
+			continue
+		}
+		told[e.id] = true
+		ev := Event{Kind: Parked, Op: "unreadable", Ino: e.id, NewIno: e.id, Err: err}
+		switch op := e.op.(type) {
+		case *info:
+			ev.Ino = g.callerIno(op.logIno)
+			ev.NewIno, ev.Parent, ev.Name = ev.Ino, g.callerIno(op.parent), op.name
+		case *createRec:
+			ev.Parent, ev.Name = g.callerIno(op.parent), op.name
+		}
+		g.lastErr = err
+		g.tell(ev)
+	}
+	if g.aside = len(told); g.aside > 0 {
+		g.asideErr = fmt.Errorf("ingest: changes of %d files are set aside: %w", g.aside, g.lastErr)
+	}
+}
+
+// note reports a record that is about no inode.
+func (r *replayer) note(rec wal.Record, err error) {
 	err = fmt.Errorf("record %d of type %d: %w", rec.Seq, rec.Type, err)
 	r.g.lastErr = err
-	r.g.notices = append(r.g.notices, Event{Kind: Parked, Op: op, Ino: id, NewIno: id, Err: err})
+	r.g.tell(Event{Kind: Parked, Op: "unreadable", Err: err})
 }
 
-// isolate makes a parked step of a record that cannot be used.
-func (r *replayer) isolate(rec wal.Record, id uint64, err error) {
-	g := r.g
-	if id == 0 { // not about an inode, or by a build that does not follow the rules
-		r.report(rec, stepUnread.String(), 0, err)
-		return
-	}
-	n := r.ids[id]
-	if n == nil || n.dead {
-		n = &node{unknown: true, base: info{id: id, typ: metalog.TypeFile, logIno: id}}
-		n.refresh()
-		r.ids[id] = n
-	}
-	if !slices.ContainsFunc(n.steps, func(s *step) bool { return s.kind == stepUnread }) {
-		r.report(rec, stepUnread.String(), g.callerIno(n.base.logIno), err)
-	}
-	s := &step{kind: stepUnread, node: n, seqs: []uint64{rec.Seq}}
-	g.addStep(s)
-	g.parkLocked(s, err)
-	if n.unknown && rec.Type == recCreate { // what is inside, if it is a folder, waits too
-		g.dirs[id] = &dirUse{maker: s, users: map[*step]struct{}{}}
-	}
-}
-
-// fits reports whether the operations of t are the changes it covers. If not, a
-// change it covers is isolated.
+// fits reports whether the operations of t are the changes it covers.
 func (t *txn) fits() bool {
 	if len(t.steps) == 0 {
 		return !slices.ContainsFunc(t.ops, func(op metalog.Op) bool { _, ok := op.(*metalog.AddPack); return !ok })
@@ -314,117 +610,68 @@ func (t *txn) fits() bool {
 	return true
 }
 
-// abandon does not submit t again, although it may have landed. What it covers is
-// sent as new changes, at worst as a second copy.
-func (r *replayer) abandon(t *txn) {
-	keep := false
-	for _, s := range t.steps {
-		s.intent = 0
-		if s.kind == stepUnread {
-			keep = true
-			continue
-		}
-		s.state = stepPending
-		if s.kind == stepCreate {
-			s.node.spent = true
-		}
-		if s.w != nil {
-			s.w.frozen = true
-		}
-	}
-	// If the record can be read one day, this says that its number was used.
-	if !keep {
-		r.g.finish(t.seq)
-		return
-	}
-	for i := range r.g.old {
-		if o := &r.g.old[i]; o.id == t.id.Stream {
-			o.next = min(o.next, t.id.N)
-		}
-	}
-}
+// errLate is why a rename, removal or change of attributes is only reported.
+var errLate = errors.New("ingest: not carried out, because it was set aside for a while and the file may have been used since")
 
 // op applies the record of one change.
-func (r *replayer) op(rec wal.Record, id uint64) error {
+//
+// One that was set aside once is late. Meanwhile the user has seen the inode
+// without it, and may have gone on. The version of a file tells the log only
+// about its content. So of an inode that is in the log, a late rename, removal or
+// change of attributes is not carried out, only reported, and a late rename does
+// not replace such a file. Then nothing late can remove anything. An inode that
+// was never in the log has not been seen meanwhile.
+func (r *replayer) op(e entry) error {
 	g := r.g
-	switch rec.Type {
-	case recStream, recBase, recNext, recIntent:
+	n := r.ids[e.id]
+	switch op := e.op.(type) {
+	case *info:
 		return nil
-	case recData, recTruncate, recCreate, recAttr, recRename, recRemove:
-	default:
-		return fmt.Errorf("%w: unknown type", errRecord)
-	}
-	if rec.Seq < r.barrier {
-		return errBarrier
-	}
-	var b []byte
-	var err error
-	if rec.Type != recData { // that would be too much; build and ReadAt check it
-		if b, err = g.cfg.WAL.Read(rec.Location); err != nil {
-			return err
+	case *createRec:
+		if i := r.landed[e.id]; i != nil && g.replayIntent == voidIntent {
+			// A second one would hide this one, as both have the same number here.
+			n = &node{base: infoOf(i), intro: e.Seq}
+			n.base.id, n.base.logIno, n.base.parentName = e.id, g.logIno(e.id), op.parentName
+			g.setIno(n, i.Ino, true)
+			n.refresh()
+			g.changedBase(n)
+			r.ids[e.id] = n
+			return nil
 		}
-	}
-	n := r.ids[id]
-	if rec.Type != recCreate && (n == nil || n.dead || n.unknown) {
-		return fmt.Errorf("%w: nothing is known about inode %d", errRecord, id)
-	}
-	same := func(got uint64) error {
-		if got != id {
-			return fmt.Errorf("%w: change of inode %d for %d", errRecord, got, id)
-		}
+		r.ids[e.id] = g.applyCreate(op, e.Seq)
 		return nil
 	}
-	switch rec.Type {
-	case recCreate:
-		c, err := decodeCreate(b)
-		if err = errors.Join(err, same(c.id)); err != nil {
-			return err
-		}
-		if n != nil {
-			return fmt.Errorf("%w: inode %d is known already", errRecord, id)
-		}
-		r.ids[id] = g.applyCreate(&c, rec.Seq)
-	case recData:
-		_, mtime := parseDataHeader(rec.Header)
-		if rec.Length < 1 || rec.Header.Offset < 0 || rec.Header.Offset > MaxFileSize-rec.Length {
-			return errRecord
-		}
-		g.applyData(n, rec.Location, rec.Header.Offset, mtime)
-	case recTruncate:
-		_, mtime := parseDataHeader(rec.Header)
-		if err := dataVersion(b); err != nil {
-			return err
-		}
-		if len(b) != 1 || rec.Header.Offset < 0 || rec.Header.Offset > MaxFileSize {
-			return errRecord
-		}
-		g.applyTruncate(n, rec.Seq, rec.Header.Offset, mtime)
-	case recAttr:
-		a, err := decodeAttr(b)
-		if err = errors.Join(err, same(a.id)); err != nil {
-			return err
-		}
-		g.applyAttr(n, &a, rec.Seq)
-	case recRename:
-		a, err := decodeRename(b)
-		if err = errors.Join(err, same(a.id)); err != nil {
-			return err
-		}
+	if n == nil || n.dead {
+		return fmt.Errorf("%w: change of inode %d, which is gone or not there yet", errRecord, e.id)
+	}
+	_, late := g.late[e.Seq]
+	if late && !n.created() {
+		kind := map[uint16]stepKind{recAttr: stepAttr, recRename: stepRename, recRemove: stepRemove}[e.Type]
+		r.refused = append(r.refused, refusal{[]uint64{e.Seq}, kind, n})
+		return nil
+	}
+	_, mtime := parseDataHeader(e.Header)
+	switch op := e.op.(type) {
+	case *attrRec:
+		g.applyAttr(n, op, e.Seq)
+	case *renameRec:
 		// The replaced file is unknown if all of it was dropped, see renameUnsent.
-		old := r.ids[a.replaced]
-		if old != nil && old.unknown {
-			return fmt.Errorf("%w: nothing is known about the replaced inode %d", errRecord, a.replaced)
-		}
-		if old != nil && old.dead {
+		old := r.ids[op.replaced]
+		if old != nil && (old.dead || late && !old.created()) {
 			old = nil
 		}
-		g.applyRename(n, old, &a, rec.Seq)
-	case recRemove:
-		a, err := decodeRemove(b)
-		if err = errors.Join(err, same(a.id)); err != nil {
-			return err
+		g.applyRename(n, old, op, e.Seq)
+	case *removeRec:
+		g.applyRemove(n, op.from, e.Seq)
+	default:
+		if n.base.typ != metalog.TypeFile {
+			return fmt.Errorf("%w: content for inode %d, which is not a file", errRecord, e.id)
 		}
-		g.applyRemove(n, a.from, rec.Seq)
+		if e.Type == recTruncate {
+			g.applyTruncate(n, e.Seq, e.Header.Offset, mtime)
+		} else {
+			g.applyData(n, e.Location, e.Header.Offset, mtime)
+		}
 	}
 	return nil
 }

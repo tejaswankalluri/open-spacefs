@@ -52,6 +52,8 @@ var (
 
 // WAL is the local write log, a *wal.Log.
 type WAL interface {
+	// ID tells one log from another, see wal.Log.ID.
+	ID() uint64
 	Append(ctx context.Context, h wal.Header, payload ...[]byte) (wal.Location, error)
 	Sync(ctx context.Context) error
 	Read(loc wal.Location) ([]byte, error)
@@ -225,9 +227,12 @@ const (
 	Refused
 	// Parked: a change with content failed for a reason that should not exist, such
 	// as damage in the WAL. It stays in the WAL and is tried again after a restart;
-	// later changes of the file wait for it. Open reports a record that this build
-	// cannot read in the same way, with "unreadable" as Op, or "commit" if it is a
-	// transaction and the changes in it are sent again, at worst as a second copy.
+	// later changes of the file wait for it.
+	//
+	// Open uses it too, with "unreadable" as Op, for each inode that it set aside
+	// because of a record that this build cannot read: the inode is as the log has
+	// it, and its changes stay in the WAL for a build that can. "commit" as Op means
+	// that the changes of a transaction are sent again, at worst as second copies.
 	Parked
 	// Delayed: the content of a file could not be made ready several times in a
 	// row, for example because a committed part of it cannot be read. Attempts go

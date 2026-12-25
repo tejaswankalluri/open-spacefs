@@ -25,6 +25,7 @@ const (
 	recIntent   = 9
 	recDone     = 10
 	recNext     = 11
+	recLost     = 12
 )
 
 // recVersion is the first byte of every payload. A new layout of the data record
@@ -92,6 +93,7 @@ type removeRec struct {
 
 // intentRec is a transaction that was or will be submitted.
 type intentRec struct {
+	wal    uint64 // the ID of the WAL that covers refers to
 	id     metalog.TxnID
 	credit int64    // see credit.state
 	covers []uint64 // the records whose changes it makes, ascending
@@ -101,8 +103,14 @@ type intentRec struct {
 // doneRec says which of all records before it are still needed. The others are
 // finished, even if a power loss brings them back.
 type doneRec struct {
-	credit int64    // see credit.state
-	live   []uint64 // ascending
+	wal    uint64 // the ID of the WAL that sent and live refer to
+	credit int64  // see credit.state
+	// sent: no transaction whose intent is up to here is submitted again, and
+	// every change up to here may have landed with one.
+	sent uint64
+	live []uint64 // ascending
+	// late are changes that were set aside once, ascending. See replayer.op.
+	late []uint64
 	// moved are inodes that others know under another number, see setIno.
 	moved []movedIno
 }
@@ -114,6 +122,7 @@ type writer struct{ b []byte }
 func newWriter() *writer       { return &writer{b: []byte{recVersion}} }
 func (w *writer) num(n uint64) { w.b = binary.AppendUvarint(w.b, n) }
 func (w *writer) time(t int64) { w.b = binary.LittleEndian.AppendUint64(w.b, uint64(t)) }
+func (w *writer) id(n uint64)  { w.b = binary.LittleEndian.AppendUint64(w.b, n) }
 func (w *writer) byte(b byte)  { w.b = append(w.b, b) }
 func (w *writer) raw(b []byte) { w.b = append(w.b, b...) }
 func (w *writer) str(s string) { w.num(uint64(len(s))); w.b = append(w.b, s...) }
@@ -201,6 +210,8 @@ func (r *reader) time() int64 {
 	return 0
 }
 
+func (r *reader) id() uint64 { return uint64(r.time()) }
+
 func (r *reader) str() string { return string(r.take(r.num())) }
 
 // count reads the length of a list whose elements take at least a byte each.
@@ -278,6 +289,10 @@ func dataVersion(b []byte) error {
 		return fmt.Errorf("%w: data in an unknown layout", errRecord)
 	}
 	return nil
+}
+
+func parseIDs(h wal.Header) (id, other uint64) {
+	return binary.LittleEndian.Uint64(h.File[:]), binary.LittleEndian.Uint64(h.File[8:])
 }
 
 func parseDataHeader(h wal.Header) (id uint64, mtime int64) {
@@ -423,6 +438,7 @@ const (
 
 func (t *intentRec) encode() ([]byte, error) {
 	w := newWriter()
+	w.id(t.wal)
 	w.raw(t.id.Stream[:])
 	w.num(t.id.N)
 	w.time(t.credit)
@@ -492,6 +508,7 @@ func (t *intentRec) encode() ([]byte, error) {
 
 func decodeIntent(b []byte) (t intentRec, err error) {
 	r := newReader(b)
+	t.wal = r.id()
 	copy(t.id.Stream[:], r.take(uint64(len(t.id.Stream))))
 	t.id.N = r.num()
 	t.credit = r.time()
@@ -541,8 +558,11 @@ func decodeIntent(b []byte) (t intentRec, err error) {
 
 func (d *doneRec) encode() []byte {
 	w := newWriter()
+	w.id(d.wal)
 	w.time(d.credit)
+	w.num(d.sent)
 	w.seqs(d.live)
+	w.seqs(d.late)
 	w.num(uint64(len(d.moved)))
 	for _, m := range d.moved {
 		w.num(m.from)
@@ -553,8 +573,8 @@ func (d *doneRec) encode() []byte {
 
 func decodeDone(b []byte) (d doneRec, err error) {
 	r := newReader(b)
-	d.credit = r.time()
-	d.live = r.seqs()
+	d.wal, d.credit, d.sent = r.id(), r.time(), r.num()
+	d.live, d.late = r.seqs(), r.seqs()
 	for range r.count() {
 		d.moved = append(d.moved, movedIno{r.num(), r.num()})
 	}

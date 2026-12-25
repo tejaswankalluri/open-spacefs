@@ -43,6 +43,7 @@ VERSION = b"\1"
 STREAM = bytes([1, 2, 3]) + bytes(13)
 PACK = bytes([9, 8, 7]) + bytes(13)
 CREDIT = 1234567890123
+WAL = u64(0xA1B2C3D4E5F60718)
 
 # metalog.AppendContent: version 1, no pages, 2 chunks. The first use of a pack
 # (number 0) is followed by its id.
@@ -76,7 +77,7 @@ record("rename", 7, about(300, 77), 0,
        uv(300) + uv(4) + s("l") + uv(2) + s("m") + s("docs") + uv(77))
 record("remove", 8, about(300), 0, uv(300) + uv(2) + s("m"))
 record("intent", 9, bytes(16), 0,
-       STREAM + uv(12) + u64(CREDIT) + seqs(3, 9, 200) + uv(7)
+       WAL + STREAM + uv(12) + u64(CREDIT) + seqs(3, 9, 200) + uv(7)
        + b"\1" + uv(300) + FILE + uv(1) + s("f") + s("top") + uv(0o600) + u64(4) + uv(8) + s("") + content
        + b"\2" + uv(300) + uv(8) + uv(9) + u64(5) + uv(1) + s("f") + s("top") + uv(0o600) + content
        + b"\3" + uv(300) + uv(9) + NO + YES + uv(0o640) + NO
@@ -84,5 +85,7 @@ record("intent", 9, bytes(16), 0,
        + b"\4" + uv(300) + uv(9) + YES + uv(2) + s("g") + s("docs") + uv(77) + uv(5)
        + b"\5" + uv(300) + uv(9)
        + b"\6" + PACK + uv(1000) + b"\1")
-record("done", 10, bytes(16), 0, u64(CREDIT) + seqs(1, 2, 500) + uv(1) + uv(300) + uv(301))
+record("done", 10, bytes(16), 0,
+       WAL + u64(CREDIT) + uv(400) + seqs(1, 2, 500) + seqs(2) + uv(1) + uv(300) + uv(301))
 record("next", 11, about(77), 0, info)
+record("lost", 12, about(77), 0, b"")

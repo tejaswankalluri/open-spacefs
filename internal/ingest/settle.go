@@ -73,10 +73,32 @@ func (g *Ingest) settle() bool {
 	for _, e := range events {
 		g.cfg.OnEvent(e)
 	}
+	if !g.store() {
+		return false
+	}
+
+	// Only now that all outcomes are stored may the log forget them.
+	for _, o := range g.oldStreams() {
+		g.cfg.Log.Settled(o.id, lastN)
+	}
+	if !stream.IsZero() {
+		g.cfg.Log.Settled(stream, next)
+	}
+	if len(refs) > 0 {
+		if err := g.cfg.Index.AddChunks(g.ctx, refs); err != nil {
+			g.cfg.Logger.Warn("ingest: chunks of a long file are not in the dedup index", "err", err)
+		}
+	}
+	return true
+}
+
+// store calls saveDone until it works. It returns false after Close. g.doneMu is
+// held.
+func (g *Ingest) store() bool {
 	for wait := backoffMin; ; wait = min(2*wait, backoffMax) {
 		err := g.saveDone()
 		if err == nil {
-			break
+			return true
 		}
 		if g.ctx.Err() != nil {
 			return false
@@ -98,20 +120,6 @@ func (g *Ingest) settle() bool {
 			return false
 		}
 	}
-
-	// Only now that all outcomes are stored may the log forget them.
-	for _, o := range g.oldStreams() {
-		g.cfg.Log.Settled(o.id, o.next)
-	}
-	if !stream.IsZero() {
-		g.cfg.Log.Settled(stream, next)
-	}
-	if len(refs) > 0 {
-		if err := g.cfg.Index.AddChunks(g.ctx, refs); err != nil {
-			g.cfg.Logger.Warn("ingest: chunks of a long file are not in the dedup index", "err", err)
-		}
-	}
-	return true
 }
 
 func (g *Ingest) oldStreams() []oldStream {
@@ -168,7 +176,7 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 			if err != nil {
 				return err
 			}
-			ended[i] = o.next == lastN && n >= lastN
+			ended[i] = n >= lastN
 		}
 		return nil
 	})
@@ -373,9 +381,24 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		n.base.content, n.base.hasContent = o.Content, true
 		n.base.ver, n.base.inLog = o.Ver, e.Ino != 0
 		n.dead = false
-		if e.Ino != 0 {
-			g.setIno(n, e.Ino, false)
+		if !n.created() {
+			if e.Ino != 0 {
+				g.setIno(n, e.Ino, false)
+			}
+			break
 		}
+		// There is no trace of the creation, as the file was deleted and this brought
+		// it back. An empty file must not take its place.
+		if e.Ino != 0 {
+			g.setIno(n, e.Ino, true)
+		}
+		c := n.steps[0]
+		n.spent = false
+		g.finish(c.seqs...)
+		for _, p := range c.places() {
+			g.took(c, p)
+		}
+		g.settled(c)
 	case *metalog.Rename:
 		if s.other != nil {
 			s.other.dead = true
@@ -430,7 +453,7 @@ func (g *Ingest) saveDone() error {
 		}
 	}
 	g.old = slices.DeleteFunc(g.old, func(o oldStream) bool { return o.ended })
-	if len(g.finished) == 0 && len(g.rebased) == 0 {
+	if len(g.finished) == 0 && len(g.rebased) == 0 && !g.unsaved {
 		g.mu.Unlock()
 		return nil
 	}
@@ -467,11 +490,16 @@ func (g *Ingest) saveDone() error {
 	for _, seq := range finished {
 		gone[seq] = struct{}{}
 	}
-	d := doneRec{credit: g.credit.state()}
+	d := doneRec{wal: g.cfg.WAL.ID(), credit: g.credit.state(), sent: g.sent}
 	for from, to := range g.moved {
 		d.moved = append(d.moved, movedIno{from, to})
 	}
 	d.live = slices.DeleteFunc(slices.Clone(g.live), func(seq uint64) bool { _, ok := gone[seq]; return ok })
+	for _, seq := range slices.Sorted(maps.Keys(g.late)) {
+		if d.isLive(seq) {
+			d.late = append(d.late, seq)
+		}
+	}
 	loc, err := g.append(wal.Header{Type: recDone}, d.encode())
 	if err != nil {
 		g.mu.Unlock()
@@ -496,6 +524,7 @@ func (g *Ingest) saveDone() error {
 		g.cfg.Logger.Warn("ingest: release records", "err", err)
 	}
 	g.mu.Lock()
+	g.unsaved = false
 	g.finished = slices.Clone(g.finished[len(finished):])
 	for ino, c := range g.creates {
 		if _, ok := gone[c.seq]; ok {
