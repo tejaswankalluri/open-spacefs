@@ -579,6 +579,16 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      clear the buffer; a write while the daemon stops is accepted; the old name is not uploaded
      again when `mv` fails here after its upload; a write in the middle of a file during an
      upload counts as an append. Not tried yet: a full disk, 90 s shutdown with large files.
+- [ ] T6-D28 Safety net in `internal/ingest` for commit records that are whole but don't fit what
+  replay has worked out. **Before real files go on a v3 drive.** Today one such record makes all
+  open commits count as unreadable, and everything is sent again (B14, B17, B18: second copies).
+  The record holds the transaction's ID, all its operations and the numbers of the write log
+  records it covers, so no format changes. Instead: only this commit is treated apart; the first
+  commit after Open sends it exactly as recorded under the same ID, which finds the old outcome
+  or lands it now, and nothing else goes before it. Landed: the changes it covers are finished.
+  Refused: they go on as new ones. A counter in Stats, a line in LastErr and the log, and tests
+  fail on any count above 0. Not covered: a file that replay has dropped with its deletion can
+  come back once; missing or damaged records; two commits that create one number.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
