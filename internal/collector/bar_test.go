@@ -240,6 +240,24 @@ func TestNotReadable(t *testing.T) {
 		t.Errorf("when it can be read: %+v", rep)
 	}
 
+	// More than a few of them can't be read, but not in a row. An empty one is no matter.
+	kinds := make([]pack.Kind, 9)
+	for i := range kinds {
+		kinds[i] = pack.KindData
+	}
+	w3, _, o, ids := unnamed(t, 85, kinds...)
+	check(t, w3.b.Put(ctx, pack.Key(testSpace, pack.ID(metalog.NewID())), strings.NewReader(""), 0))
+	slices.SortFunc(ids, func(a, b pack.ID) int { return bytes.Compare(a[:], b[:]) })
+	o.Store.Backend = &traced{Backend: w3.b, bad: func(id pack.ID) io.Reader {
+		if slices.Index(ids, id)%3 == 0 {
+			return strings.NewReader("cut")
+		}
+		return nil
+	}}
+	if rep, err := open(t, o).Run(ctx, Order{Act: true}); !errors.Is(err, io.ErrUnexpectedEOF) || rep.Barred != 6 {
+		t.Errorf("%+v, %v", rep, err)
+	}
+
 	// Another machine has taken the lease after the sweep.
 	w2, _, o, ids := unnamed(t, 84, pack.KindData)
 	o.Store.Backend = &afterRoot{Backend: w2.b, n: 4, do: func() { w2.setLease(metalog.Lease{Owner: metalog.NewID(), Epoch: 9, Expires: 1 << 60}) }}

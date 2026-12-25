@@ -298,6 +298,11 @@ func TestOneMore(t *testing.T) {
 			t.Errorf("run %d: soon %v", n, soon)
 		}
 	}
+	check(t, c0.finish(ctx, &Report{}, nil))
+	_ = c0.finish(ctx, &Report{more: true}, errWrite)
+	if c0.known().Extra {
+		t.Error("an extra sweep after an error")
+	}
 	// Who only looks gets nothing done.
 	m2 := w.join("looks")
 	c := open(t, m2.options(w.b))

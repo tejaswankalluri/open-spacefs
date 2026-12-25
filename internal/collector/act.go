@@ -85,7 +85,7 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 	}
 	derr := c.delete(ctx, p, plan, steps, rep)
 	if errors.Is(derr, errGaveUp) || ctx.Err() != nil {
-		return derr // most likely nothing works
+		return errors.Join(derr, ctx.Err()) // most likely nothing works
 	}
 	if err := c.states(ctx, p, plan, steps, rep); err != nil {
 		return errors.Join(derr, err)
@@ -236,12 +236,13 @@ func (c *Collector) bar(ctx context.Context, p *permit, plan *Plan, steps []Step
 	var adds []*metalog.AddPack
 	failed := 0
 	for _, s := range steps {
-		if s.Do != Bar {
+		if s.Do != Bar || s.Size == 0 { // the log takes no empty ones
 			continue
 		}
 		kind, kerr := c.kind(ctx, s.Pack)
 		switch {
 		case kerr == nil:
+			failed = 0
 			adds = append(adds, &metalog.AddPack{Pack: s.ID, Size: s.Size, Kind: kind})
 		case ctx.Err() != nil:
 			return ctx.Err()
