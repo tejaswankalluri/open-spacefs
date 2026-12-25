@@ -126,15 +126,15 @@ var table = []entry{
 	}, {
 		code: "no-such-change", errs: []error{ingest.ErrNoSuchChange},
 		text: `No change of "{drive}" that cannot be uploaded has this ID. The file may have been changed or uploaded since.`,
-		next: "Look at the list again: ospacefs status {drive}",
+		next: "Look at the list again: ospacefs changes list {drive}",
 	}, {
 		code: "change-tied", errs: []error{ingest.ErrTied},
 		text: `Another change of "{drive}" belongs to this one, and would be given up with it.`,
-		next: "Name both of them. If a folder has other new files in it, delete those first. See the list: ospacefs status {drive}",
+		next: "Name both of them. If a folder has other new files in it, delete those first. See the list: ospacefs changes list {drive}",
 	}, {
 		code: "not-stored", errs: []error{ingest.ErrNotStored},
 		text: "The change is given up, but this computer could not store that yet. It tries again. After a restart the change may be in the list once more.",
-		next: "Look at the list after a while: ospacefs status {drive}",
+		next: "Look at the list after a while: ospacefs changes list {drive}",
 	}, {
 		code: "change-in-use", errs: []error{ingest.ErrInUse},
 		text: "The file of this change is in use, so the change cannot be given up now.",
@@ -143,7 +143,7 @@ var table = []entry{
 		// It wraps the reason of the earlier one.
 		code: "change-waits", errs: []error{ingest.ErrWaits},
 		text: `A change in "{drive}" waits on this computer for an earlier one that cannot be uploaded.`, pending: true,
-		next: "Save the whole file once more, or keep a copy of it somewhere else. See which one: ospacefs status {drive}",
+		next: "Save the whole file once more, or keep a copy of it somewhere else. See which one: ospacefs changes list {drive}",
 	}, {
 		code: "version-deleted", errs: []error{readpath.ErrDeleted},
 		text: `This is an old version of a file of "{drive}". Its data was deleted from the bucket some time after the file was changed or deleted.`,
@@ -233,7 +233,7 @@ var table = []entry{
 	}, {
 		code: "upload-too-slow", errs: []error{ingest.ErrPacksLost},
 		text: `The upload of a large file to "{drive}" takes so long that its first parts are deleted from the bucket before the last one is there. They are uploaded again.`, pending: true,
-		next: "Keep the drive mounted, with a faster internet connection if you can. See which file: ospacefs logs {drive}",
+		next: "Keep the space mounted, with a faster internet connection if you can. See which file: ospacefs logs {drive}",
 	}, {
 		// It wraps the reason, which nearly always has an entry above.
 		code: "upload-stopped", errs: []error{ingest.ErrStopped},

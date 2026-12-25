@@ -38,6 +38,9 @@ func (e *ExitError) Error() string {
 
 func (e *ExitError) Unwrap() error { return e.Err }
 
+// errSaid ends a command with ExitRuntime if its output says all, also for --json.
+var errSaid = &ExitError{Code: ExitRuntime}
+
 func exitf(code int, format string, args ...any) error {
 	return &ExitError{Code: code, Err: fmt.Errorf(format, args...)}
 }
@@ -65,6 +68,7 @@ type Root struct {
 	Create  CreateCmd  `cmd:"" help:"Make a space of the new format"`
 	Sync    SyncCmd    `cmd:"" help:"Wait until everything is uploaded"`
 	Cleanup CleanupCmd `cmd:"" help:"Show what a space takes in the bucket, and delete what is left over if you want"`
+	Changes ChangesCmd `cmd:"" help:"Changes that cannot be uploaded: show them, save copies, or give them up"`
 	Forget  ForgetCmd  `cmd:"" help:"Remove what this computer knows about a space"`
 
 	Version VersionCmd `cmd:"" help:"Print version"`
@@ -107,7 +111,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	ctx := &Context{Globals: &root.Globals, Stdin: os.Stdin, Stdout: stdout, Stderr: stderr}
 	if err := kctx.Run(ctx); err != nil {
 		var said *messages.Error
-		if ctx.JSON {
+		if ctx.JSON && !errors.Is(err, errSaid) {
 			m := messages.Message{Code: "failed", Text: err.Error()}
 			if errors.As(err, &said) {
 				m = said.Message

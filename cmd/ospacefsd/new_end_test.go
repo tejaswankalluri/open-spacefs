@@ -616,8 +616,9 @@ func TestV3Socket(t *testing.T) {
 	for request, want := range map[string]string{
 		`{"call":"stop","gently":true}`:  "other-version",
 		`{"call":"dance"}`:               "other-version",
-		`{"call":"changes"}`:             "not-yet",
-		`{"call":"discard","id":"1"}`:    "not-yet",
+		`{"call":"changes"}`:             `"result":[]`,
+		`{"call":"discard","ids":["1"]}`: "no-such-change",
+		`{"call":"discard","id":"1"}`:    "other-version",
 		`{"call":"status"}`:              `"end":true`,
 		`{"call":"sync","wait":1000000}`: `"end":true`,
 	} {

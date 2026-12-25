@@ -104,7 +104,7 @@ func needs(s drive.Status, about messages.About) (out []messages.Message) {
 		if i == 20 {
 			break
 		}
-		out = append(out, messages.CannotUpload(p.Path, p.Err))
+		out = append(out, messages.CannotUpload(about.Drive, p.Path, p.Err))
 	}
 	return out
 }
