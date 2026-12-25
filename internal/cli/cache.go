@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 )
 
 // CacheCmd groups cache management commands.
@@ -76,25 +78,29 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	if err := sanitizeSpace(c.Space); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}
-	e, err := daemonctl.LoadEntry(c.Space)
-	if err != nil { // there may be a daemon, with files that are not uploaded
-		return err
-	}
-	if e != nil && e.Running() {
-		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
-	}
 	cfg, err := loadEffective(ctx)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Join(cfg.Cache.Dir, "spaces", c.Space)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("clear cache %s: %w", dir, err)
+	mounted, err := daemonctl.WhileUnmounted(context.Background(), c.Space, func() error {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("clear cache %s: %w", dir, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if mounted {
+		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
 	}
 	// What may be the only copy of a file stays.
 	sayUnsaved(ctx, c.Space)
 	staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
-	if left, _ := os.ReadDir(staging); len(left) > 0 {
+	if aside, _ := pipeline.Aside(cfg.Cache.Dir, c.Space); aside > 0 {
+		// sayUnsaved has said that
+	} else if left, _ := os.ReadDir(staging); len(left) > 0 {
 		fmt.Fprintf(ctx.Stderr, "%s  changes of a daemon that did not end properly are kept: %s\n", c.Space, staging)
 	}
 

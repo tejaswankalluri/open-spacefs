@@ -8,6 +8,8 @@ import (
 	"os"
 
 	"github.com/alecthomas/kong"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
 // Exit codes (ADR-018).
@@ -57,6 +59,11 @@ type Root struct {
 	Logs    LogsCmd    `cmd:"" help:"Tail daemon logs"`
 	Status  StatusCmd  `cmd:"" help:"Mounted spaces and cache stats"`
 	Cache   CacheCmd   `cmd:"" help:"Cache clear / stats"`
+	// Hidden until the daemon can mount drives of the new format.
+	Create CreateCmd `cmd:"" hidden:"" help:"Make a drive of the new format"`
+	Sync   SyncCmd   `cmd:"" hidden:"" help:"Wait until everything is uploaded"`
+	Forget ForgetCmd `cmd:"" hidden:"" help:"Remove what this computer knows about a drive"`
+
 	Version VersionCmd `cmd:"" help:"Print version"`
 }
 
@@ -94,6 +101,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx := &Context{Globals: &root.Globals, Stdout: stdout, Stderr: stderr}
 	if err := kctx.Run(ctx); err != nil {
+		var said *messages.Error
+		if errors.As(err, &said) && ctx.JSON {
+			_ = ctx.printJSON(map[string]any{"error": said.Message})
+		}
 		var ee *ExitError
 		if errors.As(err, &ee) { // kong wraps what a command returns
 			if ee.Err != nil {

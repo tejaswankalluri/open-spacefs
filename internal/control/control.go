@@ -41,9 +41,6 @@ const (
 	Silence   = 60 * time.Second
 )
 
-// PhaseStop is what ospacefs tells its user while it waits for a daemon that is to end.
-const PhaseStop = "stop"
-
 // StartEvent is what a daemon says while it starts.
 type StartEvent struct {
 	Progress *Progress         `json:"progress,omitempty"`
@@ -51,6 +48,24 @@ type StartEvent struct {
 	Error    *messages.Message `json:"error,omitempty"` // it ends
 	Ready    *Ready            `json:"ready,omitempty"`
 }
+
+// Phases of a Progress. Others may come later.
+const (
+	PhaseOpen    = "open"     // read what this computer has
+	PhaseCatchUp = "catch-up" // read what is new in the bucket
+	PhaseVerify  = "verify"   // compare a moved drive with its old files, in files
+	PhaseMount   = "mount"
+	PhaseUpload  = "upload" // in changes
+	PhaseStop    = "stop"   // ospacefs itself says this while it waits for the end of a daemon
+)
+
+// Arguments of the daemon that the user has to decide about. ospacefs passes them on.
+const (
+	ArgNoWayBack = "-no-way-back" // use a moved drive, after which nobody can go back
+	ArgAccept    = "-accept"      // with the ID of the problems that the user accepts
+	ArgUseFolder = "-use-folder"  // with the ID of the folder of the drive's earlier address
+	ArgNewFolder = "-new-folder"  // the drive is a copy; leave the folder of the other one
+)
 
 // Progress says what is being done. Total is 0 if nobody knows how much there is.
 type Progress struct {
@@ -75,7 +90,7 @@ const (
 	// These two take a Wait. The Result is the Status after it. All is uploaded only
 	// if its Pending is known to be 0.
 	CallSync = "sync" // upload what was changed so far
-	CallStop = "stop" // unmount, upload, end
+	CallStop = "stop" // unmount, upload, end; goes on if the connection breaks
 
 	// These two need an ID, which says what the user has seen and agreed to.
 	CallDiscard    = "discard"     // give up one Change

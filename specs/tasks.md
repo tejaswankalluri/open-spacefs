@@ -409,7 +409,8 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
   daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
   `cache clear` no longer deletes waiting files if the entry of a drive is damaged.
-  Open: the commands (create, mount, unmount, status, sync, forget), then the daemon itself.
+  **Commands merged 2026-12-25** (create, mount, unmount, status, sync, forget), hidden until
+  the daemon of v3 exists; tested against a fake one. Open: the daemon, then `copy-out`, `move`.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
@@ -435,7 +436,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   10 minutes; in `internal/drive` no rebuild and a clear message then. No new format.
   **Part B, after T6-16:** `ospacefs repair`: a dry run that names every affected file, then
   freeze by raising ROOT's format, wait, write the healed checkpoint, one swap of ROOT.
-  Needs all machines updated. Covers a reused inode number and lost segments too.
+  Needs all machines updated. Covers a reused inode number and lost segments too, and a
+  damaged page of a checkpoint: today it stops all further checkpoints.
 - [x] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
   → **Done 2026-12-25**: `store.WithServerTime`, `StoredRoot.ServerTime` and `MayTruncate`.
@@ -472,6 +474,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   nothing, single-row INSERTs, 40 commits). Bulk Fill for one folder with sorted entries,
   one range query for what is known, INSERTs of about 100 rows. Goal: under 4 s.
   After T6-D10.
+  2026-12-25: built and reviewed (43e3491 on t6-08): 29 % less CPU at 200,000 files, about half
+  if most names are known. No schema change, so under 4 s is dropped as a goal. Waits for a
+  full test run, then the merge; take over `TestD12Errors` and `TestD12UnknownFolder`.
 - [x] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
   folder emptied, then removed and created again twice in one segment ("directory has -1
   entries"). `Log` and the resolver use the same `layer`. Found in T6-11, round 2.
@@ -522,6 +527,39 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Also in this task, found 2026-12-25 while building it: a save during the background upload
   of the same file can be replaced by the older state; a change in the middle of a file whose
   stored version cannot be read right then stores zeros around it. Both without an error.
+- [x] T6-D20 A machine never publishes an inode number that it has not judged
+  (`internal/metalog`). Today a number that the partly loaded state does not know counts as
+  free, so a copied or restored state folder can create one that is taken, and then no
+  machine can replay the log any more. Look up every number that this open Log has not handed
+  out itself. No format change. **Before the first release of v3**, as older builds in use
+  would keep the gap. Found in the review of T6-15.
+  → **Done 2026-12-25**: ADR-023 item 14, `(*Log).NewIno`. 10,000 new files cost no extra
+  request; 1,000 left over from before a restart cost 54 reads at 200,000 files.
+- [ ] T6-D21 Follow-ups for `internal/drive` from its review (none loses data). After T6-15.
+  **Before the owner uses it daily:** status says that the number of waiting changes is not
+  known during a repair, not 0; a write log that cannot be opened again shows up as a problem;
+  closing wakes calls that wait for a repair; `d.times` and `touch.inos` stop growing.
+  Then: the format file is written under the lock; `newMark` is synced; a running checkpoint
+  stops when the drive becomes held; no `x.Close()` with `d.mu` held; waiting renames and
+  removals behind a full write log can be cancelled; tests for the planted mistakes 02, 03, 04,
+  05, 16, 17 and 18 of the review.
+- [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews (N15 to N21). After T6-09; check
+  first what its last commits have closed. `spread` and `Adopt` get slow with the square of the
+  number of files (N18), which matters for tens of thousands of files, so this one comes first.
+  Then: a type 12 mark keeps Flush failing and no command drops it (N20); a folder that is
+  behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
+  Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
+  and the speed comparison that were postponed.
+- [ ] T6-D23 Follow-ups for `internal/vfs/fusefs` from its review. After T6-15.
+  Reading only the start of many files (previews) fetches far more than it uses: 182 MiB for
+  3 MiB with 24 files; dates outside 1678 to 2262 are stored wrong; new folders don't inherit
+  setgid; one slow read can delay all notifications; `trydrive` leaves a dead mount when its
+  terminal is closed. Not tested yet: other users, retries of the notifier, memory with many
+  open files, 100,000 files after a restart.
+- [ ] T6-D22 Today's version: if the answer of the bucket to a rename or truncate is lost, the
+  program hears of a failure although the bucket has changed, and the drive then shows
+  something else than the bucket (`internal/vfs/writes`). Look again before giving up. v3 does
+  not have this. Found in the review of T6-D19; its tests are `TestRV...Ambiguous`.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold

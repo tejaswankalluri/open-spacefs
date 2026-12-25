@@ -11,8 +11,8 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
-// These look at the folder of a drive without locking or changing it. Whatever cannot
-// be read counts as Unknown.
+// These look at the folder of a drive without changing it. Whatever cannot be read
+// counts as Unknown.
 
 // Used says whether this computer has used the drive.
 func Used(dir string) maybe.Bool {
@@ -26,9 +26,12 @@ func Used(dir string) maybe.Bool {
 	return maybe.Unknown
 }
 
-// Changes says whether there may be changes that exist only in this folder. It reads
-// all of the write log, so it can take a while. While the drive is mounted the answer
-// is Unknown.
+// Changes says whether there may be changes that exist only in this folder. While the
+// drive is mounted the answer is Unknown.
+//
+// It reads all of the write log, so it can take a while, and has it locked for so long. A
+// daemon that starts meanwhile fails with wal.ErrLocked. So this is for whoever starts the
+// daemon afterwards, or does not want one to start; not for a mere look, such as status.
 //
 // Any record that is not released counts, also one with which the write log only keeps
 // its own books.

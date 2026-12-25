@@ -26,6 +26,7 @@ type partial struct {
 	gone    map[uint64]bool   // inodes that are known not to exist any more
 	patches map[uint64]*Patch // of unknown inodes, since the first checkpoint
 	loads   int
+	inodes  int // that were asked for by number
 	unloads int
 }
 
@@ -114,6 +115,7 @@ func (p *partial) Load(_ context.Context, need []*NotLoadedError) error {
 		if n.Entries {
 			p.loadDir(n.Ino)
 		} else {
+			p.inodes++
 			p.loadInode(n.Ino)
 		}
 	}
@@ -443,7 +445,7 @@ func TestPartialReplay(t *testing.T) {
 // TestPartialWriter: a writer with a partly loaded state decides exactly as one
 // that has everything, and loads only what it needs.
 func TestPartialWriter(t *testing.T) {
-	loads, refused, diverted, unloaded := 0, 0, 0, 0
+	loads, refused, taken, diverted, unloaded := 0, 0, 0, 0, 0
 	for seed := range uint64(*partialRounds) {
 		r := rand.New(rand.NewPCG(seed, 22))
 		b := newSpace(t)
@@ -455,6 +457,7 @@ func TestPartialWriter(t *testing.T) {
 		l := must[*Log](t)(open(t.Context(), Config{Backend: b, Space: testSpace, Host: "P", State: st}, func(l *Log) { l.retry = fastRetry }))
 		stream := NewID()
 		seen := full.st.Clone()
+		used := slices.Sorted(maps.Keys(seen.l.inodes))[1:]
 		for i := range 60 {
 			if r.IntN(3) == 0 {
 				_, _ = full.try(randomOps(r, full.st)...)
@@ -466,6 +469,12 @@ func TestPartialWriter(t *testing.T) {
 			full.sync()
 			check(t, l.CatchUp(t.Context()))
 			ops := randomOps(r, seen) // seen is old
+			if c, ok := ops[0].(*Create); ok && len(ops) == 1 {
+				if r.IntN(3) == 0 && len(used) > 0 { // it may be gone, or somewhere else
+					c.Inode.Ino = used[r.IntN(len(used))]
+				}
+				used = append(used, c.Inode.Ino)
+			}
 			want, wantErr := newResolver("P", time.Now(), full.st.l).run(ops)
 			got, err := l.Commit(t.Context(), Request{ID: TxnID{stream, uint64(i + 1)}, Ops: ops})
 			var a, b *RejectError
@@ -473,7 +482,9 @@ func TestPartialWriter(t *testing.T) {
 				t.Fatalf("seed %d: %T: got %v, want %v", seed, ops[0], err, wantErr)
 			}
 			if err != nil {
-				refused++
+				if refused++; errors.Is(err, ErrInodeExists) {
+					taken++
+				}
 				continue
 			}
 			for i, e := range got.Effects {
@@ -499,8 +510,8 @@ func TestPartialWriter(t *testing.T) {
 			t.Fatalf("seed %d", seed)
 		}
 	}
-	if loads == 0 || refused == 0 || diverted == 0 || unloaded == 0 {
-		t.Errorf("%d loads, %d refusals, %d diverted, %d folders never loaded: something was not tested", loads, refused, diverted, unloaded)
+	if loads == 0 || refused == 0 || taken == 0 || diverted == 0 || unloaded == 0 {
+		t.Errorf("%d loads, %d refusals, %d numbers taken, %d diverted, %d folders never loaded: something was not tested", loads, refused, taken, diverted, unloaded)
 	}
 }
 
@@ -731,10 +742,16 @@ func TestCountWithError(t *testing.T) {
 	check(t, applier{tx: vagueTx{partialTx{p.l, p}}, seq: 2, lenient: true}.record(rec))
 }
 
-// TestPartialResubmittedNumbers: for a transaction that is not new, a writer
-// makes sure that nobody has its inode numbers, as a complete state would stop
-// at a second inode of the same number.
-func TestPartialResubmittedNumbers(t *testing.T) {
+// TestPartialNumbers: a writer makes sure that nobody has the inode numbers of a
+// Create, as a complete state would stop at a second inode of the same number. It
+// need not have been submitted before: the state folder may be a copy.
+func TestPartialNumbers(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		t.Run(fmt.Sprint("resubmitted ", again), func(t *testing.T) { testPartialNumbers(t, again) })
+	}
+}
+
+func testPartialNumbers(t *testing.T, again bool) {
 	b := newSpace(t)
 	m := newMachine(t, b, "A")
 	d1, d2 := newDir(RootIno, "d1"), newDir(RootIno, "d2")
@@ -749,21 +766,32 @@ func TestPartialResubmittedNumbers(t *testing.T) {
 	st.loadDir(RootIno)
 	st.loadDir(d1.Inode.Ino) // so nothing but the number is missing
 	for _, op := range []Op{f, d} {
-		_, err := l.Commit(t.Context(), Request{ID: TxnID{NewID(), 1}, Ops: []Op{op}, Resubmit: true})
+		_, err := l.Commit(t.Context(), Request{ID: TxnID{NewID(), 1}, Ops: []Op{op}, Resubmit: again})
 		wantErr(t, err, ErrInodeExists)
 	}
 	m.sync() // does not stop
 
-	// After a restart many are submitted again. They are looked up together.
+	// After a restart there may be many. They are looked up together, and one that is
+	// taken holds up no other.
 	st.loads = 0
 	check(t, l.enter(t.Context()))
 	stream := NewID()
-	var last *Ticket
+	var tickets []*Ticket
 	for i := range 200 {
-		last = l.Submit(Request{ID: TxnID{stream, uint64(i + 1)}, Ops: []Op{newFile(d1.Inode.Ino, fmt.Sprint(i), "x")}, Resubmit: true})
+		op := newFile(d1.Inode.Ino, fmt.Sprint(i), "x")
+		if i == 100 {
+			op.Inode.Ino = f.Inode.Ino
+		}
+		tickets = append(tickets, l.Submit(Request{ID: TxnID{stream, uint64(i + 1)}, Ops: []Op{op}, Resubmit: again}))
 	}
 	l.leave()
-	must[Result](t)(last.Wait(t.Context()))
+	for i, k := range tickets {
+		if _, err := k.Wait(t.Context()); i == 100 {
+			wantErr(t, err, ErrInodeExists)
+		} else {
+			check(t, err)
+		}
+	}
 	if st.loads > 3 {
 		t.Errorf("%d loads for 200 new files", st.loads)
 	}
@@ -854,10 +882,12 @@ func TestPartialBatch(t *testing.T) {
 	}
 	for i, d := range dirs {
 		in := newDir(d, "in") // and something that depends on the one before
+		in.Inode.Ino = l.NewIno()
 		last = l.Submit(Request{ID: TxnID{stream, uint64(2*i + 1)}, Ops: []Op{in}})
-		last = l.Submit(Request{ID: TxnID{stream, uint64(2*i + 2)}, Ops: []Op{newFile(in.Inode.Ino, "f", "x")}})
+		last = l.Submit(Request{ID: TxnID{stream, uint64(2*i + 2)}, Ops: []Op{withIno(l.NewIno(), in.Inode.Ino, "f")}})
 	}
 	made := newDir(dirs[0], "short") // its emptiness needs no look at the checkpoint
+	made.Inode.Ino = l.NewIno()
 	l.Submit(Request{ID: TxnID{stream, 1000}, Ops: []Op{made}})
 	last = l.Submit(Request{ID: TxnID{stream, 1001}, Ops: []Op{&Remove{Ino: made.Inode.Ino}}})
 	l.leave()

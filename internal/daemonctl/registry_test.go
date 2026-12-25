@@ -1,9 +1,11 @@
 package daemonctl
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -153,22 +155,83 @@ func TestLockEntry(t *testing.T) {
 	defer func(d time.Duration) { lockWait = d }(lockWait)
 	lockWait = 100 * time.Millisecond
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	unlock, err := lockEntry("photos")
+	unlock, err := lockEntry(t.Context(), "photos")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lockEntry("photos"); err == nil {
-		t.Error("locked twice")
+	var said *messages.Error
+	if _, err := lockEntry(t.Context(), "photos"); !errors.As(err, &said) || said.Code != "busy" {
+		t.Errorf("locked twice: %v", err)
 	}
-	other, err := lockEntry("music")
+	if _, err := WhileUnmounted(t.Context(), "photos", func() error { t.Error("called"); return nil }); err == nil {
+		t.Error("WhileUnmounted does not lock")
+	}
+	lockWait = time.Minute
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := SpawnAndWait(ctx, MountOpts{Space: "photos", MountPoint: t.TempDir()}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("mount given up: %v", err)
+	}
+	other, err := lockEntry(t.Context(), "music")
 	if err != nil {
 		t.Fatal(err)
 	}
 	other()
+	defer copyOfLock(t, "photos")() // as a program has that is being started
 	unlock()
-	again, err := lockEntry("photos")
+	again, err := lockEntry(t.Context(), "photos")
 	if err != nil {
 		t.Fatal(err)
 	}
 	again()
+}
+
+// A drive that has crashed keeps its entry, while another one can be mounted at its folder.
+func TestFindRunningFirst(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	at := t.TempDir()
+	start, err := procStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashed := Entry{MountPoint: at, PID: 1 << 30, ProcStart: "1", Format: FormatNew}
+	runs := Entry{MountPoint: at, PID: os.Getpid(), ProcStart: start, Format: FormatOld}
+	for name, e := range map[string]Entry{"films": crashed, "music": runs, "photos": crashed} {
+		e.Space = name
+		if err := SaveEntry(&e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for ref, want := range map[string]string{at: "music", "films": "films", "photos": "photos"} {
+		if e, err := FindByMountOrSpace(ref); err != nil || e.Space != want {
+			t.Errorf("%s: %+v, %v, want %s", ref, e, err, want)
+		}
+	}
+	if err := os.Remove(filepath.Join(os.Getenv("XDG_STATE_HOME"), appName, "mounts", "music.json")); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := FindByMountOrSpace(at); err != nil || e.Running() {
+		t.Errorf("crashed: %+v, %v", e, err)
+	}
+}
+
+// copyOfLock returns what closes a copy of the open lock file of a space.
+func copyOfLock(t *testing.T, space string) func() {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return func() {} // not on a Mac
+	}
+	for _, fd := range fds {
+		if at, _ := os.Readlink("/proc/self/fd/" + fd.Name()); strings.HasSuffix(at, "/mounts/"+space+".lock") {
+			n, _ := strconv.Atoi(fd.Name())
+			copied, err := syscall.Dup(n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() { syscall.Close(copied) }
+		}
+	}
+	t.Fatal("the lock file is not open")
+	return nil
 }

@@ -28,6 +28,7 @@ type Entry struct {
 	MountPoint string    `json:"mountpoint"`
 	AdminAddr  string    `json:"admin_addr"`
 	Socket     string    `json:"socket,omitempty"` // only for FormatNew
+	Folder     string    `json:"folder,omitempty"` // the ID of localstate; two buckets can have drives of one name
 	LogPath    string    `json:"log_path"`
 	StartedAt  time.Time `json:"started_at"`
 	// Format is empty until the daemon has said what it is. Only one with FormatOld
