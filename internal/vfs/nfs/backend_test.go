@@ -47,19 +47,11 @@ func seedWithStore(t *testing.T, files map[string][]byte, be store.Backend) *fix
 		st = store.NewMemory()
 	}
 	t.Cleanup(func() { st.Close() })
-	cacheDir := filepath.Join(t.TempDir(), "cache")
 	mdb, err := meta.Open(filepath.Join(t.TempDir(), "meta.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { mdb.Close() })
-	blockCache, err := cache.Open(cache.Options{
-		Dir: cacheDir, BudgetBytes: 64 << 20, MaxReadahead: 4,
-	}, mdb)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { blockCache.Close() })
 
 	// Tree is built directly from rows; meta DB integration lives in fscore tests.
 	var rows []meta.FileRow
@@ -104,6 +96,29 @@ func seedWithStore(t *testing.T, files map[string][]byte, be store.Backend) *fix
 	if err != nil {
 		t.Fatal(err)
 	}
+	fx := mountTree(t, st, tree, mdb, 0, 10*time.Millisecond)
+	fx.payloads = files
+
+	// Mirror daemon behavior: rows must exist in meta for rename/chtimes.
+	for _, r := range rows {
+		if err := mdb.UpsertFile(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fx
+}
+
+// mountTree builds the drive over a bucket. The GC waits for grace, and reads which blocks
+// are in use every so often at most.
+func mountTree(t *testing.T, st store.Backend, tree *fscore.Tree, mdb *meta.DB, grace, every time.Duration) *fixture {
+	t.Helper()
+	blockCache, err := cache.Open(cache.Options{
+		Dir: filepath.Join(t.TempDir(), "cache"), BudgetBytes: 64 << 20, MaxReadahead: 4,
+	}, mdb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { blockCache.Close() })
 	b := newBackend("s", tree, st, blockCache, 4)
 
 	// Full write stack with fast timings so sweeper-driven commits land
@@ -124,7 +139,7 @@ func seedWithStore(t *testing.T, files map[string][]byte, be store.Backend) *fix
 		t.Fatal(err)
 	}
 	t.Cleanup(flusher.Close)
-	gc := pipeline.NewGC(st, 0, nil)
+	gc := pipeline.NewGC(st, grace, pipeline.NewSpaceRefs(st, "s", every))
 	t.Cleanup(gc.Close)
 	committer, err := pipeline.NewCommitter(st, flusher, gc)
 	if err != nil {
@@ -143,15 +158,8 @@ func seedWithStore(t *testing.T, files map[string][]byte, be store.Backend) *fix
 		AppendAge:  150 * time.Millisecond,
 	})
 
-	// Mirror daemon behavior: rows must exist in meta for rename/chtimes.
-	for _, r := range rows {
-		if err := mdb.UpsertFile(r); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	return &fixture{
-		b: b, store: st, payloads: files, db: mdb,
+		b: b, store: st, db: mdb,
 		gc: gc, staging: staging, flusher: flusher,
 	}
 }

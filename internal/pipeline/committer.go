@@ -42,6 +42,7 @@ func NewCommitter(b store.Backend, f *Flusher, gc *GC) (*Committer, error) {
 	if b == nil || f == nil || gc == nil {
 		return nil, fmt.Errorf("pipeline: committer needs store, flusher, gc")
 	}
+	f.gc = gc
 	return &Committer{b: b, f: f, gc: gc}, nil
 }
 
@@ -64,6 +65,8 @@ func (c *Committer) Commit(ctx context.Context, s *Session) (*CommitResult, erro
 // ctx. The manifest is not cut off by that: it could still arrive later, after what the
 // caller does next.
 func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*CommitResult, error) {
+	claims := claimSet{}
+	defer claims.release()
 	var fv *FrozenView
 	for attempt := 0; attempt < maxCommitAttempts; attempt++ {
 		if fv == nil {
@@ -80,7 +83,7 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 			baseVersion = remote.Version
 		}
 
-		keys, err := c.compose(blocks, s, fv, remote)
+		keys, err := c.compose(blocks, s, fv, remote, claims)
 		if errors.Is(err, errStaleFreeze) {
 			fv = nil
 			continue
@@ -94,6 +97,7 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 		}
 		// No-op commit: nothing dirty and composition matches what is stored.
 		if remote != nil && sameContent(man, remote) && s.sameTime(remote) {
+			c.gc.stored(remote)
 			return &CommitResult{Manifest: remote}, nil
 		}
 		if err := blocks.Err(); err != nil {
@@ -104,8 +108,10 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 			return nil, err
 		}
 
+		sup := supersededKeys(remote, man)
 		conf, err := c.fetchManifest(ctx, s)
 		if err != nil {
+			c.gc.Enqueue(s.Space(), sup) // the next commit does not see them any more
 			return nil, err
 		}
 		if conf == nil || conf.Version != man.Version {
@@ -115,14 +121,14 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 			continue
 		}
 
-		sup := supersededKeys(remote, man)
+		c.gc.stored(man)
 		c.gc.Enqueue(s.Space(), sup)
 		for idx, fb := range fv.Blocks {
 			if fb.Key == "" { // was dirty at freeze time
 				if k, ok := keys[idx]; ok {
 					// A true return value means the block was rewritten while
 					// we committed; it stays dirty for the next round.
-					_ = s.markUploaded(idx, fb.Gen, k)
+					_ = s.markUploaded(idx, fb.Gen, claims[k])
 				}
 			}
 		}
@@ -136,9 +142,10 @@ func (c *Committer) CommitWhile(ctx, blocks context.Context, s *Session) (*Commi
 // uploaded keys are reused when still current, staged bytes are merged with
 // their committed suffix, untouched blocks fall back to the base manifest,
 // and extension holes materialize as zero-filled blocks. Only blocks whose
-// content differs from the base cost an upload.
+// content differs from the base cost an upload. All but the blocks of the base are
+// claimed in claims.
 func (c *Committer) compose(ctx context.Context, s *Session, fv *FrozenView,
-	base *proto.Manifest,
+	base *proto.Manifest, claims claimSet,
 ) (map[int64]string, error) {
 	bs := s.BlockSize()
 	nb := proto.NumBlocks(fv.Size, bs)
@@ -154,8 +161,9 @@ func (c *Committer) compose(ctx context.Context, s *Session, fv *FrozenView,
 
 		fb, staged := fv.Blocks[idx]
 		if staged && fb.Key != "" && fb.Length == wantLen {
-			if cur, ok := s.uploadedKeyIfGen(idx, fb.Gen); ok && cur == fb.Key {
-				out[idx] = fb.Key
+			if cur := s.uploadedIfGen(idx, fb.Gen); cur != nil {
+				claims.add(cur)
+				out[idx] = cur.Key()
 				continue
 			}
 			// Rewritten or truncated after upload: treat as dirty data below.
@@ -173,21 +181,24 @@ func (c *Committer) compose(ctx context.Context, s *Session, fv *FrozenView,
 		if int64(len(data)) == bs {
 			if allZero(data) {
 				if zeroKey == "" {
-					zeroKey, err = c.f.PutBlock(ctx, s.Space(), data)
+					zeros, err := c.f.PutBlock(ctx, s.Space(), data)
 					if err != nil {
 						return nil, err
 					}
+					claims.add(zeros)
+					zeroKey = zeros.Key()
 				}
 				out[idx] = zeroKey
 				continue
 			}
 			zeroKey = "" // a non-zero full block invalidates nothing, but keep memo scoped
 		}
-		k, err := c.f.PutBlock(ctx, s.Space(), data)
+		block, err := c.f.PutBlock(ctx, s.Space(), data)
 		if err != nil {
 			return nil, err
 		}
-		out[idx] = k
+		claims.add(block)
+		out[idx] = block.Key()
 	}
 	return out, nil
 }
@@ -306,7 +317,9 @@ func (c *Committer) putManifest(ctx context.Context, man *proto.Manifest) error 
 		return err
 	}
 	key := proto.ManifestKey(man.Space, man.FileUUID)
-	if err := c.b.Put(ctx, key, bytes.NewReader(buf.Bytes()), int64(buf.Len())); err != nil {
+	err := c.b.Put(ctx, key, bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	c.gc.maybeStored(man) // after an error it can be there, too
+	if err != nil {
 		return fmt.Errorf("pipeline: put %s: %w", key, err)
 	}
 	return nil

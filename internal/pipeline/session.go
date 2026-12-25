@@ -46,16 +46,24 @@ const (
 )
 
 // block is one dirty unit. Bytes live either in buf (RAM) or, once spilled,
-// at idx*blockSize in the session's spill file. gen counts mutations so the
-// flusher can detect a block that changed while its upload was in flight.
+// at idx*blockSize in the session's spill file. Each mutation gives it a gen that no
+// block of the session had before, so the flusher can detect a block that changed, or
+// was dropped and written anew, while its upload was in flight.
 type block struct {
 	buf      []byte
 	length   int64 // valid prefix of the block
 	gen      uint32
 	state    blockState
-	key      string // uploaded content key (hex sha256), valid iff state==blockUploaded
+	stored   *Claim // of the uploaded content, set iff state==blockUploaded
 	upGen    uint32 // gen captured by the successful upload
 	resident bool
+}
+
+// become changes the state to one without an uploaded version.
+func (b *block) become(state blockState) {
+	b.state = state
+	b.stored.Release()
+	b.stored = nil
 }
 
 // Session is the staged write-state of one file. Safe for concurrent use.
@@ -85,6 +93,7 @@ type Session struct {
 	mu     sync.Mutex
 	size   int64
 	blocks map[int64]*block
+	gens   uint32 // the last gen of a block
 	spill  *os.File
 	closed bool
 	seq    uint64    // counts changes of the bytes, the size and the path
@@ -264,7 +273,7 @@ func (s *Session) freeze() *FrozenView {
 	for idx, b := range s.blocks {
 		fb := FrozenBlock{Length: b.length, Gen: b.gen}
 		if b.state == blockUploaded {
-			fb.Key = b.key
+			fb.Key = b.stored.Key()
 		}
 		if b.state == blockCommitted {
 			fb.Committed = true
@@ -274,16 +283,21 @@ func (s *Session) freeze() *FrozenView {
 	return fv
 }
 
-// uploadedKeyIfGen returns the block's uploaded key only if it is still the
-// upload made at generation gen — i.e., no rewrite/truncate touched it since.
-func (s *Session) uploadedKeyIfGen(idx int64, gen uint32) (string, bool) {
+func (s *Session) nextGen() uint32 {
+	s.gens++
+	return s.gens
+}
+
+// uploadedIfGen returns a claim to the block's uploaded version only if it is still
+// the upload made at generation gen — i.e., no rewrite/truncate touched it since.
+func (s *Session) uploadedIfGen(idx int64, gen uint32) *Claim {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.blocks[idx]
 	if b == nil || b.state != blockUploaded || b.upGen != gen {
-		return "", false
+		return nil
 	}
-	return b.key, true
+	return b.stored.again()
 }
 
 // BlockGen exposes a block's mutation generation so callers can dedupe work
@@ -382,7 +396,7 @@ func (s *Session) grow(b *block, want int64) ([]byte, error) {
 func (s *Session) blockForWrite(idx, bo, want int64) (*block, error) {
 	b := s.blocks[idx]
 	if b == nil {
-		b = &block{resident: true}
+		b = &block{resident: true, gen: s.nextGen()}
 		s.blocks[idx] = b
 		// First touch of this block in an existing file: inherit the
 		// committed bytes below the low-water mark so partial overwrites
@@ -480,11 +494,10 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 		if bo+want > b.length {
 			b.length = bo + want
 		}
-		b.gen++
+		b.gen = s.nextGen()
 		if b.state != blockDirty {
 			// An uploaded (or in-flight) version is no longer current.
-			b.state = blockDirty
-			b.key = ""
+			b.become(blockDirty)
 		}
 		total += int(want)
 		if off+int64(total) > s.size {
@@ -611,7 +624,7 @@ func (s *Session) UploadedKey(idx int64) (string, bool) {
 	if b == nil || b.state != blockUploaded {
 		return "", false
 	}
-	return b.key, true
+	return b.stored.Key(), true
 }
 
 // Truncate adjusts the logical size. Blocks wholly past the new size are
@@ -647,10 +660,9 @@ func (s *Session) Truncate(n int64) error {
 		cut := n % s.blockSize
 		if cut < b.length {
 			b.length = cut
-			b.gen++
+			b.gen = s.nextGen()
 			if b.state != blockDirty {
-				b.state = blockDirty
-				b.key = ""
+				b.become(blockDirty)
 			}
 		}
 	}
@@ -682,6 +694,7 @@ func (s *Session) dropBlockLocked(idx int64, b *block) {
 	if b.resident {
 		s.st.give(int64(cap(b.buf)))
 	}
+	b.stored.Release()
 	delete(s.blocks, idx)
 }
 
@@ -707,8 +720,9 @@ func (s *Session) snapshot(idx int64) (data []byte, gen uint32, ok bool) {
 
 // markUploaded records a successful upload. It reports whether the block was
 // mutated while the upload ran (gen mismatch): callers must re-enqueue such
-// blocks so the object store ends up matching the newest bytes.
-func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool) {
+// blocks so the object store ends up matching the newest bytes. The session takes a
+// claim of its own.
+func (s *Session) markUploaded(idx int64, gen uint32, uploaded *Claim) (restaged bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.blocks[idx]
@@ -718,9 +732,10 @@ func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool
 	if b.gen != gen {
 		return true
 	}
-	b.state = blockUploaded
+	uploaded = uploaded.again() // before the old one ends, which can be the same
+	b.become(blockUploaded)
+	b.stored = uploaded
 	b.upGen = gen
-	b.key = key
 	return false
 }
 
@@ -737,8 +752,7 @@ func (s *Session) markCommitted(idx int64, gen uint32) bool {
 	if b == nil || b.gen != gen {
 		return false
 	}
-	b.state = blockCommitted
-	b.key = ""
+	b.become(blockCommitted)
 	return true
 }
 
@@ -767,10 +781,7 @@ func (s *Session) Release() error {
 	}
 	s.closed = true
 	for idx, b := range s.blocks {
-		if b.resident {
-			s.st.give(int64(cap(b.buf)))
-		}
-		delete(s.blocks, idx)
+		s.dropBlockLocked(idx, b)
 	}
 	var err error
 	if s.spill != nil {

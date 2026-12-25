@@ -302,29 +302,34 @@ func TestBaselineMount(t *testing.T) {
 	}
 }
 
-// One GC check reads every manifest of the space, and so does the next one
-// after anything else was deleted.
+// To delete a block, the GC reads every manifest of the space. The next blocks wait until
+// it may do that again, or until the end.
 func TestBaselineGCRefCheck(t *testing.T) {
 	fs := FileSet{Seed: 3, Count: pick(100, 5000), Size: 1 << 10}
 	r := newV1Rig(t)
 	r.commitFiles(t, fs)
-	refs := pipeline.NewSpaceRefs(r.b, space, time.Hour)
-	full := map[Op]int64{OpList: ListPages(fs.Count), OpGet: int64(fs.Count)}
+	gc := pipeline.NewGC(r.b, 0, pipeline.NewSpaceRefs(r.b, space, time.Hour))
+	defer gc.Close()
+	full := map[Op]int64{OpList: ListPages(fs.Count), OpGet: int64(fs.Count), OpDelete: 1}
 
 	for _, step := range []struct {
 		name string
+		do   func()
 		want map[Op]int64
 	}{
-		{"first check", full},
-		{"check within the TTL", nil},
-		{"check after Invalidate", full},
+		{"first block", func() { gc.Enqueue(space, []string{"a"}) }, full},
+		{"block within the interval", func() { gc.Enqueue(space, []string{"b"}) }, nil},
+		{"end", gc.Close, full},
 	} {
-		if step.name == "check after Invalidate" {
-			refs.Invalidate()
-		}
 		r.b.Reset()
-		if refs.Referenced("no such key") {
-			t.Errorf("%s: unknown key is referenced", step.name)
+		step.do()
+		for end := time.Now().Add(20 * time.Second); r.b.Snapshot().Of(OpDelete) < step.want[OpDelete]; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: not deleted", step.name)
+			}
+		}
+		if step.want == nil {
+			time.Sleep(50 * time.Millisecond)
 		}
 		s := r.b.Snapshot()
 		t.Logf("%s, %d files: %s", step.name, fs.Count, s)
