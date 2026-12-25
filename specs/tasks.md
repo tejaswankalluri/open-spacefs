@@ -621,6 +621,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   (B14, B16, B19, B20: second copies, a file in the wrong folder, a lost change). Each is fixed
   for itself; this closes the kind. Must also cover a copy taken while the drive is in use, and
   must not lose what is only in the copy. Input: the report of T6-09.
+  From the review: a copy must neither end the old stream nor send anything under the old
+  numbers when it is opened. A snapshot of a whole machine, or a folder put back in its old
+  place, looks like the original from inside, so noticing it needs a mark in the bucket. The
+  fixes of B19 and B20 stay in any case.
   Also open there: an editor saves twice while offline over a file that is in the log already, and
   the number of the first save is taken. Then the first save gets the name and the newest one
   lands beside it as a conflict copy, with an event (`TestReplacedNumberTaken`). If this task
