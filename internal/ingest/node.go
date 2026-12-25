@@ -1311,8 +1311,8 @@ func (g *Ingest) load(v metalog.View, ino uint64) (*node, error) {
 // changed meanwhile, there would be two for one number, and a program that has the file
 // open could go on in the wrong one.
 //
-// In a commit of an earlier process that only matters if the file is open again. Without
-// that, nobody has to wait for the network after a restart.
+// In a commit of an earlier process that only matters if the file is open again, or still,
+// see Config.InUse. Without that, nobody has to wait for the network after a restart.
 func (g *Ingest) copyLanding(i *metalog.Inode) *LandingError {
 	if i.Origin == 0 {
 		return nil
@@ -1323,7 +1323,7 @@ func (g *Ingest) copyLanding(i *metalog.Inode) *LandingError {
 			if !ok || w.Ino != i.Origin || w.Ver != i.Ver || w.Ino == i.Ino {
 				continue
 			}
-			if n := g.nodes[w.Ino]; t.id.Stream != g.stream && (n == nil || n.handles == 0) {
+			if n := g.nodes[w.Ino]; t.id.Stream != g.stream && (n == nil || n.handles == 0) && !(g.cfg.InUse != nil && g.cfg.InUse(w.Ino)) {
 				return nil
 			}
 			if g.landing == nil {

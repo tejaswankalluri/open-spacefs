@@ -159,6 +159,11 @@ type Config struct {
 	// another one, and a file that was deleted by others and came back with what was
 	// written here. A conflict copy of a content is told only here (and in OnEvent).
 	OnLanded func(Landing)
+	// InUse reports whether somebody has the file open that has this number, though not
+	// here, as this Ingest has just been opened again. If its last change turns out to be a
+	// conflict copy, nobody can change that before the outcome is known (LandingError).
+	// It is called with the lock of the Ingest held, like OnLanded. nil means never.
+	InUse func(ino uint64) bool
 	// OnStored is given every pack that was uploaded, with chunks of files or of chunk
 	// lists. body is only valid during the call. It is called without locks, and the
 	// changes that need the pack do not wait for it. Its buffer is missing for further

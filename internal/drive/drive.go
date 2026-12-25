@@ -436,7 +436,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 
 	c := ingest.Config{
 		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: gate{d.cfg.Backend, d, e}, Space: d.cfg.Space,
-		OnEvent: d.event, OnNumber: d.onNumber, OnLanded: d.onLanded, OnStored: d.fetch.Keep,
+		OnEvent: d.event, OnNumber: d.onNumber, OnLanded: d.onLanded, InUse: d.inUse, OnStored: d.fetch.Keep,
 		Damaged: func(err error) bool { return errors.Is(err, checkpoint.ErrCorrupt) },
 		Fatal:   func(err error) bool { return Classify(err) > Retry }, Logger: d.cfg.Logger,
 	}
@@ -871,7 +871,6 @@ func (d *Drive) replace(e *engine, why error) {
 	for wait := time.Second / 4; ; wait = min(2*wait, time.Minute) {
 		n, err := d.openEngine(d.ctx, patience)
 		if err == nil {
-			d.reattach(n)
 			d.mu.Lock()
 			closed := d.closed
 			if !closed {
@@ -883,7 +882,6 @@ func (d *Drive) replace(e *engine, why error) {
 			close(d.ready)
 			d.mu.Unlock()
 			if closed {
-				d.detach()
 				d.shut(n, nil)
 				return
 			}

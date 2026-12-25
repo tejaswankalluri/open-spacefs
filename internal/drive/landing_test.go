@@ -271,11 +271,15 @@ func TestNewCopyEnds(t *testing.T) {
 				}
 				goOn()
 				if how != "repair" { // nothing was done, and it works now
-					if s := noModes(m.treeAgain())[name]; s != "AAAA............" {
+					s, err := m.get(name)
+					if errors.Is(err, ErrStale) { // see treeAgain
+						s, err = m.get(name)
+					}
+					if ok(t, err); s != "AAAA............" {
 						t.Errorf("%q", s)
 					}
-					err := change(bg, m, name)
-					if errors.Is(err, ErrStale) { // see treeAgain
+					err = change(bg, m, name)
+					if errors.Is(err, ErrStale) {
 						err = change(bg, m, name)
 					}
 					ok(t, err)

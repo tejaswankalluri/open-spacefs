@@ -22,6 +22,8 @@ type file struct {
 	// goes is the number of the conflict copy with which it goes on, until its node is
 	// there too. Also guarded by Drive.mu. See Drive.copies.
 	goes uint64
+	// detached: it was open when the engine was replaced, see inUse. Guarded by Drive.mu.
+	detached bool
 
 	// stale: the content in the log has changed since it was loaded.
 	stale atomic.Bool
@@ -33,8 +35,6 @@ type file struct {
 	// content is in ingest and is opened there for each read.
 	ing  *ingest.File
 	kept *kept
-	// detached: ing was closed by a repair, with changes that are not in the log.
-	detached bool
 	// content is a committed version, if have is set.
 	content metalog.Content
 	have    bool
@@ -170,6 +170,7 @@ func (d *Drive) detach() {
 	var fs []*file
 	for _, n := range d.ids {
 		if n.file != nil {
+			n.file.detached = true
 			fs = append(fs, n.file)
 		}
 	}
@@ -179,7 +180,7 @@ func (d *Drive) detach() {
 		if f.ing != nil {
 			st := f.ing.Stat() // first, as it may land before the next line
 			d.sameNumber(f, &st)
-			if f.detached = unsent(&st); !f.detached {
+			if !unsent(&st) {
 				if _, below, _, err := f.ing.ReadAt(nil, 0); err == nil {
 					f.landed(below, nil)
 				}
@@ -192,35 +193,13 @@ func (d *Drive) detach() {
 	}
 }
 
-// reattach opens in e, which nobody else has yet, what detach has closed with changes that are
-// not in the log. So ingest knows that the file is in use, and lets nobody change the
-// conflict copy that it may just have become, see "Locks". It asks no network. If it fails,
-// the file is opened when it is used next, as any other.
-func (d *Drive) reattach(e *engine) {
+// inUse tells ingest whether a program has the file open since before a repair. Ingest
+// calls it under its lock, as onLanded.
+func (d *Drive) inUse(ino uint64) (used bool) {
 	d.mu.Lock()
-	var fs []*file
-	for _, n := range d.ids {
-		if n.file != nil {
-			fs = append(fs, n.file)
-		}
-	}
-	d.mu.Unlock()
-	for _, f := range fs {
-		f.mu.Lock()
-		d.mu.Lock()
-		again := f.detached && f.writers > 0
-		d.mu.Unlock()
-		f.detached = false
-		if again && f.ing == nil && f.kept == nil && !f.lost && !f.retired.Load() {
-			ctx := d.numbered(d.ctx, e)
-			if v, err := f.look(ctx, e, e.opens(ctx)); err == nil && v.pending {
-				f.take(&v)
-			} else if err == nil {
-				_ = v.x.Close()
-			}
-		}
-		f.mu.Unlock()
-	}
+	defer d.mu.Unlock()
+	d.each(ino, func(n *node) { used = used || n.file != nil && n.file.detached })
+	return used
 }
 
 // load finds out where the content is. f.mu is held for writing, and neither ing

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,11 +24,12 @@ func landingCopy(t *testing.T, b *netStore, m *machine, o *other) (f *File, goOn
 	m.write(f, 0, []byte("AAAA"))
 	b.down.Store(false)
 	o.edit(o.at("x"), "THEIRS")
-	c, once := make(chan struct{}), false
+	var once atomic.Bool
+	c := make(chan struct{})
 	m.st.set(func() {
 		m.st.applied = func() {
-			if s, err := m.in.Lookup(bg, root, newCopy); err == nil && !once {
-				if once = true; s.Pending {
+			if s, err := m.in.Lookup(bg, root, newCopy); err == nil && once.CompareAndSwap(false, true) {
+				if s.Pending {
 					t.Errorf("%+v", s)
 				}
 				<-c
@@ -36,7 +38,7 @@ func landingCopy(t *testing.T, b *netStore, m *machine, o *other) (f *File, goOn
 	})
 	in := m.in
 	go func() { _ = in.Flush(t.Context()) }()
-	for !once {
+	for !once.Load() {
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
 	}
@@ -176,8 +178,15 @@ func (m *machine) content2(ino uint64) []byte {
 }
 
 // TestLandingEnds: whoever waits for the outcome is released by Close. And after a
-// restart without a network, nobody has to wait unless the file is open again.
+// restart without a network, nobody has to wait unless the file is open again, or still:
+// the drive opens an Ingest again under programs that go on (Config.InUse).
 func TestLandingEnds(t *testing.T) {
+	for _, used := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in use %v", used), func(t *testing.T) { landingEnds(t, used) })
+	}
+}
+
+func landingEnds(t *testing.T, used bool) {
 	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 		o := newOther(t, b)
 		defer o.log.Close(bg)
@@ -198,10 +207,20 @@ func TestLandingEnds(t *testing.T) {
 		}
 		m.st.set(func() { m.st.applied = nil })
 		goOn()
+		if used {
+			old := m.lookup(root, "x").Ino
+			m.tune = func(c *Config) { c.InUse = func(ino uint64) bool { return ino == old } }
+		}
 		m.restart()
 		f, err := m.in.Open(bg, ino)
-		check(t, err)
-		check(t, f.Close())
+		if used {
+			if !errors.As(err, &landing) {
+				t.Errorf("still in use, %v", err)
+			}
+		} else {
+			check(t, err)
+			check(t, f.Close())
+		}
 		x := m.open(root, "x")
 		if x.Ino() == ino || string(m.readFile(x)) != "AAAA............" {
 			t.Fatalf("%q", m.readFile(x))
