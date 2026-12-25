@@ -391,8 +391,16 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 			g.repeated = fmt.Errorf("ingest: %v of %q was sent %d times: %w", s.kind, s.node.view.name, s.tries, t.err)
 		}
 	}
+	defer func() {
+		for _, s := range t.steps {
+			if s.kind == stepCreate && s.state != stepSettled {
+				g.holdReplaced(s.node)
+			}
+		}
+	}()
 	if t.err == nil || errors.Is(t.err, metalog.ErrTxnSettled) {
 		for i, s := range t.steps {
+			later := t.steps[i+1:]
 			i = min(i, len(t.ops)-1) // the content of a new file is part of the Create
 			if t.err != nil && !t.shows[i] {
 				// It may have landed, but there is no trace of it. It is sent as a new
@@ -400,7 +408,11 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 				again(s)
 				continue
 			}
-			if e := g.landed(s, t.ops[i], t.effects[i]); e != nil {
+			e := g.landed(s, t.ops[i], t.effects[i])
+			if e != nil && (s.kind == stepCreate || s.kind == stepRename) && slices.ContainsFunc(later, func(x *step) bool { return x.kind == stepRename && x.node == s.node }) {
+				continue // nobody ever sees it under this name
+			}
+			if e != nil {
 				events = append(events, *e)
 			}
 		}

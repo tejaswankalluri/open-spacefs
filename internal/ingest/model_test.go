@@ -467,9 +467,13 @@ func takeNumbers(t testing.TB, r *rand.Rand, b *netStore, m *machine, log func(s
 	t.Cleanup(func() { o.log.Close(bg) })
 	n := 0
 	made := map[uint64]metalog.Inode{}
-	take := func(ino uint64) {
+	take := func(ours *metalog.Inode) {
+		ino := ours.Ino
 		n++
 		i := metalog.Inode{Ino: ino, Parent: root, Name: fmt.Sprint("theirs ", n), Type: []metalog.FileType{metalog.TypeFile, metalog.TypeDir, metalog.TypeSymlink}[r.IntN(3)], Mode: 0o700}
+		if ours.Type == metalog.TypeFile && i.Type == metalog.TypeSymlink {
+			i.Type = metalog.TypeFile // as in a copy of the write log, see "Inode numbers" in doc.go
+		}
 		switch i.Type {
 		case metalog.TypeFile:
 			i.Ver = metalog.NewVersion()
@@ -491,8 +495,8 @@ func takeNumbers(t testing.TB, r *rand.Rand, b *netStore, m *machine, log func(s
 			time.Sleep(time.Duration(r.IntN(200)) * time.Millisecond)
 		}
 		for _, op := range q.Ops {
-			if c, ok := op.(*metalog.Create); ok && r.IntN(6) == 0 && !b.down.Load() {
-				take(c.Inode.Ino)
+			if c, ok := op.(*metalog.Create); ok && r.IntN(6) == 0 && !b.down.Load() && !m.wasRenamed(c.Inode.Ino) {
+				take(&c.Inode)
 			}
 		}
 	}
@@ -514,6 +518,20 @@ func takeNumbers(t testing.TB, r *rand.Rand, b *netStore, m *machine, log func(s
 			return nil
 		})
 	}
+}
+
+// wasRenamed reports whether the new file ino has got another name since. What comes after
+// that, such as a new file under the first name, does not wait for the creation. If that is
+// refused, two things are not as they should be (T6-D31), and the model does not know them:
+//   - After a restart the new file under the first name is not shown until the other one
+//     has landed.
+//   - If the file was a save over an older one, and was saved again, the first save gets
+//     the name and the second one a conflict name, see TestReplacedNumberTaken.
+func (m *machine) wasRenamed(ino uint64) bool {
+	m.in.mu.Lock()
+	defer m.in.mu.Unlock()
+	n := m.in.nodes[ino]
+	return n != nil && slices.ContainsFunc(n.steps, func(s *step) bool { return s.node == n && (s.kind == stepRename || len(s.was) > 0) })
 }
 
 // ours leaves out what takeNumbers has made.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -348,6 +349,9 @@ func TestCircle(t *testing.T) {
 // second new file replaces the first one, and the number of that one is taken by a file
 // with the same bytes and the same name in another folder. A rename does not wait for the
 // creation of what it replaces, see makers. Theirs must stay: it has another version.
+//
+// Our first save then gets the name, and the newest one a conflict name, with an event.
+// That is how it is today, not how it should be: T6-D31.
 func TestReplacedNumberTaken(t *testing.T) {
 	for _, place := range []string{"elsewhere", "same place"} {
 		t.Run(place, func(t *testing.T) {
@@ -388,11 +392,110 @@ func TestReplacedNumberTaken(t *testing.T) {
 						t.Errorf("%q is lost: %q", s, have)
 					}
 				}
-				t.Logf("%v, %q", slices.Sorted(maps.Keys(logTree(t, b))), have)
-				for _, e := range m.takeEvents() {
-					t.Logf("%+v", e)
+				all, newest := logTree(t, b), describe(metalog.TypeFile, 0o644, []byte("v2"), "")
+				for name, is := range all {
+					if is == newest != (name == "doc (conflict me 2000-01-01)") {
+						t.Errorf("%s is %s", name, is)
+					}
+				}
+				if place == "elsewhere" && all["doc"] != describe(metalog.TypeFile, 0o644, []byte("v1"), "") {
+					t.Errorf("doc is %s", all["doc"])
+				}
+				if e := m.takeEvents(); !slices.ContainsFunc(e, func(e Event) bool {
+					return e.Kind == Conflict && e.Op == "rename" && e.Name == "doc (conflict me 2000-01-01)"
+				}) {
+					t.Errorf("nobody hears of the conflict copy: %+v", e)
 				}
 			})
 		})
+	}
+}
+
+// TestReplacedIsNotSentAgain: the creation of a file is on its way when another file
+// replaces it, and it is refused, as somebody else has the number. Nobody wants the old
+// content any more: it must not come back, and not hide the newer one after a restart.
+// "make anew" is not a case of T6-D31, as the first save was not to replace anything.
+func TestReplacedIsNotSentAgain(t *testing.T) {
+	for _, how := range []string{"", "restart", "lost"} {
+		for _, then := range []string{"", "remove", "make anew", "the newer one is refused too", "written on the way"} {
+			t.Run(how+" "+then, func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					o := newOther(t, b)
+					defer o.log.Close(bg)
+					if then != "the newer one is refused too" {
+						m.save(root, "new", []byte("newer"))
+					}
+					m.flush()
+					b.latency = time.Second
+					// The numbers of the next attempts are taken too. After the first refusal the
+					// creation would go into one commit with the rename.
+					taken := map[uint64]bool{}
+					left := map[string]int{"doc": 3}
+					if then == "the newer one is refused too" {
+						left["new"] = 1
+					}
+					m.onSubmit = func(q *metalog.Request) {
+						for _, op := range q.Ops {
+							if c, ok := op.(*metalog.Create); ok && left[c.Inode.Name] > 0 && !taken[c.Inode.Ino] {
+								left[c.Inode.Name]--
+								taken[c.Inode.Ino] = true
+								o.take(c.Inode.Ino)
+							}
+						}
+					}
+					m.save(root, "doc", []byte("older"))
+					for len(taken) == 0 {
+						time.Sleep(time.Millisecond)
+					}
+					if then == "the newer one is refused too" {
+						m.save(root, "new", []byte("newer"))
+					} else if then == "written on the way" {
+						f := m.open(root, "doc")
+						m.write(f, 0, []byte("OLD"))
+						check(t, f.Close())
+					}
+					check(t, m.in.Rename(bg, root, "new", root, "doc"))
+					want := tree{"doc": describe(metalog.TypeFile, 0o644, []byte("newer"), "")}
+					switch then {
+					case "remove":
+						check(t, m.in.Remove(bg, root, "doc", false))
+						delete(want, "doc")
+					case "make anew":
+						m.save(root, "new", []byte("newest"))
+						check(t, m.in.Rename(bg, root, "new", root, "doc"))
+						want["doc"] = describe(metalog.TypeFile, 0o644, []byte("newest"), "")
+					}
+					check(t, m.in.Sync(bg))
+					for range 60 { // die at any time between the refusal and the end
+						if how == "" {
+							break
+						}
+						time.Sleep(97 * time.Millisecond)
+						if how == "restart" {
+							m.restart()
+						} else if how == "lost" {
+							m.crash()
+							m.mem.losePower(rand.New(rand.NewPCG(1, 1)))
+							check(t, m.start(&gate{}))
+						}
+						seen := m.seen()
+						maps.DeleteFunc(seen, func(name, _ string) bool {
+							return strings.HasPrefix(name, "theirs") || strings.HasPrefix(name, "taken")
+						})
+						if s := diff(seen, want); s != "" {
+							t.Fatal(s)
+						}
+					}
+					m.flush()
+					all := logTree(t, b)
+					maps.DeleteFunc(all, func(name, _ string) bool {
+						return strings.HasPrefix(name, "theirs") || strings.HasPrefix(name, "taken")
+					})
+					if s := diff(all, want); s != "" {
+						t.Error(s)
+					}
+				})
+			})
+		}
 	}
 }

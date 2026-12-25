@@ -187,8 +187,12 @@
 // replaces, as each of many saves by an editor replaces the one before it. The log only
 // replaces a file that has the version that ours has (metalog.Rename.ReplaceSeen).
 // Versions are random, so a file of somebody else has another one even if the bytes are
-// the same: theirs stays, and ours gets a conflict name. Folders and symlinks have no
-// version, so there the rename waits.
+// the same: theirs stays. The replaced file is not sent again then, as nobody wants it
+// (Ingest.holdReplaced). If it was a save itself and is to replace an older file, it does,
+// and the newer save gets a conflict name, with an event (T6-D31). Folders and symlinks have no
+// version, so for those the rename waits. A symlink of somebody else that has the number
+// of a new file would be replaced, but numbers are only used twice by copies of one write
+// log, and there it is a file too.
 //
 // If the part of the checkpoint that would say whether a number is free is damaged
 // (Config.Damaged), what was not sent gets another number as well.
@@ -293,6 +297,12 @@
 // content a program has read before it makes another file. The same happens if a save
 // spans the Open after which a late change can be read again, also one of a repair
 // while the drive runs: what the program writes last replaces the late change.
+//
+// If a new file has got another name, and a second new file the first name, and somebody
+// else has the number of the first one, the second one can be in the log before it. Then
+// a restart does not show the second one until the first one has landed as well. That
+// takes a copy of the write log, as the case of two saves under "Inode numbers"; both end
+// with T6-D31.
 //
 // If the user replaces the copy of a late new file, and the process ends before that
 // was sent, the late content comes back as one more copy, with an event.

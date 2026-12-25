@@ -646,6 +646,46 @@ func (g *Ingest) hold(n *node, s *step) {
 	}
 }
 
+// holdReplaced is hold for a new file that was sent and has not landed, if a rename has
+// replaced it meanwhile. That rename, which can be on its way, did not hold it. If the
+// file were sent again, it would come back beside the one that has replaced it.
+func (g *Ingest) holdReplaced(n *node) {
+	i := slices.IndexFunc(n.steps, func(s *step) bool { return s.other == n })
+	if i <= 0 || !n.created() || n.base.typ == metalog.TypeDir {
+		return
+	}
+	s := n.steps[i]
+	if slices.ContainsFunc(n.steps[:i], func(w *step) bool {
+		return w.state != stepPending && w.state != stepParked || w.held != nil && w.held != s || w.kind == stepRename || w.kind == stepRemove
+	}) {
+		return
+	}
+	for _, w := range n.steps[:i] {
+		if w.held == s {
+			continue // what was written after the creation was sent
+		}
+		w.held = s
+		s.holds = append(s.holds, w)
+		g.discard(w)
+	}
+	// s comes after what the held ones came after.
+	deps := s.deps
+	s.deps = nil
+	for seen := map[*step]bool{}; len(deps) > 0; {
+		d := deps[0]
+		deps = deps[1:]
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		if d.held == s {
+			deps = append(slices.Clone(d.deps), deps...)
+		} else {
+			s.after(d)
+		}
+	}
+}
+
 // unhold ends what hold began. gone says that s has landed. s is still in the
 // chain of n.
 func (g *Ingest) unhold(n *node, s *step, gone bool) {
