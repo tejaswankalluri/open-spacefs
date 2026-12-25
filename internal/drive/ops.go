@@ -137,6 +137,7 @@ func (d *Drive) attr(n *node, i *info) Attr {
 
 // give returns i with a new reference.
 func (d *Drive) give(ctx context.Context, i *info) (Attr, error) {
+	d.come(*i)
 	d.hasRead(ctx, nil)
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -395,6 +396,9 @@ func (l *Listing) Read(ctx context.Context, after string, limit int, give bool, 
 		is, names, err := d.list(ctx, e, ino, l, after, limit)
 		if err != nil {
 			return err
+		}
+		if give {
+			d.come(is...)
 		}
 		d.hasRead(ctx, nil)
 		d.mu.Lock()

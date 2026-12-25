@@ -177,6 +177,7 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLoadedError) (dead []*outPack, err error) {
 	err = g.cfg.State.View(g.ctx, func(v metalog.View) error {
 		seen := map[*outPack]bool{}
+		notOurs := map[uint64]bool{}
 		for at, t := range g.open {
 			t.effects = t.res.Effects
 			if errors.Is(t.err, metalog.ErrInodeExists) {
@@ -188,8 +189,20 @@ func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLo
 				t.effects = make([]metalog.Effect, len(t.ops))
 				t.shows = make([]bool, len(t.ops))
 				for i := range t.ops {
+					if ino := inoOf(t.ops[i]); ino != 0 && notOurs[ino] {
+						continue // this was for ours
+					}
 					if t.effects[i], t.shows[i], err = whereIs(v, withoutLater(g.open, at, i), renamedAfter(g.open, at, i), need); err != nil {
 						return err
+					}
+					if c, ok := t.ops[i].(*metalog.Create); ok && t.err != nil && t.shows[i] {
+						ours, err := isLanded(v, g.open, &c.Inode, need)
+						if err != nil {
+							return err
+						}
+						if !ours {
+							notOurs[c.Inode.Ino], t.shows[i] = true, false
+						}
 					}
 				}
 			}
@@ -225,6 +238,61 @@ func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLo
 		return nil
 	})
 	return dead, err
+}
+
+func inoOf(op metalog.Op) uint64 {
+	switch o := op.(type) {
+	case *metalog.Create:
+		return o.Inode.Ino
+	case *metalog.Write:
+		return o.Ino
+	case *metalog.Rename:
+		return o.Ino
+	case *metalog.SetAttr:
+		return o.Ino
+	case *metalog.Remove:
+		return o.Ino
+	}
+	return 0
+}
+
+// isLanded reports whether the inode that the State has for new is the one which group
+// has created. A copy of this write log can have used the number for the same new file,
+// and with another content. So a file has to have a version that the group gave it. If it
+// is ours and others have written to it since, it lands a second time; to take theirs
+// for ours would lose what was written here.
+func isLanded(v metalog.View, group []*txn, new *metalog.Inode, need *[]*metalog.NotLoadedError) (bool, error) {
+	vers := []uint64{new.Ver}
+	for _, t := range group {
+		for _, op := range t.ops {
+			if w, ok := op.(*metalog.Write); ok && w.Ino == new.Ino {
+				vers = append(vers, w.Ver)
+			}
+		}
+	}
+	n, err := v.Inode(new.Ino)
+	if m := (*metalog.NotLoadedError)(nil); errors.As(err, &m) {
+		*need, err = append(*need, m), nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if n != nil {
+		if n.Type != new.Type {
+			return false, nil
+		} else if n.Type != metalog.TypeFile || slices.Contains(vers, n.Ver) {
+			return true, nil
+		}
+	}
+	if new.Type != metalog.TypeFile {
+		return true, nil // a folder that was merged
+	}
+	for _, ver := range vers { // a repair of the log has made a copy of it
+		if c, err := v.CopyOf(new.Ino, ver); err != nil || c != 0 {
+			return c != 0, err
+		}
+	}
+	return false, nil
 }
 
 // findTaken finds out which of the numbers in t have made the log refuse it. The other
@@ -335,7 +403,7 @@ func whereIs(v metalog.View, op metalog.Op, renamed bool, need *[]*metalog.NotLo
 		// If a repair of the log has found the number twice, ours can be a copy now.
 		// Without a copy it is under its number, with a content that was written
 		// since. Only if the copy has been written to as well, the other file is taken
-		// for ours: nothing tells them apart.
+		// for ours: nothing tells them apart. See also isLanded.
 		n, _, err := find(o.Inode.Ino, o.Inode.Ver)
 		if err != nil {
 			return e, false, err
@@ -385,14 +453,25 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 	again := func(s *step) {
 		s.state = stepPending
 		if s.kind == stepCreate && s.node.spent {
+			// Somebody else can have the old number, or get it later: a copy of this write
+			// log. So it must not lead to ours for longer than until the caller is told.
+			g.taken[s.node.base.logIno] = true
 			g.renumber(s.node)
 		}
 		if s.tries = min(s.tries+1, 100); s.tries >= 3 {
 			g.repeated = fmt.Errorf("ingest: %v of %q was sent %d times: %w", s.kind, s.node.view.name, s.tries, t.err)
 		}
 	}
+	defer func() {
+		for _, s := range t.steps {
+			if s.kind == stepCreate && s.state != stepSettled {
+				g.holdReplaced(s.node)
+			}
+		}
+	}()
 	if t.err == nil || errors.Is(t.err, metalog.ErrTxnSettled) {
 		for i, s := range t.steps {
+			later := t.steps[i+1:]
 			i = min(i, len(t.ops)-1) // the content of a new file is part of the Create
 			if t.err != nil && !t.shows[i] {
 				// It may have landed, but there is no trace of it. It is sent as a new
@@ -400,7 +479,11 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 				again(s)
 				continue
 			}
-			if e := g.landed(s, t.ops[i], t.effects[i]); e != nil {
+			e := g.landed(s, t.ops[i], t.effects[i])
+			if e != nil && (s.kind == stepCreate || s.kind == stepRename) && slices.ContainsFunc(later, func(x *step) bool { return x.kind == stepRename && x.node == s.node }) {
+				continue // nobody ever sees it under this name
+			}
+			if e != nil {
 				events = append(events, *e)
 			}
 		}

@@ -158,8 +158,11 @@ type Drive struct {
 
 	ids  map[uint64]*node // by ID
 	inos map[uint64]*node // by number in the log
-	// twins are more nodes of the same number, see each.
+	// twins are more nodes of the same folder, see each.
 	twins map[uint64][]*node
+	// leftover are files of retired IDs, see closeLeftover, and retired counts those IDs.
+	leftover []*file
+	retired  int
 	// What ingest may know more about, see "What is touched".
 	gen    uint64
 	dirty  map[uint64]uint64 // inode to gen

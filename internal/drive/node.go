@@ -27,7 +27,9 @@ type node struct {
 	file  *file // while there are handles
 	// gone: the number no longer leads here, as the file was removed here.
 	gone bool
-	// twin: there is another node for the same inode.
+	// retired: the ID was given up, see move. Every call with it fails.
+	retired bool
+	// twin: there is another node for the same folder.
 	twin bool
 	// seq grows when somebody else changes the content or the names in it.
 	seq uint64
@@ -150,32 +152,6 @@ func (d *Drive) unlink(n *node) {
 	}
 }
 
-// tellTwins says that the content of f has changed through it to the callers that know
-// the same file by another ID.
-func (d *Drive) tellTwins(f *file) {
-	var out []Change
-	d.mu.Lock()
-	if f.n.twin {
-		d.each(f.n.ino, func(o *node) {
-			if o == f.n {
-				return
-			}
-			o.seq++
-			if o.file != nil {
-				o.file.stale.Store(true)
-			}
-			out = append(out, Change{ID: o.id, Data: true})
-		})
-	}
-	if len(out) > 0 {
-		d.version.Add(1)
-	}
-	d.mu.Unlock()
-	if len(out) > 0 {
-		d.tell(out)
-	}
-}
-
 // Forget takes back count references to an ID.
 func (d *Drive) Forget(id, count uint64) {
 	d.mu.Lock()
@@ -189,7 +165,7 @@ func (d *Drive) Forget(id, count uint64) {
 func (d *Drive) node(id uint64) (*node, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if n := d.ids[id]; n != nil {
+	if n := d.ids[id]; n != nil && !n.retired {
 		return n, nil
 	}
 	return nil, ErrStale
@@ -310,22 +286,97 @@ func (d *Drive) isDirtyPlace(p metalog.Place) bool {
 	return d.places.get(p) != nil || d.unsure
 }
 
-// move notes that n has another number in the log. d.mu is held.
-func (d *Drive) move(n *node, to uint64) {
-	if n.ino == to {
-		return
+// move notes that n has another number in the log. d.mu is held. The caller has to tell
+// what it returns, without the lock.
+//
+// Somebody may have looked up the new number just now, and has another ID for it. A folder
+// can have two. A file can not: what programs have seen, and what is open in ingest,
+// would be known in two places, and a write through one be based on something from before a
+// write through the other. So the ID that was looked up is retired. What was written
+// through it is in ingest under this number, and stays.
+func (d *Drive) move(n *node, to uint64) (out []Change) {
+	if n.ino == to || n.retired { // a call with it may be under way still
+		return nil
 	}
 	d.unlink(n)
 	n.ino = to
 	if n.file != nil && n.file.goes == to {
 		d.goOn(n.file, 0)
 	}
-	if o := d.inos[to]; o != nil {
+	o := d.inos[to]
+	if o != nil && o.typ == metalog.TypeDir && n.typ == metalog.TypeDir {
 		o.twin, n.twin = true, true
 		d.twins[to] = append(d.twins[to], n)
-		return
+		return nil
+	}
+	if o != nil {
+		out = append(out, Change{ID: o.id, Data: true})
+		if o.place.Name != "" {
+			d.each(o.place.Parent, func(p *node) { out = append(out, Change{ID: p.id, Name: o.place.Name}) })
+		}
+		d.unlink(o)
+		d.put(o, metalog.Place{})
+		o.retired, o.gone = true, true
+		d.retired++
+		if o.file != nil {
+			o.file.retired.Store(true)
+			d.leftover = append(d.leftover, o.file)
+			kick(d.keep)
+		}
+		d.version.Add(1)
 	}
 	d.inos[to] = n
+	return out
+}
+
+// come is called before an ID is given out for each of these. If it is a conflict copy that
+// an open file goes on with, that is brought there first, so that its ID is the one.
+func (d *Drive) come(is ...info) {
+	var fs []*file
+	d.mu.Lock()
+	for i := range is {
+		for _, f := range d.copies[is[i].ino] {
+			if !f.n.gone {
+				f.refs++
+				fs = append(fs, f)
+			}
+		}
+	}
+	d.mu.Unlock()
+	for _, f := range fs {
+		// If it is busy, its programs have not read it, and it moves later: see move.
+		if f.mu.TryRLock() {
+			if f.ing != nil {
+				st := f.ing.Stat()
+				d.sameNumber(f, &st)
+			}
+			f.mu.RUnlock()
+		}
+		d.ownCopy(f.n, f)
+		d.unhold(f, false)
+	}
+}
+
+// closeLeftover closes what the handles of retired IDs have open in ingest, which waits
+// with the upload for that.
+func (d *Drive) closeLeftover() {
+	d.mu.Lock()
+	fs := d.leftover
+	d.leftover = nil
+	d.mu.Unlock()
+	for _, f := range fs {
+		if !f.mu.TryLock() {
+			d.mu.Lock()
+			d.leftover = append(d.leftover, f)
+			d.mu.Unlock()
+			continue
+		}
+		if f.ing != nil {
+			_ = f.ing.Close()
+			f.ing, f.have = nil, false
+		}
+		f.mu.Unlock()
+	}
 }
 
 // Change is something the caller may have cached and has to forget.

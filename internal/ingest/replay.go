@@ -558,6 +558,11 @@ func (r *replayer) apply() {
 			}
 			r.again[s] = true
 		}
+		for _, s := range g.steps {
+			if s.other != nil && s.state != stepSettled {
+				g.holdReplaced(s.other)
+			}
+		}
 	}
 	for _, e := range r.recs {
 		if !atSent && e.Seq > g.sent {

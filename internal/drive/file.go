@@ -25,6 +25,8 @@ type file struct {
 
 	// stale: the content in the log has changed since it was loaded.
 	stale atomic.Bool
+	// retired: its ID is, see move.
+	retired atomic.Bool
 
 	mu sync.RWMutex // see "Locks"
 	// At most one of these is set. If none is and have is not set either, the
@@ -191,7 +193,7 @@ func (d *Drive) detach() {
 // load finds out where the content is. f.mu is held for writing, and neither ing
 // nor kept is set.
 func (f *file) load(ctx context.Context, e *engine) error {
-	if f.lost {
+	if f.lost || f.retired.Load() {
 		return ErrStale
 	}
 	f.stale.Store(false) // before reading, so that no change is missed
@@ -406,6 +408,10 @@ func (f *file) modify(ctx context.Context, e *engine, alone, reader bool, fn fun
 			lock, unlock = f.mu.Lock, f.mu.Unlock
 		}
 		lock()
+		if f.retired.Load() { // ing may be open still, see closeLeftover
+			unlock()
+			return ErrStale
+		}
 		if f.kept != nil {
 			unlock()
 			return errKept
@@ -441,7 +447,7 @@ func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 	if f.ing != nil || f.kept != nil {
 		return nil
 	}
-	if f.lost {
+	if f.lost || f.retired.Load() {
 		return ErrStale
 	}
 	was := f.seen.Load()
@@ -491,7 +497,7 @@ func (f *file) openIngest(ctx context.Context, e *engine, reader bool) error {
 }
 
 // sameNumber takes over the number of the open ingest.File, which st is of, if it went
-// on as a conflict copy. f.mu is held for writing.
+// on as a conflict copy. f.mu is held.
 func (d *Drive) sameNumber(f *file, st *ingest.Stat) {
 	if own := f.own.Load(); own != nil && own.ino == st.Ino && own.ino != d.ino(f.n) {
 		d.touchIno(own.ino)
@@ -549,7 +555,6 @@ func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 		f.d.mu.Lock()
 		f.n.told, f.n.olds = size, nil
 		f.d.mu.Unlock()
-		f.d.tellTwins(f)
 	}
 	if !errors.Is(err, errKept) {
 		return err
@@ -561,6 +566,9 @@ func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 
 // changeFile is change, but a file that was removed can be changed in any case.
 func (d *Drive) changeFile(ctx context.Context, f *file, fn func(context.Context, *engine) error) error {
+	if f.retired.Load() {
+		return ErrStale
+	}
 	f.mu.RLock()
 	k := f.kept
 	f.mu.RUnlock()
@@ -715,6 +723,16 @@ func (d *Drive) Create(ctx context.Context, dir uint64, name string, mode uint32
 // ID returns the ID of the file.
 func (h *Handle) ID() uint64 { return h.f.n.id }
 
+// Err returns ErrStale if a program that has written should hear at the end that the
+// Handle does not work any more, because its ID was given up. What was written before that
+// is not lost, see "Numbers" in the package doc.
+func (h *Handle) Err() error {
+	if h.flags.Write && h.f.retired.Load() {
+		return ErrStale
+	}
+	return nil
+}
+
 // Close closes the Handle. What was written is safe from a crash of the process
 // already, and is uploaded in the background.
 func (h *Handle) Close() error {
@@ -735,6 +753,9 @@ func (h *Handle) Close() error {
 
 // Sync makes the file, its name and all other changes so far survive a power loss.
 func (h *Handle) Sync(ctx context.Context) error {
+	if h.f.retired.Load() {
+		return ErrStale
+	}
 	h.f.mu.RLock()
 	k := h.f.kept
 	h.f.mu.RUnlock()
@@ -802,7 +823,6 @@ func (h *Handle) write(ctx context.Context, p []byte, off int64, page bool) (int
 	f.n.wrote(asked+int64(len(p)), atEnd)
 	ino := f.n.ino
 	d.mu.Unlock()
-	d.tellTwins(f)
 	if off != asked {
 		var c changes
 		c.inode(ino, true)
@@ -820,6 +840,9 @@ func (h *Handle) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, h.f.d.cfg.ReadTimeout)
 	defer cancel()
 	f := h.f
+	if f.retired.Load() {
+		return 0, ErrStale
+	}
 	var s source
 	f.mu.RLock()
 	// This works also while the engine is replaced.
