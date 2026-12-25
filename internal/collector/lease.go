@@ -49,7 +49,7 @@ type AlarmError struct {
 }
 
 func (e *AlarmError) Error() string {
-	return fmt.Sprintf("collector: nothing is deleted on this drive since %s, because a pack that was given up was in use (%d known here)",
+	return fmt.Sprintf("collector: nothing is deleted on this space since %s, because a pack that was given up was in use (%d known here)",
 		e.Since.UTC().Format(time.RFC3339), len(e.Packs))
 }
 
@@ -106,8 +106,8 @@ func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error
 			if len(packs) > 0 { // that has been told
 				err = c.update(mark)
 			} else {
-				err = c.tell(AlarmRaised, "Another computer has stopped the deletion on this drive for all computers. "+
-					"If you can still use that one, it says why. No space is freed until somebody allows it again, on any computer.", mark)
+				err = c.tell(AlarmRaised, "Another computer has stopped the deletion on this space for all computers. "+
+					"If you can still use that one, it says why. Nothing is freed until somebody allows it again, on any computer.", mark)
 			}
 			if err != nil {
 				return err
@@ -134,8 +134,8 @@ func (c *Collector) checkAlarm(ctx context.Context, r *metalog.StoredRoot) error
 }
 
 func alarmText(packs int, files []string) string {
-	s := fmt.Sprintf("No space is freed on this drive any more, on any computer. %d packs of data were given up for good, "+
-		"but then a file used them. That must not happen, and it is a fault in ospacefs or in the drive. "+
+	s := fmt.Sprintf("Nothing is freed on this space any more, on any computer. %d packs of data were given up for good, "+
+		"but then a file used them. That must not happen, and it is a fault in ospacefs or in the space. "+
 		"Please report it before you allow deletion again.", packs)
 	if len(files) > 0 {
 		s += fmt.Sprintf(" Files that use them: %q.", files[:min(len(files), 5)])
@@ -154,7 +154,7 @@ func (c *Collector) raise(ctx context.Context, log metalog.ID, packs []pack.ID, 
 			return err
 		}
 		if r.LogID != log {
-			return fmt.Errorf("%w: the drive was made again", metalog.ErrRootChanged)
+			return fmt.Errorf("%w: the space was made again", metalog.ErrRootChanged)
 		}
 		since, ok := alarmIn(r.GC)
 		if !ok {
@@ -274,7 +274,7 @@ func (c *Collector) hold(ctx context.Context, log metalog.ID, take, always bool)
 			return nil, err
 		}
 		if r.LogID != log {
-			return nil, fmt.Errorf("%w: the drive was made again", metalog.ErrRootChanged)
+			return nil, fmt.Errorf("%w: the space was made again", metalog.ErrRootChanged)
 		}
 		if err := c.checkAlarm(ctx, r); err != nil {
 			return nil, err

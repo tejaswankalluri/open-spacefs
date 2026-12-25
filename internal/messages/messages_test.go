@@ -225,7 +225,7 @@ func TestTexts(t *testing.T) {
 						t.Errorf("%s: unknown command: %s", e.code, rest)
 					}
 				}
-				for _, word := range []string{"segment", "checkpoint", "ROOT", "manifest", "pack ", "WAL", "fence", "space ", "metadata"} {
+				for _, word := range []string{"segment", "checkpoint", "ROOT", "manifest", "pack ", "WAL", "fence", "drive ", "drives", "metadata"} {
 					if strings.Contains(all, word) {
 						t.Errorf("%s: %q is no word for users: %s", e.code, word, all)
 					}
@@ -336,7 +336,7 @@ func TestWayOutOfLock(t *testing.T) {
 	for _, create := range []bool{false, true} {
 		m := ForKind(spaces.Info{Name: "photos", Kind: spaces.OldLocked, HasOldFiles: maybe.Yes}, create)
 		for _, want := range []string{
-			"has deleted nothing", "Choose another name", "only if no drive of the new format with this name exists",
+			"has deleted nothing", "Choose another name", "only if no space of the new format with this name exists",
 			"and nothing else. Its name ends with: " + fence.Key("photos"),
 		} {
 			if !strings.Contains(m.String(), want) {

@@ -19,7 +19,7 @@ import (
 
 // ErrOtherDrive means that the space was deleted and made again. The local state,
 // with changes that may not be uploaded, belongs to the old one.
-var ErrOtherDrive = errors.New("drive: this is a different drive with the same name")
+var ErrOtherDrive = errors.New("drive: this is a different space with the same name")
 
 // ErrNotAdmitted wraps what Config.Admit has returned.
 var ErrNotAdmitted = errors.New("drive: must not be used")
@@ -36,7 +36,7 @@ func (d *Drive) admit(ctx context.Context, e *engine) error {
 	var ne net.Error
 	var file *fs.PathError // a syscall.Errno is a net.Error too
 	if ctx.Err() != nil || store.IsTransient(err) || errors.As(err, &ne) && !errors.As(err, &file) {
-		return fmt.Errorf("drive: could not ask whether this drive may be used: %v", err)
+		return fmt.Errorf("drive: could not ask whether this space may be used: %v", err)
 	}
 	return fmt.Errorf("%w: %w", ErrNotAdmitted, err)
 }
@@ -47,7 +47,7 @@ func (d *Drive) offline(ctx context.Context, e *engine) error {
 		if err := d.halted(); err != nil { // it is not the network
 			return fmt.Errorf("%w: %w", ErrNotAdmitted, err)
 		}
-		return fmt.Errorf("%w: This drive cannot be mounted without a network.", ErrNotAdmitted)
+		return fmt.Errorf("%w: This space cannot be mounted without a network.", ErrNotAdmitted)
 	}
 	pos, err := e.db.Position(ctx)
 	if err == nil {
@@ -174,7 +174,7 @@ func (d *Drive) problem(err error, pending int) string {
 	case errors.Is(err, ErrNotAdmitted): // the text is that of the caller
 		return strings.TrimPrefix(err.Error(), ErrNotAdmitted.Error()+": ")
 	case isNewer(err):
-		s := "This drive was changed by a newer version of ospacefs. Update it on this computer. "
+		s := "This space was changed by a newer version of ospacefs. Update it on this computer. "
 		switch pending {
 		case -1:
 			return s + "Changes that were not uploaded yet are kept in " + d.cfg.Dir + "."
@@ -183,9 +183,9 @@ func (d *Drive) problem(err error, pending int) string {
 		}
 		return s + fmt.Sprintf("%d changes are saved here and not uploaded yet.", pending)
 	case errors.Is(err, ErrOtherDrive), errors.Is(err, metalog.ErrNoLog):
-		s := "This is a different drive with the same name. "
+		s := "This is a different space with the same name. "
 		if !errors.Is(err, ErrOtherDrive) {
-			s = "This drive is not in the storage any more. "
+			s = "This space is not in the storage any more. "
 		}
 		switch pending {
 		case -1:

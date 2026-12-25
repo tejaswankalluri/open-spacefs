@@ -79,9 +79,9 @@ func (c *SetupCmd) Run(ctx *Context) error {
 	}
 	ctx.println("The bucket %q can be used.", cfg.Storage.Bucket)
 	if goos == "linux" {
-		ctx.println("\nMake a drive:  ospacefs create NAME\nThen mount it: ospacefs mount NAME")
+		ctx.println("\nMake a space:  ospacefs create NAME\nThen mount it: ospacefs mount NAME")
 	} else {
-		ctx.println("\nMount a drive: ospacefs mount NAME")
+		ctx.println("\nMount a space: ospacefs mount NAME")
 	}
 	return nil
 }
@@ -339,7 +339,7 @@ func (a *asker) readHidden(prompt string) (string, error) {
 // oneWord refuses what can only be a mistake. It does not repeat the text: it can be the secret.
 func oneWord(text string) (string, error) {
 	if strings.ContainsFunc(text, func(r rune) bool { return r <= ' ' || r > '~' }) {
-		return "", errors.New("There is a space or a special character in it. Please enter it again.")
+		return "", errors.New("There is a blank or a special character in it. Please enter it again.")
 	}
 	return text, nil
 }

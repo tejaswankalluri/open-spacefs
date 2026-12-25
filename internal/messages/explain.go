@@ -51,11 +51,11 @@ var table = []entry{
 	{
 		code: "no-checkpoints", errs: []error{ErrNoCheckpoints},
 		text: `This computer cannot write the summary of "{drive}" that makes mounting fast. So mounting gets slower with time. Uploads do not depend on it.`, pending: true,
-		next: "Unmount the drive, then mount it once: ospacefs unmount {drive}. If this comes back, look at: ospacefs logs {drive}",
+		next: "Unmount the space, then mount it once: ospacefs unmount {drive}. If this comes back, look at: ospacefs logs {drive}",
 	}, {
 		code: "bad-storage", errs: []error{store.ErrConditionalWritesUnsupported},
 		text: "This storage service cannot be used for the new format, because it ignores a safety check.",
-		next: "Use another storage service for drives of the new format.",
+		next: "Use another storage service for spaces of the new format.",
 	},
 
 	// The connection, and this computer.
@@ -63,11 +63,11 @@ var table = []entry{
 		// Before "disk-full", which can be the cause: this one needs a new mount.
 		code: "disk-failed", errs: []error{wal.ErrSyncFailed},
 		text: "The disk of this computer reported an error during saving. The last changes may not be saved.",
-		next: "Keep your programs open and save your latest work to another disk. Then check the disk and its free space, unmount the drive and mount it again: ospacefs unmount {drive}",
+		next: "Keep your programs open and save your latest work to another disk. Then check the disk and how much is free on it, unmount the space and mount it again: ospacefs unmount {drive}",
 	}, {
 		code: "disk-full", is: func(err error) bool { return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) },
 		text: "The disk of this computer is full. The last change was not saved.", pending: true,
-		next: "Free some space. Then save the file again, or run the same command again.",
+		next: "Make some room on it. Then save the file again, or run the same command again.",
 	}, {
 		code: "access-refused", is: s3Code("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "Unauthorized", "InvalidToken", "ExpiredToken"),
 		text: "The bucket refuses the access key.", pending: true,
@@ -106,14 +106,14 @@ var table = []entry{
 	}, {
 		code: "drive-gone", errs: []error{metalog.ErrNoLog}, used: yes,
 		text: `"{drive}" is not in the bucket, but this computer has used it. The settings may name another bucket or folder.`, pending: true,
-		next: "Check the settings first: ospacefs config verify. Only if the drive was really deleted, put aside what this computer has of it: ospacefs forget {drive} --keep-copy",
+		next: "Check the settings first: ospacefs config verify. Only if the space was really deleted, put aside what this computer has of it: ospacefs forget {drive} --keep-copy",
 	}, {
 		code: "other-drive", errs: []error{drive.ErrOtherDrive},
-		text: `The bucket has another drive with the name "{drive}" now. The one that this computer has used was deleted and made again.`, pending: true,
+		text: `The bucket has another space with the name "{drive}" now. The one that this computer has used was deleted and made again.`, pending: true,
 		next: "To use the new one, put aside what this computer has of the earlier one: ospacefs forget {drive} --keep-copy",
 	}, {
 		code: "no-drive", errs: []error{metalog.ErrNoLog},
-		text: `There is no drive of the new format with the name "{drive}".`,
+		text: `There is no space of the new format with the name "{drive}".`,
 		next: "See which names there are: ospacefs spaces list",
 	}, {
 		code: "history-damaged", errs: historyDamaged, used: yes,
@@ -159,7 +159,7 @@ var table = []entry{
 	}, {
 		code: "same-writer", errs: []error{metalog.ErrWriterReused},
 		text: `Another computer uploads to "{drive}" under the name of this one. That happens if a virtual machine was copied or set back.`, pending: true,
-		next: "Unmount the drive, then mount it again: ospacefs unmount {drive}",
+		next: "Unmount the space, then mount it again: ospacefs unmount {drive}",
 	}, {
 		// The drive loads a checkpoint by itself. This is for when that does not help.
 		code: "behind", errs: []error{metalog.ErrNeedCheckpoint},
@@ -190,8 +190,8 @@ var table = []entry{
 		next: "Keep this computer as it is, and ask for help.",
 	}, {
 		code: "index-damaged", errs: []error{nsdb.ErrDamaged, checkpoint.ErrMismatch},
-		text: `The list of files that this computer keeps of "{drive}" seems to be damaged. It is made again from the bucket when you mount the drive.`, pending: true,
-		next: "Mount the drive again: ospacefs mount {drive}",
+		text: `The list of files that this computer keeps of "{drive}" seems to be damaged. It is made again from the bucket when you mount the space.`, pending: true,
+		next: "Mount the space again: ospacefs mount {drive}",
 	}, {
 		code: "change-refused",
 		errs: []error{
@@ -204,7 +204,7 @@ var table = []entry{
 	}, {
 		code: "too-many-changes", errs: []error{ingest.ErrFull, ingest.ErrSmallWAL},
 		text: `Too many changes of "{drive}" wait on this computer, so it takes no new ones. The last change was not saved.`, pending: true,
-		next: "Check the internet connection, and keep the drive mounted until files are uploaded. Then save the file again. If nothing is uploaded, look for the reason in: ospacefs logs {drive}",
+		next: "Check the internet connection, and keep the space mounted until files are uploaded. Then save the file again. If nothing is uploaded, look for the reason in: ospacefs logs {drive}",
 	}, {
 		// It wraps the reason, which nearly always has an entry above.
 		code: "upload-stopped", errs: []error{ingest.ErrStopped},

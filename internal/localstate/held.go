@@ -75,7 +75,7 @@ func Open(state string, a Address) (*Held, error) {
 	d, err := ReadDrive(dir)
 	switch {
 	case err == nil && (d.ID() != a.ID() || d.Bucket != a.Bucket || d.Prefix != a.Prefix || d.Space != a.Space):
-		err = fmt.Errorf("%w: %s is about the drive %q in the bucket %q", errContent, dir, d.Space, d.Bucket)
+		err = fmt.Errorf("%w: %s is about the space %q in the bucket %q", errContent, dir, d.Space, d.Bucket)
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, errContent):
 		// The name of the folder says for which address it is, and what package drive has in
 		// it says of which log and format it is. So this file can be made again.

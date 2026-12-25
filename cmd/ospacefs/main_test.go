@@ -374,7 +374,7 @@ func TestMountUnknown(t *testing.T) {
 	c.configure()
 	c.b.Put("spaces/other/files/.keep", nil)
 	mount := []string{"mount", "phtos", "--at", c.mnt}
-	c.run(6, mount, `no drive with the name "phtos" in the bucket "bkt"`, "ospacefs create phtos")
+	c.run(6, mount, `no space with the name "phtos" in the bucket "bkt"`, "ospacefs create phtos")
 	if n, keys := c.written(), c.b.Keys(""); n != 0 || !slices.Equal(keys, []string{"spaces/other/files/.keep"}) {
 		t.Errorf("%d changes in the bucket, which has %q", n, keys)
 	}
@@ -410,7 +410,7 @@ func TestMountUnsure(t *testing.T) {
 			c.makeDrive("photos", true)
 			broken(c.b)
 			text := c.run(6, []string{"mount", "photos", "--at", c.mnt})
-			if strings.Contains(text, "no drive with") || strings.Contains(text, "create") {
+			if strings.Contains(text, "no space with") || strings.Contains(text, "create") {
 				t.Errorf("%s", text)
 			}
 			if n := c.written(); n != 0 {
@@ -466,7 +466,7 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-// A look at the bucket, while the drive is mounted and also without that.
+// A look at the bucket, while the space is mounted and also without that.
 func TestCleanup(t *testing.T) {
 	needFUSE(t)
 	c := newComputer(t)
@@ -501,9 +501,9 @@ func TestCleanup(t *testing.T) {
 	c.run(0, []string{"sync", "photos"})
 	same("too soon", []string{"cleanup", "photos"}, "still counts as used here. Run this again in ", " s to see it")
 	c.run(0, []string{"unmount", "photos"})
-	same("not mounted", []string{"cleanup", "photos"}, "or by files that were deleted or changed since ", "still counts as used here. To see it, mount the drive")
+	same("not mounted", []string{"cleanup", "photos"}, "or by files that were deleted or changed since ", "still counts as used here. To see it, mount the space")
 	c.run(0, []string{"cleanup", "photos", "--on"}, "The cleanup of photos is on")
-	same("switched on", []string{"cleanup", "photos"}, "Cleanup of the bucket: on, while the drive is mounted")
+	same("switched on", []string{"cleanup", "photos"}, "Cleanup of the bucket: on, while the space is mounted")
 	c.run(0, []string{"mount", "photos", "--at", c.mnt})
 	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on, ")
 	c.run(0, []string{"cleanup", "photos", "--take"}, "This computer cleans up photos")

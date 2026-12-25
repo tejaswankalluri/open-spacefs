@@ -98,7 +98,7 @@ func (c *UnmountCmd) unmounted(ctx *Context, e *daemonctl.Entry, st control.Stat
 	if left := messages.Waiting(st.Pending); e.Format == "" { // an old drive has no such upload
 		ctx.println("%s", left)
 	} else if left != "" {
-		ctx.println("%s Mount the drive again to upload what is left: ospacefs mount %s", left, e.Space)
+		ctx.println("%s Mount the space again to upload what is left: ospacefs mount %s", left, e.Space)
 	} else {
 		ctx.println("Everything is uploaded.")
 	}

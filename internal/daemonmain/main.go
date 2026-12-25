@@ -142,7 +142,7 @@ func loadConfig(path string) (*config.Config, error) {
 }
 
 func serveIdle(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
-	logger.Info("idle; pass -mount to attach a drive")
+	logger.Info("idle; pass -mount to attach a space")
 	<-ctx.Done()
 	logger.Info("ospacefsd stopped")
 	return nil

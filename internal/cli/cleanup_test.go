@@ -127,15 +127,15 @@ func TestCleanup(t *testing.T) {
 	if r := w.room(); r.Unknown != 5000 || r.Foreign != 1 {
 		t.Errorf("%+v", r)
 	}
-	w.run(ExitOK, []string{"cleanup", "photos"}, "5.0 kB  from uploads that were interrupted", "1 object in the folder of the drive")
+	w.run(ExitOK, []string{"cleanup", "photos"}, "5.0 kB  from uploads that were interrupted", "1 object in the folder of the space")
 }
 
 func TestCleanupCannotTell(t *testing.T) {
 	w := newWorld(t)
-	w.run(ExitRuntime, []string{"cleanup", "photos"}, `no drive with the name "photos"`, "ospacefs create photos")
+	w.run(ExitRuntime, []string{"cleanup", "photos"}, `no space with the name "photos"`, "ospacefs create photos")
 	w.run(ExitUsage, []string{"cleanup", "../x"})
 	w.bucket.Put("spaces/old/files/x.manifest.json", []byte("{}"))
-	w.run(ExitRuntime, []string{"cleanup", "old"}, "drive of the old format")
+	w.run(ExitRuntime, []string{"cleanup", "old"}, "space of the old format")
 
 	st := w.filled()
 	key := metalog.RootKey("photos")
@@ -257,7 +257,7 @@ func TestCleanupSwitch(t *testing.T) {
 	if !strings.Contains(saved(), "true") {
 		t.Errorf("saved: %s", saved())
 	}
-	w.run(ExitOK, []string{"cleanup", "photos"}, "Cleanup of the bucket: on, while the drive is mounted")
+	w.run(ExitOK, []string{"cleanup", "photos"}, "Cleanup of the bucket: on, while the space is mounted")
 	w.run(ExitRuntime, []string{"cleanup", "photos", "--take"}, "is not mounted on this computer")
 	w.run(ExitOK, []string{"--json", "cleanup", "photos", "--off"}, `"on": false`)
 	if !strings.Contains(saved(), "false") {
@@ -310,7 +310,7 @@ func TestCleanupText(t *testing.T) {
 	at := time.Date(2026, 12, 26, 12, 0, 0, 0, time.Local)
 	for want, c := range map[string]control.Cleanup{
 		"off":                            {Known: true, Last: at, Waiting: 1},
-		"on, while the drive is mounted": {On: true},
+		"on, while the space is mounted": {On: true},
 		"on, has not looked yet":         {On: true, Known: true},
 		"on, looking right now":          {On: true, Known: true, Running: true},
 		"stopped, as something was wrong. See: ospacefs status":                                                   {On: true, Known: true, Alarm: "x", Last: at},

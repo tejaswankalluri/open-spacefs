@@ -66,7 +66,7 @@ func TestV3UnmountOffline(t *testing.T) {
 	must(t, write(c.path("a"), []byte("after"), false))
 	must(t, write(c.path("b"), []byte("new"), false))
 	c.run(1, []string{"sync", testSpace, "--wait", "1s"}, "cannot be reached", "not uploaded yet")
-	c.run(0, []string{"unmount", testSpace, "--wait", "1s"}, "not uploaded yet", "Mount the drive again")
+	c.run(0, []string{"unmount", testSpace, "--wait", "1s"}, "not uploaded yet", "Mount the space again")
 	if !c.has("unsent") || c.lastPending() == "0" {
 		t.Errorf("the mark is gone, or %s changes are left", c.lastPending())
 	}

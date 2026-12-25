@@ -62,10 +62,10 @@ type Root struct {
 	Logs    LogsCmd    `cmd:"" help:"Tail daemon logs"`
 	Status  StatusCmd  `cmd:"" help:"Mounted spaces and cache stats"`
 	Cache   CacheCmd   `cmd:"" help:"Cache clear / stats"`
-	Create  CreateCmd  `cmd:"" help:"Make a drive of the new format"`
+	Create  CreateCmd  `cmd:"" help:"Make a space of the new format"`
 	Sync    SyncCmd    `cmd:"" help:"Wait until everything is uploaded"`
-	Cleanup CleanupCmd `cmd:"" help:"Show what a drive takes in the bucket, and delete what is left over if you want"`
-	Forget  ForgetCmd  `cmd:"" help:"Remove what this computer knows about a drive"`
+	Cleanup CleanupCmd `cmd:"" help:"Show what a space takes in the bucket, and delete what is left over if you want"`
+	Forget  ForgetCmd  `cmd:"" help:"Remove what this computer knows about a space"`
 
 	Version VersionCmd `cmd:"" help:"Print version"`
 }
@@ -89,7 +89,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	var root Root
 	parser, err := kong.New(&root,
 		kong.Name("ospacefs"),
-		kong.Description("Open-SpaceFS control CLI — configure storage, discover spaces, mount drives."),
+		kong.Description("Open-SpaceFS control CLI — configure the storage, list spaces and mount them."),
 		kong.UsageOnError(),
 		kong.ConfigureHelp(kong.HelpOptions{Compact: true}),
 		kong.Vars{"version": "ospacefs " + Version}, // for the flag

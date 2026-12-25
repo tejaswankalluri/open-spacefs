@@ -41,7 +41,7 @@ func (w waitingRow) print(ctx *Context) {
 	if w.Bucket != "" {
 		where += ", for the bucket " + w.Bucket
 	}
-	ctx.println("  What is mounted as %s now is another drive. These changes are in %s.", w.Space, where)
+	ctx.println("  What is mounted as %s now is another space. These changes are in %s.", w.Space, where)
 }
 
 // ask gets the status of the daemon.

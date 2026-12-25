@@ -48,7 +48,7 @@ func (p *permit) check(ctx context.Context) error {
 		return err
 	}
 	if r.LogID != p.log {
-		return fmt.Errorf("%w: the drive was made again", metalog.ErrRootChanged)
+		return fmt.Errorf("%w: the space was made again", metalog.ErrRootChanged)
 	}
 	if err := p.c.checkAlarm(ctx, r); err != nil {
 		return err

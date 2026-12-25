@@ -129,7 +129,7 @@ func (id *LogID) UnmarshalText(text []byte) error {
 }
 
 // ErrNewer means that the folder was written by a newer build. Leave it alone.
-var ErrNewer = errors.New("localstate: the folder of the drive is from a newer version")
+var ErrNewer = errors.New("localstate: the folder of the space is from a newer version")
 
 // errContent is for files that are JSON but not what they should be.
 var errContent = errors.New("localstate: damaged file")
