@@ -252,8 +252,27 @@ func TestScale(t *testing.T) {
 		m.commit()
 	}
 	latency := 450 * time.Millisecond
-	if raceOn {
+	if *scaleFiles == 0 {
 		latency = 100 * time.Millisecond
+	}
+	// What a checkpoint pays to see that new inode numbers are new.
+	r = openReader(t, b)
+	if *scaleFiles > 0 {
+		b.SetAllLatency(latency)
+	}
+	for _, n := range []int{10, 256, 1000, 10_000} {
+		keys := make([]string, n)
+		for i := range keys {
+			keys[i] = inoKey(m.ino())
+		}
+		slices.Sort(keys)
+		c := newClient(b, testSpace, 0)
+		b.Reset()
+		start = time.Now()
+		if k := must[string](t)(c.first(ctx, r.tables[tInos], keys)); k != "" {
+			t.Errorf("%x is there", k)
+		}
+		t.Logf("looking up %d new numbers: %.2fs; %s", n, time.Since(start).Seconds(), b.Snapshot())
 	}
 	b.SetAllLatency(latency)
 	b.Reset()

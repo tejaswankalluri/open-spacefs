@@ -13,9 +13,9 @@
 //	Write              makes a checkpoint and publishes it (write.go, fold.go)
 //	Reader             reads one (reader.go)
 //	State, Open, Mount a local state that loads what it lacks (state.go, mount.go)
-//	Recovery           what to do about an error
+//	Recovery, Examine  what to do about an error
 //	Policy             when to write one (policy.go)
-//	PlanTruncate       what may be deleted from the log (truncate.go)
+//	Truncator          deletes what it has replaced from the log (truncate.go)
 //
 // # Shape
 //
@@ -47,6 +47,7 @@
 //
 //	rest  type 1 file: u64 version | u8 flags | [u64 origin, flag 1] | uvarint size |
 //	          content, or with flag 2: uvarint length | SHA-256 of the content
+//	      The flags are bits with the values 1 and 2; both may be set. Others are 0.
 //	      type 2 folder: nothing
 //	      type 3 symlink: target
 //
@@ -90,7 +91,8 @@
 //	map   uvarint count | count times: pack id
 //	      uvarint count | count times: key of the first row | uvarint rows |
 //	                      uvarint index of the pack | ref
-//	top   id of the log | u64 segment | nonce of the segment | u64 time (Unix ms) |
+//	top   id of the log | u64 segment | nonce of the segment | u64 time it was made
+//	      (Unix ms, by the clock of the writer, so it may be wrong; Policy uses it) |
 //	      id of the writer | u8 number of tables = 10
 //	      for each table: u8 table | uvarint rows | digest (32 bytes) | for each run:
 //	          uvarint count | count times: key of the first row | uvarint leaves |
@@ -102,15 +104,18 @@
 //	ref   u8 codec = 0 | u8 cipher = 0 | uvarint offset | uvarint stored length |
 //	      uvarint length | SHA-256
 //
-// Keys ascend and have at most 512 bytes. The first key of a list shares nothing. A
-// map names packs in the order in which its leaves use them first. Counts of rows
+// Keys ascend and have at most 512 bytes. The first key of a list shares nothing. All
+// keys of a page together, with what they share written out for each, have at most
+// 4 MiB (4,194,304 bytes); in a top page this goes for all of its lists together. A
+// writer stays below, and a reader refuses a page above, which would take up far more
+// memory than its size suggests. A map names packs in the order in which its leaves use them first. Counts of rows
 // are of what is in the pages; that of a table is what is left when the second run
 // has hidden its part. A ref has room for compression and encryption of pages: a
 // build that does not know them says ErrUnsupported.
 //
 // The digest of a table is the sum of the SHA-256 of all rows it has, as 256-bit
 // little-endian numbers without the carry out of the top. The hash of a row is that
-// of u8 table | u32 length of the key | key | value. A writer keeps it up to date by
+// of u8 table | u32 length of the key, little-endian | key | value. A writer keeps it up to date by
 // changed rows only. Whoever reads a whole table can check that merging runs and
 // reusing pages has lost nothing. For table 2 it is zero, because the hash of a
 // content is in the entry. metalog.Digest is not in the format, since it may change
@@ -142,14 +147,26 @@
 // folders, and would make its errors permanent.
 //
 // metalog.ApplySegment leaves out checks for what is not loaded. Write does not let
-// it: it loads what was missing and applies the segment again. The one check it
-// leaves out is whether the number of a new inode is taken. Two entries with the same
-// number would show later, as a wrong count.
+// it: it loads what was missing and applies the segment again. So it takes exactly
+// the segments that a full state takes. Whether the number of a new inode is taken is
+// looked up in table 3 as well, but once for all inodes that are brought into pages
+// together, since each number may cost a page. This matters because a machine that
+// has not loaded the first inode of that number takes the second one, and a
+// checkpoint with both would hide the first from everybody.
 //
-// If it has a DB it runs nsdb's Check, and then compares each inode and each global
-// row that changed since the last checkpoint. The fold and the database got to
-// their state by different ways, so a mistake in one of them is found, and
-// ErrMismatch says so. Nothing is published then.
+// That lookup is always done. It could only be left out if a local database had
+// taken all segments since the last checkpoint while it was complete. It is not
+// enough that it is complete now: one that took a second inode of a number while it
+// was partly loaded skips the first one later, when it loads that folder. nsdb does
+// not say since when it has been complete, and the lookup is cheap.
+//
+// If it has a DB, Write compares each inode and each global row that changed since
+// the last checkpoint. The fold and the database got to their state by different
+// ways, so a mistake in one of them is found, and ErrMismatch says so. Nothing is
+// published then. What the database holds besides that does not get into the
+// checkpoint, so its full Check is not needed for it. State.Checkpoint runs that
+// before the first checkpoint of a process and then once a day, and State.Examine
+// before a database is given up; nsdb does so itself after an unclean stop.
 //
 // Policy says when. Several machines may well start at the same time, so it makes
 // all but the one that wrote last wait for a while; but nothing depends on it.
@@ -169,6 +186,17 @@
 //     checkpoint of the ROOT it read, and once that is replaced, its own swap fails.
 //   - Segments that it read cannot be others of the same number. That could only be
 //     after the floor passed them, for which ROOT has to name a newer checkpoint.
+//   - A writer that slept until others had deleted what it was reading gets
+//     ErrSuperseded.
+//
+// # Sleep during a mount
+//
+// A machine can sleep for days between any two requests. So Mount passes nothing on
+// as new that is not: the Log reads ROOT itself, after everything that was fetched
+// ahead. A segment from before that is still the right one if it is not below the
+// floor of that ROOT, because the floor never goes back and nothing above it is ever
+// deleted. Pages have a hash and cannot be old. If something was deleted under Open or
+// Mount, ROOT has changed, and they start again from there.
 //
 // # Loading
 //
@@ -198,17 +226,38 @@
 //   - all that the log lists, which goes for pages of chunk lists too.
 //
 // A machine may still read the last checkpoint after it was replaced. It has to go
-// over to the new one within a day, see State.Advance. A pack in the second list may
-// be deleted when the pack in its last field is older than 48 hours by the server's
-// clock (or does not exist any more, as then it is much older): that is when a
-// checkpoint first did without it. Entries stay in the list; the list is cut at
-// 20,000. What falls out, and packs of writers that crashed, are found by a listing:
-// meta packs that nobody names and that are older than 48 hours. Write gives up
-// after 6 hours, but a machine may sleep between its last look at the clock and the
-// swap. So before such packs are deleted, ROOT has to be changed, by renewing the
+// over to the new one within a day, see State.Advance. The packs it needs stay for at
+// least 48 hours, by the server's clock, from the moment ROOT was replaced by the
+// first checkpoint without them. That checkpoint is in the pack named in the last
+// field of the entry, but the time of that pack is not the moment: it was stored
+// before ROOT was, usually seconds, at most 6 hours by the clocks of the writer, and
+// any time if that machine slept just before the swap. So the collector counts from
+// a time at which ROOT is known to have had that checkpoint or a later one: from
+// StoredRoot.Written, or At, of the oldest such ROOT that it has read. It keeps that
+// time with the lease, or counts anew after its start. Sleep of the collector does no
+// harm, as the server's clock goes on. A reader that slept for longer finds packs
+// gone. It gets ErrGone and goes over then; that costs time and no data.
+//
+// The next writers drop an entry from the list once its pack does not exist, and not
+// before, however old it is. They look at the oldest 8, and further if all of these
+// are gone. The list is cut at 20,000. What falls out, and packs of writers that
+// crashed, are found by a listing: meta packs that nobody names and that are older
+// than 48 hours. Write gives up after 6 hours, but a machine may sleep between its
+// last look at the clock and the swap. So before such packs are deleted, ROOT has to be changed, by renewing the
 // lease for example, and after that the lists read once more. Any swap based on an
 // older ROOT fails then.
 //
 // If a pack is gone all the same, reads say ErrGone. State then looks for a newer
 // checkpoint and loads from that.
+//
+// # Old segments
+//
+// Truncator raises LogFloor to the checkpoint, after it has read all of that, and
+// deletes the segments below at least 48 hours later. These count from LogFloorAt,
+// which is the server's time in the answer for ROOT just before the update. That
+// update may land much later, if the machine sleeps in between. So the floor must
+// also be known to have been in ROOT for two hours, by the time ROOT was stored:
+// every Log reads ROOT again within one. See StoredRoot.MayTruncate. If the server
+// does not send its time, or the local clock is more than 15 minutes off, nothing is
+// deleted.
 package checkpoint
