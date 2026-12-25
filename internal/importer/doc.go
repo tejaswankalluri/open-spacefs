@@ -5,7 +5,7 @@
 // the new files refer to the old blocks as legacy chunks. Nothing outside
 // spaces/{space}/v3/ is ever written or deleted, so the old drive stays usable
 // until its owner decides otherwise. The one exception is the fence, which GoBack
-// deletes last of all.
+// deletes after it has closed the new drive.
 //
 // # What is imported
 //
@@ -72,46 +72,65 @@
 // broken program. CopyOut saves what was written, and GoBack removes the drive after
 // its caller has confirmed exactly which changes are given up.
 //
+// The log can also get a segment that does not belong to it, from a computer that
+// slept while an earlier new drive was removed. Nobody can read the log then. The
+// import looks for such segments right before and after its finish and returns
+// ErrStray. One that arrives still later is found by Verify, and by each computer
+// that mounts the drive: its Log refuses with metalog.ErrGap or ErrForked before
+// Ready is even asked. GoBack names the segment and can discard it with the drive.
+//
 // # Going back
 //
 // GoBack is the only way to return to the old client, and to a second import. Just
 // deleting the fence would leave a new drive that says it is finished, while the old
-// one goes on and deletes blocks. GoBack works in this order:
+// one goes on and deletes blocks. The first call gives the old drive back:
 //
-//  1. It reads every segment of the log. Each transaction must be of an import,
-//     which its stream shows. ROOT must be as it was made, and there must be no
-//     uploaded data that the log does not mention.
+//  1. It reads everything below v3/ but the data. All must come from imports, which
+//     the streams of the transactions show, ROOT must be as it was made, and every
+//     file must be in the old drive with the same content. This looks only at the
+//     segments, up to the first that is missing or a stopper. So it finds the same
+//     without ROOT and after an interrupted call.
 //  2. It puts a stopper at the next free place of the log: a segment of a format
 //     that no client knows. If something else gets that place first, it starts
 //     again. So nothing was written before the stopper that GoBack has not seen, and
 //     nothing can be confirmed after it, not even by a client that has the drive
 //     open.
-//  3. It replaces the ROOT it has seen by a tombstone, also of an unknown format. The
-//     decision is final now. Nobody can open the drive or make a new ROOT.
-//  4. It deletes everything else below v3/, the segments in their order. A client
-//     that had read the old ROOT finds a gap in the log, the stopper, or an empty
-//     drive, which Ready refuses, and never a shorter drive.
-//  5. It deletes ROOT, and when nothing is left below v3/, the fence.
+//  3. It replaces the ROOT it has seen by a tombstone, also of an unknown format, that
+//     says "closed". The decision is final now. Nobody can open the drive or make a
+//     new ROOT.
+//  4. It deletes the fence, and changes the tombstone to "reopened". From now on the
+//     old client can be used.
 //
-// After a crash the next call continues: before step 3 it starts again, and later it
-// only deletes. Between steps 2 and 5 Import returns ErrGoingBack. Two calls at once
-// do not disturb each other: the later one writes its own tombstone and waits until
-// the last requests of the other one have ended. If step 1 finds an obstacle after a
-// stopper was set, ROOT is changed so that no call can bury it, and the stopper is
-// removed.
+// Clients trust the ROOT they have read for metalog.RootMaxAge. As long as one may
+// have the real ROOT, nothing of the log is deleted: with the stopper gone it could
+// write to a drive that is not there any more, and be told that this worked. So only
+// a later call, when the tombstone is twice as old by the clock of the server, does
+// the rest:
+//
+//  5. It changes the tombstone to "deleting", with its own ID.
+//  6. It deletes everything below v3/, ROOT last. It does not touch the fence, which
+//     may be that of a second move already.
+//
+// Each step ends with a conditional PUT, so after a crash the next call goes on with
+// the step that was interrupted. Two calls at once do not disturb each other: before
+// each DELETE a call looks whether the tombstone is still the one it knows, and one
+// that takes over writes its own and waits until the last requests of the other one
+// have ended. Until the fence is gone Import returns ErrGoingBack, then ErrReopened.
+//
+// If step 1 finds that the drive is in use after a stopper was set, the drive is given
+// back: ROOT is changed, so that no call can bury it, and an empty segment replaces
+// the stopper.
+//
+// GoBack refuses if something would be lost, and names it: files that the old drive
+// lacks or has with other content (ErrOnlyCopy), and what no import wrote
+// (ErrForeign). CopyOut saves the files, and GoBackOptions.Discard gives up exactly
+// what was named. It never helps for a drive that somebody has used (ErrInUse).
 //
 // What the bucket cannot show is a computer that has mounted the new drive but not
-// written to it, or has changes that it could not send yet. It may even write after
-// GoBack is done, since it trusts its ROOT for up to an hour. Such a write is never
-// taken for part of a drive: the next import finds it and returns ErrDebris, and
-// GoBack refuses to delete it. One that arrives while GoBack deletes is deleted, as
-// it can never be read. A late write of an interrupted import is debris, too, which
-// GoBack removes. So everything must be stopped first, and the way back is open only
-// until the first computer mounts the new drive.
-//
-// The new drive can have files that the old one has lost: an import keeps what an
-// earlier run had brought if manifests are damaged now. GoBack says which these are
-// (ErrOnlyCopy) and goes on only after its caller has confirmed exactly that.
+// written to it, or has changes that it could not send yet. So everything must be
+// stopped first, and the way back is open only until the first computer mounts the
+// new drive. If a write arrives after all was removed, it is never taken for part of
+// a drive: the next import returns ErrDebris or ErrStray, and GoBack names it.
 //
 // If the old drive has become empty after an import had begun, the import keeps
 // what it has and reports Emptied. Accepting that finishes the drive with the files
@@ -149,7 +168,8 @@
 //     report says when the old drive was written to within the last hour, and
 //     lists what changed during the import.
 //   - FenceKey is a second line of defence, against old clients that are started
-//     later. It does nothing about one that is running already.
+//     later. It does nothing about one that is running already. An import needs it,
+//     and without it Ready refuses an imported drive (ErrNotLocked).
 //   - The way back, GoBack, is open only as long as nobody has used the new drive.
 //     Afterwards the old garbage collection would destroy blocks that the new drive
 //     still uses.
