@@ -154,6 +154,56 @@ func TestCompact(t *testing.T) {
 	}
 }
 
+// TestSmallFiles: checkpoints put small files into packs of far less than 1 MB, and all
+// but one file in each are deleted. By the default rules the collector joins what is left.
+func TestSmallFiles(t *testing.T) {
+	w := newWorld(t, 79, 1)
+	m := w.machines[0]
+	write := func() {
+		_, _, err := checkpoint.Write(ctx, w.store(), checkpoint.WriteOptions{Commit: func(_ context.Context, ops []metalog.Op) error {
+			_, err := m.commit(ops...)
+			return err
+		}})
+		check(t, err)
+	}
+	var old []pack.ID
+	for range 6 {
+		var is []metalog.Inode
+		for i := range 60 {
+			data := make([]byte, 5000)
+			for i := range data {
+				data[i] = byte(w.r.Uint32())
+			}
+			w.data[pack.Sum(data)] = data
+			is = append(is, metalog.Inode{
+				Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: fmt.Sprint(len(old), "-", i), Type: metalog.TypeFile, Ver: metalog.NewVersion(),
+				Content: metalog.NewContent(metalog.InlineChunk(data)),
+			})
+			m.create(is[i])
+		}
+		write()
+		for id := range w.packs() {
+			if !slices.Contains(old, id) {
+				old = append(old, id)
+			}
+		}
+		for _, i := range is[1:] {
+			m.remove(i)
+		}
+	}
+	write()
+	p, _ := w.plan(nil)
+	if len(old) != 6 || len(p.sources) != 6 || p.of(old[0]).Size > 400<<10 {
+		t.Fatalf("%d packs, %d chosen: %v", len(old), len(p.sources), p)
+	}
+	rep := run(t, open(t, m.options(w.b)), Order{Act: true})
+	if n := w.packs(); rep.Emptied != 6 || rep.Moved != 6 || rep.Copied != 6*5000 || len(n) != 1 {
+		t.Fatalf("%+v, the files are in %v", rep, n)
+	}
+	w.verify()
+	w.finish(m.options(w.b), old...)
+}
+
 // TestNotCompacted: what is left alone, and that nothing at all happens then.
 func TestNotCompacted(t *testing.T) {
 	for name, make := range map[string]func(w *world, m *machine, o *Options){
@@ -264,6 +314,10 @@ func TestChoose(t *testing.T) {
 	want("bytes", Rules{maxCopy: 5 * mb}, d, b, c)
 	want("gain", Rules{minGain: 40 * mb}, d) // it is 15 + 13 + 9
 	want("gain", Rules{minGain: 36 * mb}, d, b, c, a)
+	total := p.Total
+	p.Total = 2000 * mb // a twentieth of that is more than all of it
+	want("a large drive", Rules{}, d)
+	p.Total = total
 	for range 20 {
 		add(16*mb, 7*mb, nil)
 	}
@@ -273,12 +327,12 @@ func TestChoose(t *testing.T) {
 	e := add(64*mb, mb, func(x *Pack, _ *use) { x.Reason = Dead })
 	remaps[e] = []pack.Ref{{}}
 	want("full, and the last ones are still there", Rules{Full: 1}, d)
-	// A twentieth of 2 GB is more than all of that.
-	p.Total = 2000 * mb
-	want("a large drive", Rules{maxCopy: 12 * mb}, d)
+	// Packs of small files, of which one sweep can't do enough to reach the 64 MB.
+	p, u, remaps = Plan{}, newUses(), map[pack.ID][]pack.Ref{}
 	for range 2 * maxSources {
-		add(2*mb, 1000, nil)
+		add(100<<10, 5000, nil)
 	}
+	p.Total = 5000 * mb
 	if n := len(choose(&p, u, remaps, must[Rules](t)(Rules{}.withDefaults()))); n != maxSources {
 		t.Errorf("%d packs in one sweep", n)
 	}

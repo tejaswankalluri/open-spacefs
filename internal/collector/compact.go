@@ -101,13 +101,15 @@ func choose(p *Plan, u *uses, remaps map[pack.ID][]pack.Ref, rules Rules) []sour
 		return cmp.Or(cmp.Compare(share(a), share(b)), comparePacks(a.id, b.id))
 	})
 	left := min(rules.maxCopy, max(rules.Full-p.Total, fullCopy-waiting, 0))
-	n, begun, gain := 0, 0, int64(0)
-	for ; n < min(len(out), maxSources) && out[n].need <= left; n++ {
-		left -= out[n].need
-		if out[n].begun {
+	// What later sweeps would do counts for the gain. Else it might never begin on a
+	// large drive, as 500 of the packs that a checkpoint makes of small files can be less
+	// than what it takes.
+	begun, gain := 0, int64(0)
+	for _, s := range out {
+		if s.begun {
 			begun++
 		} else {
-			gain += out[n].size - out[n].need
+			gain += s.size - s.need
 		}
 	}
 	least := rules.minGain
@@ -115,7 +117,11 @@ func choose(p *Plan, u *uses, remaps map[pack.ID][]pack.Ref, rules Rules) []sour
 		least = min(max(p.Total/20, leastGain), mostGain)
 	}
 	if gain < least {
-		n = begun
+		out = out[:begun]
+	}
+	n := 0
+	for ; n < min(len(out), maxSources) && out[n].need <= left; n++ {
+		left -= out[n].need
 	}
 	return out[:n]
 }
