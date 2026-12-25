@@ -147,7 +147,7 @@ func TestRootAgeCountsFromRequest(t *testing.T) {
 	}
 	s.during = sleep
 	check(t, m.l.reloadRoot(t.Context(), 1))
-	if m.l.fresh(m.l.rootAt) {
+	if m.l.fresh(m.l.root, m.l.rootAt, time.Time{}) {
 		t.Error("ROOT that was read again counts as fresh")
 	}
 }

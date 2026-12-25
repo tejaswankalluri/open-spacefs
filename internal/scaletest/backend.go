@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -230,8 +231,32 @@ func (b *Instrumented) peek(r io.Reader) (io.Reader, []byte) {
 		return r, nil
 	}
 	br := bufio.NewReaderSize(r, headSize)
-	head, _ := br.Peek(headSize) // a short body or a read error resurfaces in br
-	return br, bytes.Clone(head)
+	head, err := br.Peek(headSize)
+	head = bytes.Clone(head)
+	if err != nil { // which br has forgotten now; head is all there was before it
+		return io.MultiReader(bytes.NewReader(head), failingReader{err}), head
+	}
+	return br, head
+}
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+// IsMetaPack is a Fault.Match for metadata packs. Their keys look like those of
+// data packs, so it looks at the header of the stored object, which is no request.
+func (b *Instrumented) IsMetaPack(key string) bool {
+	if !strings.Contains(key, "/packs/") {
+		return false
+	}
+	rc, err := b.inner.Get(context.Background(), key, 0, headSize)
+	if err != nil {
+		return false
+	}
+	defer rc.Close()
+	head := make([]byte, headSize)
+	_, err = io.ReadFull(rc, head)
+	return err == nil && isPack(head, pack.KindMeta)
 }
 
 // PutIfAbsent counts as a PUT and in Snapshot.Conditional.

@@ -31,7 +31,7 @@ func (c *CacheStatsCmd) Run(ctx *Context) error {
 		if c.Space != "" && e.Space != c.Space {
 			continue
 		}
-		if !daemonctl.Alive(e.PID) {
+		if !e.Running() {
 			continue
 		}
 		var snap admin.Snapshot
@@ -63,7 +63,7 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	if err := sanitizeSpace(c.Space); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}
-	if e, _ := daemonctl.LoadEntry(c.Space); e != nil && daemonctl.Alive(e.PID) {
+	if e, _ := daemonctl.LoadEntry(c.Space); e != nil && e.Running() {
 		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
 	}
 	cfg, err := loadEffective(ctx)

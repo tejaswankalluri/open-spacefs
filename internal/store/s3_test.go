@@ -175,6 +175,40 @@ func TestS3IntegrationConditional(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	for _, name := range []string{"create", "create 412", "get", "get 404", "stat", "stat 404"} {
+		at, err := timed(ctx, func(ctx context.Context) error {
+			switch name {
+			case "create":
+				_, err := b.PutIfAbsent(ctx, prefix+"/timed", []byte("x"))
+				return err
+			case "create 412":
+				_, err := b.PutIfAbsent(ctx, key, []byte("x"))
+				return err
+			case "stat":
+				_, err := b.Stat(ctx, key)
+				return err
+			case "stat 404":
+				_, err := b.Stat(ctx, prefix+"/none")
+				return err
+			}
+			k := key
+			if name == "get 404" {
+				k = prefix + "/none"
+			}
+			rc, info, err := b.GetWithInfo(ctx, k, 0, 0)
+			if err == nil {
+				rc.Close()
+				if info.ModTime.IsZero() {
+					t.Error("GET without Last-Modified")
+				}
+			}
+			return err
+		})
+		if at.IsZero() {
+			t.Errorf("%s: no server time (%v)", name, err)
+		}
+		t.Logf("%s: server time minus ours %v", name, at.Sub(time.Now().Round(0)).Round(time.Second))
+	}
 	if _, err := b.PutIfAbsent(ctx, key, []byte("two")); !IsPreconditionFailed(err) {
 		t.Fatalf("second create = %v, want ErrPreconditionFailed", err)
 	}

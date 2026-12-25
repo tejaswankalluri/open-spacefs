@@ -273,6 +273,8 @@ func (s *simFS) Rename(from, to string) error {
 	return nil
 }
 
+func (s *simFS) Exchange(string, string) error { return ErrNoExchange }
+
 func (s *simFS) Remove(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -310,7 +312,7 @@ type closerFunc func() error
 
 func (f closerFunc) Close() error { return f() }
 
-func (s *simFS) Lock(string) (io.Closer, error) {
+func (s *simFS) Lock(string, bool) (io.Closer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.locked {

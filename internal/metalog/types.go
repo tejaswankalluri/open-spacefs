@@ -57,7 +57,9 @@ var (
 	// been deleted. Load the checkpoint named by ROOT into the State, replacing
 	// all it holds in one atomic step. An open Log then goes on from there.
 	ErrNeedCheckpoint = errors.New("metalog: state is behind the truncated log, load a checkpoint")
-	// ErrGap means a segment is missing although it was never truncated.
+	// ErrGap means a segment is missing although it was never truncated. The Log
+	// commits nothing until the segment is back, or a checkpoint from behind the gap
+	// was loaded into the State.
 	ErrGap = errors.New("metalog: gap in the log")
 	// ErrForked means a segment does not continue the history the state holds,
 	// or that the state belongs to another log.
@@ -84,6 +86,11 @@ var (
 	ErrClosed = errors.New("metalog: log closed")
 	// ErrRootChanged means another writer updated ROOT first.
 	ErrRootChanged = errors.New("metalog: root changed")
+	// ErrClock means that nobody can say for sure what time it is: the server did
+	// not tell, or it and the local clock disagree. Nothing may be deleted then.
+	ErrClock = errors.New("metalog: the time is not certain")
+	// ErrTooEarly means that segments below the log floor must be kept for now.
+	ErrTooEarly = errors.New("metalog: too early to truncate the log")
 )
 
 // Reasons to reject one transaction. They arrive wrapped in a *RejectError.

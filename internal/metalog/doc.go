@@ -127,6 +127,16 @@
 // a refusal of a Resubmit request takes a number, if need be with an empty
 // segment: only then can the old PUT not succeed any more.
 //
+// Before each attempt ROOT is read again if it is RootMaxAge old. If the drive is
+// being removed, is gone or was made again, or ROOT cannot be read, nothing is
+// sent: a segment from before would be a stray one there, and nobody could read a
+// new drive beyond it. That does not settle an earlier attempt. The segment stays
+// pending, its transactions stay ErrOutcomeUnknown, and nothing else is written.
+// This needs RootMaxAge to be much shorter than the time between marking a drive
+// as removed and deleting its first segment. It does not help if all clocks of the
+// machine stood still, or if it sleeps between the check and the PUT. The commit
+// is then not reported as done, but the segment can be left behind.
+//
 // # Log truncation
 //
 // Once a checkpoint covers them, old segments are deleted. A writer that slept
@@ -135,18 +145,18 @@
 //
 // Whoever truncates (T6-11, T6-13) must
 //
-//  1. raise ROOT.LogFloor first and keep the segments below it for at least
-//     TruncateGrace (48 h, by the server's clock) after that,
+//  1. raise ROOT.LogFloor first, with the time that StoredRoot.ServerTime gives
+//     in LogFloorAt, and keep the segments below it until StoredRoot.MayTruncate
+//     allows to delete them. That is at least TruncateGrace (48 h) later,
 //  2. leave the floor alone in that time and first delete what is below it.
 //     Raising it starts the wait again, so whoever raises it with every
-//     checkpoint never deletes anything. UpdateRoot refuses this, and wants the
-//     server's time in LogFloorAt with every new floor,
+//     checkpoint never deletes anything. UpdateRoot refuses this,
 //  3. never raise it above Checkpoint.Seq, so that the log is never empty, and
 //  4. delete by listing from the start of the log up to the floor, as there may
 //     be a stray segment of a sleeper.
 //
 // A Log never uses a segment, its own just written one included, unless it has
-// read ROOT less than RootMaxAge (1 h) before that moment and the segment is at
+// read ROOT less than RootMaxAge (10 min) before that moment and the segment is at
 // or above the floor. Otherwise it reads ROOT again first. As the segment was
 // then written or read before any deletion could begin, it is the first one of
 // its number. Time is measured by every clock that may notice sleep, and a wall
@@ -155,19 +165,75 @@
 // ErrOutcomeUnknown, because the segment may have been real and covered by the
 // checkpoint. Loading the checkpoint and submitting the same TxnID settles it.
 //
-// This fails if all clocks of a machine stand still and are not set right in
-// time, as in a virtual machine that was paused for days. Its next PUT may take
-// the number of a deleted segment. The Log then reports success, although nobody
-// else will ever read that segment, and finds out only when it meets the real
-// history (ErrForked, ErrGap or ErrNeedCheckpoint). Nothing the store returns
-// today shows this for less than one more request per commit: a PUT does not
-// return the server's time. If it did, the Log could compare it with the server's
-// time in the answer for ROOT.
+// The clocks of a machine can all stand still, as in a virtual machine that was
+// paused for days. Its next PUT may then take the number of a deleted segment, and
+// succeed. So the Log also compares the server's time in the answer it is about to
+// rely on, be it a PUT, a segment or that there is none, with the server's time in
+// the answer for ROOT. If RootMaxAge or more lies between them, or the time went
+// back, it reads ROOT again as above. It does so once for each answer. A server
+// whose time makes no sense thus costs requests, but neither stops the Log nor
+// makes it trust more. Whether the local clock shows the right time does not
+// matter here, only that it moves.
 //
-// Two checks catch what is left. Each segment names the nonce of the one before
-// it, so a state never continues on another history (ErrForked). And a listing
-// that does not start with the next segment is an error (ErrNeedCheckpoint or
-// ErrGap), never an end of the log.
+// If the server does not send its time, only the local clocks are left. Then a
+// machine on which they all stood still can report a commit that nobody else will
+// ever read, until it meets the real history (ErrForked, ErrGap or
+// ErrNeedCheckpoint) or its ROOT is RootMaxAge old by its own clocks.
+//
+// Deleting is stricter, since it cannot be undone. MayTruncate needs the server's
+// time, and needs the local clock to agree with it to within MaxClockError. With
+// either one missing or wrong the result is ErrClock, and nothing is deleted. The
+// same goes for raising the floor, and should for ending a lease (T6-13).
+//
+// MayTruncate cannot protect against everything:
+//
+//   - The local clock and the server's time are wrong by the same amount, for
+//     example if a proxy on the machine answers.
+//   - The space is deleted and created again while old segments are being deleted.
+//     Then they are those of the new log. So read ROOT before each batch and stop
+//     if LogID is another one.
+//   - A proxy answers with an old copy of ROOT. A Log then trusts an old floor as
+//     if it had just read it. Nothing between a Log and the store may cache.
+//
+// # Lost segments
+//
+// The store may also lose a segment that nobody truncated. Its number is free then,
+// but whoever has read further never comes back to it, so nothing may be written
+// there. Each segment names the nonce of the one before it, which shows such a gap:
+//
+//   - While a commit stores segment n, the Log asks for n+1 at the same time. If
+//     that exists and does not continue our segment, there is a gap. It was there
+//     before the PUT, so the answer need not wait for the PUT. Without an answer
+//     the commit is not done, and if another was faster, its segment is not
+//     applied.
+//   - Catching up applies a segment only when it knows that the next one continues
+//     it or does not exist. So it does not follow a segment written into a gap.
+//     Only if the next one is too damaged to say, the segment is applied, and the
+//     Log stops at the damaged one.
+//   - A segment that is missing before one that exists is looked into at once.
+//
+// The result is ErrGap, together with ErrOutcomeUnknown if a segment was sent. All
+// commits are refused from then on, see ErrGap.
+//
+// If k segments in a row were lost and there are later ones, a commit sees only the
+// last of the k, so up to k-1 commits can be reported as done before it. A listing
+// sees any such gap. CatchUp lists the first time, then once an hour, and when more
+// than a few segments are new. So call it before the first commit and regularly
+// after that. Then such commits can only happen in the hour after the loss.
+//
+// If the newest segments were lost, there is no later one to show it. Neither a
+// commit nor a listing notices, however often: the log just looks shorter, and
+// commits go on from its new end and are reported as done. Only a machine that had
+// read further can tell, and only once the new segments reach beyond what it knows:
+// then it gets ErrForked. If it commits before that, its segment leaves a gap for
+// the others. A machine that reported commits as done in a gap also gets ErrForked
+// if it meets the real history after a repair. In both cases the state holds
+// changes that are not in the log, and must be built again from the log or a
+// checkpoint.
+//
+// Usually a missing segment is taken for the end of the log. That is safe against
+// truncation with a ROOT that is new enough, since the floor rises long before a
+// segment is deleted.
 //
 // # Packs that were never logged
 //
@@ -286,6 +352,13 @@
 // The object is at most 64 MiB. This frame is frozen, so any build can check
 // any segment for damage and see who wrote it.
 //
+// Version 0xffff (SegmentVersionStopper) is reserved, and no future format may use
+// it. Such a segment ends the log for good: it takes the next free number, no build
+// ever reads it, and so nobody can commit behind it. It is written before a drive
+// is removed. Its frame follows the rules above like any other, with the real nonce
+// of the segment before it. With another one, a Log that is behind reports ErrGap
+// instead of ErrUnsupported.
+//
 // A reader checks in this order: over 64 MiB is ErrUnsupported; a wrong magic,
 // a length that does not add up or a wrong checksum is ErrCorrupt; an unknown
 // version, codec or reserved bit is ErrUnsupported. In an intact body of version
@@ -321,7 +394,7 @@
 //	 11 forget pack pack id
 //	 12 drop alias  u64 inode
 //	 13 drop stream stream id
-//	 14 reserved for voiding a transaction (ADR-023), ErrUnsupported in this build
+//	 14 reserved (ADR-023) and unused, always ErrUnsupported
 //
 //	place    dir | str name: where the inode is before the change; nothing for inode 1
 //	dir      flag: 0 = the directory written last (at first inode 1), 1 = another, u64
@@ -367,11 +440,77 @@
 // versions are equal, and ROOT lists the last 16, so a writer whose answer was
 // lost finds out that its update landed even if others built on it.
 //
+// Format 1<<30 (RootFormatRemoved) is reserved, and no future format may use it. It
+// marks a drive that is being removed: no build opens it, updates it or creates
+// another ROOT in its place. A Log that is open already sees this only when it
+// reads ROOT again, up to RootMaxAge later. Until then only the stopper holds it
+// up, and nothing does once that is deleted.
+//
+// # Newer formats
+//
+// Every format of ROOT keeps the four outer fields, their order and what the
+// checksum covers, and has no fifth one. The whole file, body included, is byte for
+// byte what json.Marshal writes: no space or newline outside of strings, and in
+// strings <, >, & and the characters U+2028 and U+2029 only as \u003c and so on.
+// Builds in use take anything else for damage, and the user would read that the
+// drive is broken instead of that ospacefs has to be updated. So what is new goes
+// into the body, and nothing but json.Marshal may write it.
+//
+// So every build can tell a newer ROOT from a damaged one, and all that a newer
+// build needs to stop the older ones is a higher number. A build that meets one
+// returns ErrUnsupported from every call, whatever the body says. It writes no
+// segment and no ROOT, deletes nothing, and keeps the transactions that are not in
+// the log yet: they can still be committed by a build that knows the format.
+//
+// Where a Log is open already, this takes until it reads ROOT again. No commit is
+// reported as done unless ROOT was read less than RootMaxAge before the segment
+// was stored, by the local clocks and by the server's. So if ROOT got a higher
+// format at the server's time T,
+//
+//   - no commit is reported as done that was stored at T+RootMaxAge or later,
+//   - and a listing made at T+2*RootMaxAge has every segment that was ever reported
+//     as done, unless the store lost it. The second RootMaxAge is for requests that
+//     were under way and for servers whose clocks differ a little.
+//
+// The repair of a log that nobody can read further (T6-D7) rests on this: it
+// raises the format, waits, and then has the log to itself. What counts for the
+// wait is the oldest build in use. So RootMaxAge may become less in a later build,
+// but never more, and the repair must go on waiting for the 10 minutes of this one.
+// The builds from before this rule trust a ROOT for an hour: while one of them may
+// be in use, the wait is two hours. That is also what MayTruncate and the importer
+// wait, whatever RootMaxAge is.
+//
+// A segment can still be added later, by a machine that was paused between its
+// look at ROOT and its PUT. That one is not reported as done. If the server does
+// not send its time, see "Log truncation" for what is left: a repair must then not
+// begin.
+//
 // # Costs
 //
-// A commit without competition is one PUT, however many transactions are in it.
-// A lost race adds one PUT and a few GETs. HasNew is one HEAD, CatchUp one LIST
-// per 1000 segments and one GET for each. All of them read ROOT once an hour.
+// A commit without competition is one PUT and, at the same time, one GET, however
+// many transactions are in it. A lost race adds one of each and a few GETs. HasNew
+// is one HEAD. All calls together read ROOT every 10 minutes, which is up to 4,320
+// GETs a month; sending a pending segment again adds nothing to that.
+//
+// CatchUp asks for the next segment, then for the next 2, then for the next 4, and
+// stops at the first that does not exist. Without news that is one GET, and one
+// new segment costs 3. Only after 7 is the rest listed, with one LIST per 1000
+// segments, and read with one GET for each. A GET is better than a HEAD here: it
+// costs the same, and brings the segment if there is one. The first CatchUp, and
+// then one each hour, starts with the LIST to notice a gap. While a gap is known,
+// or a segment cannot be read, a CatchUp costs at most 3 GETs.
+//
+// On Cloudflare R2 a LIST or PUT is a class A request, of which 1 million a month
+// are free for all machines together, a GET or HEAD is class B with 10 million.
+// Polling with CatchUp every 2 seconds is 1.3 million class B and 720 class A
+// requests a month, every 5 seconds 520,000 and 720, every 30 seconds 91,000 and
+// 720. So whoever polls (T6-16) should do it
+//
+//   - every 2 seconds while files were used in the last 60 seconds,
+//   - every 5 seconds after a few hours of constant use,
+//   - every 30 seconds otherwise, and at once when the use begins again or the
+//     machine wakes up,
+//   - and after an error less and less often, down to once in a few minutes.
 //
 // Writers that compete leave each other gaps, see turns. These depend on how long
 // the last requests took, and none is longer than 10 seconds.

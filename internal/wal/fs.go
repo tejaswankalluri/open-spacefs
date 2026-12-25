@@ -16,10 +16,14 @@ type fsys interface {
 	OpenFile(path string, flag int) (file, error)
 	ReadDir(dir string) ([]string, error)
 	Rename(from, to string) error
+	// Exchange swaps two directories in one atomic step. It fails with
+	// ErrNoExchange, having done nothing, where that is not possible.
+	Exchange(a, b string) error
 	Remove(path string) error
 	SyncDir(dir string) error
-	// Lock takes an exclusive lock, or fails with ErrLocked.
-	Lock(path string) (io.Closer, error)
+	// Lock takes an exclusive lock, or fails with ErrLocked. Unless create is
+	// set, the lock file must exist and nothing is modified.
+	Lock(path string, create bool) (io.Closer, error)
 }
 
 type file interface {
@@ -99,11 +103,28 @@ func (o osFS) MkdirAll(dir string) error {
 }
 
 func (osFS) OpenFile(path string, flag int) (file, error) {
-	f, err := os.OpenFile(path, flag, 0o600)
+	f, err := openRegular(path, flag)
 	if err != nil {
 		return nil, err
 	}
 	return osFile{f}, nil
+}
+
+// openRegular refuses devices and pipes, and does not wait for them.
+func openRegular(path string, flag int) (*os.File, error) {
+	f, err := os.OpenFile(path, flag|unix.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func (osFS) ReadDir(dir string) ([]string, error) {
@@ -121,6 +142,20 @@ func (osFS) ReadDir(dir string) ([]string, error) {
 func (osFS) Rename(from, to string) error { return os.Rename(from, to) }
 func (osFS) Remove(path string) error     { return os.Remove(path) }
 
+func (osFS) Exchange(a, b string) error {
+	return exchangeError(a, b, retryEINTR(func() error { return exchange(a, b) }))
+}
+
+func exchangeError(a, b string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENOTSUP):
+		return fmt.Errorf("%w (%w)", ErrNoExchange, err)
+	}
+	return &os.LinkError{Op: "exchange", Old: a, New: b, Err: err}
+}
+
 func (osFS) SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -130,20 +165,41 @@ func (osFS) SyncDir(dir string) error {
 	return d.Sync() // F_FULLFSYNC on darwin
 }
 
-func (osFS) Lock(path string) (io.Closer, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+func (osFS) Lock(path string, create bool) (io.Closer, error) {
+	flag := os.O_RDONLY
+	if create {
+		flag = os.O_RDWR | os.O_CREATE
+	}
+	f, err := openRegular(path, flag)
 	if err != nil {
 		return nil, err
 	}
-	err = retryEINTR(func() error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) })
-	if err != nil {
+	if err := lockFile(f, path); err != nil {
 		f.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%w: %s", ErrLocked, path)
-		}
-		return nil, fmt.Errorf("lock %s: %w", path, err)
+		return nil, err
 	}
 	return f, nil
+}
+
+// lockFile locks f, which was opened as path. It fails if path now leads to
+// another file: Salvage.Replace may have put another directory there meanwhile,
+// and then the lock would be worthless.
+func lockFile(f *os.File, path string) error {
+	err := retryEINTR(func() error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) })
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return fmt.Errorf("%w: %s", ErrLocked, path)
+	} else if err != nil {
+		return fmt.Errorf("lock %s: %w", path, err)
+	}
+	was, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	is, err := os.Stat(path)
+	if err == nil && !os.SameFile(is, was) {
+		return fmt.Errorf("%w: %s was replaced", ErrLocked, path)
+	}
+	return err
 }
 
 type osFile struct{ *os.File }

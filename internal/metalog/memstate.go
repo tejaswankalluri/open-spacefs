@@ -35,9 +35,12 @@ type layer struct {
 	contents map[uint64]*Content
 	names    map[childKey]uint64
 	// fresh are the directories that were made here. The base has no entries of
-	// them, but if it is not fully loaded it could not say so.
-	fresh  map[uint64]bool
-	counts map[uint64]int64 // change against the base
+	// them, but if it is not fully loaded it could not say so. It may also have a
+	// directory that was removed here before its number was used again.
+	fresh map[uint64]bool
+	// counts are the changes against the base, but for fresh directories all there
+	// is.
+	counts map[uint64]int64
 	copies map[copyKey]uint64
 	alias  map[uint64]uint64
 	packs  map[pack.ID]*PackInfo
@@ -46,6 +49,9 @@ type layer struct {
 	unmapped map[pack.ID]bool
 	floors   map[ID]uint64
 	txns     map[ID]map[uint64]uint64
+	// dropped are streams whose transactions in the base are hidden, also if the
+	// stream is used again.
+	dropped map[ID]bool
 }
 
 func set[K comparable, V any](m *map[K]V, k K, v V) {
@@ -127,7 +133,12 @@ func (l *layer) TxnSeq(id TxnID) (uint64, error) {
 	if floor, err := l.Floor(id.Stream); err != nil || id.N < floor {
 		return 0, err
 	}
-	return lookup(l, l.txns[id.Stream], id.N, func() (uint64, error) { return l.base.TxnSeq(id) })
+	return lookup(l, l.txns[id.Stream], id.N, func() (uint64, error) {
+		if l.dropped[id.Stream] {
+			return 0, nil
+		}
+		return l.base.TxnSeq(id)
+	})
 }
 
 func (l *layer) HasTxn(stream ID, from uint64) (bool, error) {
@@ -141,7 +152,7 @@ func (l *layer) HasTxn(stream ID, from uint64) (bool, error) {
 			return true, nil
 		}
 	}
-	if l.base == nil {
+	if l.base == nil || l.dropped[stream] {
 		return false, nil
 	}
 	return l.base.HasTxn(stream, from)
@@ -160,6 +171,7 @@ func (l *layer) PutInode(n *Inode) error {
 	}
 	if n.Type == TypeDir && old == nil && l.base != nil {
 		set(&l.fresh, n.Ino, true)
+		delete(l.counts, n.Ino) // of an earlier directory with this number
 	}
 	bare := *n
 	bare.Content = Content{Size: n.Content.Size}
@@ -248,6 +260,7 @@ func (l *layer) DeleteAlias(ino uint64) error { set(&l.alias, ino, 0); return ni
 
 func (l *layer) DeleteStream(stream ID) error {
 	set(&l.floors, stream, 0)
+	set(&l.dropped, stream, true)
 	delete(l.txns, stream)
 	return nil
 }
@@ -261,6 +274,12 @@ func (l *layer) mergeInto(to *layer) {
 	merge(to, &to.contents, l.contents, func(c *Content) bool { return c == nil })
 	merge(to, &to.names, l.names, func(n uint64) bool { return n == 0 })
 	merge(to, &to.copies, l.copies, func(n uint64) bool { return n == 0 })
+	for ino := range l.fresh {
+		delete(to.counts, ino)
+		if to.base != nil {
+			set(&to.fresh, ino, true)
+		}
+	}
 	for ino, by := range l.counts {
 		if to.count(ino, by); to.counts[ino] == 0 {
 			delete(to.counts, ino)
@@ -272,21 +291,17 @@ func (l *layer) mergeInto(to *layer) {
 	}
 	merge(to, &to.packs, l.packs, func(p *PackInfo) bool { return p == nil })
 	merge(to, &to.remaps, l.remaps, func(r *pack.Ref) bool { return r == nil })
-	for stream, n := range l.floors {
-		if n == 0 {
-			_ = to.DeleteStream(stream)
-		} else {
-			_ = to.SetFloor(stream, n)
-		}
+	for stream := range l.dropped {
+		_ = to.DeleteStream(stream)
 	}
-	if to.base != nil {
-		for ino := range l.fresh {
-			set(&to.fresh, ino, true)
+	for stream, n := range l.floors {
+		if n > 0 {
+			_ = to.SetFloor(stream, n)
 		}
 	}
 	if to.base == nil {
 		maps.DeleteFunc(to.floors, func(_ ID, n uint64) bool { return n == 0 })
-		to.unmapped = nil
+		to.unmapped, to.dropped = nil, nil
 	}
 	for stream, txns := range l.txns {
 		for n, seq := range txns {

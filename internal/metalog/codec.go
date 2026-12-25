@@ -24,6 +24,16 @@ const (
 	contentVersion = 1
 )
 
+// Reserved values of the two format numbers. No format may ever use them, so that
+// every build, old or new, stops with ErrUnsupported when it meets one. Going back
+// to the old drive format (T6-14) relies on that.
+const (
+	// RootFormatRemoved is the format of a ROOT whose drive is being removed.
+	RootFormatRemoved = 1 << 30
+	// SegmentVersionStopper is the version of a segment that ends the log for good.
+	SegmentVersionStopper = 0xffff
+)
+
 // Header is the part of a segment that is the same in every version.
 type Header struct {
 	Seq     uint64

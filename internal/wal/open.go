@@ -55,7 +55,7 @@ func Open(dir string, o Options) (*Log, error) {
 	if err := o.fs.MkdirAll(dir); err != nil {
 		return nil, fmt.Errorf("wal: create directory: %w", err)
 	}
-	lock, err := o.fs.Lock(filepath.Join(dir, "lock"))
+	lock, err := o.fs.Lock(filepath.Join(dir, "lock"), true)
 	if err != nil {
 		return nil, err
 	}

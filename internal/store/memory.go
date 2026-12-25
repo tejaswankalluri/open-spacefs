@@ -23,29 +23,40 @@ type Memory struct {
 	etags   map[string]string
 	mtimes  map[string]time.Time
 	closed  bool
+	clock   func() time.Time
 }
 
 func NewMemory() *Memory {
 	return &Memory{
+		clock:   time.Now,
 		objects: map[string][]byte{},
 		etags:   map[string]string{},
 		mtimes:  map[string]time.Time{},
 	}
 }
 
-func (m *Memory) Probe(_ context.Context) error { return m.status() }
+// SetClock replaces the clock that ModTime and ServerTime come from. A test can
+// so let days pass, or have a server whose time is wrong.
+func (m *Memory) SetClock(clock func() time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clock = clock
+}
 
-func (m *Memory) status() error {
+func (m *Memory) Probe(ctx context.Context) error { return m.status(ctx) }
+
+func (m *Memory) status(ctx context.Context) error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.closed {
 		return errMemoryClosed
 	}
+	ReportServerTime(ctx, m.clock())
 	return nil
 }
 
-func (m *Memory) Put(_ context.Context, key string, r io.Reader, _ int64) error {
-	if err := m.status(); err != nil {
+func (m *Memory) Put(ctx context.Context, key string, r io.Reader, _ int64) error {
+	if err := m.status(ctx); err != nil {
 		return err
 	}
 	data, err := io.ReadAll(r)
@@ -64,7 +75,7 @@ func (m *Memory) setLocked(key string, data []byte) string {
 	etag := hex.EncodeToString(sum[:])
 	m.objects[key] = data
 	m.etags[key] = etag
-	m.mtimes[key] = time.Now()
+	m.mtimes[key] = m.clock()
 	return etag
 }
 
@@ -91,6 +102,7 @@ func (m *Memory) putIf(ctx context.Context, key string, body []byte, ok func(eta
 	if m.closed {
 		return "", errMemoryClosed
 	}
+	ReportServerTime(ctx, m.clock())
 	etag, exists := m.etags[key]
 	if !ok(etag, exists) {
 		return "", fmt.Errorf("%w: put %s", ErrPreconditionFailed, key)
@@ -109,6 +121,7 @@ func (m *Memory) GetWithInfo(ctx context.Context, key string, off, length int64)
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	ReportServerTime(ctx, m.clock())
 	data, ok := m.objects[key]
 	if !ok {
 		return nil, ObjectInfo{}, fmt.Errorf("%w: %s", ErrNotFound, key)
@@ -123,9 +136,10 @@ func (m *Memory) GetWithInfo(ctx context.Context, key string, off, length int64)
 	return io.NopCloser(bytes.NewReader(snapshot)), m.infoLocked(key), nil
 }
 
-func (m *Memory) Stat(_ context.Context, key string) (ObjectInfo, error) {
+func (m *Memory) Stat(ctx context.Context, key string) (ObjectInfo, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	ReportServerTime(ctx, m.clock())
 	if _, ok := m.objects[key]; !ok {
 		return ObjectInfo{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
@@ -141,8 +155,8 @@ func (m *Memory) infoLocked(key string) ObjectInfo {
 	}
 }
 
-func (m *Memory) Delete(_ context.Context, key string) error {
-	if err := m.status(); err != nil {
+func (m *Memory) Delete(ctx context.Context, key string) error {
+	if err := m.status(ctx); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -163,6 +177,7 @@ func (m *Memory) ListAfter(ctx context.Context, prefix, after string, limit int)
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	ReportServerTime(ctx, m.clock())
 	keys := make([]string, 0, len(m.objects))
 	for k := range m.objects {
 		if strings.HasPrefix(k, prefix) && (after == "" || k > after) {

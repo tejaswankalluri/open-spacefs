@@ -23,6 +23,19 @@ const (
 	// rootHistory is how many updates back a writer can still prove that its
 	// own update landed.
 	rootHistory = 16
+
+	// MaxClockError is how far the local clock may be from the server's before
+	// ServerTime trusts neither. S3 servers usually refuse requests that were
+	// signed with a clock that is further off.
+	MaxClockError = 15 * time.Minute
+	// rootSettled is how long ROOT must have said something before all Logs know it,
+	// for what cannot be undone. That is twice the longest time that any build in use
+	// trusts a ROOT. The first ones did so for an hour, so this does not become less
+	// with RootMaxAge.
+	rootSettled = 2 * time.Hour
+	// backwards is how much earlier an answer may seem than the one before it.
+	// Not all servers behind one address have the same time.
+	backwards = time.Minute
 )
 
 // Root is the entry point of a space.
@@ -44,7 +57,8 @@ type Root struct {
 	// segments, so a reader that is behind always sees a gap.
 	LogFloor uint64 `json:"log_floor"`
 	// LogFloorAt is when LogFloor was raised, in Unix milliseconds of the
-	// server's clock. Only the machine that truncates the log uses it. The floor
+	// server's clock, see StoredRoot.ServerTime. Only the machine that truncates
+	// the log uses it, and only through StoredRoot.MayTruncate. The floor
 	// must stay where it is for TruncateGrace after that: raising it more often
 	// would start the wait again each time, and nothing would ever be deleted.
 	LogFloorAt int64 `json:"log_floor_at,omitempty"`
@@ -69,14 +83,74 @@ type Lease struct {
 	Expires int64 `json:"expires"`
 }
 
-// StoredRoot is a Root with the ETag needed to replace it.
+// StoredRoot is a Root with the ETag needed to replace it. The times are by the
+// server's clock as it was reported, so they may be wrong or, if it did not say,
+// zero.
 type StoredRoot struct {
 	Root
 	ETag string
+	// At is when the server answered with this version.
+	At time.Time
+	// Written is when this version was stored, or a moment later.
+	Written time.Time
+}
+
+// ServerTime returns the server's time for decisions that delete something or
+// end somebody's claim. local is the caller's clock now. It only has a veto: if
+// the two are more than MaxClockError apart, one of them is wrong and nobody
+// knows which, so the result is ErrClock. This is also so if r was read long ago:
+// read ROOT for each decision. Do nothing after an error, and tell the user if it
+// lasts, because the clock of the machine may have to be set.
+func (r *StoredRoot) ServerTime(local time.Time) (time.Time, error) {
+	switch {
+	case r.At.IsZero():
+		return time.Time{}, fmt.Errorf("%w: the server did not send its time", ErrClock)
+	case r.At.Sub(local).Abs() > MaxClockError:
+		return time.Time{}, fmt.Errorf("%w: the server said %v, the local clock says %v", ErrClock, r.At, local.UTC())
+	case r.At.Before(r.Written.Add(-backwards)):
+		return time.Time{}, fmt.Errorf("%w: the server said %v, but stored root at %v", ErrClock, r.At, r.Written)
+	}
+	return r.At, nil
+}
+
+// MayTruncate returns nil if the segments below r.LogFloor may be deleted.
+// Otherwise it returns ErrTooEarly or ErrClock, and nothing may be deleted. A
+// nil stays valid for this floor, however long the deletion takes.
+//
+// r is ROOT as just read, and local the caller's clock now. Two things must be
+// true by the server's clock. LogFloorAt is TruncateGrace ago. And every Log has
+// read ROOT again since it had this floor, which cannot be concluded from
+// LogFloorAt: that was written into the update before it was sent, and the
+// update may have landed much later. When ROOT was last written tells that, but
+// each update for another reason hides it. So a caller that updates ROOT first,
+// say to take the lease, should pass as earlier what it had read before, and one
+// that keeps running the oldest version it has seen with this floor. earlier may
+// be nil, and is ignored if it has another floor.
+func (r *StoredRoot) MayTruncate(earlier *StoredRoot, local time.Time) error {
+	now, err := r.ServerTime(local)
+	if err != nil {
+		return err
+	}
+	if at := time.UnixMilli(r.LogFloorAt).UTC(); now.Sub(at) < TruncateGrace {
+		return fmt.Errorf("%w: the floor %d was set at %v, it is %v", ErrTooEarly, r.LogFloor, at, now)
+	}
+	seen := r.Written
+	if e := earlier; e != nil && e.LogID == r.LogID && e.LogFloor == r.LogFloor && !e.Written.IsZero() &&
+		(seen.IsZero() || e.Written.Before(seen)) {
+		seen = e.Written
+	}
+	if seen.IsZero() {
+		return fmt.Errorf("%w: the server did not say when it stored root", ErrClock)
+	}
+	if now.Sub(seen) < rootSettled {
+		return fmt.Errorf("%w: the floor %d is only known to be in root since %v, it is %v", ErrTooEarly, r.LogFloor, seen, now)
+	}
+	return nil
 }
 
 // rootFile is the stored document. The checksum covers the format number and
-// the exact bytes of Body, and every later format keeps these four fields.
+// the exact bytes of Body. Every later format keeps these four fields as they are,
+// so that a build can tell a newer ROOT, where it has to stop, from a damaged one.
 type rootFile struct {
 	Magic  string          `json:"magic"`
 	Format int             `json:"format"`
@@ -194,7 +268,8 @@ func SegmentKey(space string, seq uint64) string {
 
 // LoadRoot reads ROOT. It returns ErrNoLog if there is none.
 func LoadRoot(ctx context.Context, b store.Backend, space string) (*StoredRoot, error) {
-	data, info, err := readObject(ctx, b, RootKey(space), maxRootSize)
+	var at store.ServerTime
+	data, info, err := readObject(store.WithServerTime(ctx, &at), b, RootKey(space), maxRootSize)
 	if store.IsNotFound(err) {
 		return nil, fmt.Errorf("%w: %s", ErrNoLog, space)
 	}
@@ -205,7 +280,7 @@ func LoadRoot(ctx context.Context, b store.Backend, space string) (*StoredRoot, 
 	if err != nil {
 		return nil, err
 	}
-	return &StoredRoot{*r, info.ETag}, nil
+	return &StoredRoot{Root: *r, ETag: info.ETag, At: at.Time(), Written: info.ModTime}, nil
 }
 
 // CreateRoot starts the log of a space, or returns the ROOT that is there.
@@ -215,7 +290,7 @@ func CreateRoot(ctx context.Context, b store.Backend, space string) (*StoredRoot
 	if err != nil {
 		return nil, err
 	}
-	etag, open, err := putDecided(ctx, rootRetry, func(ctx context.Context) (string, error) {
+	etag, at, open, err := putDecided(ctx, rootRetry, func(ctx context.Context) (string, error) {
 		return b.PutIfAbsent(ctx, RootKey(space), body)
 	})
 	if store.IsPreconditionFailed(err) { // ours or another's, either will do
@@ -224,15 +299,15 @@ func CreateRoot(ctx context.Context, b store.Backend, space string) (*StoredRoot
 	if err != nil {
 		return nil, unsure(open, fmt.Errorf("metalog: create root: %w", err))
 	}
-	return &StoredRoot{*r, etag}, nil
+	return &StoredRoot{Root: *r, ETag: etag, At: at, Written: at}, nil
 }
 
 // UpdateRoot replaces the ROOT cur by what change makes of it. LogID, Rev and
 // Updates are managed here. If another update came first it returns
 // ErrRootChanged: load ROOT and decide again. Who raises LogFloor must set
-// LogFloorAt, at least TruncateGrace after the old one. If it returns
-// ErrOutcomeUnknown the update may have landed; it can no longer land once ROOT
-// has changed.
+// LogFloorAt to cur.ServerTime, at least TruncateGrace after the old one. If it
+// returns ErrOutcomeUnknown the update may have landed; it can no longer land
+// once ROOT has changed.
 //
 // The result may be newer than the caller's own update, if another writer built
 // on it already.
@@ -264,16 +339,21 @@ func UpdateRoot(ctx context.Context, b store.Backend, space string, cur *StoredR
 		cur.LogFloorAt > 0 && at.Sub(time.UnixMilli(cur.LogFloorAt)) < TruncateGrace {
 		return nil, fmt.Errorf("%w: log floor raised at %v, the last time was %v; wait %v in between",
 			ErrInvalid, at, time.UnixMilli(cur.LogFloorAt), TruncateGrace)
+	} else if cur.At.IsZero() {
+		return nil, fmt.Errorf("%w: log floor raised without the server's time", ErrClock)
+	} else if at.Sub(cur.At).Abs() > MaxClockError {
+		// Too early would let segments be deleted too soon, too late never.
+		return nil, fmt.Errorf("%w: log floor raised at %v, but the server said %v", ErrInvalid, at.UTC(), cur.At)
 	}
 	body, err := EncodeRoot(&next)
 	if err != nil {
 		return nil, err
 	}
-	etag, open, err := putDecided(ctx, rootRetry, func(ctx context.Context) (string, error) {
+	etag, at, open, err := putDecided(ctx, rootRetry, func(ctx context.Context) (string, error) {
 		return b.PutIfMatch(ctx, RootKey(space), body, cur.ETag)
 	})
 	if err == nil {
-		return &StoredRoot{next, etag}, nil
+		return &StoredRoot{Root: next, ETag: etag, At: at, Written: at}, nil
 	}
 	if !store.IsPreconditionFailed(err) {
 		return nil, unsure(open, fmt.Errorf("metalog: update root: %w", err))
@@ -324,22 +404,25 @@ func (r retry) limit(ctx context.Context) (context.Context, context.CancelFunc) 
 
 // putDecided repeats the same conditional PUT until its outcome is known: nil,
 // ErrPreconditionFailed (the object in the way may be the caller's own) or a
-// refusal. open says that an attempt may still land although err is not nil.
-func putDecided(ctx context.Context, r retry, put func(context.Context) (string, error)) (etag string, open bool, err error) {
+// refusal. open says that an attempt may still land although err is not nil. at
+// is the server's time of the last answer, or zero.
+func putDecided(ctx context.Context, r retry, put func(context.Context) (string, error)) (etag string, at time.Time, open bool, err error) {
 	for n := 1; ; n++ {
 		pctx, cancel := r.limit(ctx)
-		etag, err = put(pctx)
+		var date store.ServerTime
+		etag, err = put(store.WithServerTime(pctx, &date))
+		at = date.Time()
 		cancel()
 		switch {
 		case err == nil || store.IsPreconditionFailed(err):
-			return etag, open, err
+			return etag, at, open, err
 		case errors.Is(err, store.ErrAmbiguousWrite):
 			open = true
 		case !store.IsTransient(err):
-			return "", open, err
+			return "", at, open, err
 		}
 		if !r.wait(ctx, n) {
-			return "", open, err
+			return "", at, open, err
 		}
 	}
 }
@@ -370,9 +453,17 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+var errNoRoom = errors.New("metalog: no room for this object now")
+
 // readObject reads a whole object of at most limit bytes. An answer that breaks
 // off is an ordinary error, so that it is not taken for a damaged object.
 func readObject(ctx context.Context, b store.Backend, key string, limit int64) ([]byte, store.ObjectInfo, error) {
+	return readObjectIf(ctx, b, key, limit, func(int64) bool { return true })
+}
+
+// readObjectIf is readObject, but returns errNoRoom instead of reading the body
+// if room refuses its size.
+func readObjectIf(ctx context.Context, b store.Backend, key string, limit int64, room func(size int64) bool) ([]byte, store.ObjectInfo, error) {
 	rc, info, err := b.GetWithInfo(ctx, key, 0, 0)
 	if err != nil {
 		return nil, info, fmt.Errorf("metalog: read %s: %w", key, err)
@@ -380,6 +471,9 @@ func readObject(ctx context.Context, b store.Backend, key string, limit int64) (
 	defer rc.Close()
 	if info.Size > limit {
 		return nil, info, fmt.Errorf("%w: %s has %d bytes", ErrUnsupported, key, info.Size)
+	}
+	if !room(info.Size) {
+		return nil, info, errNoRoom
 	}
 	data := make([]byte, info.Size)
 	if _, err := io.ReadFull(rc, data); err != nil {

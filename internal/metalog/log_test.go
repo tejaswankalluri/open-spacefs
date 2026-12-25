@@ -35,9 +35,10 @@ func TestCommitCosts(t *testing.T) {
 	for i := range 10 {
 		m.do(newFile(RootIno, fmt.Sprint("f", i), "x"))
 	}
-	if p, g, l, s := f.puts.Load(), f.gets.Load(), f.lists.Load(), f.stats.Load(); p != 10 || g+l+s != 0 {
+	if p, g, l, s := f.puts.Load(), f.gets.Load(), f.lists.Load(), f.stats.Load(); p != 10 || g != 10 || l+s != 0 {
 		t.Errorf("10 commits cost %d PUT, %d GET, %d LIST, %d HEAD", p, g, l, s)
 	}
+	f.gets.Store(0)
 	if isNew, err := m.l.HasNew(t.Context()); isNew || err != nil || f.stats.Load() != 1 || f.gets.Load()+f.lists.Load() != 0 {
 		t.Errorf("HasNew: %v, %v", isNew, err)
 	}
@@ -446,7 +447,7 @@ func truncate(t testing.TB, b store.Backend, st *MemState, floor uint64, del boo
 	pos, _ := st.l.Position()
 	must[*StoredRoot](t)(UpdateRoot(ctx, b, testSpace, root, func(r *Root) error {
 		r.Checkpoint = &Checkpoint{Seq: pos.Seq, Nonce: pos.Nonce, Root: testRef(fill16(7), "page", 100)}
-		r.LogFloor, r.LogFloorAt = floor, max(time.Now().UnixMilli(), r.LogFloorAt+TruncateGrace.Milliseconds())
+		r.LogFloor, r.LogFloorAt = floor, root.At.UnixMilli()
 		return nil
 	}))
 	if del {
