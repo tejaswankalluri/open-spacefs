@@ -203,6 +203,7 @@ func (s *stop) save(ent *Entry) (err error) {
 	}
 	f, err := os.OpenFile(c.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		_ = s.folder.Remove(c.name)
 		return err
 	}
 	c.part, err = image(ent, f, ent.sess.ReadAt)
@@ -226,6 +227,7 @@ func (s *stop) whole(ent *Entry, name string) (string, error) {
 	if err != nil {
 		return name, err
 	}
+	_ = s.folder.Remove(name) // what belongs to the former name
 	return to, nil
 }
 

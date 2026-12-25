@@ -35,8 +35,8 @@ type RecoverOpts struct {
 //
 //  0. What the last daemon has left in stagingDir/spaces/<space> may be changes that
 //     nobody else has. It is moved to UnsavedDir, before anything needs the network
-//     or forgets the names. If that fails, the error is ErrStaged and there must be
-//     no mount.
+//     or forgets the names. If the error is ErrStaged, there must be no mount, since
+//     a new daemon would get in their way.
 //  1. Journal replay/clean: entries whose write completed are dropped; files
 //     with staged blocks but no newer manifest_commit count as interrupted —
 //     nothing to redo (block PUTs are idempotent, manifest commits atomic),

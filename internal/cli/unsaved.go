@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
@@ -34,13 +36,17 @@ func unsavedFiles(ctx *Context, space string) ([]unsavedRow, error) {
 	spaces := []string{space}
 	if space == "" {
 		spaces = nil
-		dirs, err := os.ReadDir(filepath.Join(cfg.Cache.Dir, "unsaved"))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+		for _, name := range []string{"unsaved", "staging/spaces"} {
+			dirs, err := os.ReadDir(filepath.Join(cfg.Cache.Dir, name))
+			if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+				return nil, err
+			}
+			for _, d := range dirs {
+				spaces = append(spaces, d.Name())
+			}
 		}
-		for _, d := range dirs {
-			spaces = append(spaces, d.Name())
-		}
+		slices.Sort(spaces)
+		spaces = slices.Compact(spaces)
 	}
 	var rows []unsavedRow
 	for _, s := range spaces {
@@ -50,6 +56,9 @@ func unsavedFiles(ctx *Context, space string) ([]unsavedRow, error) {
 		}
 		if n > 0 {
 			rows = append(rows, unsavedRow{s, n, pipeline.UnsavedDir(cfg.Cache.Dir, s)})
+		}
+		if n, dir := pipeline.Aside(cfg.Cache.Dir, s); n > 0 {
+			rows = append(rows, unsavedRow{s, n, dir})
 		}
 	}
 	return rows, nil

@@ -601,29 +601,56 @@ func TestDaemonIsStopped(t *testing.T) {
 	}
 }
 
-// What a killed daemon has left is moved aside, and if that is not possible, there is no
-// mount that could get in its way.
+// What a killed daemon has left is moved aside. If that is not possible, it stays where it
+// is, and the drive can be used.
 func TestMountAfterAKill(t *testing.T) {
 	r := newRig(t)
-	staged := filepath.Join(r.cache, "staging", "spaces", testSpace, "some-id.staging")
+	staging := filepath.Join(r.cache, "staging", "spaces", testSpace)
 	inTheWay := filepath.Join(r.cache, "unsaved")
-	for _, name := range []string{staged, inTheWay} {
-		if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(name, []byte("changes"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	for _, name := range []string{filepath.Join(staging, "some-id.staging"), inTheWay} {
+		must(t, os.MkdirAll(filepath.Dir(name), 0o700))
+		must(t, os.WriteFile(name, []byte("changes"), 0o600))
 	}
-	r.wantRun(cli.ExitDaemonFailed, []string{"mount", testSpace, "--at", r.mnt}, "could not be moved aside")
-	r.wantFile(staged, []byte("changes"))
-	if err := os.Remove(inTheWay); err != nil {
-		t.Fatal(err)
+	const said = "1 file that did not get into the bucket: "
+	if out, _ := r.mount(); !strings.Contains(out, said+staging) {
+		t.Errorf("mount: %s", out)
 	}
-	if out, _ := r.mount(); !strings.Contains(out, "1 file that did not get into the bucket") {
+	r.wantFile(filepath.Join(staging, "some-id.aside"), []byte("changes"))
+	r.wantRun(0, []string{"status"}, said+staging)
+	r.wantRun(0, []string{"unmount", testSpace}, "unmounted photos\n")
+	must(t, os.Remove(inTheWay))
+	if out, _ := r.mount(); !strings.Contains(out, said+inTheWay) {
 		t.Errorf("mount: %s", out)
 	}
 	if got := r.unsaved(); string(got["some-id.incomplete"]) != "changes" {
 		t.Errorf("kept: %q", got)
+	}
+}
+
+// A name that is too long with the ending .incomplete.
+func TestLongName(t *testing.T) {
+	r := newRig(t)
+	patience(t, 500*time.Millisecond)
+	r.mount()
+	name := strings.Repeat("é", 125) // 250 bytes
+	data := noise(3000)
+	must(t, write(r.path(name), data, false))
+	r.b.set(true, 0)
+	f := open(t, r.path(name), os.O_WRONLY|os.O_APPEND)
+	_, err := f.WriteString("more")
+	must(t, err)
+	if f.Close() == nil {
+		t.Fatal("close reports success")
+	}
+	r.wantRun(0, []string{"unmount", testSpace, "--force"}, "1 file did not get into the bucket: ")
+	got := r.unsaved()
+	var kept []byte
+	for k, v := range got {
+		if !strings.HasSuffix(k, ".path.txt") {
+			kept = v
+		}
+	}
+	if !bytes.HasSuffix(kept, []byte("more")) {
+		t.Errorf("kept: %d files, %d bytes\n%s", len(got), len(kept), r.log())
 	}
 }

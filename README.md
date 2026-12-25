@@ -90,7 +90,7 @@ On Linux, each write goes to `ospacefsd` at once, so that it knows of all change
 
 `ospacefs status` shows what is not uploaded yet, and how old it is.
 
-`ospacefs unmount` waits as long as uploads make progress. If they don't, or if a program has a file open, it changes nothing and says why. `ospacefs unmount --force` does not wait: it lists the files that are not uploaded and keeps them in a folder on this computer, `unsaved` in the cache folder. The same happens to what is left when the system stops the daemon or the daemon was killed. Files with the ending `.incomplete` may have parts missing. Nothing uploads or deletes these files by itself; `mount` and `status` say where they are.
+`ospacefs unmount` waits as long as uploads make progress. If they don't, or if a program has a file open, it changes nothing and says why. `ospacefs unmount --force` does not wait: it lists the files that are not uploaded and keeps them in a folder on this computer, `unsaved` in the cache folder. The same happens to what is left when the system stops the daemon or the daemon was killed. Files with the ending `.incomplete` may have parts missing. If the path of a file cannot be used there, for example because it is too long with that ending, the file has an id as its name, and a text file next to it says the path. Nothing uploads or deletes these files by itself; `mount` and `status` say where they are.
 
 ## How it works
 
