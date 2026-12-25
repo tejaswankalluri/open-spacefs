@@ -13,7 +13,8 @@ import (
 
 // SpaceRefs implements RefChecker for one space, with a list of the blocks that the
 // manifests in the bucket have. Reading it costs a request for each file, so it is read
-// once per interval at most, and the GC lets its keys wait for that.
+// once per interval at most, and the GC lets its keys wait for that. As long as it fails,
+// the interval doubles each time.
 //
 // The list has to be begun after a key was queued, or it may know a file that is deleted
 // by now, or not know one of another machine. What this daemon stores later is added to it.
@@ -27,8 +28,11 @@ type SpaceRefs struct {
 	known map[string]bool // nil if there is no list
 	began time.Time       // the reading of known
 	ended time.Time       // the last reading, also if it has failed
+	fails int             // readings that have failed since the last good one
 	added map[string]bool // since the reading that runs has begun; nil if none does
 }
+
+const maxDoubling = 7 // from 30 s to about an hour
 
 // NewSpaceRefs builds a ref checker whose list is read every so often at most, and is used
 // for as long.
@@ -60,7 +64,7 @@ func (r *SpaceRefs) ready(ctx context.Context, queued time.Time) (ok bool, wait 
 func (r *SpaceRefs) look(queued time.Time) (ok bool, wait time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	wait = r.every - time.Since(r.ended)
+	wait = r.every<<min(r.fails, maxDoubling) - time.Since(r.ended)
 	return r.known != nil && wait >= 0 && r.began.After(queued), wait
 }
 
@@ -81,6 +85,7 @@ func (r *SpaceRefs) read(ctx context.Context) {
 		return // the daemon ends, and reads it once more
 	}
 	if err != nil {
+		r.fails++
 		slog.Warn("pipeline: gc cannot read which blocks are in use, so it deletes none for now",
 			"space", r.space, "err", err)
 		return
@@ -88,7 +93,7 @@ func (r *SpaceRefs) read(ctx context.Context) {
 	for key := range added {
 		known[key] = true
 	}
-	r.known, r.began = known, began
+	r.known, r.began, r.fails = known, began, 0
 }
 
 // add adds the blocks of a manifest that this daemon has stored, or may have.

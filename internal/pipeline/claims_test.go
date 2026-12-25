@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -569,4 +570,61 @@ func TestKeysWaitForTheList(t *testing.T) {
 	if most := int(time.Since(started)/every) + 1; b.lists > most {
 		t.Errorf("read %d times in %v, want at most %d", b.lists, time.Since(started), most)
 	}
+}
+
+// While the bucket cannot be read, a block waits once and not once per try, the GC tries
+// less and less often, and it does not take more and more memory.
+func TestListCannotBeRead(t *testing.T) {
+	const every = 10 * time.Millisecond
+	b := &hooked{Backend: store.NewMemory()}
+	b.set(func(op, _ string) error {
+		if op == "get" || op == "delete" {
+			return nil
+		}
+		return errors.New("network away")
+	}, nil)
+	gc := NewGC(b, 0, NewSpaceRefs(b, "sp", every))
+	defer gc.Close()
+	f, err := NewFlusher(b, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c, err := NewCommitter(b, f, gc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := newTestStaging(t, 1<<22).Open("sp", "f", "f", cbs, 0)
+	if _, err := s.WriteAt(blockPayload(t, 1, int(cbs)), 0); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	for time.Since(started) < 40*every {
+		if _, err := c.Commit(t.Context(), s); err == nil {
+			t.Fatal("setup: stored")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	gc.mu.Lock()
+	if n := len(gc.pending); n > 1 {
+		t.Errorf("one block is queued %d times", n)
+	}
+	gc.mu.Unlock()
+	b.mu.Lock()
+	if b.lists < 2 || b.lists > 6 { // after 0, 2, 6, 14, 30 and 62 intervals
+		t.Errorf("tried %d times in %v", b.lists, time.Since(started))
+	}
+	b.mu.Unlock()
+
+	idle := NewGC(b, time.Hour, nil)
+	defer idle.Close()
+	keys := make([]string, maxPending+10)
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+	}
+	idle.Enqueue("sp", keys)
+	if n := idle.Pending(); n != maxPending {
+		t.Errorf("%d blocks wait, want at most %d", n, maxPending)
+	}
+	idle.takeDue(true)
 }

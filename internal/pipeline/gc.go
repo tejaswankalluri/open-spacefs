@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,7 +46,8 @@ type GC struct {
 	closeOnce sync.Once
 
 	mu      sync.Mutex
-	pending []gcItem
+	pending map[blockID]gcItem
+	full    bool // pending is, and that is in the log
 	claims  map[blockID]*claimed
 	// current is the block that the loop decides about, and taken says that somebody has
 	// claimed it since. deleting is closed at the end of its request, and nil before.
@@ -56,7 +58,10 @@ type GC struct {
 
 const (
 	maxGCAttempts = 8
-	gcRetryDelay  = 2 * time.Second
+	// maxPending is how many blocks can wait, with about 200 bytes for each. They wait for
+	// long if the bucket cannot be read.
+	maxPending   = 100_000
+	gcRetryDelay = 2 * time.Second
 	// UnlinkGrace is the cap for remove/retire GC delays. Production edit
 	// grace is often minutes; Finder deletes should reclaim sooner. Tests
 	// that construct NewGC with grace 0 stay immediate via EnqueueUnlink.
@@ -77,6 +82,7 @@ func NewGC(b store.Backend, grace time.Duration, refs RefChecker) *GC {
 		refs:    refs,
 		wake:    make(chan struct{}, 1),
 		stopped: make(chan struct{}),
+		pending: map[blockID]gcItem{},
 		claims:  map[blockID]*claimed{},
 	}
 	g.list, _ = refs.(*SpaceRefs)
@@ -101,11 +107,26 @@ func (g *GC) EnqueueAfter(space string, keys []string, grace time.Duration) {
 func (g *GC) enqueueLocked(space string, keys []string, grace time.Duration) {
 	now := time.Now()
 	for _, k := range keys {
-		g.pending = append(g.pending, gcItem{blockID: blockID{space, k}, queued: now, due: now.Add(max(grace, 0))})
+		it := gcItem{blockID: blockID{space, k}, queued: now, due: now.Add(max(grace, 0))}
+		if old, ok := g.pending[it.blockID]; ok && old.due.After(it.due) {
+			it.due = old.due // the readers of all versions count
+		}
+		g.putLocked(it)
 	}
 	select {
 	case g.wake <- struct{}{}:
 	default:
+	}
+}
+
+func (g *GC) putLocked(it gcItem) {
+	if _, ok := g.pending[it.blockID]; ok || len(g.pending) < maxPending {
+		g.pending[it.blockID] = it
+		return
+	}
+	if !g.full {
+		g.full = true
+		slog.Warn("pipeline: gc list is full, more blocks are left for the next mount", "blocks", maxPending)
 	}
 }
 
@@ -138,35 +159,31 @@ func (g *GC) loop() {
 	}
 }
 
-func (g *GC) nextDue() (time.Time, bool) {
+func (g *GC) nextDue() (earliest time.Time, ok bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if len(g.pending) == 0 {
-		return time.Time{}, false
-	}
-	earliest := g.pending[0].due
-	for _, it := range g.pending[1:] {
-		if it.due.Before(earliest) {
-			earliest = it.due
+	for _, it := range g.pending {
+		if !ok || it.due.Before(earliest) {
+			earliest, ok = it.due, true
 		}
 	}
-	return earliest, true
+	return earliest, ok
 }
 
-// takeDue takes the keys from pending whose grace window is over, or all.
-func (g *GC) takeDue(all bool) []gcItem {
+// takeDue takes the keys from pending whose grace window is over, or all. The first is the
+// one that was queued first.
+func (g *GC) takeDue(all bool) (due []gcItem) {
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	var due, kept []gcItem
-	for _, it := range g.pending {
+	for id, it := range g.pending {
 		if all || !it.due.After(now) {
 			due = append(due, it)
-		} else {
-			kept = append(kept, it)
+			delete(g.pending, id)
 		}
 	}
-	g.pending = kept
+	g.full = g.full && len(g.pending) == maxPending
+	slices.SortFunc(due, func(a, b gcItem) int { return a.queued.Compare(b.queued) })
 	return due
 }
 
@@ -195,7 +212,11 @@ func (g *GC) processDue() {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.pending = append(g.pending, later...)
+	for _, it := range later {
+		if _, ok := g.pending[it.blockID]; !ok { // or it was queued once more meanwhile
+			g.putLocked(it)
+		}
+	}
 }
 
 // drain is the last round. It does not wait for the grace windows, since this machine has
