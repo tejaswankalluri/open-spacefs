@@ -118,6 +118,32 @@ type Config struct {
 	// got to that. By then the old number may lead to another file. So ignore what
 	// this process was told before.
 	OnNumber func(old, new uint64)
+	// OnLanded is told what became of each change that was sent, see Landing. For that
+	// change it comes before anything here shows the outcome: it is called with the
+	// lock of the Ingest held, in the moment in which Stat, Lookup, Overlay, File.Stat
+	// and all reads go over to it. All outcomes of one commit are one such moment.
+	//
+	// So it must return at once, without I/O or waiting, and must not call the Ingest
+	// or a File, which would hang. It may take a lock of the caller. The order is: the
+	// lock of the Ingest first, then that one. Hence never call the Ingest, nor Open or
+	// Close, while holding a lock that OnLanded takes.
+	//
+	// The State is ahead of this, as the log applies a commit before it answers. A
+	// conflict copy can be found under its own number and name a little earlier.
+	//
+	// It is called before the outcome is stored. After a crash in between the next Open
+	// submits the change again and then tells the outcome again, also within the same
+	// process after a repair. So it may come twice, but is not left out. The exception
+	// is a commit whose record was lost or cannot be read: its changes are sent as new
+	// ones, and only the outcomes of those are told.
+	//
+	// OnNumber is about the number under which something is going to be sent, and
+	// comes before that. Then Ino here is the new number. Only what the log itself has
+	// put under another number comes in the other order, first here, with that number in
+	// Now, and then in OnNumber, once it is stored: a new folder that was merged with
+	// another one, and a file that was deleted by others and came back with what was
+	// written here. A conflict copy of a content is told only here (and in OnEvent).
+	OnLanded func(Landing)
 	// Damaged reports whether an error of State.Load means that what it had to read is
 	// damaged for certain, such as checkpoint.ErrCorrupt. Then what should be created
 	// under a number that cannot be looked up gets another one. Without it the upload
@@ -218,6 +244,9 @@ func (c *Config) setDefaults() error {
 	if c.OnNumber == nil {
 		c.OnNumber = func(uint64, uint64) {}
 	}
+	if c.OnLanded == nil {
+		c.OnLanded = func(Landing) {}
+	}
 	if c.OnEvent == nil {
 		c.OnEvent = func(Event) {}
 	}
@@ -278,6 +307,58 @@ func (k EventKind) String() string {
 		return "delayed"
 	}
 	return fmt.Sprintf("event(%d)", uint8(k))
+}
+
+// Landing is the outcome of one change, see Config.OnLanded. A new file and what was
+// written to it before it was sent are two changes, although both say the same.
+//
+// Content is never given up. If the log refuses it, it stays pending, which is no
+// outcome, and there is an Event of the kind Parked.
+type Landing struct {
+	Result Result
+	Op     string // as in Event
+	Ino    uint64 // the number of the inode for the caller, up to now
+	// Now is the number under which the change is in the log. It is that of the
+	// conflict copy if there is one. 0 means that there is nothing in the log now: the
+	// change was a removal, or others have removed the result since.
+	Now uint64
+	// Parent and Name are where the inode is as far as this package knows, or was
+	// before it was removed. If others have moved it, the State knows better.
+	Parent uint64
+	Name   string
+	// Ver and Content are what has landed with "create" and "write" of a file. By now
+	// there can be a newer version of others. They are zero for all else.
+	Ver     uint64
+	Content metalog.Content
+	Err     error // why it was refused
+}
+
+// Result says how a change ended.
+type Result uint8
+
+const (
+	// Landed: it is in the log as it was meant.
+	Landed Result = iota + 1
+	// Diverted: it is in the log elsewhere. If Now is another number, that is a
+	// conflict copy, or the folder that a new one was merged with. If not, it has
+	// another name or folder. After a restart that can also be because others have
+	// moved it since.
+	Diverted
+	// RefusedChange: it is given up. That happens to a rename, a removal or a
+	// change of attributes.
+	RefusedChange
+)
+
+func (r Result) String() string {
+	switch r {
+	case Landed:
+		return "landed"
+	case Diverted:
+		return "diverted"
+	case RefusedChange:
+		return "refused"
+	}
+	return fmt.Sprintf("result(%d)", uint8(r))
 }
 
 // Event is a change that did not go as the user meant it.

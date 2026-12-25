@@ -382,6 +382,12 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 			l.m.t.Errorf("%s is submitted before its intent is on disk", r.ID)
 		}
 	}
+	l.m.mu.Lock()
+	if l.m.txns == nil {
+		l.m.txns = map[metalog.TxnID]bool{}
+	}
+	l.m.txns[r.ID] = true
+	l.m.mu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if isCreate(r.Ops[0]) && len(r.Ops) > 1 {
@@ -798,7 +804,9 @@ type machine struct {
 
 	mu      sync.Mutex
 	events  []Event
-	numbers [][2]uint64 // what OnNumber was told
+	numbers [][2]uint64            // what OnNumber was told
+	landed  map[[2]uint64]bool     // numbers and versions that OnLanded was told
+	txns    map[metalog.TxnID]bool // sent by all processes of this machine
 }
 
 // set changes a field that the machine reads at the same time.
@@ -885,6 +893,21 @@ func (m *machine) start(g *gate) error {
 				}
 			}
 		}
+	}
+	cfg.OnLanded = func(l Landing) {
+		if m.running.Load() && m.in.mu.TryLock() {
+			m.in.mu.Unlock()
+			m.t.Errorf("%+v is told without the lock", l)
+		}
+		if l.Ver == 0 {
+			return
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.landed == nil {
+			m.landed = map[[2]uint64]bool{}
+		}
+		m.landed[[2]uint64{l.Now, l.Ver}] = true
 	}
 	if m.part != nil {
 		cfg.State = m.part
@@ -992,6 +1015,33 @@ func (m *machine) flush() {
 		}
 		m.in.mu.Unlock()
 		m.t.Fatalf("flush: %v; %+v", err, m.in.Stats())
+	}
+}
+
+// checkLanded checks that this machine was told where each content went that it has
+// brought into the log. That does not hold if commits could not be read.
+func (m *machine) checkLanded() {
+	m.t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range segments(m.t, m.b) {
+		for _, x := range s.Txns {
+			if !m.txns[x.ID] {
+				continue
+			}
+			for _, rec := range x.Records {
+				var ino, ver uint64
+				switch r := rec.(type) {
+				case *metalog.CreateRecord:
+					ino, ver = r.Inode.Ino, r.Inode.Ver
+				case *metalog.WriteRecord:
+					ino, ver = r.Ino, r.Ver
+				}
+				if ver != 0 && !m.landed[[2]uint64{ino, ver}] && !m.landed[[2]uint64{0, ver}] {
+					m.t.Errorf("%s has version %d of inode %d, and %s was not told", x.ID, ver, ino, m.host)
+				}
+			}
+		}
 	}
 }
 

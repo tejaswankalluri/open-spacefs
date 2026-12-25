@@ -42,7 +42,8 @@
 //  2. append the intents, sync the WAL
 //  3. submit, wait for all outcomes. After any other error wait for all tickets,
 //     then submit what is left again in the old order, with Resubmit
-//  4. report conflicts and refusals (OnEvent)
+//  4. take over the outcomes of the group, telling each (OnLanded), all under one
+//     hold of the lock; then report conflicts and refusals (OnEvent)
 //  5. append a done record, sync the WAL
 //  6. release the records, tell the metadata log (Settled)
 //

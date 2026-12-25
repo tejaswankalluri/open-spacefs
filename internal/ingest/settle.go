@@ -389,6 +389,7 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 		events = append(events, g.event(Parked, s, t.err))
 	default:
 		events = append(events, g.event(Refused, s, t.err))
+		g.refused(s, t.err)
 		if s.kind == stepRemove {
 			g.unhold(s.node, s, false)
 		} else if s.other != nil {
@@ -414,6 +415,7 @@ func (g *Ingest) noteTaken(s *step) Event {
 // elsewhere than it was meant to. e is zero if that is not known.
 func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 	n := s.node
+	known := g.callerIno(n.base.logIno)
 	n.solo = false
 	// Attributes follow the content, whose event says where that is.
 	if e.Diverted && s.kind != stepAttr && (s.kind != stepWrite || !isCreate(op)) {
@@ -476,7 +478,26 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		g.took(s, p)
 	}
 	g.settled(s)
+	l := Landing{Result: Landed, Op: s.kind.String(), Ino: known, Now: e.Ino, Parent: g.callerIno(n.base.parent), Name: n.base.name}
+	if e.Diverted {
+		l.Result = Diverted
+	}
+	switch o := op.(type) {
+	case *metalog.Create:
+		if n.base.typ == metalog.TypeFile {
+			l.Ver, l.Content = o.Inode.Ver, o.Inode.Content
+		}
+	case *metalog.Write:
+		l.Ver, l.Content = o.Ver, o.Content
+	}
+	g.cfg.OnLanded(l)
 	return ev
+}
+
+// refused tells the caller that s is given up.
+func (g *Ingest) refused(s *step, err error) {
+	ino := g.callerIno(s.node.base.logIno)
+	g.cfg.OnLanded(Landing{Result: RefusedChange, Op: s.kind.String(), Ino: ino, Now: ino, Parent: g.callerIno(s.node.base.parent), Name: s.node.base.name, Err: err})
 }
 
 func isCreate(op metalog.Op) bool { _, ok := op.(*metalog.Create); return ok }

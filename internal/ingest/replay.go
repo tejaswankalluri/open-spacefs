@@ -671,7 +671,9 @@ func (r *replayer) report() {
 		g.tell(Event{Kind: Parked, Op: "commit", Err: r.void})
 	}
 	for _, x := range r.refused {
-		g.notices = append(g.notices, notice{g.event(Refused, &step{kind: x.kind, node: x.node}, errLate), x.seqs})
+		s := &step{kind: x.kind, node: x.node}
+		g.notices = append(g.notices, notice{g.event(Refused, s, errLate), x.seqs})
+		g.refused(s, errLate)
 	}
 	names := map[uint64]any{}
 	for i := range r.recs {
