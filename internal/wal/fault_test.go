@@ -735,6 +735,12 @@ func TestUnsupportedFormat(t *testing.T) {
 		if !errors.Is(err, ErrUnsupported) || errors.Is(err, ErrCorrupt) {
 			t.Errorf("%s: %v", name, err)
 		}
+		if _, err := OpenSalvage("/wal", SalvageOptions{fs: readOnlyFS{f, t}}); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%s: salvage: %v", name, err)
+		}
+		if f.locked {
+			t.Errorf("%s: still locked", name)
+		}
 		if !bytes.Equal(f.get(c.path), b) {
 			t.Errorf("%s: file changed", name)
 		}

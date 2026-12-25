@@ -77,6 +77,9 @@ type ObjectInfo struct {
 //
 // PutIfMatch compares content-derived ETags, so every version of a CAS object
 // must contain something unique or an A-B-A change goes unnoticed.
+//
+// A caller that needs the server's clock asks for it with WithServerTime. Wrappers
+// must therefore pass on the context they get, or one made from it.
 type Backend interface {
 	// Probe verifies connectivity and bucket existence cheaply.
 	Probe(ctx context.Context) error

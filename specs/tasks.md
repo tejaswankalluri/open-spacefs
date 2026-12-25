@@ -408,25 +408,51 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   voids a transaction that healthy machines refuse, and judges its operations again so the
   save survives as a conflict copy. Only a freshly rebuilt, complete replica may write it.
   Prototype: `TestR07VoidRecord` in the T6-07 review tests.
-- [ ] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
+- [x] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
+  → **Done 2026-12-25**: `store.WithServerTime`, `StoredRoot.ServerTime` and `MayTruncate`.
+  R2 sends `Date` with PUT, 412, GET, HEAD and 404 (checked live). The 48 h rule alone was
+  unsafe if a machine stalls during the PUT; the floor must also have been in ROOT for 2 h.
+  T6-11 has to use these before deletion is switched on.
 - [x] T6-D6 Keep enough R2 connections open (`internal/store/s3.go`).
   → **Done 2026-12-25**: 128 idle connections per host instead of 16; five bursts of 48
   parallel requests open 48 connections instead of 176. Live R2 store tests pass. The
   daemon should call `Close` on the backend when it stops (T6-16).
-- [ ] T6-D9 Cheaper catch-up in `internal/metalog/`. Ask for segment pos+1 with a HEAD
+- [x] T6-D9 Cheaper catch-up in `internal/metalog/`. Ask for segment pos+1 with a HEAD
   (class B) and LIST (class A, 1M a month free) only if it exists; the log has no gaps.
   Then lower `missingFor` in the read path from 10 s to about 1 s. **Before T6-16.**
+  → **Done 2026-12-25**: catch-up GETs the next 1, 2, then 4 segments and LISTs only when all
+  exist, or once an hour. A commit looks at the following segment in parallel with its PUT,
+  so it can't land in a gap unnoticed (one class B request per commit). Checked live on R2.
+  Polling rule for T6-16 in metalog's doc.go. Known limit: the loss of the newest segments,
+  or of several in a row, is noticed late.
 - [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+- [ ] T6-D14 Save one round trip when mounting (`internal/checkpoint/mount.go`): give the Log
+  the ROOT read first if it is at most 10 s old, with its server time and that of each
+  fetched segment. Prototype of the T6-11 reviewer: 4.8 to about 4.1 round trips at
+  200,000 files, no false success at any sleep point. After T6-16.
+- [ ] T6-D12 Faster loading of very large folders in `internal/nsdb/`. A folder of 200,000 files
+  takes about 19 s, 12 s of it CPU in `fillInode` (4-5 lookups per row that mostly find
+  nothing, single-row INSERTs, 40 commits). Bulk Fill for one folder with sorted entries,
+  one range query for what is known, INSERTs of about 100 rows. Goal: under 4 s.
+  After T6-D10.
+- [ ] T6-D13 `metalog.MemState` refuses a segment that nsdb and the checkpoint fold accept: a
+  folder emptied, then removed and created again twice in one segment ("directory has -1
+  entries"). `Log` and the resolver use the same `layer`. Found in T6-11, round 2.
+  *States that disagree make machines diverge, so before T6-16.*
 - [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
   be minutes old and deletes without checking again (`pipeline/recover.go`,
   `deleteOrphans`), so mounting on one machine while another saves can delete the new
   file's blocks. Found in the T6-14 review; the same is possible in the GC of a running
   client (`refs.go`). *Fix before the next release if v1/v2 stays in use.*
-- [ ] T6-D5 Write log salvage tool. **Before T6-16 makes v3 the default.** One damaged old
-  record stops Open; give the owner a way to save every readable record and carry on.
+- [x] T6-D5 Write log salvage tool (`internal/wal/`, `OpenSalvage`).
+  → **Done 2026-12-25**: four review rounds. Reads a damaged log without changing it, writes
+  the readable records to a new log, and swaps it in with one atomic exchange or not at all
+  (killed 3,750 times, a complete log was always in place). The command comes in T6-16;
+  its steps are in the `Salvage` doc comment. Small follow-up: `Rewrite` should check that
+  the directory is still the one examined, or it can report losses that aren't real.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
