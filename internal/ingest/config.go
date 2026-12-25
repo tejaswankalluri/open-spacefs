@@ -159,6 +159,11 @@ type Config struct {
 	// another one, and a file that was deleted by others and came back with what was
 	// written here. A conflict copy of a content is told only here (and in OnEvent).
 	OnLanded func(Landing)
+	// OnStored is given every pack that was uploaded, with chunks of files or of chunk
+	// lists. body is only valid during the call. It is called without locks, and the
+	// changes that need the pack do not wait for it. Its buffer is missing for further
+	// uploads until it returns, so it must not take long.
+	OnStored func(id pack.ID, body []byte)
 	// AnyNumbers is for tests: calls without WithNumbers are not refused.
 	AnyNumbers bool
 	// Damaged reports whether an error of State.Load means that what it had to read is
