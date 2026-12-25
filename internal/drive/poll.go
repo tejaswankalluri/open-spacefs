@@ -2,12 +2,10 @@ package drive
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
-	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/readpath"
 )
@@ -215,13 +213,6 @@ func (d *Drive) event(ev ingest.Event) {
 		d.touchPlace(metalog.Place{Parent: ev.Parent, Name: ev.Name}, ev.NewIno)
 		d.changed(d.around(ev.Ino, ev.NewIno))
 	}
-	if ev.Kind == ingest.Conflict && ev.NewIno != 0 {
-		d.mu.Lock()
-		if m, ok := d.moved[ev.Ino]; ok && (m.ino == 0 || m.ino == ev.NewIno) {
-			delete(d.moved, ev.Ino)
-		}
-		d.mu.Unlock()
-	}
 	if ev.Kind == ingest.Parked {
 		d.mu.Lock()
 		if len(d.parked) < maxParked {
@@ -295,7 +286,7 @@ func (d *Drive) keeper() {
 func (d *Drive) settle(ctx context.Context, e *engine) {
 	if e.ing.Stats().Pending == 0 {
 		d.mu.Lock()
-		d.unsure, d.blur = false, false
+		d.unsure = false
 		d.mu.Unlock()
 	}
 	type item struct{ ino, gen uint64 }
@@ -314,10 +305,12 @@ func (d *Drive) settle(ctx context.Context, e *engine) {
 		if !done {
 			continue
 		}
+		if fn := d.settling.Swap(nil); fn != nil {
+			(*fn)()
+		}
 		d.mu.Lock()
-		if d.dirty[i.ino] == i.gen {
+		if d.dirty[i.ino] == i.gen && d.busy[i.ino] == 0 {
 			delete(d.dirty, i.ino)
-			delete(d.moved, i.ino)
 		}
 		d.mu.Unlock()
 	}
@@ -343,7 +336,7 @@ next:
 		d.mu.Lock()
 		for _, s := range spots {
 			p := metalog.Place{Parent: dir, Name: s.name}
-			if _, ok := over[s.name]; !ok && d.places[p] != nil && d.places[p].gen == s.gen {
+			if _, ok := over[s.name]; !ok && d.places[p] != nil && d.places[p].gen == s.gen && d.places[p].busy == 0 {
 				delete(d.places, p)
 			}
 		}
@@ -374,55 +367,31 @@ func (d *Drive) settled(ctx context.Context, e *engine, ino uint64) (bool, error
 	case err != nil || s.Pending:
 		return false, err
 	}
-	to, err := d.canon(ctx, e, &s)
-	if err != nil {
-		return false, err
+	return s.Ino == s.LogIno, nil // else onNumber comes soon
+}
+
+// onNumber is told by ingest that something that was made here has another number in the
+// log. It may be told the same again, when the old number is somebody else's.
+func (d *Drive) onNumber(from, to uint64) {
+	d.mu.Lock()
+	again := d.renamed[[2]uint64{from, to}]
+	d.renamed[[2]uint64{from, to}] = true
+	n := d.inos[from]
+	d.mu.Unlock()
+	if again {
+		return
 	}
-	if n != nil && to != ino {
+	d.touchIno(to)
+	if n != nil {
 		d.renumber(n, to)
+		return
 	}
-	return true, nil
+	d.mu.Lock()
+	d.newParent(from, to)
+	d.mu.Unlock()
 }
 
-// canon returns the number in the log of something that ingest has nothing pending
-// for. Ingest goes on using the number it gave out first. The error is that the
-// namespace cannot tell, as it is not loaded.
-func (d *Drive) canon(ctx context.Context, e *engine, s *ingest.Stat) (uint64, error) {
-	for depth := 0; depth < 100; depth++ {
-		if _, err := e.db.Stat(ctx, s.Ino); !isGone(err) {
-			return s.Ino, err
-		}
-		x, err := e.db.Lookup(ctx, s.Parent, s.Name)
-		if err == nil {
-			o, err := e.ing.Stat(ctx, x.Ino)
-			if err == nil && o.Ino == s.Ino {
-				return x.Ino, nil
-			}
-			if isGone(err) {
-				err = nil
-			}
-			return s.Ino, err
-		}
-		if !isGone(err) && !errors.Is(err, nsdb.ErrNotDir) {
-			return s.Ino, err
-		}
-		// Is it the folder that has another number?
-		p, err := e.ing.Stat(ctx, s.Parent)
-		if isGone(err) {
-			return s.Ino, nil
-		} else if err != nil {
-			return s.Ino, err
-		}
-		to, err := d.canon(ctx, e, &p)
-		if err != nil || to == s.Parent {
-			return s.Ino, err
-		}
-		s = &ingest.Stat{Ino: s.Ino, Parent: to, Name: s.Name}
-	}
-	return s.Ino, nil
-}
-
-// renumber moves n to another number in the log, and tells the caller.
+// renumber moves n to another number, and tells the caller.
 func (d *Drive) renumber(n *node, to uint64) {
 	d.mu.Lock()
 	from := n.ino
@@ -434,19 +403,24 @@ func (d *Drive) renumber(n *node, to uint64) {
 	d.mu.Lock()
 	d.move(n, to)
 	if n.typ == metalog.TypeDir {
-		for p, t := range d.places {
-			if p.Parent == from {
-				delete(d.places, p)
-				d.places[metalog.Place{Parent: to, Name: p.Name}] = t
-			}
-		}
-		for _, x := range d.ids {
-			if x.place.Parent == from {
-				x.place.Parent = to
-			}
-		}
+		d.newParent(from, to)
 	}
 	d.mu.Unlock()
 	c.inode(to, true)
 	d.changed(c)
+}
+
+// newParent moves what is known of the entries of a folder. d.mu is held.
+func (d *Drive) newParent(from, to uint64) {
+	for p, t := range d.places {
+		if p.Parent == from {
+			delete(d.places, p)
+			d.places[metalog.Place{Parent: to, Name: p.Name}] = t
+		}
+	}
+	for _, x := range d.ids {
+		if x.place.Parent == from {
+			x.place.Parent = to
+		}
+	}
 }

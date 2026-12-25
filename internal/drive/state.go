@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -40,7 +41,6 @@ type watched struct {
 }
 
 func (w *watched) Apply(ctx context.Context, s *metalog.Segment) error {
-	w.d.versions(s)
 	err := w.Namespace.Apply(ctx, s)
 	if err == nil {
 		if w.d.applied(s) {
@@ -105,89 +105,40 @@ func (d *Drive) applied(s *metalog.Segment) (mine bool) {
 	return mine
 }
 
-// versions tells open files which versions of ours and of others are about to come into
-// the namespace. It must be known before anybody can read them.
-func (d *Drive) versions(s *metalog.Segment) {
-	d.mu.Lock()
-	if d.landing != nil {
-		defer d.landing()
-	}
-	defer d.mu.Unlock()
-	if s.Seq <= d.followed {
+// onLanded is told by ingest that content of ours is in the log, and where. That is
+// under the lock of ingest, and before anybody can hear from it that nothing is pending
+// any more. So nothing here may wait or call ingest, and nobody may call ingest while
+// they hold d.mu.
+//
+// After a repair it can come again. By then the old number can be the file of the other
+// machine, opened here as well, which this is not about.
+func (d *Drive) onLanded(l ingest.Landing) {
+	if l.Ver == 0 { // not content
 		return
 	}
-	d.skippedLocked(s.Seq - 1)
-	d.followed = s.Seq
-	for _, t := range s.Txns {
-		own := d.streams[t.ID.Stream]
-		for _, r := range t.Records {
-			var ino uint64
-			var v version
-			switch r := r.(type) {
-			case *metalog.CreateRecord:
-				ino, v = r.Inode.Ino, version{r.Inode.Ver, r.Inode.Content}
-			case *metalog.WriteRecord:
-				ino, v = r.Ino, version{r.Ver, r.Content}
-			default:
-				continue
-			}
-			f := d.fileOf(ino)
-			if c, ok := r.(*metalog.CreateRecord); ok && own && c.Inode.Origin != 0 { // a conflict copy
-				d.moved[c.Inode.Origin] = landing{v, ino}
-				if f == nil {
-					if f = d.fileOf(c.Inode.Origin); f != nil {
-						d.copies[ino] = f
-					}
-				}
-			} else if own {
-				for i, m := range d.moved {
-					if m.ino == ino {
-						d.moved[i] = landing{v, ino}
-					}
-				}
-			}
-			if f == nil {
-			} else if own {
-				f.own.Store(&landing{v, ino})
-			} else {
-				f.theirs.Add(1)
-			}
-		}
-	}
-}
-
-// fileOf returns the open file that has this number, or will have it once the
-// outcome of its last change is known. d.mu is held.
-func (d *Drive) fileOf(ino uint64) *file {
-	if n := d.inos[ino]; n != nil && n.file != nil {
-		return n.file
-	}
-	return d.copies[ino]
-}
-
-// skipped notes that the namespace is at segment seq, not by Apply but because of a
-// checkpoint. What was between is not known.
-func (d *Drive) skipped(seq uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.skippedLocked(seq)
-}
-
-func (d *Drive) skippedLocked(seq uint64) {
-	if seq <= d.followed {
-		return
-	}
-	d.followed = seq
-	d.jumps++
-	for i := range d.dirty {
-		d.moved[i] = landing{}
-	}
-	d.blur = d.blur || d.unsure
-	for _, n := range d.ids {
-		if n.file != nil {
-			n.file.own.Store(nil) // there may be a newer one
-			n.file.theirs.Add(1)
+	if f := d.copies[l.Now]; f != nil && l.Now != l.Ino {
+		if own := f.own.Load(); own != nil && own.ver == l.Ver {
+			return
 		}
+	}
+	var fs [2]*file
+	if n := d.inos[l.Ino]; n != nil {
+		fs[0] = n.file
+	}
+	if f := d.copies[l.Ino]; f != fs[0] {
+		fs[1] = f
+	}
+	for _, f := range fs {
+		if f == nil {
+			continue
+		}
+		if l.Now != l.Ino && l.Now != 0 {
+			d.copies[l.Now] = f
+		}
+		f.own.Store(&landing{version{l.Ver, l.Content}, l.Now})
+		f.news.Add(1)
 	}
 }
 

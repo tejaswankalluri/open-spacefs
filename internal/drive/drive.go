@@ -161,23 +161,21 @@ type Drive struct {
 	// What ingest may know more about, see "What is touched".
 	gen    uint64
 	dirty  map[uint64]uint64 // inode to gen
+	busy   map[uint64]int    // changes of these inodes that are under way, see begin
 	places map[metalog.Place]*touch
 	unsure bool // everything
 	// streams are those of our own transactions.
-	streams  map[metalog.ID]bool
-	followed uint64 // the last segment that versions has seen
-	jumps    int    // how often segments were skipped, see skipped
-	// copies are conflict copies of open files that go on with them, see fileOf.
+	streams map[metalog.ID]bool
+	// copies are conflict copies of open files that go on with them, see onLanded.
 	copies map[uint64]*file
-	// moved has the conflict copies of ours that are in the log, by the number of the
-	// file that they were made from, until ingest has taken note: until then it has the
-	// content under that number. The number of the copy is 0 if there may be one.
-	moved map[uint64]landing
-	// blur says that this may be so for whatever was pending before the start.
-	blur bool
-	// For tests: called while a file is opened for a change, and after a segment was
-	// looked at, before ingest hears of it. mu is held to set the second.
-	opening, landing func()
+	// renamed has the numbers that onNumber was told of.
+	renamed map[[2]uint64]bool
+	// looking is for tests: called by look, after it has read what is known and before
+	// it asks ingest.
+	looking atomic.Pointer[func(open bool)]
+	// settling is one too: called by the keeper after it has found that nothing is
+	// pending for an inode, and before it draws a conclusion.
+	settling atomic.Pointer[func()] // once
 	// times has when the entries of a folder changed last, as the log has no such
 	// time.
 	times map[uint64]int64
@@ -233,8 +231,8 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 	d := &Drive{
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
-		dirty: map[uint64]uint64{}, places: map[metalog.Place]*touch{}, unsure: true,
-		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, moved: map[uint64]landing{}, times: map[uint64]int64{}, flow: make(chan struct{}),
+		dirty: map[uint64]uint64{}, busy: map[uint64]int{}, places: map[metalog.Place]*touch{}, unsure: true,
+		streams: map[metalog.ID]bool{}, copies: map[uint64]*file{}, renamed: map[[2]uint64]bool{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
 	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -275,7 +273,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		return nil, err
 	}
 	if d.eng, err = d.openEngine(ctx, cfg.StartWait); err != nil {
-		if held(err) {
+		if notOurs(err) {
 			err = &StartError{d.problem(err, -1), err}
 		}
 		return nil, err
@@ -358,7 +356,6 @@ func (d *Drive) openNamespace(ctx context.Context, e *engine, wait time.Duration
 	if pos, err = e.db.Position(ctx); err != nil {
 		return isNew, err
 	}
-	d.skipped(pos.Seq)
 	return isNew, nil
 }
 
@@ -419,7 +416,9 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 
 	c := ingest.Config{
 		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: gate{d.cfg.Backend, d, e}, Space: d.cfg.Space,
-		OnEvent: d.event, Fatal: func(err error) bool { return Classify(err) > Retry }, Logger: d.cfg.Logger,
+		OnEvent: d.event, OnNumber: d.onNumber, OnLanded: d.onLanded,
+		Damaged: func(err error) bool { return errors.Is(err, checkpoint.ErrCorrupt) },
+		Fatal:   func(err error) bool { return Classify(err) > Retry }, Logger: d.cfg.Logger,
 	}
 	if d.cfg.Ingest != nil {
 		d.cfg.Ingest(&c)
@@ -484,11 +483,6 @@ func (d *Drive) follow(ctx context.Context, e *engine) error {
 		if err := r.Reload(ctx); err != nil {
 			return fmt.Errorf("load checkpoint: %w", err)
 		}
-		pos, err := e.db.Position(ctx)
-		if err != nil {
-			return err
-		}
-		d.skipped(pos.Seq)
 		d.changedAll()
 	}
 }
@@ -776,9 +770,11 @@ func (d *Drive) repair(e *engine, why error) {
 	if d.eng != e || d.closed {
 		return
 	}
-	d.cfg.Logger.Warn("drive: local state is opened again", "err", why)
 	d.eng, d.ready, d.repairing = nil, make(chan struct{}), why
-	d.wg.Go(func() { d.replace(e, why) })
+	d.wg.Go(func() {
+		d.cfg.Logger.Warn("drive: local state is opened again", "err", why)
+		d.replace(e, why)
+	})
 }
 
 func (d *Drive) replace(e *engine, why error) {
@@ -799,7 +795,7 @@ func (d *Drive) replace(e *engine, why error) {
 			rebuild = false
 		}
 	}
-	d.detach(d.ctx, e)
+	d.detach()
 	if rebuild {
 		d.shut(e, why)
 	} else {
@@ -907,7 +903,7 @@ func (d *Drive) Close(ctx context.Context) error {
 		d.mu.Lock()
 		d.last = e
 		d.mu.Unlock()
-		d.detach(ctx, e) // so that nothing waits for the end of an open file
+		d.detach() // so that nothing waits for the end of an open file
 		if ferr := d.finish(ctx, e); ferr != nil {
 			if n := e.ing.Stats().Pending; n > 0 {
 				err = fmt.Errorf("%w: %d: %w", ErrNotUploaded, n, ferr)

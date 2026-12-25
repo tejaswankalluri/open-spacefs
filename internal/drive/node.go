@@ -77,6 +77,7 @@ func (n *node) wrote(end int64, appended bool) {
 type touch struct {
 	gen  uint64 // of the last change
 	inos []uint64
+	busy int // changes that are under way, see begin
 }
 
 // know returns the node of an inode and makes one if needed. d.mu is held.
@@ -169,6 +170,50 @@ func (d *Drive) touchPlace(p metalog.Place, inos ...uint64) {
 	}
 	t.gen = d.gen
 	t.inos = append(t.inos, inos...)
+}
+
+// begin notes that a change begins, like touchIno and touchPlace. It may have to wait,
+// for example because the write log is full. Until end is called nothing takes the marks
+// away, though nothing may be pending yet. What was looked up before end does not count
+// for that either.
+func (d *Drive) begin(inos []uint64, places ...metalog.Place) (end func()) {
+	d.touchIno(inos...)
+	for _, p := range places {
+		d.touchPlace(p, inos...)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var nodes []*node
+	for _, i := range inos {
+		d.busy[i]++
+		if n := d.inos[i]; n != nil {
+			nodes = append(nodes, n)
+		}
+	}
+	var ts []*touch
+	for _, p := range places {
+		t := d.places[p]
+		t.busy++
+		ts = append(ts, t)
+	}
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.gen++
+		for _, i := range inos {
+			if d.busy[i]--; d.busy[i] == 0 {
+				delete(d.busy, i)
+			}
+			d.dirty[i] = d.gen
+		}
+		for _, n := range nodes { // it may have another number by now
+			d.dirty[n.ino] = d.gen
+		}
+		for _, t := range ts { // it may be under another number of the folder
+			t.busy--
+			t.gen = d.gen
+		}
+	}
 }
 
 func (d *Drive) isDirty(ino uint64) bool {

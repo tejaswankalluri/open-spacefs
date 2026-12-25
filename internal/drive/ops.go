@@ -41,9 +41,8 @@ func ofEntry(e *nsdb.Entry) info {
 	return info{ino: e.Ino, typ: e.Type, place: metalog.Place{Parent: e.Parent, Name: e.Name}, mode: e.Mode, mtime: e.Mtime, size: e.Size}
 }
 
-// ofStat takes over an answer of ingest. If the inode is in the log, that is where
-// its number comes from.
-func (d *Drive) ofStat(ctx context.Context, e *engine, s *ingest.Stat) (info, error) {
+// ofStat takes over an answer of ingest.
+func (d *Drive) ofStat(s *ingest.Stat) info {
 	i := info{
 		ino: s.Ino, typ: s.Type, place: metalog.Place{Parent: s.Parent, Name: s.Name}, mode: s.Mode, mtime: s.Mtime, size: s.Size,
 		target: s.Target, pending: s.Pending,
@@ -59,14 +58,8 @@ func (d *Drive) ofStat(ctx context.Context, e *engine, s *ingest.Stat) (info, er
 			kick(d.keep)
 		}
 		d.mu.Unlock()
-	} else {
-		to, err := d.canon(ctx, e, s)
-		if err != nil {
-			return i, err
-		}
-		i.ino = to
 	}
-	return i, nil
+	return i
 }
 
 // find looks up a name.
@@ -85,9 +78,9 @@ func (d *Drive) find(ctx context.Context, e *engine, dir uint64, name string) (i
 	if err != nil {
 		return info{}, err
 	}
-	i, err := d.ofStat(ctx, e, &s)
+	i := d.ofStat(&s)
 	i.place = at
-	return i, err
+	return i, nil
 }
 
 // path returns the path of p, see Parked.
@@ -122,7 +115,7 @@ func (d *Drive) stat(ctx context.Context, e *engine, ino uint64) (info, error) {
 	if err != nil {
 		return info{}, err
 	}
-	return d.ofStat(ctx, e, &s)
+	return d.ofStat(&s), nil
 }
 
 // attr is what the caller gets of i. d.mu is held.
@@ -185,7 +178,10 @@ func (d *Drive) Stat(ctx context.Context, id uint64) (a Attr, err error) {
 		}
 	}
 	err = d.do(ctx, func(ctx context.Context, e *engine) error {
-		i, err := d.stat(ctx, e, d.ino(n))
+		i, ok, err := f.stat(ctx, e)
+		if !ok && err == nil {
+			i, err = d.stat(ctx, e, d.ino(n))
+		}
 		if isGone(err) {
 			if f != nil {
 				f.mu.RLock()
@@ -206,6 +202,39 @@ func (d *Drive) Stat(ctx context.Context, id uint64) (a Attr, err error) {
 		return nil
 	})
 	return a, err
+}
+
+// stat describes the file as those see it who have it open. ok is false if there is
+// nothing special about that, or if it has to wait: a write can hold f.mu for long when
+// the write log is full. f can be nil.
+func (f *file) stat(ctx context.Context, e *engine) (i info, ok bool, err error) {
+	if f == nil {
+		return i, false, nil
+	}
+	if s := f.seen.Load(); s == nil || !s.local || !f.mu.TryRLock() {
+		return i, false, nil
+	}
+	if f.ing != nil {
+		defer f.mu.RUnlock()
+		s := f.ing.Stat()
+		return f.d.ofStat(&s), true, nil
+	}
+	f.mu.RUnlock()
+	if !f.mu.TryLock() {
+		return i, false, nil
+	}
+	defer f.mu.Unlock()
+	if f.kept != nil || f.lost || f.ing != nil {
+		return i, false, nil
+	}
+	v, err := f.look(ctx, e, nil)
+	switch {
+	case err != nil:
+		return i, false, err
+	case v.pending || v.inode != nil:
+		return v.last, true, nil
+	}
+	return i, false, nil
 }
 
 // Readlink returns the target of a symlink.
@@ -309,7 +338,7 @@ func (d *Drive) ReadDir(ctx context.Context, dir uint64, after string, limit int
 func (d *Drive) list(ctx context.Context, e *engine, dir uint64, after string, limit int) ([]info, error) {
 	limit = max(limit, 1)
 	for {
-		isNew := false
+		in, isNew := dir, false // in is the number that the log has
 		if d.isDirty(dir) {
 			s, err := e.ing.Stat(ctx, dir)
 			if err != nil {
@@ -318,14 +347,11 @@ func (d *Drive) list(ctx context.Context, e *engine, dir uint64, after string, l
 			if s.Type != metalog.TypeDir {
 				return nil, ingest.ErrNotDir
 			}
-			i, err := d.ofStat(ctx, e, &s)
-			if err != nil {
-				return nil, err
-			}
-			dir, isNew = i.ino, i.pending
+			i := d.ofStat(&s)
+			dir, in, isNew = i.ino, s.LogIno, i.pending
 		}
 		over := e.ing.Overlay(dir) // before the namespace, see "What is touched"
-		es, err := e.ns.ReadDir(ctx, dir, after, limit)
+		es, err := e.ns.ReadDir(ctx, in, after, limit)
 		if isGone(err) && isNew {
 			err = nil
 		}
@@ -436,7 +462,7 @@ func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(ctx c
 			return err
 		}
 		at := metalog.Place{Parent: parent, Name: name}
-		d.touchPlace(at)
+		defer d.begin(nil, at)()
 		ino, i, err := fn(ctx, e, parent, time.Now().UnixNano())
 		if err != nil {
 			return err
@@ -473,26 +499,40 @@ func (d *Drive) Remove(ctx context.Context, dir uint64, name string, rmdir bool)
 				return err
 			}
 		}
-		d.touchIno(i.ino)
-		d.touchPlace(i.place, i.ino)
+		n := d.known(i.ino)
+		defer d.begin([]uint64{i.ino}, i.place)()
 		err = e.ing.Remove(ctx, parent, name, rmdir)
 		done(err == nil)
 		if err == nil {
 			d.entered(parent)
-			d.removed(i.ino)
+			d.removed(i.ino, n)
 		}
 		return err
 	})
 }
 
-// removed notes that a number is dead for the callers that know it.
-func (d *Drive) removed(ino uint64) {
+// known returns the node of an inode that a change is about, or nil. While that waits,
+// the node can get another number, or one can be made.
+func (d *Drive) known(ino uint64) *node {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if n := d.inos[ino]; n != nil {
+	return d.inos[ino]
+}
+
+// removed notes that a number is dead for the callers that know it. n is what known
+// said before.
+func (d *Drive) removed(ino uint64, n *node) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if n == nil {
+		n = d.inos[ino]
+	}
+	if n != nil {
 		n.gone = true
 		n.place = metalog.Place{}
-		delete(d.inos, ino)
+		if d.inos[n.ino] == n {
+			delete(d.inos, n.ino)
+		}
 	}
 }
 
@@ -536,9 +576,8 @@ func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint
 		if old.ino != 0 {
 			inos = append(inos, old.ino)
 		}
-		d.touchIno(inos...)
-		d.touchPlace(i.place, i.ino)
-		d.touchPlace(at, inos...)
+		n, over := d.known(i.ino), d.known(old.ino)
+		defer d.begin(inos, i.place, at)()
 		err = e.ing.Rename(ctx, from, name, to, newName)
 		done(err == nil)
 		if err != nil {
@@ -546,10 +585,13 @@ func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint
 		}
 		d.entered(from, to)
 		if old.ino != 0 {
-			d.removed(old.ino)
+			d.removed(old.ino, over)
 		}
 		d.mu.Lock()
-		if n := d.inos[i.ino]; n != nil {
+		if n == nil {
+			n = d.inos[i.ino]
+		}
+		if n != nil {
 			n.place = at
 		}
 		d.mu.Unlock()
@@ -598,7 +640,7 @@ func (d *Drive) setAttr(ctx context.Context, n *node, s *SetAttr) error {
 	if !kept {
 		err := d.change(ctx, func(ctx context.Context, e *engine) error {
 			ino := d.ino(n)
-			d.touchIno(ino)
+			defer d.begin([]uint64{ino})()
 			err := e.ing.SetAttr(ctx, ino, s.Mode, s.Mtime)
 			if err == nil && s.Mtime != nil {
 				d.mu.Lock()

@@ -1,14 +1,8 @@
 package drive
 
 import (
-	"context"
-	"runtime"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 )
 
 // TestPendingShows waits longer than the keeper does while nothing can be uploaded.
@@ -42,41 +36,12 @@ func TestPendingShows(t *testing.T) {
 	}
 }
 
-// hooked runs a function once, after the keeper has got the answer whether something
-// is still pending and before it draws a conclusion.
-type hooked struct {
-	*nsdb.DB
-	fn atomic.Pointer[func()]
-}
-
-func (h *hooked) Stat(ctx context.Context, ino uint64) (nsdb.Entry, error) {
-	x, err := h.DB.Stat(ctx, ino)
-	pcs := make([]uintptr, 10)
-	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
-	for more := true; more; {
-		var f runtime.Frame
-		if f, more = frames.Next(); strings.HasSuffix(f.Function, "drive.(*Drive).canon") {
-			if do := h.fn.Swap(nil); do != nil {
-				(*do)()
-			}
-		}
-	}
-	return x, err
-}
-
 // TestChangeWhileSettling changes a file at the moment at which the keeper has found
 // that nothing is pending for it.
 func TestChangeWhileSettling(t *testing.T) {
 	t.Parallel()
 	f := &flaky{Backend: newStore()}
-	c := testConfig(f, t.TempDir())
-	var h *hooked
-	c.Namespace = func(_ context.Context, dir string) (Namespace, error) {
-		db, err := nsdb.Open(dir)
-		h = &hooked{DB: db}
-		return h, err
-	}
-	m := boot(t, c)
+	m := boot(t, testConfig(f, t.TempDir()))
 	ok(t, m.put("f", "one"))
 	m.flush()
 	m.settled()
@@ -87,7 +52,7 @@ func TestChangeWhileSettling(t *testing.T) {
 	}
 	ok(t, m.put("f", "two"))
 	m.flush()
-	h.fn.Store(&do)
+	m.settling.Store(&do)
 	select {
 	case err := <-done:
 		ok(t, err)

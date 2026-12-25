@@ -46,6 +46,27 @@ type machine struct {
 	mu     sync.Mutex
 	events []ingest.Event
 	log    *testLog
+	// others is set by tests that put something into the log without a machine.
+	others bool
+}
+
+// booted has the machines of each test. If there was only one, with one folder, nothing
+// may ever become a conflict copy.
+var booted struct {
+	mu sync.Mutex
+	by map[testing.TB][]*machine
+}
+
+func alone(t testing.TB) bool {
+	booted.mu.Lock()
+	defer booted.mu.Unlock()
+	ms := booted.by[t]
+	for _, m := range ms {
+		if m.others || m.cfg.Dir != ms[0].cfg.Dir {
+			return false
+		}
+	}
+	return true
 }
 
 // full runs the random tests as long as is good before a release. Otherwise they only
@@ -91,8 +112,17 @@ func boot(t testing.TB, c Config) *machine {
 		t.Fatal(err)
 	}
 	m.Drive = d
+	booted.mu.Lock()
+	if booted.by == nil {
+		booted.by = map[testing.TB][]*machine{}
+	}
+	booted.by[t] = append(booted.by[t], m)
+	booted.mu.Unlock()
 	t.Cleanup(func() {
 		m.halt(50 * time.Millisecond)
+		if n := m.conflicts(); n > 0 && alone(t) {
+			t.Errorf("%d conflicts, and there is only one machine", n)
+		}
 		m.log.mu.Lock()
 		m.log.t = nil
 		m.log.mu.Unlock()

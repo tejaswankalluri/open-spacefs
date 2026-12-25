@@ -91,7 +91,8 @@
 //	          source, see "Open files"
 //	(ingest and the namespace have locks of their own here)
 //	d.mu      the tables of this package. Held for a few map accesses, never during a
-//	          call of another package
+//	          call of another package. Ingest calls onLanded with its own lock held,
+//	          and that takes this one, so a call of ingest here could hang
 //
 // The network is awaited with file.mu only where ingest waits for room in the write
 // log, which is bounded by FullWait. Reads take what they need under the lock, and
@@ -108,7 +109,7 @@
 // Forget takes it back) or a Handle.
 //
 // Ingest can also give a new file another number before it lands, and a new folder
-// can be merged with one of the same name. The keeper notices, and moves the ID to
+// can be merged with one of the same name. It says so (onNumber), and the ID moves to
 // the new number. For a folder all names in it are reported as changed then.
 //
 // Should a caller have looked up the new number just before that, there are two IDs
@@ -167,19 +168,14 @@
 // kernel may still have that. So if one program here has read the new version,
 // another one that has not writes into it, as between two programs on any computer.
 //
-// What was read can also be ours and not be in the log yet. Then the version it
-// becomes counts, whoever closes the ingest.File, and however long ago that is:
+// What was read can also be ours and not be in the log yet. Then the version it becomes
+// counts, and if that is a conflict copy, the file goes on there. Ingest tells which
+// version and which number that is, before anybody can hear that the change is not
+// pending any more (onLanded). So it is known even if the ingest.File was closed early,
+// as by a repair, and if the log was not followed but a checkpoint was loaded.
 //
-//   - The keeper closes it when all is in the log (letGo). Then its content is known,
-//     and is compared with what the namespace has. A handle that can read and write
-//     keeps an ingest.File open from the start if something is pending.
-//   - A repair closes it early (detach). From then on the drive looks for our versions
-//     in the segments that come in (versions), also for those of a conflict copy, with
-//     which the open file goes on (follow). Only segments always come, in order, and
-//     before anybody can read what is in them. What ingest reports comes later.
-//   - If the log was not followed segment by segment, but a checkpoint was loaded,
-//     neither may help. Then a write becomes a conflict copy in any case, made of the
-//     change and what is there now.
+// Where the content of a file is and which version of it has to be found out together,
+// as a change can land in between. Only file.look does that, for everybody.
 //
 // Not based on what was read are writes at the end by handles that append, those by
 // handles that cannot read, and a truncate by name. They mean the file as it is. A page
@@ -273,9 +269,9 @@
 //     again when more has been written. A slow copy so uploads up to 16 MiB a second
 //     more than the file has, seldom more than one or two. The chunks that remain do
 //     not depend on it.
-//   - After the local database was made anew from a checkpoint, the first write to a
-//     file that was open and had pending changes then can become a conflict copy,
-//     though nobody else has changed it.
+//   - If a part of the write log cannot be read any more, a write to a file that was
+//     open and had pending changes there can become a conflict copy, though nobody
+//     else has changed it.
 //   - A program that writes over what it has read gets ErrStale while an append or
 //     truncate here to a newer version of the file is not in the log yet.
 //   - A program that opens a file for appending, switches that off (F_SETFL), and

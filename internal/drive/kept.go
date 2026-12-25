@@ -161,14 +161,16 @@ func (d *Drive) keepOpen(ctx context.Context, e *engine, ino uint64) (done func(
 	d.mu.Unlock()
 	var k *kept
 	if !alone && f.kept == nil && !f.lost {
-		if k, err = f.keep(ctx, e); err != nil {
+		if k, err = f.keep(ctx, e, ino); err != nil {
 			f.mu.Unlock()
 			d.unhold(f, false)
 			return nil, err
 		}
 	}
+	other := !alone && k == nil && f.kept == nil && !f.lost
 	return func(removed bool) {
 		switch {
+		case other:
 		case !removed:
 			if k != nil {
 				k.close()
@@ -187,15 +189,26 @@ func (d *Drive) keepOpen(ctx context.Context, e *engine, ino uint64) (done func(
 	}, nil
 }
 
-// keep copies what is not in the log. f.mu is held for writing.
-func (f *file) keep(ctx context.Context, e *engine) (*kept, error) {
+// keep copies what is not in the log, before ino is removed. It returns nil if the file
+// has another number by now, and stays. f.mu is held for writing.
+func (f *file) keep(ctx context.Context, e *engine, ino uint64) (*kept, error) {
 	dir := filepath.Join(f.d.cfg.Dir, "tmp")
 	x := f.ing
+	if x != nil {
+		st := x.Stat()
+		f.d.sameNumber(f, &st)
+		if f.d.ino(f.n) != ino {
+			return nil, nil
+		}
+	}
 	if x == nil {
 		if !f.have || f.stale.Load() {
 			if err := f.load(ctx, e); err != nil {
 				return nil, err
 			}
+		}
+		if f.d.ino(f.n) != ino {
+			return nil, nil // it is a conflict copy, which stays
 		}
 		if f.have {
 			i, err := f.d.stat(ctx, e, f.d.ino(f.n)) // attributes may be newer
@@ -204,11 +217,15 @@ func (f *file) keep(ctx context.Context, e *engine) (*kept, error) {
 			}
 			return &kept{dir: dir, below: f.content, cut: f.content.Size, size: f.content.Size, mode: i.mode, mtime: i.mtime}, nil
 		}
-		var err error
-		if x, err = e.ing.Open(ctx, f.d.ino(f.n)); err != nil {
-			return nil, stale(err)
+		v, err := f.look(ctx, e, e.opens(ctx))
+		if err != nil {
+			return nil, err
 		}
+		x = v.x
 		defer x.Close()
+		if f.d.ino(f.n) != ino {
+			return nil, nil
+		}
 	}
 	buf := make([]byte, 4<<20)
 	for {

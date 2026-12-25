@@ -8,7 +8,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -48,12 +47,6 @@ func opened(h *Handle, o *machine) string {
 		o.t.Fatal(err)
 	}
 	return string(b)
-}
-
-func (m *machine) jumped() int {
-	m.Drive.mu.Lock()
-	defer m.Drive.mu.Unlock()
-	return m.jumps
 }
 
 func (m *machine) conflicts() (n int) {
@@ -252,24 +245,31 @@ func TestUnseenModel(t *testing.T) {
 			}
 			m, o := boot(t, c1), boot(t, c2)
 			const size = 60
+			zero := strings.Repeat("0", size)
 			names := []string{"a", "b", "c"} // c is made here, by a handle that stays open
-			type written struct {
-				s     string
-				off   int
-				jumps int // Drive.jumps after it
-			}
 			type prog struct {
 				h     *Handle
 				known string
 				blind bool // it was opened, but nothing could be read
-				jumps int  // Drive.jumps when it was read last
-				since []written
 			}
 			open := map[string]*prog{}
 			saw := map[string]bool{}
 			last := map[string]string{}    // what the other machine has saved
 			saved := map[string][]string{} // all of it
-			doubts := 0
+			// Every content is there once. under is what the other machine had when it saved
+			// one, and ours are those that programs have written here.
+			under, ours := map[string]string{}, map[string]bool{}
+			// follows reports whether the other machine has saved s when it had old.
+			follows := func(s, old string) bool {
+				for s != old {
+					next, ok := under[s]
+					if !ok {
+						return false
+					}
+					s = next
+				}
+				return true
+			}
 			var trace []string
 			log := func(format string, args ...any) { trace = append(trace, fmt.Sprintf(format, args...)) }
 			fail := func(format string, args ...any) {
@@ -277,7 +277,6 @@ func TestUnseenModel(t *testing.T) {
 				t.Fatalf("%s\nlast steps:\n%s", fmt.Sprintf(format, args...), strings.Join(trace[max(0, len(trace)-40):], "\n"))
 			}
 			look := func(n string, p *prog) {
-				jumps := m.jumped()
 				s, err := readAll(p.h)
 				if f.down.Load() && Errno(err) == syscall.EIO { // it is not in the cache
 					log("  cannot read")
@@ -286,19 +285,31 @@ func TestUnseenModel(t *testing.T) {
 				if err != nil {
 					fail("read %s: %v", n, err)
 				}
+				other := s == zero || slices.Contains(saved[n], s)
+				switch {
+				case s == p.known && !p.blind:
+				case p.blind:
+				case !other && !ours[s]:
+					fail("%s has what nobody has written:\n%s, before\n%s", n, s, p.known)
+				case !ours[p.known] || follows(s, p.known):
+				default:
+					fail("%s has lost what was written:\n%s, before\n%s", n, s, p.known)
+				}
+				if !other {
+					ours[s] = true
+				}
 				p.known, p.blind, saw[s] = s, false, true
-				p.jumps, p.since = jumps, nil
 				log("  sees %.12s", s)
 			}
 			for _, n := range names[:2] {
-				ok(t, o.put(n, strings.Repeat("0", size)))
+				ok(t, o.put(n, zero))
 			}
 			o.flush()
 			ok(t, m.ask())
 			a, h, err := m.Create(bg, RootID, "c", 0o644, Flags{Excl: true})
 			ok(t, err)
 			m.Forget(a.ID, 1)
-			open["c"] = &prog{h: h, known: strings.Repeat("0", size)}
+			open["c"] = &prog{h: h, known: zero}
 			_, err = h.WriteAt(bg, []byte(open["c"].known), 0)
 			ok(t, err)
 			letter := 0
@@ -340,46 +351,24 @@ func TestUnseenModel(t *testing.T) {
 						continue
 					}
 					want := string(overwrite([]byte(p.known), []byte(s), off))
-					p.known, p.since = want, append(p.since, written{s, off, m.jumped()})
-					jumps, since := p.jumps, p.since
-					if look(n, p); p.known == want {
-						continue
-					}
-					// If the drive has loaded a checkpoint since the file was read, it may not
-					// know what became of our change. Then the next write goes into a copy of
-					// what is there now. That it is a copy shows in the end: what the other
-					// machine saved is still there.
-					there := false
-					for i, w := range since {
-						for _, v := range saved[n] {
-							if w.jumps == jumps {
-								break
-							}
-							for _, w := range since[i:] {
-								v = string(overwrite([]byte(v), []byte(w.s), w.off))
-							}
-							there = there || p.known == v
-						}
-					}
-					if !there {
-						fail("after a write %s is\n%s, want\n%s\n%d jumps, writes %v", n, p.known, want, jumps, since)
-					}
-					log("  in doubt")
-					doubts++
+					ours[want] = true
+					p.known = want
+					look(n, p)
 				case op < 11 && p != nil:
 					log("%d read %s", i, n)
 					look(n, p)
 				case op < 13: // the other machine
 					ok(t, o.ask())
 					o.flush()
-					if _, err := o.get(n); err != nil { // it has not heard of c yet
+					had, err := o.get(n)
+					if err != nil { // it has not heard of c yet
 						continue
 					}
 					s := fmt.Sprintf("<%d>", i)
 					s += strings.Repeat("-", size-len(s))
 					log("%d other saves %s in %s", i, s[:6], n)
 					ok(t, o.put(n, s))
-					last[n], saved[n] = s, append(saved[n], s)
+					last[n], saved[n], under[s] = s, append(saved[n], s), had
 					if r.IntN(3) > 0 {
 						o.flush()
 						if !f.down.Load() {
@@ -430,7 +419,7 @@ func TestUnseenModel(t *testing.T) {
 					fail("%s, saved in %s by the other machine, is lost: %q", s[:6], n, m.tree())
 				}
 			}
-			t.Logf("%d copies, %d in doubt, %d jumps", m.conflicts()+o.conflicts(), doubts, m.jumped())
+			t.Logf("%d copies", m.conflicts()+o.conflicts())
 		})
 	}
 }
@@ -468,12 +457,16 @@ func TestSeenRace(t *testing.T) {
 		first  bool // a change is in the log and known before the repair
 		theirs bool // another machine saves the file while a change is pending
 		never  bool // ingest does not report the conflict
+		reads  bool // it comes in while the file is read, before it is written
 	}{
 		"nothing landed before":           {},
 		"another machine too":             {theirs: true},
 		"one landed before":               {first: true},
 		"one landed, another machine too": {first: true, theirs: true},
 		"no event":                        {first: true, theirs: true, never: true},
+		"while reading":                   {reads: true},
+		"while reading, another machine":  {reads: true, theirs: true},
+		"while reading, no event":         {reads: true, first: true, theirs: true, never: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -522,15 +515,21 @@ func TestSeenRace(t *testing.T) {
 			ok(t, err)
 			m.release(e)
 			met := false
-			m.opening = func() {
-				if !met {
+			fn := func(open bool) {
+				if !met && open == !c.reads {
 					met = true
 					f.down.Store(false)
 					m.uploaded()
 				}
 			}
+			m.looking.Store(&fn)
+			if c.reads {
+				s, err := readAll(h)
+				ok(t, err)
+				eq(t, "read", s, "ABrsion 0")
+			}
 			write("C", 2)
-			m.opening = nil
+			m.looking.Store(nil)
 			eq(t, "it came in between", met, true)
 			s, err := readAll(h)
 			ok(t, err)
@@ -612,124 +611,90 @@ func TestSeenBeforeEvent(t *testing.T) {
 	}
 }
 
-// TestSeenBetween opens a file after a change of ours came into the log as a conflict
-// copy, and before ingest has taken note. It still has the content under the old number.
-func TestSeenBetween(t *testing.T) {
+// TestLookAgain has a change come into the log while the drive looks where the content is.
+func TestLookAgain(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct {
-		noted, more bool
-		jump        bool // it was in a part of the log that a checkpoint has skipped
-	}{
-		"repair at once":                {},
-		"repair at once, after more":    {more: true},
-		"repair after it is noted":      {noted: true},
-		"more, repair after it's noted": {noted: true, more: true},
-		"skipped":                       {jump: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			b := newStore()
-			f := &noCommit{Backend: b}
-			o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
-			ok(t, m.put("x", "version 0"))
-			m.flush()
-			m.settled()
-			ok(t, o.ask())
-			f.down.Store(true)
-			h, err := m.open("x", Flags{Write: true})
-			ok(t, err)
-			_, err = readAll(h)
-			ok(t, err)
-			_, err = h.WriteAt(bg, []byte("MINE"), 0)
-			ok(t, err)
-			ino := m.ino(h.f.n)
-			ok(t, h.Close())
-			ok(t, o.put("x", "VERSION 2"))
-			o.flush()
-
-			came, on := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			copied := func() bool {
-				m.Drive.mu.Lock()
-				defer m.Drive.mu.Unlock()
-				_, ok := m.moved[ino]
-				return ok
-			}
-			m.Drive.mu.Lock()
-			m.landing = func() {
-				if copied() {
-					once.Do(func() { close(came); <-on })
-				}
-			}
-			m.Drive.mu.Unlock()
+	f := &noCommit{Backend: newStore()}
+	m := boot(t, testConfig(f, t.TempDir()))
+	f.down.Store(true)
+	ok(t, m.put("x", "version 0"))
+	h, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h.Close()
+	m.reopen()
+	e, err := m.acquire(bg)
+	ok(t, err)
+	defer m.release(e)
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	looks := 0
+	fn := func(bool) {
+		if looks++; looks == 1 {
 			f.down.Store(false)
-			<-came
-			f.down.Store(true)
-			if c.jump {
-				m.Drive.mu.Lock()
-				m.followed--
-				m.skippedLocked(m.followed + 1)
-				m.Drive.mu.Unlock()
-			}
-			p, err := m.open("x", Flags{Write: true})
-			ok(t, err)
-			s, err := readAll(p)
-			ok(t, err)
-			eq(t, "read before ingest has noted it", s, "MINEion 0")
-			// The repair may come before ingest notes it, or after. Before, only this helps.
-			if c.jump {
-				if p.f.seen.Load().at == p.f.theirs.Load() {
-					t.Error("there is no doubt about what is in the log")
-				}
-			} else if own := p.f.own.Load(); own == nil || own.ino == ino {
-				t.Errorf("the file does not know the copy: %v", own)
-			}
-			want := "MINEion 0"
-			if c.more {
-				_, err = p.WriteAt(bg, []byte("1"), 8)
-				ok(t, err)
-				want = "MINEion 1"
-			}
-			if !c.noted {
-				m.reopen()
-			}
-			close(on)
-			if c.noted {
-				eventually(t, "noted", func() error {
-					if copied() {
-						return errors.New("not yet")
-					}
-					return nil
-				})
-				m.reopen()
-			}
-			_, err = p.WriteAt(bg, []byte("X"), 5)
-			ok(t, err)
-			want = want[:5] + "X" + want[6:]
-			s, err = readAll(p)
-			ok(t, err)
-			if !c.jump {
-				eq(t, "the program sees", s, want)
-			}
-			f.down.Store(false)
-			ok(t, p.Close())
-			m.flush()
-			ok(t, o.ask())
-			eq(t, "theirs", o.mustGet("x"), "VERSION 2")
-			tree := o.tree()
-			if c.jump { // in one copy or two
-				all := fmt.Sprint(tree)
-				if !strings.Contains(all, "MINE") || !strings.Contains(all, "X") {
-					t.Errorf("something is lost: %q", tree)
-				}
-				return
-			}
-			eq(t, "entries", len(tree), 2)
-			for p, s := range tree {
-				if p != "x" {
-					eq(t, "copy", s, "644 "+want)
-				}
-			}
-		})
+			m.uploaded()
+		}
 	}
+	m.looking.Store(&fn)
+	v, err := h.f.look(bg, e, nil)
+	m.looking.Store(nil)
+	ok(t, err)
+	eq(t, "looks", looks, 2)
+	eq(t, "pending", v.pending, false)
+	eq(t, "ours", v.own != nil && v.own.ver == v.inode.Ver, true)
+}
+
+// TestLandedTwice has ingest tell again, as after a repair, that a copy has landed. The
+// file that it was made from is open here too by now, and has changes of its own.
+func TestLandedTwice(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	f := &noCommit{Backend: b}
+	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
+	ok(t, m.put("x", "version 0"))
+	m.flush()
+	m.settled()
+	ok(t, o.ask())
+	h, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h.Close()
+	_, err = readAll(h)
+	ok(t, err)
+	from := m.ino(h.f.n)
+	f.down.Store(true)
+	_, err = h.WriteAt(bg, []byte("mine"), 0)
+	ok(t, err)
+	ok(t, o.put("x", "VERSION 1"))
+	o.flush()
+	f.down.Store(false)
+	m.flush()
+	m.settled()
+	own := h.f.own.Load()
+	eq(t, "is a copy", own != nil && own.ino != from && own.ino == m.ino(h.f.n), true)
+
+	h2, err := m.open("x", Flags{Write: true})
+	ok(t, err)
+	defer h2.Close()
+	f.down.Store(true)
+	_, err = h2.WriteAt(bg, []byte("more"), 0)
+	ok(t, err)
+	m.onLanded(ingest.Landing{Result: ingest.Diverted, Op: "write", Ino: from, Now: own.ino, Ver: own.ver, Content: own.content})
+	m.reopen()
+	h3, err := m.open("x", Flags{Write: true, WriteOnly: true})
+	ok(t, err)
+	defer h3.Close()
+	_, err = h3.WriteAt(bg, []byte("?"), 8)
+	ok(t, err)
+	_, err = h2.WriteAt(bg, []byte("MORE"), 0)
+	ok(t, err)
+	f.down.Store(false)
+	m.flush()
+	for i, h := range []*Handle{h, h2} {
+		_, err = h.WriteAt(bg, []byte("!"), 0)
+		ok(t, err)
+		s, err := readAll(h)
+		ok(t, err)
+		eq(t, "content", s, []string{"!ineion 0", "!OREION ?"}[i])
+	}
+	m.flush()
+	eq(t, "conflicts", m.conflicts(), 1)
 }
