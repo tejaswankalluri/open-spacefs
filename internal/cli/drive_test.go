@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -119,6 +120,11 @@ func TestMountFails(t *testing.T) {
 	w := newWorld(t)
 	w.daemon(scenario{Start: []control.StartEvent{{Error: &messages.Message{Code: "locked", Text: "Locked.", Next: "Go on."}}}})
 	text := w.run(ExitDaemonFailed, []string{"--json", "mount", "photos", "--at", w.at}, "Locked.\nGo on.")
+	w.daemon(scenario{Start: []control.StartEvent{{Error: &messages.Message{Code: "locked", Text: "Locked."}}}})
+	var errb bytes.Buffer
+	if Run([]string{"--config", w.config, "mount", "photos", "--at", w.at}, io.Discard, &errb); strings.Contains(errb.String(), "waiting") {
+		t.Errorf("it had ended already: %s", errb.String())
+	}
 	var out struct{ Error messages.Message }
 	if err := json.Unmarshal([]byte(text), &out); err != nil || out.Error.Code != "locked" {
 		t.Errorf("%s: %v", text, err)
@@ -130,7 +136,7 @@ func TestMountFails(t *testing.T) {
 
 func TestMountGivenUp(t *testing.T) {
 	w := newWorld(t)
-	w.daemon(scenario{Hangs: true, Start: []control.StartEvent{{Progress: &control.Progress{Phase: control.PhaseOpen}}}})
+	w.daemon(scenario{Hangs: true, Slow: true, Start: []control.StartEvent{{Progress: &control.Progress{Phase: control.PhaseOpen}}}})
 	go func() {
 		for range 1000 {
 			if len(w.noted()) > 0 {
@@ -140,7 +146,7 @@ func TestMountGivenUp(t *testing.T) {
 		}
 		_ = syscall.Kill(os.Getpid(), syscall.SIGINT) // Ctrl-C
 	}()
-	w.run(ExitDaemonFailed, []string{"mount", "photos", "--at", w.at}, "waiting for ospacefsd to stop")
+	w.run(ExitDaemonFailed, []string{"mount", "photos", "--at", w.at}, "waiting for ospacefsd to stop", "Stopped before the end")
 	if e, err := daemonctl.LoadEntry("photos"); e != nil || err != nil {
 		t.Errorf("left %+v, %v", e, err)
 	}

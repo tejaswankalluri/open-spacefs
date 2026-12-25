@@ -34,6 +34,7 @@ type scenario struct {
 	Dies    string // after the replies to this call
 	Ignore  bool   // SIGTERM
 	Hangs   bool   // it never gets ready
+	Slow    bool   // it takes a while to stop
 }
 
 const scenarioEnv = "CLI_TEST_DAEMON"
@@ -63,6 +64,15 @@ func (sc *scenario) run() {
 	time.AfterFunc(time.Minute, func() { os.Exit(9) })
 	if sc.Ignore {
 		signal.Ignore(syscall.SIGTERM)
+	}
+	if sc.Slow {
+		told := make(chan os.Signal, 1)
+		signal.Notify(told, syscall.SIGTERM)
+		go func() {
+			<-told
+			time.Sleep(time.Second)
+			os.Exit(0)
+		}()
 	}
 	sc.note("args " + strings.Join(os.Args[1:], " "))
 	if sc.Old {

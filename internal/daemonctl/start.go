@@ -65,10 +65,11 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	if err == nil {
 		return &c.entry, nil
 	}
-	if opts.OnEvent != nil {
-		opts.OnEvent(control.StartEvent{Progress: &control.Progress{Phase: control.PhaseStop}})
-	}
-	switch stopped := c.stop(); {
+	switch stopped := c.stop(func() {
+		if opts.OnEvent != nil {
+			opts.OnEvent(control.StartEvent{Progress: &control.Progress{Phase: control.PhaseStop}})
+		}
+	}); {
 	case !stopped: // the most important thing now, and err may be why
 		return nil, messages.StartNotStopped(opts.Space, c.entry.PID, err)
 	case err == errTimeout:
@@ -113,7 +114,7 @@ func startNew(ctx context.Context, opts MountOpts) (*starting, error) {
 	}
 	if err := SaveEntry(&c.entry); err != nil {
 		unlock() // stopping can take a while
-		if !c.stop() {
+		if !c.stop(func() {}) {
 			err = messages.StartNotStopped(opts.Space, c.entry.PID, err)
 		}
 		return nil, err
@@ -296,13 +297,19 @@ func isReady(client *http.Client, addr string) bool {
 }
 
 // stop tells the daemon to stop and reports whether it did. It is not killed: it may
-// be saving changes.
-func (c *starting) stop() bool {
+// be saving changes. If that is not done at once, stop calls slow.
+func (c *starting) stop(slow func()) bool {
 	_ = c.process.Signal(syscall.SIGTERM)
 	go func() { // it must not wait for a reader
 		for range c.events {
 		}
 	}()
+	select {
+	case <-c.ended:
+		return true
+	case <-time.After(300 * time.Millisecond):
+		slow()
+	}
 	select {
 	case <-c.ended:
 		return true
