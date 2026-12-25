@@ -407,9 +407,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Prototype: `TestR07VoidRecord` in the T6-07 review tests.
 - [ ] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
-- [ ] T6-D6 Keep enough R2 connections open. The client keeps 16 idle connections per host
-  (minio default, `store/s3.go`), but the v3 read path runs 32 GETs at once, so the rest
-  reconnect. Raise it to cover reads plus uploads. **Before T6-16.**
+- [x] T6-D6 Keep enough R2 connections open (`internal/store/s3.go`).
+  → **Done 2026-12-25**: 128 idle connections per host instead of 16; five bursts of 48
+  parallel requests open 48 connections instead of 176. Live R2 store tests pass. The
+  daemon should call `Close` on the backend when it stops (T6-16).
 - [ ] T6-D9 Cheaper catch-up in `internal/metalog/`. Ask for segment pos+1 with a HEAD
   (class B) and LIST (class A, 1M a month free) only if it exists; the log has no gaps.
   Then lower `missingFor` in the read path from 10 s to about 1 s. **Before T6-16.**
