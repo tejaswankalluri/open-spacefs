@@ -51,7 +51,7 @@ This will produce the `ospacefs` CLI binary in the `bin/` directory. You can mov
 
 ## Drives of the new storage format
 
-`ospacefs create NAME` makes a drive of the new storage format (v3). Then `mount`, `status` and `unmount` work as with any other drive. It uploads many small files much faster, and it can be used without a network.
+`ospacefs create NAME` makes a drive of the new storage format (v3). Then `mount`, `status` and `unmount` work as with any other drive. It uploads many small files much faster, and you can go on saving files without a network.
 
 ```bash
 ospacefs create trial
@@ -68,6 +68,7 @@ ospacefs unmount trial    # what is not uploaded yet stays on this computer unti
 - Hard links do not work: programs that make one get "Operation not permitted". `npm install` works all the same.
 - It is tested on Linux with kernel 7.0. On older ones, `sync` may miss what a program has just written through a memory map.
 - If a program still changes a file through a memory map while the drive is taken away, for example because the computer is switched off, what it writes at the very end is lost.
+- Without a network you can save files, and open what this computer has read before. A file that is uploaded and was not read here since cannot be opened until the network is back, not even if it was saved on this computer.
 - Programs that watch files, such as Vite or an editor, do not notice when another computer has changed one. The file itself is right.
 - Never copy the folder `~/.local/state/open-spacefs` to another computer. Each computer makes its own when it mounts the drive.
 - Never open programs with a database (mail programs, photo catalogues, accounting, password files, browser profiles, virtual machines) on two computers at once. Close the program, run `ospacefs sync NAME`, wait for "Everything is uploaded", and only then open it on the other computer.
