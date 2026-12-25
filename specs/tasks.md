@@ -552,6 +552,15 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
   and the speed comparison that were postponed.
+- [ ] T6-D26 **Loses data in today's version.** Blocks of a deleted or changed file are deleted from
+  the bucket although a new file uses them. A delete queues the blocks for 5 s (an edit for
+  300 s); `ensureChunk` finds such a block still there and doesn't upload it; the GC then asks
+  `SpaceRefs`, whose list of manifests is up to 30 s old, or the new file has no manifest yet.
+  `close` has reported success. Seen: 60 small files deleted, 10 copied back after 1 s, all 10
+  without blocks (`TestRV9SomeFilesComeBack`, `TestRV8DeleteAndCopyAgain` in
+  .git/review-artifacts/t6-d19). Fix within one daemon: a commit takes the key off the GC's list
+  before it skips or uploads a block, and waits if it is just being deleted, in `ensureChunk`
+  and `Flusher.PutBlock`; also for the forced clean-up at the end. Two machines: see T6-D11.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
