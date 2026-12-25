@@ -46,8 +46,9 @@ const (
 )
 
 // block is one dirty unit. Bytes live either in buf (RAM) or, once spilled,
-// at idx*blockSize in the session's spill file. gen counts mutations so the
-// flusher can detect a block that changed while its upload was in flight.
+// at idx*blockSize in the session's spill file. Each mutation gives it a gen that no
+// block of the session had before, so the flusher can detect a block that changed, or
+// was dropped and written anew, while its upload was in flight.
 type block struct {
 	buf      []byte
 	length   int64 // valid prefix of the block
@@ -85,6 +86,7 @@ type Session struct {
 	mu     sync.Mutex
 	size   int64
 	blocks map[int64]*block
+	gens   uint32 // the last gen of a block
 	spill  *os.File
 	closed bool
 	seq    uint64    // counts changes of the bytes, the size and the path
@@ -274,6 +276,11 @@ func (s *Session) freeze() *FrozenView {
 	return fv
 }
 
+func (s *Session) nextGen() uint32 {
+	s.gens++
+	return s.gens
+}
+
 // uploadedKeyIfGen returns the block's uploaded key only if it is still the
 // upload made at generation gen — i.e., no rewrite/truncate touched it since.
 func (s *Session) uploadedKeyIfGen(idx int64, gen uint32) (string, bool) {
@@ -382,7 +389,7 @@ func (s *Session) grow(b *block, want int64) ([]byte, error) {
 func (s *Session) blockForWrite(idx, bo, want int64) (*block, error) {
 	b := s.blocks[idx]
 	if b == nil {
-		b = &block{resident: true}
+		b = &block{resident: true, gen: s.nextGen()}
 		s.blocks[idx] = b
 		// First touch of this block in an existing file: inherit the
 		// committed bytes below the low-water mark so partial overwrites
@@ -480,7 +487,7 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 		if bo+want > b.length {
 			b.length = bo + want
 		}
-		b.gen++
+		b.gen = s.nextGen()
 		if b.state != blockDirty {
 			// An uploaded (or in-flight) version is no longer current.
 			b.state = blockDirty
@@ -647,7 +654,7 @@ func (s *Session) Truncate(n int64) error {
 		cut := n % s.blockSize
 		if cut < b.length {
 			b.length = cut
-			b.gen++
+			b.gen = s.nextGen()
 			if b.state != blockDirty {
 				b.state = blockDirty
 				b.key = ""
