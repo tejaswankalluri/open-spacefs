@@ -428,6 +428,9 @@ func (b *build) copyPiece(p []byte, c piece) error {
 			if err != nil {
 				return err
 			}
+			if err := dataVersion(data); err != nil {
+				return fmt.Errorf("%w: %w", errDamaged, err)
+			}
 			b.rec, b.recB = c.ext.loc, data
 		}
 		copy(p, b.recB[c.ext.skip:][:c.n])

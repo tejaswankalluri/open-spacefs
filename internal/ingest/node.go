@@ -18,10 +18,13 @@ const (
 	stepAttr
 	stepRename
 	stepRemove
+	// stepUnread is a record that this build cannot read. It is parked, so that
+	// later changes of the file wait for it, see replay.
+	stepUnread
 )
 
 func (k stepKind) String() string {
-	return [...]string{"?", "create", "write", "setattr", "rename", "remove"}[k]
+	return [...]string{"?", "create", "write", "setattr", "rename", "remove", "unreadable"}[k]
 }
 
 type stepState uint8
@@ -41,11 +44,12 @@ type step struct {
 	other *node // the inode a rename replaces; the step is in its chain too
 	seqs  []uint64
 	state stepState
-	// deps are the changes that have to be in the log before this one.
-	deps []*step
-	// dropped: it was never sent. What was to come after it now has to come after
-	// its deps, see before.
-	dropped bool
+	// deps are the changes that have to be in the log before this one, and some
+	// that are settled. next is the opposite: steps that may have this one in deps.
+	deps, next []*step
+	// held is the removal or replacement of the file that makes this change
+	// pointless, see hold.
+	held *step
 	// intent is the seq of the transaction that covered the step when the process
 	// ended, 0 if there was none.
 	intent uint64
@@ -55,7 +59,7 @@ type step struct {
 	name, parentName string
 	from             metalog.Place // rename, remove: the place it leaves
 
-	since  time.Time
+	since  int64   // Unix nanoseconds
 	target string  // create
 	attr   attrRec // setattr
 	w      *write  // write
@@ -70,12 +74,18 @@ type write struct {
 	frozen   bool
 	building bool
 	prep     *prep
+	// After a failure the next attempt is at retry.
+	retry int64
+	fails int
 }
 
 // nameEdit says what a pending change put under a name; nil removes the entry.
 type nameEdit struct {
 	step *step
 	node *node
+	// left: the file was here before it was sent, see renameUnsent. Nothing has to
+	// wait for that.
+	left bool
 }
 
 // dirUse has the pending changes that need a directory to exist.
@@ -97,8 +107,11 @@ type node struct {
 	intro uint64
 	// full says that the record has the content too.
 	full bool
-	// rebased is set if base is newer than that record.
-	rebased bool
+	// staged is the seq of a record with a newer base. It takes the place of intro
+	// with the next done record.
+	staged uint64
+	// unknown is set if the WAL has changes of an inode that it does not describe.
+	unknown bool
 	// solo keeps transactions of this file to one operation, after one with several
 	// was refused.
 	solo bool
@@ -172,14 +185,14 @@ func (i *info) apply(s *step) {
 // pending change of that.
 func (g *Ingest) addStep(s *step) {
 	n := s.node
-	s.since = time.Now()
+	s.since = time.Now().UnixNano()
 	if s.intent = g.replayIntent; s.intent != 0 {
 		s.state = stepGrouped
 	}
-	s.after(n.last())
+	s.follow(n)
 	n.steps = append(n.steps, s)
 	if s.other != nil {
-		s.after(s.other.last())
+		s.follow(s.other)
 		s.other.steps = append(s.other.steps, s)
 		s.other.show(s)
 	}
@@ -189,22 +202,41 @@ func (g *Ingest) addStep(s *step) {
 	g.pending++
 }
 
+// follow puts s after the last change of n that it does not hold.
+func (s *step) follow(n *node) {
+	i := len(n.steps) - 1
+	for ; i >= 0 && n.steps[i].held == s; i-- {
+	}
+	if i >= 0 {
+		s.after(n.steps[i])
+	}
+}
+
 // before reports whether ok holds for all changes without an outcome that have to
 // be in the log before s.
 func (s *step) before(ok func(*step) bool) bool {
-	return !slices.ContainsFunc(s.deps, func(d *step) bool {
-		if d.state == stepSettled {
-			return d.dropped && !d.before(ok)
-		}
-		return !ok(d)
-	})
+	return !slices.ContainsFunc(s.deps, func(d *step) bool { return d.state != stepSettled && !ok(d) })
 }
 
 func (s *step) after(d *step) {
 	if d != nil && d != s && d.state != stepSettled && !slices.Contains(s.deps, d) {
-		s.deps = append(s.deps, d)
+		s.need(d)
 	}
 }
+
+// need is after for a d that is pending and not in deps.
+func (s *step) need(d *step) {
+	s.deps = append(s.deps, d)
+	if len(d.next) == cap(d.next) {
+		d.next = slices.DeleteFunc(d.next, (*step).isSettled)
+		if len(d.next) > cap(d.next)/2 {
+			d.next = slices.Grow(d.next, len(d.next))
+		}
+	}
+	d.next = append(d.next, s)
+}
+
+func (s *step) isSettled() bool { return s.state == stepSettled }
 
 // editName puts s after the last change of a directory entry and makes it the
 // last.
@@ -216,10 +248,20 @@ func (g *Ingest) editName(s *step, dir uint64, name string, n *node) {
 		g.names[dir] = names
 	}
 	edits := names[name]
-	if len(edits) > 0 {
-		s.after(edits[len(edits)-1].step)
+	for _, e := range slices.Backward(edits) {
+		if e.left {
+			continue
+		}
+		if e.step.held == s { // it may never be sent
+			for _, d := range e.step.deps {
+				s.after(d)
+			}
+		} else {
+			s.after(e.step)
+		}
+		break
 	}
-	names[name] = append(edits, nameEdit{s, n})
+	names[name] = append(edits, nameEdit{step: s, node: n})
 }
 
 // useDir puts s after the creation of dir, and the removal of dir after s.
@@ -239,7 +281,7 @@ func (g *Ingest) emptied(s *step, dir *node) {
 	if u := g.dirs[dir.base.logIno]; u != nil {
 		for o := range u.users {
 			if o != s && o.state != stepSettled {
-				s.deps = append(s.deps, o)
+				s.need(o)
 			}
 		}
 	}
@@ -317,17 +359,13 @@ func (g *Ingest) applyAttr(n *node, r *attrRec, seq uint64) {
 }
 
 func (g *Ingest) applyRename(n, old *node, r *renameRec, seq uint64) {
+	if g.renameUnsent(n, old, r, seq) {
+		return
+	}
 	s := &step{kind: stepRename, node: n, other: old, seqs: []uint64{seq}, parent: r.parent, name: r.name, parentName: r.parentName}
 	s.from = r.from
-	if old != nil && n.created() {
-		// The new file takes the place of old whatever others do, so what was not
-		// uploaded of old is not needed. If n were in the log already, someone could
-		// delete it, and then old stays.
-		if g.dropAll(old) {
-			s.other = nil
-		} else {
-			g.dropTail(old)
-		}
+	if old != nil {
+		g.hold(old, s)
 	}
 	g.useDir(s, s.from.Parent)
 	g.useDir(s, r.parent)
@@ -350,8 +388,8 @@ func (g *Ingest) applyRemove(n *node, from metalog.Place, seq uint64) {
 		g.finish(seq) // nobody else ever saw it
 		return
 	}
-	g.dropTail(n)
 	s := &step{kind: stepRemove, node: n, seqs: []uint64{seq}, from: from}
+	g.hold(n, s)
 	g.useDir(s, from.Parent)
 	g.editName(s, from.Parent, from.Name, nil)
 	if n.base.typ == metalog.TypeDir {
@@ -360,13 +398,65 @@ func (g *Ingest) applyRemove(n *node, from metalog.Place, seq uint64) {
 	g.addStep(s)
 }
 
-// dropAll forgets an inode of which nothing was sent yet.
-func (g *Ingest) dropAll(n *node) bool {
+// renameUnsent moves a file of which nothing was sent yet: it is created under
+// the new name right away. An unsent file that had this name is dropped. That is
+// safe because a Create, other than a rename, always lands. Without this, each
+// save of an editor in an outage would keep all the earlier ones in the WAL.
+func (g *Ingest) renameUnsent(n, old *node, r *renameRec, seq uint64) bool {
+	if n.base.typ == metalog.TypeDir || !n.created() || !g.joins(n.steps[0]) || n.steps[0].held != nil || old != nil && !g.unsent(old) {
+		return false
+	}
+	for _, s := range n.steps[1:] {
+		if s.kind != stepWrite && s.kind != stepAttr {
+			return false
+		}
+	}
+	if old != nil {
+		g.dropAll(old)
+	}
+	c := n.steps[0]
+	// The old name stays free until c is in the log, as with any other rename. Or
+	// else a file of another machine, which the user has not seen, could show up
+	// there, and the next save would replace it. After a restart everyone looks
+	// again, and it is not known what has landed under that name since.
+	from := metalog.Place{Parent: c.parent, Name: c.name}
+	g.leave(c, from)
+	if !g.replaying {
+		g.left[c] = append(g.left[c], from)
+		dir := g.logIno(from.Parent)
+		if g.names[dir] == nil {
+			g.names[dir] = map[string][]nameEdit{}
+		}
+		g.names[dir][from.Name] = append(g.names[dir][from.Name], nameEdit{step: c, left: true})
+	}
+	c.parent, c.name, c.parentName = r.parent, r.name, r.parentName
+	n.base.parent, n.base.name, n.base.parentName = r.parent, r.name, r.parentName
+	for _, s := range n.steps[1:] {
+		s.parent, s.name, s.parentName = r.parent, r.name, r.parentName
+	}
+	n.refresh()
+	c.seqs = append(c.seqs, seq)
+	deps := len(c.deps)
+	g.useDir(c, r.parent)
+	g.editName(c, r.parent, r.name, n)
+	if len(c.deps) > deps { // these are later in g.steps, which has to be in order
+		i := len(g.steps) - 1
+		for g.steps[i] != c {
+			i--
+		}
+		rest := slices.DeleteFunc(g.steps[i:], func(s *step) bool { return s.node == n && s.state != stepSettled })
+		g.steps = append(g.steps[:i+len(rest)], n.steps...)
+	}
+	return true
+}
+
+// unsent reports whether nothing of n was sent, or can be needed by what was.
+func (g *Ingest) unsent(n *node) bool {
 	if !n.created() {
 		return false
 	}
 	for _, s := range n.steps {
-		if s.state != stepPending || s.other != nil {
+		if s.state != stepPending && s.state != stepParked || s.other != nil {
 			return false
 		}
 	}
@@ -377,6 +467,14 @@ func (g *Ingest) dropAll(n *node) bool {
 			}
 		}
 	}
+	return true
+}
+
+// dropAll forgets an inode of which nothing was sent yet.
+func (g *Ingest) dropAll(n *node) bool {
+	if !g.unsent(n) {
+		return false
+	}
 	for len(n.steps) > 0 {
 		g.drop(n.last())
 	}
@@ -385,17 +483,75 @@ func (g *Ingest) dropAll(n *node) bool {
 	return true
 }
 
-// dropTail drops the changes at the end of the chain that are pointless because
-// n is about to go.
-func (g *Ingest) dropTail(n *node) {
-	for s := n.last(); s != nil && s.state == stepPending && (s.kind == stepWrite || s.kind == stepAttr); s = n.last() {
-		g.drop(s)
+// hold keeps back the unsent changes at the end of the chain of n, because s is
+// about to remove or replace n. They must stay in the WAL: s may still be refused,
+// and then they go on. unhold drops them once s has landed.
+func (g *Ingest) hold(n *node, s *step) {
+	from := len(n.steps)
+	for from > 0 {
+		w := n.steps[from-1]
+		if w.state != stepPending && w.state != stepParked || w.held != nil {
+			break
+		}
+		if w.kind != stepWrite && w.kind != stepAttr && w.kind != stepUnread && (w.kind != stepCreate || n.base.typ == metalog.TypeDir) {
+			break
+		}
+		from--
+	}
+	if from == 1 && n.created() && n.steps[0].state == stepPending {
+		return // the create takes its content along
+	}
+	for _, w := range n.steps[from:] {
+		w.held = s
+		g.discard(w)
 	}
 }
 
-// drop ends a step that was not sent.
+// unhold ends what hold began. gone says that s has landed. s is still in the
+// chain of n.
+func (g *Ingest) unhold(n *node, s *step, gone bool) {
+	i := slices.Index(n.steps, s)
+	if i < 0 {
+		return
+	}
+	var held []*step
+	for _, w := range n.steps[:i] {
+		if w.held == s {
+			w.held = nil
+			held = append(held, w)
+		}
+	}
+	if len(held) == 0 {
+		return
+	}
+	// Only after a restart that has to find out about s again there can be changes
+	// after it. They build on those before it.
+	if gone && i == len(n.steps)-1 {
+		for _, w := range slices.Backward(held) {
+			g.drop(w)
+		}
+		return
+	}
+	if i < len(n.steps)-1 {
+		n.steps[i+1].after(held[len(held)-1])
+	}
+}
+
+// drop ends a step that was not sent, or was refused. What was to come after it
+// now comes after its deps.
 func (g *Ingest) drop(s *step) {
-	s.dropped = true
+	s.deps = slices.DeleteFunc(s.deps, (*step).isSettled)
+	if len(s.deps) > 0 {
+		for _, x := range s.next {
+			if x.state == stepSettled || x == s {
+				continue
+			}
+			x.deps = slices.DeleteFunc(x.deps, func(d *step) bool { return d == s || d.state == stepSettled })
+			for _, d := range s.deps {
+				x.after(d)
+			}
+		}
+	}
 	g.finish(s.seqs...)
 	g.settled(s)
 }
@@ -406,14 +562,9 @@ func (g *Ingest) settled(s *step) {
 		g.parked--
 	}
 	s.state = stepSettled
-	if !s.dropped {
-		s.deps = nil
-	}
+	s.deps, s.next = nil, nil
 	g.pending--
-	if s.w != nil && s.w.prep != nil {
-		g.releasePrep(s.w.prep)
-		s.w.prep = nil
-	}
+	g.discard(s)
 	for _, n := range []*node{s.node, s.other} {
 		if n == nil {
 			continue
@@ -422,36 +573,60 @@ func (g *Ingest) settled(s *step) {
 			n.steps = slices.Delete(n.steps, i, i+1)
 		}
 	}
-	unname := func(dir uint64, name string) {
-		dir = g.logIno(dir)
-		names := g.names[dir]
-		if edits := slices.DeleteFunc(names[name], func(e nameEdit) bool { return e.step == s }); len(edits) > 0 {
-			names[name] = edits
-		} else if delete(names, name); len(names) == 0 {
-			delete(g.names, dir)
-		}
+	for _, p := range append(s.places(), g.left[s]...) {
+		g.leave(s, p)
 	}
-	unuse := func(dir uint64) {
-		dir = g.logIno(dir)
-		if u := g.dirs[dir]; u != nil {
-			delete(u.users, s)
-			if u.maker == s {
-				u.maker = nil
-			}
-			if u.maker == nil && len(u.users) == 0 {
-				delete(g.dirs, dir)
-			}
-		}
-	}
-	for _, p := range s.places() {
-		unname(p.Parent, p.Name)
-		unuse(p.Parent)
-	}
+	delete(g.left, s)
 	if s.kind == stepCreate {
-		unuse(s.node.base.logIno)
+		g.unuse(s, s.node.base.logIno)
 	}
 	if g.lastDirMove == s {
 		g.lastDirMove = nil
+	}
+}
+
+// discard throws away the content that was made for s.
+func (g *Ingest) discard(s *step) {
+	if s.w != nil && s.w.prep != nil {
+		g.releasePrep(s.w.prep)
+		s.w.prep = nil
+	}
+}
+
+// took notes that a name is in the log as s wants it. A file that was there
+// before, without the log knowing, does not hide it any longer.
+func (g *Ingest) took(s *step, p metalog.Place) {
+	names := g.names[g.logIno(p.Parent)]
+	edits := names[p.Name]
+	if i := slices.IndexFunc(edits, func(e nameEdit) bool { return e.step == s && !e.left }); i > 0 {
+		n := 0
+		edits = slices.DeleteFunc(edits, func(e nameEdit) bool { n++; return n <= i && e.left })
+		names[p.Name] = edits
+	}
+}
+
+// leave undoes editName and useDir.
+func (g *Ingest) leave(s *step, p metalog.Place) {
+	dir := g.logIno(p.Parent)
+	names := g.names[dir]
+	if edits := slices.DeleteFunc(names[p.Name], func(e nameEdit) bool { return e.step == s }); len(edits) > 0 {
+		names[p.Name] = edits
+	} else if delete(names, p.Name); len(names) == 0 {
+		delete(g.names, dir)
+	}
+	g.unuse(s, dir)
+}
+
+func (g *Ingest) unuse(s *step, dir uint64) {
+	dir = g.logIno(dir)
+	if u := g.dirs[dir]; u != nil {
+		delete(u.users, s)
+		if u.maker == s {
+			u.maker = nil
+		}
+		if u.maker == nil && len(u.users) == 0 {
+			delete(g.dirs, dir)
+		}
 	}
 }
 
@@ -474,9 +649,7 @@ func (g *Ingest) forget(n *node) {
 	if len(n.steps) > 0 {
 		return
 	}
-	g.setIntro(n, 0)
-	n.rebased = false
-	delete(g.rebased, n)
+	g.finishBase(n)
 	if (n.handles == 0 || n.gone) && g.nodes[n.base.logIno] == n {
 		delete(g.nodes, n.base.logIno)
 	}
@@ -484,7 +657,7 @@ func (g *Ingest) forget(n *node) {
 
 // remember makes n known under its number.
 func (g *Ingest) remember(n *node) {
-	if g.nodes[n.base.logIno] == nil {
+	if g.nodes[n.base.logIno] == nil && !n.unknown {
 		g.nodes[n.base.logIno] = n
 	}
 }
@@ -555,21 +728,30 @@ func (g *Ingest) callerIno(ino uint64) uint64 {
 
 // setIntro notes that the record seq holds the base of n now.
 func (g *Ingest) setIntro(n *node, seq uint64) {
-	if n.intro == seq {
-		return
+	if n.intro != 0 {
+		g.finish(n.intro)
 	}
-	if old := n.intro; old != 0 {
-		if g.intros[old]--; g.intros[old] == 0 {
-			delete(g.intros, old)
-			if old != g.lastDone {
-				g.finish(old)
-			}
+	n.intro, n.full = seq, n.base.hasContent
+}
+
+// changedBase notes that no record has the base of n as it is now.
+func (g *Ingest) changedBase(n *node) {
+	if n.staged != 0 {
+		g.finish(n.staged)
+		n.staged = 0
+	}
+	g.rebased[n] = struct{}{}
+}
+
+// finishBase notes that no pending change needs the base of n.
+func (g *Ingest) finishBase(n *node) {
+	for _, seq := range []uint64{n.intro, n.staged} {
+		if seq != 0 {
+			g.finish(seq)
 		}
 	}
-	n.full = n.base.hasContent
-	if n.intro = seq; seq != 0 {
-		g.intros[seq]++
-	}
+	n.intro, n.staged, n.full = 0, 0, false
+	delete(g.rebased, n)
 }
 
 // finish notes that records are not needed after the next done record.

@@ -15,6 +15,10 @@
 //   - After Flush returns nil, everything saved before the call is in the shared
 //     log. Otherwise the upload runs in the background.
 //
+// Files that are only read must not go through this path: Open keeps an inode in
+// memory, and the content that a File shows is that of its opening. Use the read
+// path for them, and Open once the first write arrives.
+//
 // A WriteAt of more than 1 MiB is several records, of which a crash may leave the
 // first ones. An error means that the change was not taken, except that a WAL
 // whose disk failed (wal.ErrSyncFailed) may still have it after a restart.
@@ -29,7 +33,8 @@
 //	grouped   its transaction is stored in the WAL (an intent record), synced, and
 //	          submitted to the metadata log
 //	settled   there is an outcome. It landed, or it was refused and reported
-//	parked    its content cannot be uploaded. It stays in the WAL, see Parked
+//	parked    it cannot be uploaded, or not even read. It stays in the WAL, see
+//	          Parked
 //
 // Refused content goes back to pending. The commit goroutine takes one group of
 // steps at a time through this:
@@ -54,8 +59,29 @@
 //	                    a power loss brings back released records.
 //
 // A done record has the list of all older records that are still needed, so the
-// last one alone decides. It also has the new base of each file with more pending
-// changes: which inode, version and content they build on.
+// last one alone decides. The new base of each file with more pending changes
+// (which inode, version and content they build on) goes before it, in records of
+// type next. All together may be larger than one record. They count once a later
+// done record lists them. Those after the last done record are garbage of a crash.
+//
+// # What cannot be read
+//
+// Damage, a record of a newer build, or one that does not fit the others must not
+// keep the user from everything else that is pending. Open fails only if the WAL
+// is closed, or above its own limits (ErrSmallWAL). It isolates such a record: it
+// is reported, stays in the WAL, and is a parked step of its file. Later changes
+// of that file, and those inside if it is a new folder, wait for it. A build that
+// can read it goes on from there.
+//
+//   - Header.File has the id of the inode in every record about one, so it is known
+//     whom an unreadable record concerns.
+//   - An intent that cannot be read, or does not match the changes it covers, is not
+//     submitted. The changes are sent again as new ones, with new inode numbers. At
+//     worst there is a second copy. Its stream is not settled.
+//   - If a done record cannot be read, nobody knows which older records are finished.
+//     All of them are isolated.
+//   - The version of a data record is checked when the data is used, as Open does not
+//     read it.
 //
 // # Order
 //
@@ -74,7 +100,15 @@
 // content: they go into the same transaction. An editor that writes a new file and
 // renames it over the old one thus needs one commit, and nobody sees half of it.
 //
-// What was never sent and is deleted again is dropped, without any request.
+// What was never sent and is deleted again is dropped, without any request. A new
+// file that was not sent yet is created under its last name right away, and an
+// unsent file it replaces is dropped. That is safe because a Create always lands,
+// at worst under a conflict name.
+//
+// A rename that replaces a file, and a removal, can be refused. So the pending
+// changes of the file that goes are only held: they stay in the WAL and are not
+// sent. Once the rename or removal has landed they are dropped, and if it was
+// refused they go on.
 //
 // # Inode numbers
 //
@@ -87,8 +121,9 @@
 //     a fresh one from metalog.NewIno.
 //   - The done record that finishes the first attempt has the new number too, so
 //     there is no moment at which a restart could use the old one again.
-//   - The WAL refuses an intent that creates an inode which another one it holds
-//     creates (Ingest.creates), and Open refuses a WAL with two of them.
+//   - No intent is stored that creates an inode which another one in the WAL
+//     creates (Ingest.creates). Should Open find two all the same, it does not
+//     submit the second.
 //
 // The caller keeps the number it got first. The pending changes of the file, and
 // those inside a folder, are resolved through Ingest.moved when they are sent.
@@ -124,15 +159,39 @@
 // retired before the commit lands, the commit is refused and the content made
 // again. The data is in the WAL until then.
 //
+// If the content of a file cannot be made, for example because a committed chunk
+// cannot be read, others go on. It is tried again after 1 s to 1 min, and the user
+// is told once (Delayed). Damaged data in the WAL parks the change.
+//
+// # Requests
+//
+// Object storage charges for each request, and all machines of an owner share one
+// allowance. So there is a credit of 20 (Config.Credit), and one more every 10 s. A
+// commit takes one, and so does a pack that is not full. As long as there is
+// credit, a change goes out after Linger, at most one commit per Interval. Without
+// it the next one waits, and takes along all that was saved meanwhile: a file saved
+// every second for ten minutes takes 80 commits. Full packs do not wait, and
+// neither does anything while Flush is called or the WAL is over three quarters
+// full. Every intent and done record has the state of the credit, so a process that
+// crashes again and again does not get a new one each time. Only packs that were
+// uploaded without a later intent are forgotten.
+//
 // # Limits
 //
 // Memory: Uploads+1 pack builders of 19 MiB, two for chunk lists, Builders files
-// in work of up to 13 MiB, and 32 MiB of small files. Besides that about 100 bytes
-// for each record of the WAL. Disk: the cap of the WAL. An eighth of it is kept
-// for the upload itself, and no transaction is stored unless its outcome will have
-// room too, or a full WAL could never be emptied. If the rest is full, everything
-// is uploaded, also open files, and a change waits for up to Config.FullWait. Then
-// it fails with ErrFull, which wraps the reason why the upload does not go on.
+// in work of up to 13 MiB, and 32 MiB of small files. Besides that 700 to
+// 950 bytes for each pending change, so up to 1,900 for a small new file (its
+// creation and its content). Config.MaxPending bounds that to 190 MB. Each further
+// write to a file takes about 90 bytes until it is uploaded, at most 90 MB for a WAL
+// with its default of 1 Mi records.
+//
+// Disk: the cap of the WAL, or Config.MaxBytes if that is less. An eighth of the
+// cap is kept for the upload itself, and no transaction is stored unless its
+// outcome will have room too, or a full WAL could never be emptied. The upload may
+// exceed MaxBytes, so that it can be made smaller than what is pending: that is
+// uploaded at once, and new changes wait. If the rest is full, everything is
+// uploaded, also open files, and a change waits for up to Config.FullWait. Then it
+// fails with ErrFull, which wraps the reason why the upload does not go on.
 //
 // If the metadata log or the State report something that trying again cannot
 // solve, such as metalog.ErrNeedCheckpoint, the upload stops and says so in Stats
@@ -147,18 +206,24 @@
 // nanoseconds. A str is its length and bytes. A flag is one byte, 0 or 1. seqs are
 // a count and ascending numbers, each as the difference to the one before.
 //
+// Header.File is u64 id | u64 other, little-endian. id is the inode the record is
+// about, 0 for types 1, 9 and 10. other is the time of the write in types 3 and 4,
+// the id of the replaced inode in type 7, and otherwise 0. No later format may
+// change that, or an old build could not isolate its records. Header.Offset is 0
+// where nothing else is said.
+//
 //	 1 stream    16 bytes: a TxnID.Stream, stored before its first use
 //	 2 base      info: what the pending changes of an inode build on
-//	 3 data      the bytes. Header.Offset is where they go in the file;
-//	             Header.File is u64 id | u64 mtime, little-endian
-//	 4 truncate  nothing. Header.Offset is the new size, Header.File as in data
+//	 3 data      the bytes. Header.Offset is where they go in the file
+//	 4 truncate  nothing. Header.Offset is the new size
 //	 5 create    id | u8 type | parent | str name | str name of the parent | mode |
 //	             time | str link target
 //	 6 setattr   id | flag [mode] | flag [time]
 //	 7 rename    id | old parent | str old name | parent | str name |
 //	             str name of the parent | id of the inode that had the name, or 0
 //	 8 remove    id | parent | str name
-//	 9 intent    16 bytes stream | N | seqs of the records it covers |
+//	 9 intent    16 bytes stream | N | time credit | seqs of the records it
+//	             covers |
 //	             count of operations, each after its u8 kind:
 //	               1 create    inode | u8 type | parent | str name | str name of the
 //	                           parent | mode | time | version | str target | content
@@ -169,9 +234,11 @@
 //	                           str name of the parent | replaced inode | its version
 //	               5 remove    inode | seen
 //	               6 add pack  16 bytes pack | size | u8 kind
-//	10 done      seqs of the older records that are still needed |
-//	             count of new inode numbers, each: old | new |
-//	             count of info
+//	10 done      time credit | seqs of the older records that are still needed |
+//	             count of new inode numbers, each: old | new
+//	11 next      info, that takes the place of the base from the next done record on
+//
+//	credit   when it will be full again, 0 if it always was
 //
 //	info     id | u8 type | parent | str name | str name of the parent | mode | time |
 //	         size | inode | version | flag in log | flag [content]

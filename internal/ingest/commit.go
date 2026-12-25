@@ -49,7 +49,7 @@ type txn struct {
 // g.mu is held.
 func (g *Ingest) eligible(s *step, now time.Time) bool {
 	n := s.node
-	if n.handles == 0 || g.pressure || s.seqs[0] <= g.flushTo || now.Sub(s.since) >= g.cfg.MaxAge {
+	if n.handles == 0 || g.pressure || s.seqs[0] <= g.flushTo || now.UnixNano()-s.since >= int64(g.cfg.MaxAge) {
 		return true
 	}
 	if s.w == nil {
@@ -60,8 +60,8 @@ func (g *Ingest) eligible(s *step, now time.Time) bool {
 
 // buildable reports whether the content of s can be made now.
 func (g *Ingest) buildable(s *step, now time.Time) bool {
-	return s.kind == stepWrite && s.state == stepPending && !s.w.building && s.w.prep == nil &&
-		s.node.firstWrite() == s && g.eligible(s, now)
+	return s.kind == stepWrite && s.state == stepPending && s.held == nil && !s.w.building && s.w.prep == nil &&
+		s.w.retry <= now.UnixNano() && s.node.firstWrite() == s && g.eligible(s, now)
 }
 
 // isRaw reports whether s waits for prepareSmall to decide where its content goes.
@@ -159,42 +159,29 @@ func (g *Ingest) isSmall(s *step) bool {
 }
 
 func (g *Ingest) runBuild(s *step, base *metalog.Content) {
-	var p *prep
-	var err error
-	for wait := backoffMin; ; wait = min(2*wait, backoffMax) {
-		p, err = g.prepare(g.ctx, base, &s.w.layer)
-		g.mu.Lock()
-		over := err == nil || s.state == stepSettled || g.ctx.Err() != nil
-		g.mu.Unlock()
-		if over || errors.Is(err, errDamaged) {
-			break
-		}
-		if g.isFatal(err) {
-			if !g.halt(err) {
-				break
-			}
-			wait = backoffMin / 2
-			continue
-		}
-		g.failed("prepare upload", err)
-		if !g.pause(wait) {
-			break
-		}
+	p, err := g.prepare(g.ctx, base, &s.w.layer)
+	if err != nil && !errors.Is(err, errDamaged) && g.isFatal(err) {
+		g.halt(err)
 	}
 	g.mu.Lock()
 	g.building--
 	s.w.building = false
 	switch {
-	case s.state == stepSettled || g.ctx.Err() != nil: // deleted meanwhile
+	case s.state == stepSettled || s.held != nil || g.ctx.Err() != nil: // deleted meanwhile
 		if p != nil {
 			p.isRaw = false // was not counted yet
 			g.releasePrep(p)
 		}
 	case err != nil:
 		g.mu.Unlock()
-		g.park(s, err)
+		if errors.Is(err, errDamaged) {
+			g.park(s, err)
+		} else {
+			g.postpone(s, "prepare upload", err)
+		}
 		g.mu.Lock()
 	default:
+		s.w.fails = 0
 		s.w.prep = p
 		if p.isRaw {
 			g.rawBytes += int64(len(p.raw))
@@ -204,6 +191,28 @@ func (g *Ingest) runBuild(s *step, base *metalog.Content) {
 	}
 	g.mu.Unlock()
 	g.kick()
+}
+
+// delayedAfter is how many failures in a row are reported with a Delayed event.
+// That is after about three minutes.
+const delayedAfter = 8
+
+// postpone notes that the content of s cannot be made now. Others go on.
+func (g *Ingest) postpone(s *step, what string, err error) {
+	g.failed(what, err)
+	g.mu.Lock()
+	wait := backoffMax
+	if s.w.fails < 6 {
+		wait = min(backoffMin<<s.w.fails, backoffMax)
+	}
+	s.w.fails++
+	s.w.retry = time.Now().Add(wait).UnixNano()
+	report := s.w.fails == delayedAfter && s.state != stepSettled
+	e := g.event(Delayed, s, err)
+	g.mu.Unlock()
+	if report {
+		g.cfg.OnEvent(e)
+	}
 }
 
 // park gives up on s until the next Open, but keeps its data.
@@ -224,6 +233,9 @@ func (g *Ingest) park(s *step, err error) {
 // event describes s as the caller knows it. g.mu is held.
 func (g *Ingest) event(kind EventKind, s *step, err error) Event {
 	i := g.callerIno(s.node.base.logIno)
+	if s.node.unknown {
+		i = s.node.base.id
+	}
 	return Event{Kind: kind, Op: s.kind.String(), Ino: i, NewIno: i, Parent: g.callerIno(s.node.base.parent), Name: s.node.base.name, Err: err}
 }
 
@@ -241,6 +253,7 @@ func (g *Ingest) parkLocked(s *step, err error) {
 func (g *Ingest) commitLoop() {
 	var last time.Time
 	for first := true; first || g.wait(g.commit); first = false {
+		g.report()
 		g.mu.Lock()
 		halt := g.haltErr
 		g.mu.Unlock()
@@ -257,7 +270,10 @@ func (g *Ingest) commitLoop() {
 		}
 		now := time.Now()
 		g.mu.Lock()
-		urgent := g.pressure || g.flushTo > 0 && slices.ContainsFunc(g.steps, func(s *step) bool { return s.state == stepPending && s.seqs[0] <= g.flushTo })
+		urgent := g.urgent()
+		if urgent {
+			g.hurry(now)
+		}
 		work := slices.ContainsFunc(g.steps, func(s *step) bool { return s.isRaw() || g.ready(s, now) || g.buildable(s, now) && g.isSmall(s) })
 		g.mu.Unlock()
 		if !work {
@@ -267,11 +283,17 @@ func (g *Ingest) commitLoop() {
 			}
 			continue
 		}
+		if !urgent && g.credit.wait(now) > 0 {
+			if !g.pause(10 * time.Since(now)) {
+				return
+			}
+			continue // look again soon, as it may become urgent
+		}
 		wait := max(g.cfg.Linger, g.cfg.Interval-now.Sub(last))
 		if urgent {
 			wait = 0
 		}
-		if wait > 0 && !g.pause(wait) {
+		if !g.linger(wait) {
 			return
 		}
 		if !g.prepareSmall() {
@@ -285,6 +307,71 @@ func (g *Ingest) commitLoop() {
 			}
 			kick(g.commit) // there may be more
 		}
+	}
+}
+
+// linger waits for d, or until the upload is urgent. It returns false after Close.
+func (g *Ingest) linger(d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			return true
+		case <-g.commit:
+			g.mu.Lock()
+			urgent := g.urgent()
+			g.mu.Unlock()
+			if urgent {
+				return true
+			}
+		case <-g.ctx.Done():
+			return false
+		}
+	}
+}
+
+// urgent reports whether the upload must not wait for more credit. g.mu is held.
+func (g *Ingest) urgent() bool {
+	return g.pressure || g.flushing > 0 || g.nearlyFull()
+}
+
+// hurry uploads the packs that are not full, if that is urgent and no other file
+// of which this is true can still be added. g.mu is held.
+func (g *Ingest) hurry(now time.Time) {
+	all := g.pressure || g.nearlyFull()
+	data, meta := false, false
+	for _, s := range g.steps {
+		if s.w == nil || s.state != stepPending || s.held != nil || !all && s.seqs[0] > g.flushTo {
+			continue
+		}
+		if s.w.building || g.buildable(s, now) && !g.isSmall(s) {
+			return
+		}
+		if p := s.w.prep; p != nil {
+			data, meta = data || g.data.isCurrent(p.packs), meta || g.meta.isCurrent(p.meta)
+		}
+	}
+	if data {
+		g.data.flush()
+	}
+	if meta {
+		g.meta.flush()
+	}
+}
+
+// report tells the user what was noted under the lock.
+func (g *Ingest) report() {
+	g.mu.Lock()
+	events := g.notices
+	g.notices = nil
+	g.mu.Unlock()
+	for _, e := range events {
+		g.cfg.Logger.Error("ingest: a change cannot be uploaded and stays in the write log", "ino", e.Ino, "name", e.Name, "op", e.Op, "err", e.Err)
+		g.cfg.OnEvent(e)
 	}
 }
 
@@ -334,7 +421,7 @@ func (g *Ingest) prepareSmall() bool {
 	for i, s := range fresh {
 		g.mu.Lock()
 		s.w.building = false
-		dropped := s.state == stepSettled
+		dropped := s.state == stepSettled || s.held != nil
 		if errs[i] == nil && !dropped {
 			s.w.prep = preps[i]
 			g.rawBytes += int64(len(preps[i].raw))
@@ -347,7 +434,7 @@ func (g *Ingest) prepareSmall() bool {
 		if errors.Is(errs[i], errDamaged) {
 			g.park(s, errs[i])
 		} else {
-			g.failed("read saved data", errs[i])
+			g.postpone(s, "read saved data", errs[i])
 		}
 	}
 
@@ -366,12 +453,12 @@ func (g *Ingest) prepareSmall() bool {
 		g.mu.Unlock()
 		return true
 	}
-	raws := make([][]byte, len(small))
+	preps, raws := make([]*prep, len(small)), make([][]byte, len(small))
 	for i, s := range small {
-		raws[i] = s.w.prep.raw
+		preps[i], raws[i] = s.w.prep, s.w.prep.raw
 	}
 	g.mu.Unlock()
-	return g.packSmall(small, raws)
+	return g.packSmall(small, preps, raws)
 }
 
 // cooked notes that the raw bytes of p are not needed any more. g.mu is held.
@@ -382,7 +469,7 @@ func (g *Ingest) cooked(p *prep) {
 
 // packSmall stores small files in packs and waits for these, as nothing else is
 // likely to be ready earlier.
-func (g *Ingest) packSmall(small []*step, raws [][]byte) bool {
+func (g *Ingest) packSmall(small []*step, preps []*prep, raws [][]byte) bool {
 	hashes := make([]pack.Hash, len(raws))
 	for i, b := range raws {
 		hashes[i] = pack.Sum(b)
@@ -410,10 +497,9 @@ func (g *Ingest) packSmall(small []*step, raws [][]byte) bool {
 			c = append(c, metalog.PackedChunk(ref))
 		}
 		g.mu.Lock()
-		if s.state == stepSettled {
+		if p := preps[i]; s.w.prep != p { // deleted meanwhile
 			g.data.release(uses)
 		} else {
-			p := s.w.prep
 			p.content, p.packs, p.certain = metalog.NewContent(c...), uses, len(c) == 0
 			g.cooked(p)
 			g.data.share(uses, all)
@@ -435,7 +521,7 @@ func (g *Ingest) packSmall(small []*step, raws [][]byte) bool {
 // ready reports whether s can go into a commit, apart from its deps. g.mu is
 // held.
 func (g *Ingest) ready(s *step, now time.Time) bool {
-	if s.state != stepPending {
+	if s.state != stepPending || s.held != nil {
 		return false
 	}
 	switch s.kind {
@@ -446,7 +532,7 @@ func (g *Ingest) ready(s *step, now time.Time) bool {
 		}
 		// With its first content, so that nobody sees it empty.
 		if w := n.steps[1:]; len(w) > 0 && w[0].kind == stepWrite {
-			return g.ready(w[0], now)
+			return w[0].held != nil || g.ready(w[0], now)
 		}
 		return g.eligible(s, now)
 	case stepWrite:
@@ -468,8 +554,7 @@ func (g *Ingest) ready(s *step, now time.Time) bool {
 // rebuild throws away the content of s, so that it is made again.
 func (g *Ingest) rebuild(s *step) {
 	if s.w != nil && s.w.prep != nil {
-		g.releasePrep(s.w.prep)
-		s.w.prep = nil
+		g.discard(s)
 		kick(g.plan)
 	}
 }
@@ -555,7 +640,7 @@ func (g *Ingest) formGroup() {
 			if i.Type == metalog.TypeFile {
 				i.Ver = metalog.NewVersion()
 				if len(n.steps) > 1 {
-					if w := n.steps[1]; w.kind == stepWrite && w.w.prep.certain {
+					if w := n.steps[1]; w.kind == stepWrite && w.held == nil && w.w.prep.certain {
 						i.Content, i.Mtime = w.w.prep.content, w.w.mtime
 						t.steps = append(t.steps, w)
 						bytes += int(i.Content.Size)
@@ -591,7 +676,7 @@ func (g *Ingest) formGroup() {
 				Ino: n.base.logIno, Seen: v.ver, SeenInLog: v.inLog,
 				Parent: g.logIno(s.parent), Name: s.name, ParentName: s.parentName,
 			}
-			if s.other != nil {
+			if s.other != nil && !(s.other.created() && s.other.steps[0].held == s) { // then nobody has ever seen it
 				r.Replace, r.ReplaceSeen = s.other.base.logIno, ver(s.other).ver
 			}
 			op = r
@@ -609,6 +694,10 @@ func (g *Ingest) formGroup() {
 		add(t)
 	}
 
+	if len(group) == 0 {
+		return
+	}
+	g.credit.take(now)
 	outcome := g.outcomeSize()
 	for i, t := range group {
 		t.id = metalog.TxnID{Stream: g.stream, N: g.nextN}
@@ -619,7 +708,14 @@ func (g *Ingest) formGroup() {
 					t.from.unannounce(t.pack)
 				}
 			}
-			g.noRoom(err)
+			if errors.Is(err, wal.ErrTooLarge) { // never fits, so let the others pass
+				for _, s := range t.steps {
+					g.parkLocked(s, err)
+				}
+				g.notices = append(g.notices, g.event(Parked, t.steps[0], err))
+			} else {
+				g.noRoom(err)
+			}
 			break
 		}
 		g.nextN++
@@ -627,19 +723,25 @@ func (g *Ingest) formGroup() {
 	}
 }
 
-// outcomeSize is about what the next done record takes at most, without what a
-// group adds to it.
-func (g *Ingest) outcomeSize() int64 {
-	n := 4<<10 + 4*int64(len(g.live)) + 24*int64(len(g.moved))
+// demand is what records take of the WAL.
+type demand struct {
+	bytes int64
+	recs  int
+}
+
+// outcomeSize is about what the next done record and the bases with it take at
+// most, without what a group adds to it.
+func (g *Ingest) outcomeSize() demand {
+	n := demand{4<<10 + 4*int64(len(g.live)) + 24*int64(len(g.moved)), 2 + len(g.rebased)}
 	for x := range g.rebased {
-		n += baseSize(&x.base)
+		n.bytes += baseSize(&x.base)
 	}
 	return n
 }
 
 // baseSize is about what a base takes in a record, or more.
 func baseSize(i *info) int64 {
-	n := 150 + int64(len(i.name)+len(i.parentName))
+	n := 250 + int64(len(i.name)+len(i.parentName))
 	return n + contentSize(&i.content)
 }
 
@@ -654,7 +756,7 @@ func contentSize(c *metalog.Content) int64 {
 // intend stores t in the WAL. From then on its fate is open until there is an
 // outcome. For that too there must be room, or nothing could ever be released
 // again. outcome is what it takes so far.
-func (g *Ingest) intend(t *txn, outcome *int64) error {
+func (g *Ingest) intend(t *txn, outcome *demand) error {
 	// Two transactions must never create the same inode. The WAL has every open
 	// one, so this is where it would show, whatever went wrong before.
 	if err := g.checkCreates(t.id, t.ops); err != nil {
@@ -665,7 +767,7 @@ func (g *Ingest) intend(t *txn, outcome *int64) error {
 		}
 		return err
 	}
-	r := intentRec{id: t.id, ops: t.ops}
+	r := intentRec{id: t.id, credit: g.credit.state(), ops: t.ops}
 	for _, s := range t.steps {
 		r.covers = append(r.covers, s.seqs...)
 	}
@@ -674,14 +776,20 @@ func (g *Ingest) intend(t *txn, outcome *int64) error {
 	if err != nil {
 		return err
 	}
-	need := *outcome + 4
+	need := *outcome
+	need.bytes += 4
 	for _, s := range t.steps {
-		need += 24 + baseSize(&s.node.base) + int64(len(s.name)+len(s.parentName)) // 24 for a new inode number
+		need.recs++ // its file may get a new base, and so may the one it replaces
+		if s.other != nil {
+			need.recs++
+			need.bytes += baseSize(&s.other.base)
+		}
+		need.bytes += 24 + baseSize(&s.node.base) + int64(len(s.name)+len(s.parentName)) // 24 for a new inode number
 		if s.w != nil && s.w.prep != nil {
-			need += contentSize(&s.w.prep.content)
+			need.bytes += contentSize(&s.w.prep.content)
 		}
 	}
-	if st := g.cfg.WAL.Stats(); st.UsedBytes+int64(len(b))+need > st.MaxBytes || st.LiveRecords+2 > st.MaxRecords {
+	if st := g.cfg.WAL.Stats(); st.UsedBytes+int64(len(b))+need.bytes > st.MaxBytes || st.LiveRecords+need.recs > st.MaxRecords {
 		return errNoRoom
 	}
 	loc, err := g.append(wal.Header{Type: recIntent}, b)
@@ -781,7 +889,7 @@ func (g *Ingest) stop(err error) bool {
 }
 
 // halt is stop for other goroutines than that of commitLoop, which it tells.
-func (g *Ingest) halt(err error) bool {
+func (g *Ingest) halt(err error) {
 	g.mu.Lock()
 	g.haltErr = err
 	if g.resumed == nil {
@@ -792,9 +900,7 @@ func (g *Ingest) halt(err error) bool {
 	kick(g.commit)
 	select {
 	case <-c:
-		return true
 	case <-g.ctx.Done():
-		return false
 	}
 }
 

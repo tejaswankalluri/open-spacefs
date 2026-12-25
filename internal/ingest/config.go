@@ -37,6 +37,10 @@ var (
 	ErrRemoved = errors.New("ingest: file was removed")
 	// ErrStopped wraps the error that stopped the upload, see Ingest.Resume.
 	ErrStopped = errors.New("ingest: upload stopped")
+	// ErrSmallWAL means that the caps in wal.Options are below what the WAL holds,
+	// so not even the upload could store what it needs to make room. Open the WAL
+	// with larger ones; Config.MaxBytes can be as small as you like.
+	ErrSmallWAL = errors.New("ingest: write log is above its own limits")
 
 	ErrNotExist = fmt.Errorf("ingest: %w", fs.ErrNotExist)
 	ErrExist    = fmt.Errorf("ingest: %w", fs.ErrExist)
@@ -89,9 +93,10 @@ type Config struct {
 
 	// The rest is optional; zero values select the defaults.
 
-	// OnEvent is told what did not go as the user meant it. It is
-	// called from the upload, without locks, and must not wait for it. An event comes before the outcome is
-	// stored, so after a crash it may come again, but it is never left out.
+	// OnEvent is told what did not go as the user meant it. It is called from the
+	// upload, without locks, and must not wait for it. An event comes before the
+	// outcome is stored, so after a crash it may come again, but it is never left
+	// out.
 	OnEvent func(Event)
 	// Fatal marks further errors that trying again cannot solve, such as
 	// nsdb.ErrDamaged.
@@ -99,19 +104,35 @@ type Config struct {
 	Logger *slog.Logger
 
 	// Interval is the least time between two commits, and between two packs that
-	// are not full. It bounds the requests of a slow trickle of changes. 1 s.
+	// are not full. 1 s.
 	Interval time.Duration
+	// Credit is how many commits and packs that are not full can go out one after
+	// the other. After that there is one for each CreditEvery. It bounds the
+	// requests of a slow trickle of changes, which object storage charges for. Flush
+	// and a nearly full WAL do not wait for it, and neither do full packs. 20, and
+	// 10 s. A negative CreditEvery means no limit.
+	Credit      int
+	CreditEvery time.Duration
 	// Linger is how long a commit waits for changes that belong together, such as
 	// the rename after a write. 50 ms.
 	Linger time.Duration
 	// MaxAge is when a file that stays open is uploaded anyway. 30 s.
 	MaxAge time.Duration
 	// FlushBytes is how much new data of an open file is uploaded without waiting
-	// for its end. An eighth of the WAL's cap.
+	// for its end. An eighth of the WAL's cap, or of MaxBytes.
 	FlushBytes int64
 	// InlineBytes is the most payload a commit carries itself instead of putting
 	// it into a pack. 512 KiB.
 	InlineBytes int64
+	// MaxBytes is how much of the WAL changes may use. It may be less than what is
+	// in there already: then all of that is uploaded, and new changes wait. The WAL
+	// itself needs a higher cap, as the upload stores its progress there: an eighth
+	// more, or two segments if that is more. So much is subtracted from the cap of
+	// the WAL if this is 0 or too large.
+	MaxBytes int64
+	// MaxPending is how many changes can wait for their upload. It bounds the
+	// memory; writes to one file that follow each other count once. 200,000.
+	MaxPending int
 	// Uploads is how many packs are uploaded at once. Each takes 19 MiB. 4.
 	Uploads int
 	// Builders is how many files are chunked at once. Each takes up to 13 MiB. 4.
@@ -131,6 +152,9 @@ func (c *Config) setDefaults() error {
 	if !c.smallWAL && most < 15<<20 {
 		return fmt.Errorf("%w: WAL segments of %d bytes cannot hold the chunk list of a large file, use at least 16 MiB", ErrInvalid, most)
 	}
+	if need := int64(6<<20 + 4*st.MaxRecords); !c.smallWAL && most < need {
+		return fmt.Errorf("%w: WAL segments of %d bytes are too small for %d records, use at least %d", ErrInvalid, most, st.MaxRecords, need)
+	}
 	if st.MaxBytes < 4*most {
 		return fmt.Errorf("%w: WAL cap of %d bytes is below four segments", ErrInvalid, st.MaxBytes)
 	}
@@ -143,8 +167,18 @@ func (c *Config) setDefaults() error {
 	def(&c.Linger, 50*time.Millisecond)
 	def(&c.MaxAge, 30*time.Second)
 	def(&c.FullWait, 30*time.Second)
+	def(&c.CreditEvery, 10*time.Second)
+	if c.Credit <= 0 {
+		c.Credit = 20
+	}
+	if c.MaxBytes <= 0 {
+		c.MaxBytes = st.MaxBytes
+	}
+	if c.MaxPending <= 0 {
+		c.MaxPending = 200_000
+	}
 	if c.FlushBytes == 0 {
-		c.FlushBytes = st.MaxBytes / 8
+		c.FlushBytes = min(st.MaxBytes, c.MaxBytes) / 8
 	}
 	if c.InlineBytes == 0 {
 		c.InlineBytes = 512 << 10
@@ -191,8 +225,14 @@ const (
 	Refused
 	// Parked: a change with content failed for a reason that should not exist, such
 	// as damage in the WAL. It stays in the WAL and is tried again after a restart;
-	// later changes of the file wait for it.
+	// later changes of the file wait for it. Open reports a record that this build
+	// cannot read in the same way, with "unreadable" as Op, or "commit" if it is a
+	// transaction and the changes in it are sent again, at worst as a second copy.
 	Parked
+	// Delayed: the content of a file could not be made ready several times in a
+	// row, for example because a committed part of it cannot be read. Attempts go
+	// on, about once a minute.
+	Delayed
 )
 
 func (k EventKind) String() string {
@@ -203,6 +243,8 @@ func (k EventKind) String() string {
 		return "refused"
 	case Parked:
 		return "parked"
+	case Delayed:
+		return "delayed"
 	}
 	return fmt.Sprintf("event(%d)", uint8(k))
 }
@@ -210,7 +252,7 @@ func (k EventKind) String() string {
 // Event is a change that did not go as the user meant it.
 type Event struct {
 	Kind EventKind
-	Op   string // "create", "write", "setattr", "rename" or "remove"
+	Op   string // "create", "write", "setattr", "rename", "remove", or see Parked
 	Ino  uint64 // as this package gave it to the caller
 	// NewIno is where the change went. It differs from Ino for a conflict copy, for
 	// a folder that was merged with another one, and if the number was taken.

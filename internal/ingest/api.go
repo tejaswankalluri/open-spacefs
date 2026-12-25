@@ -169,7 +169,7 @@ func (g *Ingest) create(ctx context.Context, r createRec, made func(*node)) (uin
 			}
 			rec := r
 			rec.parent, rec.parentName = d.base.logIno, d.view.name
-			loc, err := g.append(wal.Header{Type: recCreate}, rec.encode())
+			loc, err := g.append(recHeader(recCreate, rec.id, 0), rec.encode())
 			if err != nil {
 				return err
 			}
@@ -198,7 +198,7 @@ func (g *Ingest) introduce(n *node, content bool) error {
 	if err != nil {
 		return err
 	}
-	loc, err := g.append(wal.Header{Type: recBase}, b)
+	loc, err := g.append(recHeader(recBase, n.base.id, 0), b)
 	if err != nil {
 		return err
 	}
@@ -221,7 +221,7 @@ func (g *Ingest) SetAttr(ctx context.Context, ino uint64, mode *uint32, mtime *i
 		}
 		return g.record(n, func() error {
 			r := attrRec{id: n.base.id, mode: mode, mtime: mtime}
-			loc, err := g.append(wal.Header{Type: recAttr}, r.encode())
+			loc, err := g.append(recHeader(recAttr, r.id, 0), r.encode())
 			if err == nil {
 				g.applyAttr(n, &r, loc.Seq)
 			}
@@ -279,13 +279,15 @@ func (g *Ingest) Rename(ctx context.Context, dir uint64, name string, newDir uin
 		}
 		isDir := n.base.typ == metalog.TypeDir
 		if isDir {
-			for d := to; ; { // not into itself
+			// Not into itself. If another machine has moved folders too, their moves
+			// and the pending ones may make a cycle. The log will refuse one of them;
+			// here it is only important that the walk ends.
+			seen := map[uint64]bool{}
+			for d := to; d.base.logIno != metalog.RootIno && !seen[d.base.logIno]; {
 				if d.base.logIno == n.base.logIno {
 					return fmt.Errorf("%w: directory into itself", ErrInvalid)
 				}
-				if d.base.logIno == metalog.RootIno {
-					break
-				}
+				seen[d.base.logIno] = true
 				if d, err = g.find(v, d.view.parent, metalog.TypeDir); err != nil {
 					return err
 				}
@@ -315,7 +317,7 @@ func (g *Ingest) Rename(ctx context.Context, dir uint64, name string, newDir uin
 			}
 		}
 		err = g.record(n, func() error {
-			loc, err := g.append(wal.Header{Type: recRename}, r.encode())
+			loc, err := g.append(recHeader(recRename, r.id, r.replaced), r.encode())
 			if err == nil {
 				g.applyRename(n, old, &r, loc.Seq)
 			}
@@ -357,7 +359,7 @@ func (g *Ingest) Remove(ctx context.Context, dir uint64, name string, rmdir bool
 		}
 		return g.record(n, func() error {
 			r := removeRec{id: n.base.id, from: metalog.Place{Parent: d.base.logIno, Name: name}}
-			loc, err := g.append(wal.Header{Type: recRemove}, r.encode())
+			loc, err := g.append(recHeader(recRemove, r.id, 0), r.encode())
 			if err == nil {
 				g.applyRemove(n, r.from, loc.Seq)
 			}
@@ -570,6 +572,9 @@ func (f *File) ReadAt(p []byte, off int64) (n int, below metalog.Content, gaps [
 				continue
 			}
 			var got int
+			if err = g.checkVersion(c.ext.loc); err != nil {
+				break
+			}
 			if got, err = g.cfg.WAL.ReadAt(c.ext.loc, dst, c.ext.skip); got == len(dst) {
 				err = nil // io.EOF, if this is the end of the record
 			}
@@ -585,6 +590,19 @@ func (f *File) ReadAt(p []byte, off int64) (n int, below metalog.Content, gaps [
 		}
 		return n, below, gaps, err
 	}
+}
+
+// checkVersion makes sure that a data record of an earlier process has the layout
+// this build knows.
+func (g *Ingest) checkVersion(loc wal.Location) error {
+	if loc.Seq > g.opened {
+		return nil
+	}
+	var v [1]byte
+	if n, err := g.cfg.WAL.ReadAt(loc, v[:], 0); n < 1 {
+		return err
+	}
+	return dataVersion(v[:])
 }
 
 // readThrough is layer.pieces for several layers, the last one on top.

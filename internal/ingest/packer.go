@@ -157,14 +157,29 @@ func (p *packer) add(ctx context.Context, h pack.Hash, data []byte, uses packSet
 func (p *packer) flush() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.flushLocked()
+}
+
+func (p *packer) flushLocked() {
 	if p.cur != nil {
 		p.flushed = time.Now()
+		if p.cur.users > 0 {
+			p.g.credit.take(p.flushed)
+		}
 		p.seal()
 	}
 }
 
-// want flushes soon, but not more often than once per interval. Until then other
-// files can join the pack.
+// isCurrent reports whether the pack that is being filled is one of uses.
+func (p *packer) isCurrent(uses packSet) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := uses[p.cur]
+	return ok
+}
+
+// want flushes soon, but not more often than once per interval and as credit
+// allows. Until then other files can join the pack.
 func (p *packer) want(uses packSet) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -174,14 +189,21 @@ func (p *packer) want(uses packSet) {
 	if p.timer != nil {
 		p.timer.Stop()
 	}
-	cur := p.cur
-	p.timer = time.AfterFunc(p.g.cfg.Interval-time.Since(p.flushed), func() {
+	p.flushIn(p.cur, p.g.cfg.Interval-time.Since(p.flushed))
+}
+
+func (p *packer) flushIn(cur *outPack, d time.Duration) {
+	p.timer = time.AfterFunc(d, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.cur == cur && !p.stopped {
-			p.flushed = time.Now()
-			p.seal()
+		if p.cur != cur || p.stopped {
+			return
 		}
+		if d := p.g.credit.wait(time.Now()); d > 0 {
+			p.flushIn(cur, d)
+			return
+		}
+		p.flushLocked()
 	})
 }
 
@@ -360,7 +382,7 @@ func (o *outPack) op(kind pack.Kind) *metalog.AddPack {
 	return &metalog.AddPack{Pack: o.id, Size: o.size, Kind: kind}
 }
 
-// pause waits, but not beyond Close or Resume. It returns false after Close.
+// pause waits. It returns false after Close.
 func (g *Ingest) pause(d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()

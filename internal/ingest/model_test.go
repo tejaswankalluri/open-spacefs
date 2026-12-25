@@ -17,6 +17,7 @@ import (
 
 var (
 	modelRuns = flag.Int("model.runs", 30/slow, "random histories per model test")
+	modelNsdb = flag.Bool("model.nsdb", false, "all model tests use the real nsdb, instead of every fifth history")
 	modelSeed = flag.Uint64("model.seed", 1, "the first of them")
 )
 
@@ -340,7 +341,7 @@ func (x *model) reboot(killAt func() int) {
 		if power {
 			x.m.mem.losePower(x.r)
 			if x.r.IntN(2) == 0 {
-				x.m.st = newState() // or it is restored from the log
+				x.m.st = x.m.b.newState(x.t) // or it is restored from the log
 			}
 		}
 		g := &gate{killAt: killAt(), after: x.r.IntN(2) == 0}
@@ -348,10 +349,10 @@ func (x *model) reboot(killAt func() int) {
 		if err == nil {
 			break
 		}
-		x.m.crash()
-		if !g.isDead() {
+		if !g.isDead() { // before crash, which kills it
 			x.fail("start: %v", err)
 		}
+		x.m.crash()
 	}
 	got := x.m.seen()
 	lo := max(0, len(x.past)-2) // the operation it died in may be missing
@@ -398,9 +399,9 @@ func retire(t testing.TB, r *rand.Rand, b *netStore) {
 	}
 }
 
-func eachSeed(t *testing.T, fn func(t *testing.T, seed uint64)) {
+func eachSeed(t *testing.T, runs int, fn func(t *testing.T, seed uint64)) {
 	from := *modelSeed
-	for i := range uint64(*modelRuns) {
+	for i := range uint64(runs) {
 		if t.Failed() {
 			return
 		}
@@ -412,9 +413,10 @@ func eachSeed(t *testing.T, fn func(t *testing.T, seed uint64)) {
 // have exactly what its user did, and nothing may have been reported.
 func TestModel(t *testing.T) {
 	t.Parallel()
-	eachSeed(t, func(t *testing.T, seed uint64) {
+	eachSeed(t, *modelRuns, func(t *testing.T, seed uint64) {
 		r := rand.New(rand.NewPCG(seed, 2))
 		b := newStore(t)
+		b.nsdb = *modelNsdb || seed%5 == 1
 		b.latency = time.Duration(r.IntN(300)) * time.Millisecond
 		b.failPut, b.lostBefore, b.lostAfter, b.late, b.conflict = r.IntN(10), r.IntN(10), r.IntN(10), r.IntN(10), r.IntN(10)
 		inline := int64(1 + r.IntN(2000))

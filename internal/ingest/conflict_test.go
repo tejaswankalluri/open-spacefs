@@ -16,9 +16,10 @@ import (
 // in the end only if someone who had seen it wrote over it or deleted it.
 func TestModelConflicts(t *testing.T) {
 	t.Parallel()
-	eachSeed(t, func(t *testing.T, seed uint64) {
+	eachSeed(t, *modelRuns, func(t *testing.T, seed uint64) {
 		r := rand.New(rand.NewPCG(seed, 3))
 		b := newStore(t)
+		b.nsdb = *modelNsdb || seed%5 == 1
 		b.latency = time.Duration(r.IntN(200)) * time.Millisecond
 		b.failPut, b.lostBefore, b.lostAfter, b.late, b.conflict = r.IntN(10), r.IntN(10), r.IntN(10), r.IntN(10), r.IntN(10)
 		var ms []*machine
@@ -182,10 +183,10 @@ func TestModelConflicts(t *testing.T) {
 					if err == nil {
 						break
 					}
-					m.crash()
-					if !m.gate.isDead() {
+					if !m.gate.isDead() { // before crash, which kills it
 						fail("start: %v", err)
 					}
+					m.crash()
 				}
 			}
 			note(m)

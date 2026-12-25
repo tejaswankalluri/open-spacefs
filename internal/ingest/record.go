@@ -24,9 +24,11 @@ const (
 	recRemove   = 8
 	recIntent   = 9
 	recDone     = 10
+	recNext     = 11
 )
 
-// recVersion is the first byte of every payload.
+// recVersion is the first byte of every payload. A new layout of the data record
+// needs a new type as well, because Open does not read the data.
 const recVersion = 1
 
 // errRecord means that the WAL holds something this build cannot read. Nothing
@@ -91,6 +93,7 @@ type removeRec struct {
 // intentRec is a transaction that was or will be submitted.
 type intentRec struct {
 	id     metalog.TxnID
+	credit int64    // see credit.state
 	covers []uint64 // the records whose changes it makes, ascending
 	ops    []metalog.Op
 }
@@ -98,8 +101,8 @@ type intentRec struct {
 // doneRec says which of all records before it are still needed. The others are
 // finished, even if a power loss brings them back.
 type doneRec struct {
-	live  []uint64 // ascending
-	bases []info   // replace what is known about these inodes
+	credit int64    // see credit.state
+	live   []uint64 // ascending
 	// moved are inodes that others know under another number, see setIno.
 	moved []movedIno
 }
@@ -250,13 +253,31 @@ func (r *reader) end(what string) error {
 	return nil
 }
 
-// dataHeader puts the id of the file and the time of the write in the header, so that a
-// restart need not read the data.
+// recHeader is for a record about an inode. The id is in the header too, so that
+// a build that cannot read the payload knows which file to leave alone. replaced
+// is a second inode it is about, or 0.
+func recHeader(typ uint16, id, replaced uint64) wal.Header {
+	h := wal.Header{Type: typ}
+	binary.LittleEndian.PutUint64(h.File[:], id)
+	binary.LittleEndian.PutUint64(h.File[8:], replaced)
+	return h
+}
+
+// dataHeader puts all but the data in the header, so that a restart need not read
+// that.
 func dataHeader(typ uint16, id uint64, mtime, off int64) wal.Header {
 	h := wal.Header{Type: typ, Offset: off}
 	binary.LittleEndian.PutUint64(h.File[:], id)
 	binary.LittleEndian.PutUint64(h.File[8:], uint64(mtime))
 	return h
+}
+
+// dataVersion checks the first byte of a data or truncate record.
+func dataVersion(b []byte) error {
+	if len(b) == 0 || b[0] != recVersion {
+		return fmt.Errorf("%w: data in an unknown layout", errRecord)
+	}
+	return nil
 }
 
 func parseDataHeader(h wal.Header) (id uint64, mtime int64) {
@@ -404,6 +425,7 @@ func (t *intentRec) encode() ([]byte, error) {
 	w := newWriter()
 	w.raw(t.id.Stream[:])
 	w.num(t.id.N)
+	w.time(t.credit)
 	w.seqs(t.covers)
 	w.num(uint64(len(t.ops)))
 	for _, op := range t.ops {
@@ -472,6 +494,7 @@ func decodeIntent(b []byte) (t intentRec, err error) {
 	r := newReader(b)
 	copy(t.id.Stream[:], r.take(uint64(len(t.id.Stream))))
 	t.id.N = r.num()
+	t.credit = r.time()
 	t.covers = r.seqs()
 	for range r.count() {
 		var op metalog.Op
@@ -516,34 +539,24 @@ func decodeIntent(b []byte) (t intentRec, err error) {
 	return t, r.end("intent")
 }
 
-func (d *doneRec) encode() ([]byte, error) {
+func (d *doneRec) encode() []byte {
 	w := newWriter()
+	w.time(d.credit)
 	w.seqs(d.live)
 	w.num(uint64(len(d.moved)))
 	for _, m := range d.moved {
 		w.num(m.from)
 		w.num(m.to)
 	}
-	w.num(uint64(len(d.bases)))
-	for i := range d.bases {
-		if err := w.info(&d.bases[i]); err != nil {
-			return nil, err
-		}
-	}
-	return w.b, nil
+	return w.b
 }
 
 func decodeDone(b []byte) (d doneRec, err error) {
 	r := newReader(b)
+	d.credit = r.time()
 	d.live = r.seqs()
 	for range r.count() {
 		d.moved = append(d.moved, movedIno{r.num(), r.num()})
-	}
-	for range r.count() {
-		if r.bad {
-			break
-		}
-		d.bases = append(d.bases, r.info())
 	}
 	return d, r.end("done")
 }

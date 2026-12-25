@@ -3,6 +3,7 @@ package ingest
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -62,8 +63,7 @@ func (g *Ingest) settle() bool {
 	for n := range touched {
 		n.refresh()
 		if len(n.steps) > 0 {
-			n.rebased = true
-			g.rebased[n] = struct{}{}
+			g.changedBase(n)
 		}
 		g.forget(n)
 	}
@@ -73,7 +73,7 @@ func (g *Ingest) settle() bool {
 	for _, e := range events {
 		g.cfg.OnEvent(e)
 	}
-	for {
+	for wait := backoffMin; ; wait = min(2*wait, backoffMax) {
 		err := g.saveDone()
 		if err == nil {
 			break
@@ -81,22 +81,27 @@ func (g *Ingest) settle() bool {
 		if g.ctx.Err() != nil {
 			return false
 		}
-		if errors.Is(err, errNoRoom) {
-			g.failed("store outcome", err)
-			_, _ = g.cfg.WAL.Compact(g.ctx, 0.95)
-			if !g.pause(backoffMin) {
+		if g.isFatal(err) {
+			if !g.stop(fmt.Errorf("store outcome: %w", err)) {
 				return false
 			}
+			wait = backoffMin / 2
 			continue
 		}
-		if !g.stop(fmt.Errorf("store outcome: %w", err)) {
+		// Such as a full disk. Nothing else can go on before this is stored.
+		g.failed("store outcome", err)
+		if errors.Is(err, errNoRoom) {
+			_, _ = g.cfg.WAL.Compact(g.ctx, 0.95)
+			wait = backoffMin
+		}
+		if !g.pauseOrResume(wait) {
 			return false
 		}
 	}
 
 	// Only now that all outcomes are stored may the log forget them.
 	for _, o := range g.oldStreams() {
-		g.cfg.Log.Settled(o.id, lastN)
+		g.cfg.Log.Settled(o.id, o.next)
 	}
 	if !stream.IsZero() {
 		g.cfg.Log.Settled(stream, next)
@@ -163,7 +168,7 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 			if err != nil {
 				return err
 			}
-			ended[i] = n >= lastN
+			ended[i] = o.next == lastN && n >= lastN
 		}
 		return nil
 	})
@@ -329,6 +334,11 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 		events = append(events, g.event(Parked, s, t.err))
 	default:
 		events = append(events, g.event(Refused, s, t.err))
+		if s.kind == stepRemove {
+			g.unhold(s.node, s, false)
+		} else if s.other != nil {
+			g.unhold(s.other, s, false)
+		}
 		g.drop(s)
 	}
 	return events
@@ -354,21 +364,25 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		if n.base.typ == metalog.TypeFile {
 			n.base.content, n.base.size, n.base.mtime = o.Inode.Content, o.Inode.Content.Size, o.Inode.Mtime
 		}
+		n.dead = false // it was, if something before it removed the file
 		if e.Ino != 0 {
 			g.setIno(n, e.Ino, true)
 		}
 	case *metalog.Write:
 		n.base.content, n.base.hasContent = o.Content, true
 		n.base.ver, n.base.inLog = o.Ver, e.Ino != 0
+		n.dead = false
 		if e.Ino != 0 {
 			g.setIno(n, e.Ino, false)
 		}
 	case *metalog.Rename:
 		if s.other != nil {
 			s.other.dead = true
+			g.unhold(s.other, s, true)
 		}
 	case *metalog.Remove:
 		n.dead = true
+		g.unhold(n, s, true)
 	}
 	if e.Diverted {
 		n.base.parent, n.base.name = e.Parent, e.Name
@@ -377,6 +391,9 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		ev.NewIno, ev.Parent, ev.Name = g.callerIno(e.Ino), g.callerIno(e.Parent), e.Name
 	}
 	g.finish(s.seqs...)
+	for _, p := range s.places() {
+		g.took(s, p)
+	}
 	g.settled(s)
 	return ev
 }
@@ -400,6 +417,10 @@ func (g *Ingest) decideAgain(t *txn) bool {
 
 // saveDone stores which records are still needed, and then releases the others.
 // g.doneMu is held.
+//
+// The new bases go first, each in a record of its own, because all of them
+// together can be larger than a record may be. They count only with the done
+// record after them.
 func (g *Ingest) saveDone() error {
 	g.mu.Lock()
 	for _, o := range g.old {
@@ -412,47 +433,56 @@ func (g *Ingest) saveDone() error {
 		g.mu.Unlock()
 		return nil
 	}
-	var d doneRec
-	var nodes []*node
 	for n := range g.rebased {
-		if len(n.steps) == 0 {
+		if len(n.steps) == 0 || n.created() { // its create record says all
 			delete(g.rebased, n)
 			continue
 		}
-		nodes = append(nodes, n)
-		d.bases = append(d.bases, n.base)
-		// This record replaces the one that introduced n.
-		g.setIntro(n, 0)
+		if n.staged != 0 { // by an attempt that failed
+			continue
+		}
+		b, err := encodeBase(&n.base)
+		if err == nil {
+			var loc wal.Location
+			if loc, err = g.append(recHeader(recNext, n.base.id, 0), b); err == nil {
+				n.staged = loc.Seq
+			}
+		}
+		if err != nil {
+			g.mu.Unlock()
+			return err
+		}
 	}
+	finished := slices.Clone(g.finished)
+	for n := range g.rebased {
+		if n.intro != 0 {
+			finished = append(finished, n.intro)
+		}
+	}
+	if g.lastDone != 0 {
+		finished = append(finished, g.lastDone)
+	}
+	gone := make(map[uint64]struct{}, len(finished))
+	for _, seq := range finished {
+		gone[seq] = struct{}{}
+	}
+	d := doneRec{credit: g.credit.state()}
 	for from, to := range g.moved {
 		d.moved = append(d.moved, movedIno{from, to})
 	}
-	if last := g.lastDone; last != 0 && g.intros[last] == 0 {
-		g.finish(last)
-	}
-	gone := make(map[uint64]struct{}, len(g.finished))
-	for _, seq := range g.finished {
-		gone[seq] = struct{}{}
-	}
 	d.live = slices.DeleteFunc(slices.Clone(g.live), func(seq uint64) bool { _, ok := gone[seq]; return ok })
-	b, err := d.encode()
+	loc, err := g.append(wal.Header{Type: recDone}, d.encode())
 	if err != nil {
 		g.mu.Unlock()
 		return err
 	}
-	g.live = d.live
-	loc, err := g.append(wal.Header{Type: recDone}, b)
-	if err != nil {
-		g.mu.Unlock()
-		return err
-	}
+	g.live = append(d.live, loc.Seq)
 	g.lastDone = loc.Seq
-	for _, n := range nodes {
-		n.rebased = false
-		delete(g.rebased, n)
-		g.setIntro(n, loc.Seq)
+	for n := range g.rebased {
+		n.intro, n.staged, n.full = n.staged, 0, n.base.hasContent
 	}
-	finished := slices.Clone(g.finished)
+	clear(g.rebased)
+	g.finished = finished
 	g.mu.Unlock()
 
 	// The caller of a failed sync tries again with a new record, or never, if the
@@ -460,7 +490,7 @@ func (g *Ingest) saveDone() error {
 	if err := g.noteWAL(g.cfg.WAL.Sync(g.ctx)); err != nil {
 		return err
 	}
-	if err := g.cfg.WAL.Release(finished...); err != nil {
+	if err := g.cfg.WAL.Release(slices.Collect(maps.Keys(gone))...); err != nil {
 		// They count as released all the same, and the done record says so too.
 		g.cfg.Logger.Warn("ingest: release records", "err", err)
 	}
@@ -470,6 +500,9 @@ func (g *Ingest) saveDone() error {
 		if _, ok := gone[c.seq]; ok {
 			delete(g.creates, ino)
 		}
+	}
+	if g.pressure && g.hasRoom(0) {
+		g.pressure = false // who still waits for more says so again
 	}
 	g.progress()
 	g.mu.Unlock()

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -14,12 +13,12 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
-
-var update = flag.Bool("update", false, "write the golden file")
 
 type sample struct {
 	name   string
+	h      wal.Header
 	b      []byte
 	want   any
 	decode func([]byte) (any, error)
@@ -44,7 +43,7 @@ func samples(t testing.TB) []sample {
 	attr := attrRec{id: 300, mode: &mode, mtime: &mtime}
 	rename := renameRec{id: 300, from: metalog.Place{Parent: 4, Name: "l"}, parent: 2, name: "m", parentName: "docs", replaced: 77}
 	remove := removeRec{id: 300, from: metalog.Place{Parent: 2, Name: "m"}}
-	intent := intentRec{id: metalog.TxnID{Stream: id, N: 12}, covers: []uint64{3, 9, 200}, ops: []metalog.Op{
+	intent := intentRec{id: metalog.TxnID{Stream: id, N: 12}, credit: 1234567890123, covers: []uint64{3, 9, 200}, ops: []metalog.Op{
 		&metalog.Create{Inode: metalog.Inode{Ino: 300, Parent: 1, Name: "f", Type: metalog.TypeFile, Mode: 0o600, Mtime: 4, Ver: 8, Content: c}, ParentName: "top"},
 		&metalog.Write{Ino: 300, Base: 8, Ver: 9, Mtime: 5, Content: c, Parent: 1, Name: "f", ParentName: "top", Mode: 0o600},
 		&metalog.SetAttr{Ino: 300, Seen: 9, Mode: &mode},
@@ -53,47 +52,55 @@ func samples(t testing.TB) []sample {
 		&metalog.Remove{Ino: 300, Seen: 9},
 		&metalog.AddPack{Pack: p, Size: 1000, Kind: pack.KindData},
 	}}
-	done := doneRec{live: []uint64{1, 2, 500}, moved: []movedIno{{300, 301}}, bases: []info{n, bare}}
+	done := doneRec{credit: 1234567890123, live: []uint64{1, 2, 500}, moved: []movedIno{{300, 301}}}
 	enc := func(b []byte, err error) []byte { check(t, err); return b }
 	return []sample{
-		{"stream", encodeStream(id), id, dec(decodeStream)},
-		{"base", enc(encodeBase(&n)), n, dec(decodeBase)},
-		{"create", create.encode(), create, dec(decodeCreate)},
-		{"setattr", attr.encode(), attr, dec(decodeAttr)},
-		{"rename", rename.encode(), rename, dec(decodeRename)},
-		{"remove", remove.encode(), remove, dec(decodeRemove)},
-		{"intent", enc(intent.encode()), intent, dec(decodeIntent)},
-		{"done", enc(done.encode()), done, dec(decodeDone)},
+		{"stream", wal.Header{Type: recStream}, encodeStream(id), id, dec(decodeStream)},
+		{"base", recHeader(recBase, 77, 0), enc(encodeBase(&n)), n, dec(decodeBase)},
+		{"base-without-content", recHeader(recBase, 6, 0), enc(encodeBase(&bare)), bare, dec(decodeBase)},
+		{"data", dataHeader(recData, 77, 123, 4096), []byte("\x01some bytes"), nil, nil},
+		{"truncate", dataHeader(recTruncate, 77, -5, 1<<40), []byte{recVersion}, nil, nil},
+		{"create", recHeader(recCreate, 300, 0), create.encode(), create, dec(decodeCreate)},
+		{"setattr", recHeader(recAttr, 300, 0), attr.encode(), attr, dec(decodeAttr)},
+		{"rename", recHeader(recRename, 300, 77), rename.encode(), rename, dec(decodeRename)},
+		{"remove", recHeader(recRemove, 300, 0), remove.encode(), remove, dec(decodeRemove)},
+		{"intent", wal.Header{Type: recIntent}, enc(intent.encode()), intent, dec(decodeIntent)},
+		{"done", wal.Header{Type: recDone}, done.encode(), done, dec(decodeDone)},
+		{"next", recHeader(recNext, 77, 0), enc(encodeBase(&n)), n, dec(decodeBase)},
 	}
 }
 
 // TestGolden pins the format of the WAL payloads: a new build must read what an
-// old one left there. To change it, raise recVersion and keep the old decoder.
+// old one left there. The file is made by testdata/records_v1.py, which knows only
+// the package doc.
 func TestGolden(t *testing.T) {
-	var out strings.Builder
-	h := dataHeader(recData, 77, 123, 4096)
-	fmt.Fprintf(&out, "data header type %d file %x offset %d\n", h.Type, h.File, h.Offset)
-	if id, mtime := parseDataHeader(h); id != 77 || mtime != 123 {
-		t.Fatal(id, mtime)
+	file, err := os.ReadFile("testdata/records_v1.golden")
+	check(t, err)
+	lines := strings.Split(strings.TrimSpace(string(file)), "\n")
+	all := samples(t)
+	if len(lines) != len(all) {
+		t.Fatalf("%d lines for %d records", len(lines), len(all))
 	}
-	fmt.Fprintln(&out, "types", recStream, recBase, recData, recTruncate, recCreate, recAttr, recRename, recRemove, recIntent, recDone)
-	for _, s := range samples(t) {
-		fmt.Fprintf(&out, "%s %s\n", s.name, hex.EncodeToString(s.b))
-		got, err := s.decode(s.b)
+	for i, s := range all {
+		got := fmt.Sprintf("%s %d %x %d %x", s.name, s.h.Type, s.h.File, s.h.Offset, s.b)
+		if got != lines[i] {
+			t.Errorf("encoded:\n%s\nwant:\n%s", got, lines[i])
+		}
+		f := strings.Fields(lines[i])
+		b, err := hex.DecodeString(f[4])
 		check(t, err)
-		if !reflect.DeepEqual(got, s.want) {
-			t.Errorf("%s: got  %+v\nwant %+v", s.name, got, s.want)
+		if s.decode == nil {
+			check(t, dataVersion(b))
+			continue
+		}
+		v, err := s.decode(b)
+		check(t, err)
+		if !reflect.DeepEqual(v, s.want) {
+			t.Errorf("%s: got  %+v\nwant %+v", s.name, v, s.want)
 		}
 	}
-	const file = "testdata/records-v1.golden"
-	if *update {
-		check(t, os.MkdirAll("testdata", 0o755))
-		check(t, os.WriteFile(file, []byte(out.String()), 0o644))
-	}
-	want, err := os.ReadFile(file)
-	check(t, err)
-	if out.String() != string(want) {
-		t.Fatalf("the format changed:\n%s", out.String())
+	if id, mtime := parseDataHeader(dataHeader(recTruncate, 77, -5, 1)); id != 77 || mtime != -5 {
+		t.Error(id, mtime)
 	}
 }
 
@@ -102,6 +109,9 @@ func TestGolden(t *testing.T) {
 func TestDecodeDamaged(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))
 	for _, s := range samples(t) {
+		if s.decode == nil {
+			continue
+		}
 		for n := range s.b {
 			if _, err := s.decode(s.b[:n]); !errors.Is(err, errRecord) {
 				t.Errorf("%s cut to %d bytes: %v", s.name, n, err)

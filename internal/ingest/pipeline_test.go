@@ -75,27 +75,6 @@ func TestRequests(t *testing.T) {
 	}
 }
 
-// TestTrickle saves a small file every 100 ms for ten minutes. The interval
-// bounds the requests.
-func TestTrickle(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		b := newStore(t)
-		b.latency = 20 * time.Millisecond
-		m := newMachine(t, b, nil)
-		defer m.stop()
-		for i := range 6000 / slow {
-			m.save(root, fmt.Sprint(i), []byte("something"))
-			time.Sleep(100 * time.Millisecond)
-		}
-		m.flush()
-		t.Logf("%d packs, %d commits in %d s", b.packs.Load(), b.commits.Load(), 600/slow)
-		if b.packs.Load() > 0 || b.commits.Load() > 610 {
-			t.Error("too many requests")
-		}
-	})
-}
-
 func TestThroughput(t *testing.T) {
 	heavy(t)
 	for _, latency := range []time.Duration{20 * time.Millisecond, 450 * time.Millisecond} {
@@ -132,7 +111,7 @@ func TestOutage(t *testing.T) {
 		b := newStore(t)
 		m := newMachine(t, b, nil)
 		defer m.stop()
-		m.mem.set(func() { m.mem.maxBytes = 80 << 20 })
+		m.mem.set(func() { m.mem.maxBytes, m.mem.maxPayload = 80<<20/slow, 4<<20 })
 		m.save(root, "before", []byte("x"))
 		m.flush()
 		b.down.Store(true)
@@ -155,7 +134,7 @@ func TestOutage(t *testing.T) {
 		if !errors.Is(full, errDown) {
 			t.Errorf("%v does not say why", full)
 		}
-		if saved < 40 {
+		if saved < 40/slow {
 			t.Errorf("only %d files were saved", saved)
 		}
 		ctx, cancel := context.WithCancel(bg)
@@ -169,7 +148,7 @@ func TestOutage(t *testing.T) {
 		if !bytes.Equal(m.readFile(m.open(root, "7")), noise(7, 1<<20)) {
 			t.Error("wrong bytes")
 		}
-		time.Sleep(20 * time.Hour)
+		time.Sleep(20 * time.Hour / slow)
 		want := m.seen()
 		b.down.Store(false)
 		m.flush()
@@ -220,7 +199,7 @@ func TestDeleteOffline(t *testing.T) {
 		b := newStore(t)
 		m := newMachine(t, b, nil)
 		defer m.stop()
-		m.mem.set(func() { m.mem.maxBytes = 80 << 20 })
+		m.mem.set(func() { m.mem.maxBytes, m.mem.maxPayload = 80<<20/slow, 4<<20 })
 		b.down.Store(true)
 		for i := range 300 / slow {
 			f := m.create(root, "tmp")

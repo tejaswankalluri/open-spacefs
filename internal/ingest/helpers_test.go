@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
@@ -151,6 +152,9 @@ func newMemWAL() *memWAL {
 
 func (w *memWAL) Append(ctx context.Context, h wal.Header, parts ...[]byte) (wal.Location, error) {
 	data := bytes.Join(parts, nil)
+	if int64(len(data)) > w.MaxPayload() {
+		return wal.Location{}, wal.ErrTooLarge
+	}
 	n := int64(len(data)) + 80
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -264,7 +268,11 @@ func (w *memWAL) Release(seqs ...uint64) error {
 }
 
 func (w *memWAL) Compact(ctx context.Context, _ float64) (int64, error) { return 0, ctx.Err() }
-func (w *memWAL) MaxPayload() int64                                     { return w.maxPayload }
+func (w *memWAL) MaxPayload() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.maxPayload
+}
 
 func (w *memWAL) Stats() wal.Stats {
 	w.mu.Lock()
@@ -359,7 +367,7 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 				seen = o.Seen
 			}
 		}
-		if by, ok := l.made[seen]; ok && seen != 0 {
+		if by, ok := l.made[seen]; ok && seen != 0 && !l.known(by) {
 			l.m.t.Errorf("%s says that the log has shown a content, but %s has no outcome yet", r.ID, by)
 		}
 		if p, ok := op.(*metalog.AddPack); ok {
@@ -372,7 +380,21 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 		l.m.t.Errorf("%s is submitted again without Resubmit", r.ID)
 	}
 	l.sent[r.ID] = true
+	if l.m.onSubmit != nil {
+		l.m.onSubmit(&r)
+	}
 	return l.Log.Submit(r)
+}
+
+// known reports whether the outcome of id is stored.
+func (l *checkedLog) known(id metalog.TxnID) bool {
+	w := l.m.mem
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.finished(w.intents[id])
 }
 
 func (l *checkedLog) Settled(stream metalog.ID, n uint64) {
@@ -408,6 +430,7 @@ type netStore struct {
 	packBytes, logBytes, packPuts atomic.Int64
 	inFlight, mostInFlight        atomic.Int64
 	onPut                         func(key string)
+	nsdb                          bool // machines keep their State in the real one
 
 	late_ sync.WaitGroup
 }
@@ -419,7 +442,9 @@ func newStore(t testing.TB) *netStore {
 	m := store.NewMemory()
 	_, err := metalog.CreateRoot(bg, m, space)
 	check(t, err)
-	return &netStore{Backend: m}
+	s := &netStore{Backend: m}
+	t.Cleanup(s.late_.Wait) // a goroutine that is left would hide why a test failed
+	return s
 }
 
 func (s *netStore) travel(ctx context.Context, n int64) error {
@@ -547,7 +572,8 @@ func (s gatedStore) PutIfAbsent(ctx context.Context, key string, body []byte) (t
 
 // testState is a State that also knows all inodes and chunks, as nsdb does.
 type testState struct {
-	*metalog.MemState
+	metalog.State
+	db     *nsdb.DB // is the State, or nil
 	mu     sync.Mutex
 	inodes map[uint64]bool
 	chunks map[pack.Hash][]pack.Ref
@@ -557,13 +583,21 @@ type testState struct {
 }
 
 func newState() *testState {
-	return &testState{MemState: metalog.NewMemState(), inodes: map[uint64]bool{root: true}, chunks: map[pack.Hash][]pack.Ref{}}
+	return &testState{State: metalog.NewMemState(), inodes: map[uint64]bool{root: true}, chunks: map[pack.Hash][]pack.Ref{}}
 }
 
-func (s *testState) clone() *testState {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return &testState{MemState: s.MemState.Clone(), inodes: maps.Clone(s.inodes), chunks: maps.Clone(s.chunks)}
+// newState returns an empty State for a machine.
+func (b *netStore) newState(t testing.TB) *testState {
+	t.Helper()
+	s := newState()
+	if b.nsdb {
+		var err error
+		s.db, err = nsdb.Open(t.TempDir())
+		check(t, err)
+		t.Cleanup(func() { check(t, s.db.Close()) })
+		s.State = s.db
+	}
+	return s
 }
 
 func (s *testState) View(ctx context.Context, fn func(metalog.View) error) error {
@@ -573,7 +607,7 @@ func (s *testState) View(ctx context.Context, fn func(metalog.View) error) error
 	if err != nil {
 		return err
 	}
-	return s.MemState.View(ctx, fn)
+	return s.State.View(ctx, fn)
 }
 
 func (s *testState) Apply(ctx context.Context, seg *metalog.Segment) error {
@@ -606,7 +640,7 @@ func (s *testState) Apply(ctx context.Context, seg *metalog.Segment) error {
 		}
 	}
 	s.mu.Unlock()
-	return s.MemState.Apply(ctx, seg)
+	return s.State.Apply(ctx, seg)
 }
 
 // all returns the numbers of all inodes there ever were.
@@ -616,7 +650,10 @@ func (s *testState) all() []uint64 {
 	return slices.Sorted(maps.Keys(s.inodes))
 }
 
-func (s *testState) AddChunks(_ context.Context, refs []pack.Ref) error {
+func (s *testState) AddChunks(ctx context.Context, refs []pack.Ref) error {
+	if s.db != nil {
+		return s.db.AddChunks(ctx, refs)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ref := range refs {
@@ -626,6 +663,9 @@ func (s *testState) AddChunks(_ context.Context, refs []pack.Ref) error {
 }
 
 func (s *testState) FindChunks(ctx context.Context, hashes []pack.Hash) (map[pack.Hash]pack.Ref, error) {
+	if s.db != nil {
+		return s.db.FindChunks(ctx, hashes)
+	}
 	out := map[pack.Hash]pack.Ref{}
 	err := s.View(ctx, func(v metalog.View) error {
 		s.mu.Lock()
@@ -685,6 +725,8 @@ type machine struct {
 	reader *chunkReader
 	tune   func(*Config)
 	host   string
+	// onSubmit may change what the log gets, or let time pass.
+	onSubmit func(*metalog.Request)
 
 	mu     sync.Mutex
 	events []Event
@@ -696,7 +738,7 @@ func (s *testState) set(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
 func newMachine(t testing.TB, b *netStore, tune func(*Config)) *machine {
 	t.Helper()
 	w := newMemWAL()
-	m := &machine{t: t, b: b, wal: w, mem: w, st: newState(), tune: tune, host: "me"}
+	m := &machine{t: t, b: b, wal: w, mem: w, st: b.newState(t), tune: tune, host: "me"}
 	check(t, m.start(&gate{}))
 	return m
 }
@@ -712,12 +754,14 @@ func quiet() *slog.Logger {
 func (m *machine) start(g *gate) error {
 	m.gate = g
 	b := gatedStore{m.b, g}
+	down := m.b.down.Swap(false) // the metadata log cannot be opened without a network
 	l, err := metalog.Open(bg, metalog.Config{Backend: b, Space: space, Host: m.host, State: m.st})
-	if err != nil {
-		return err
+	if err == nil {
+		m.log = l
+		err = l.CatchUp(bg)
 	}
-	m.log = l
-	if err := l.CatchUp(bg); err != nil {
+	m.b.down.Store(down)
+	if err != nil {
 		return err
 	}
 	m.reader = &chunkReader{b: m.b.Backend, st: m.st}
@@ -726,9 +770,9 @@ func (m *machine) start(g *gate) error {
 		if r.Type == recIntent { // whatever is known of them
 			b, err := m.wal.Read(r.Location)
 			check(m.t, err)
-			i, err := decodeIntent(b)
-			check(m.t, err)
-			checked.sent[i.id] = true
+			if i, err := decodeIntent(b); err == nil { // see TestUnreadable
+				checked.sent[i.id] = true
+			}
 		}
 	}
 	cfg := Config{

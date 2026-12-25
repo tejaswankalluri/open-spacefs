@@ -142,8 +142,8 @@ func TestCreateAgain(t *testing.T) {
 }
 
 // TestInoIndex tries to store a second transaction that creates an inode. The WAL
-// must refuse it as long as it has the first, also after a restart, and Open must
-// refuse a WAL that has both.
+// must refuse it as long as it has the first, also after a restart. If a WAL has
+// both all the same, only the first is submitted.
 func TestInoIndex(t *testing.T) {
 	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 		b.down.Store(true)
@@ -160,7 +160,7 @@ func TestInoIndex(t *testing.T) {
 		try := func() {
 			t.Helper()
 			m.in.mu.Lock()
-			err := m.in.intend(second(), new(int64))
+			err := m.in.intend(second(), new(demand))
 			m.in.mu.Unlock()
 			wantErr(t, err, errInoTwice)
 		}
@@ -201,7 +201,16 @@ func TestInoIndex(t *testing.T) {
 			_, err = m.mem.Append(bg, wal.Header{Type: recIntent}, data)
 			check(t, err)
 		}
-		wantErr(t, m.start(&gate{}), errInoTwice)
+		m.st.freeze.Lock()
+		check(t, m.start(&gate{}))
+		synctest.Wait()
+		if n := len(m.in.open); n != 0 { // it covers nothing, so not even the first
+			t.Errorf("%d transactions are open", n)
+		}
+		m.st.freeze.Unlock()
+		if e := m.takeEvents(); len(e) != 1 || !errors.Is(e[0].Err, errInoTwice) {
+			t.Errorf("%+v", e)
+		}
 	})
 }
 

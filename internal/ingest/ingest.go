@@ -20,7 +20,8 @@ type Ingest struct {
 	chunker *chunker.Chunker
 	data    *packer // of file content
 	meta    *packer // of the chunk lists of very long files
-	reserve int64   // bytes of the WAL that only the upload may use
+	most    int64   // bytes of the WAL that changes may use; the rest is for the upload
+	credit  credit
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -45,6 +46,7 @@ type Ingest struct {
 	names       map[uint64]map[string][]nameEdit
 	dirs        map[uint64]*dirUse
 	lastDirMove *step
+	left        map[*step][]metalog.Place // where files were before they were sent
 	// moved has the numbers of the caller that others do not know, callers is the
 	// opposite. Rare, so they are kept as long as the process lives.
 	moved, callers map[uint64]uint64
@@ -52,17 +54,20 @@ type Ingest struct {
 	// keeps two from publishing the same number, see intend.
 	creates map[uint64]createTxn
 
-	live     []uint64 // records that a restart needs, ascending
-	finished []uint64 // no longer needed, but not yet in a done record
-	intros   map[uint64]int
-	rebased  map[*node]struct{}
+	live     []uint64           // records that a restart needs, ascending
+	finished []uint64           // no longer needed, but not yet in a done record
+	rebased  map[*node]struct{} // whose base is newer than its record
 	lastDone uint64
+	opened   uint64 // the last record of earlier processes
 
 	stream  metalog.ID // zero until its first use
 	nextN   uint64
 	old     []oldStream
 	open    []*txn // submitted, or about to be, without an outcome
 	flushTo uint64 // upload everything up to this record now
+	// flushing counts the calls of Flush that wait.
+	flushing int
+	notices  []Event // to be sent by commitLoop
 
 	building int
 	rawBytes int64 // of small files that wait in memory for a commit
@@ -73,6 +78,7 @@ type Ingest struct {
 	haltErr error
 	resumed chan struct{}
 
+	replaying    bool
 	replayIntent uint64 // see step.intent; 0 except during Open
 
 	doneMu sync.Mutex // one done record at a time; taken before mu
@@ -86,6 +92,9 @@ type createTxn struct {
 type oldStream struct {
 	id  metalog.ID
 	seq uint64 // of its record
+	// next is the first transaction that a later process may submit again, although
+	// this one does not. It is lastN unless there are records it cannot read.
+	next uint64
 	// ended: the log knows that nothing of it is open, so the record can go.
 	ended bool
 }
@@ -97,14 +106,18 @@ func Open(cfg Config) (*Ingest, error) {
 		return nil, err
 	}
 	st := cfg.WAL.Stats()
+	if st.LiveBytes > st.MaxBytes || st.LiveRecords > st.MaxRecords {
+		return nil, fmt.Errorf("%w: it holds %d bytes in %d records, its limits are %d and %d", ErrSmallWAL, st.LiveBytes, st.LiveRecords, st.MaxBytes, st.MaxRecords)
+	}
 	if st.TornBytes > 0 {
 		cfg.Logger.Warn("write log: dropped an incomplete tail that was never synced", "bytes", st.TornBytes)
 	}
 	g := &Ingest{
-		cfg: cfg, chunker: mustChunker(), reserve: max(st.MaxBytes/8, 2*cfg.WAL.MaxPayload()),
-		plan: make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
+		cfg: cfg, chunker: mustChunker(), most: min(cfg.MaxBytes, st.MaxBytes-max(st.MaxBytes/8, 2*cfg.WAL.MaxPayload())),
+		credit: credit{size: cfg.Credit, every: cfg.CreditEvery},
+		plan:   make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
 		nodes: map[uint64]*node{}, names: map[uint64]map[string][]nameEdit{}, dirs: map[uint64]*dirUse{},
-		moved: map[uint64]uint64{}, callers: map[uint64]uint64{}, creates: map[uint64]createTxn{}, intros: map[uint64]int{}, rebased: map[*node]struct{}{}, nextN: 1,
+		moved: map[uint64]uint64{}, callers: map[uint64]uint64{}, creates: map[uint64]createTxn{}, rebased: map[*node]struct{}{}, left: map[*step][]metalog.Place{}, nextN: 1,
 	}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	g.data = newPacker(g, pack.KindData, cfg.Uploads+1)
@@ -112,6 +125,10 @@ func Open(cfg Config) (*Ingest, error) {
 	if err := g.replay(); err != nil {
 		g.cancel()
 		return nil, err
+	}
+	if !g.hasRoom(0) {
+		cfg.Logger.Warn("ingest: the write log holds more than it may, so everything is uploaded now and new changes wait", "bytes", st.UsedBytes, "limit", g.most)
+		g.pressure = true
 	}
 	g.wg.Go(g.planLoop)
 	g.wg.Go(g.commitLoop)
@@ -161,7 +178,13 @@ func (g *Ingest) Flush(ctx context.Context) error {
 		g.flushTo = max(g.flushTo, g.live[len(g.live)-1])
 	}
 	to := g.flushTo
+	g.flushing++
 	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.flushing--
+		g.mu.Unlock()
+	}()
 	for {
 		g.kick()
 		g.mu.Lock()
@@ -199,6 +222,11 @@ func (g *Ingest) blocked() int {
 			bad[s] = true // goes with its content
 		}
 		if s.state == stepParked || s.state != stepSettled && !s.before(func(d *step) bool { return !bad[d] }) {
+			bad[s] = true
+		}
+	}
+	for _, s := range g.steps {
+		if s.held != nil && bad[s.held] {
 			bad[s] = true
 		}
 	}
@@ -280,12 +308,12 @@ func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
 		}
 		g.mu.Lock()
 		err := errNoRoom
-		switch st := g.cfg.WAL.Stats(); {
+		switch {
 		case g.closed:
 			err = ErrClosed
 		case g.walErr != nil:
 			err = g.walErr
-		case st.UsedBytes+n+1024 <= st.MaxBytes-g.reserve && st.LiveRecords < st.MaxRecords-st.MaxRecords/8:
+		case g.hasRoom(n):
 			err = fn()
 		}
 		if !errors.Is(err, errNoRoom) {
@@ -317,6 +345,18 @@ func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
 			return ErrClosed
 		}
 	}
+}
+
+// hasRoom reports whether a change of n bytes may be saved now. g.mu is held.
+func (g *Ingest) hasRoom(n int64) bool {
+	st := g.cfg.WAL.Stats()
+	return st.UsedBytes+n+1024 <= g.most && st.LiveRecords < st.MaxRecords-st.MaxRecords/8 && g.pending < g.cfg.MaxPending
+}
+
+// nearlyFull reports whether changes will soon have to wait. g.mu is held.
+func (g *Ingest) nearlyFull() bool {
+	st := g.cfg.WAL.Stats()
+	return st.LiveBytes > g.most/4*3 || st.LiveRecords > st.MaxRecords/4*3 || g.pending > g.cfg.MaxPending/4*3
 }
 
 func (g *Ingest) full() error {
