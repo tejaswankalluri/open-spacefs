@@ -333,7 +333,47 @@ func (c *Cache) Put(h Hash, data []byte) error {
 // the joined error; the others are cached. Like Put it may wait for the disk
 // without limit, so a fill must not call it before returning its own chunk; do it
 // in a separate goroutine.
-func (c *Cache) PutBatch(chunks []Chunk) error {
+func (c *Cache) PutBatch(chunks []Chunk) error { return c.putBatch(chunks, c.insert) }
+
+// PutAhead is PutBatch for chunks that nobody has asked for. As long as there is free
+// space they take what they like. In a full cache they push out only chunks of their
+// own kind once they have a tenth of it (or 16 MiB if that is more), and all others
+// push them out first. A chunk that was read by the time its turn comes stays, as a
+// normal one. See TakesUnread for when nothing is stored.
+//
+// Which chunks are unread is not known after a restart. They are in probation then.
+func (c *Cache) PutAhead(chunks []Chunk) error { return c.putUnread(kindAhead, chunks) }
+
+// PutSaved is PutBatch for chunks that were written here and may be read later. They
+// have a share like that of PutAhead, so that a large upload does not empty the cache,
+// but within it they are not the first to go.
+func (c *Cache) PutSaved(chunks []Chunk) error { return c.putUnread(kindSaved, chunks) }
+
+func (c *Cache) putUnread(kind segKind, chunks []Chunk) error {
+	if !c.TakesUnread() {
+		return nil
+	}
+	return c.putBatch(chunks, func(good []Chunk) {
+		if c.disk != nil {
+			c.disk.putAs(kind, good)
+			return
+		}
+		for i := range good {
+			c.ram.putAs(&good[i].Hash, good[i].Data, true)
+		}
+	})
+}
+
+// TakesUnread reports whether the cache is large enough for chunks that nobody has
+// read, and its disk works.
+func (c *Cache) TakesUnread() bool {
+	if c.disk != nil {
+		return c.diskBytes >= minUnread && c.disk.retryAt.Load() <= time.Now().UnixNano()
+	}
+	return c.ramBytes >= minUnread
+}
+
+func (c *Cache) putBatch(chunks []Chunk, insert func([]Chunk)) error {
 	if c.closed.Load() {
 		return ErrClosed
 	}
@@ -346,7 +386,7 @@ func (c *Cache) PutBatch(chunks []Chunk) error {
 		}
 		good = append(good, ch)
 	}
-	c.insert(good)
+	insert(good)
 	return errors.Join(errs...)
 }
 
