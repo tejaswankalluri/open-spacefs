@@ -420,6 +420,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
   hides rows from a lookup, and one in a small index makes a partly loaded database look
   complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+- [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
+  be minutes old and deletes without checking again (`pipeline/recover.go`,
+  `deleteOrphans`), so mounting on one machine while another saves can delete the new
+  file's blocks. Found in the T6-14 review; the same is possible in the GC of a running
+  client (`refs.go`). *Fix before the next release if v1/v2 stays in use.*
 - [ ] T6-D5 Write log salvage tool. **Before T6-16 makes v3 the default.** One damaged old
   record stops Open; give the owner a way to save every readable record and carry on.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
