@@ -526,10 +526,10 @@ func (s *Session) ReadAt(p []byte, off int64) (int, error) {
 			}
 			copy(p[total:], data[bo:bo+span])
 		case cur >= s.baseSize:
-			// Extension hole: never committed, never written → zeros.
-			for i := int64(0); i < span; i++ {
-				p[int64(total)+i] = 0
-			}
+			// Extension hole: never committed, never written → zeros. The next
+			// block may have bytes.
+			span = min(span, s.blockSize-bo)
+			clear(p[total : total+int(span)])
 		default:
 			return total, fmt.Errorf("pipeline: block %d: %w", idx, ErrNotStaged)
 		}
