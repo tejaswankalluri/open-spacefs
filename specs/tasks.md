@@ -546,6 +546,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews (N15 to N21). After T6-09; check
   first what its last commits have closed. `spread` and `Adopt` get slow with the square of the
   number of files (N18), which matters for tens of thousands of files, so this one comes first.
+  After a restart, new folders wait one commit per level, and after about 20 levels each one
+  costs 10 s: 10,000 files in 40 levels took 3.5 minutes (simulated, 8 s with a Flush).
   Then: a type 12 mark keeps Flush failing and no command drops it (N20); a folder that is
   behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
   Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
