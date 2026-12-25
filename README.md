@@ -78,7 +78,7 @@ Your files stay in the bucket. To delete them too, delete the folder `spaces/NAM
 This storage format is new. **Keep a copy of your files elsewhere.**
 
 - It needs Linux. Macs cannot open such a drive.
-- Files that you delete still take up space in the bucket.
+- Files that you delete still take up space in the bucket, and so do the earlier versions of files that you change. `ospacefs cleanup NAME` shows how much that is. It cannot delete it yet.
 - Files of old drives cannot be moved automatically. Mount both drives and copy them.
 - Hard links do not work: programs that make one get "Operation not permitted". `npm install` works all the same.
 - It is tested on Linux with kernel 7.0. On older ones, `sync` may miss what a program has just written through a memory map.
@@ -122,6 +122,7 @@ Commands:
   status           Mounted spaces and cache stats
   create           Make a drive of the new format
   sync             Wait until everything is uploaded
+  cleanup          Show what a drive takes in the bucket, and what of it is left over
   forget           Remove what this computer knows about a drive
   cache stats      Show cache stats for mounted spaces
   cache clear      Clear on-disk cache (space must be unmounted)

@@ -464,3 +464,21 @@ func TestVersion(t *testing.T) {
 		}
 	}
 }
+
+// A look at the bucket, while the drive is mounted and also without that.
+func TestCleanup(t *testing.T) {
+	needFUSE(t)
+	c := newComputer(t)
+	c.configure()
+	c.run(0, []string{"create", "photos"})
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	must(t, os.WriteFile(filepath.Join(c.mnt, "a"), bytes.Repeat([]byte("0123456789abcdef"), 5000), 0o600))
+	c.run(0, []string{"sync", "photos"})
+	before := c.b.Keys("")
+	c.run(0, []string{"cleanup", "photos"}, "photos takes ", "used by files", "does not delete anything from the bucket yet")
+	c.run(0, []string{"unmount", "photos"})
+	c.run(0, []string{"--json", "cleanup", "photos"}, `"deletes": false`)
+	if after := c.b.Keys(""); !slices.Equal(before, after) {
+		t.Errorf("the bucket has %v, and before %v", after, before)
+	}
+}
