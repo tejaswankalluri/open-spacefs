@@ -232,10 +232,17 @@ func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor u
 		return err
 	}
 	r, err := OpenReader(ctx, t.Store, root, 0)
-	if err != nil {
-		return err
+	if err == nil {
+		err = r.Verify(ctx)
 	}
-	if err := r.Verify(ctx); err != nil {
+	if errors.Is(err, ErrGone) {
+		// If the machine slept, there is a new one by now, and the packs of this one are
+		// deleted. That is no damage.
+		if now, rerr := metalog.LoadRoot(ctx, t.Store.Backend, t.Store.Space); rerr == nil && !sameCheckpoint(now, root) {
+			return fmt.Errorf("%w while the checkpoint was read: %v", metalog.ErrRootChanged, err)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("checkpoint %d must not replace the log: %w", root.Checkpoint.Seq, err)
 	}
 	// That may have taken long, and the wait begins now.

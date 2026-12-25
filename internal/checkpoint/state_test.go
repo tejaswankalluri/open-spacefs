@@ -678,6 +678,18 @@ func (l *lacking) ListAfter(ctx context.Context, prefix, after string, n int) ([
 	return slices.DeleteFunc(objs, func(x store.ObjectInfo) bool { return x.Key >= l.from && x.Key < l.to }), err
 }
 
+// TestPackOfCheckpointGone: a pack of the present checkpoint is missing. That is damage,
+// and the log stays.
+func TestPackOfCheckpointGone(t *testing.T) {
+	w := memWorld(t, 36)
+	root := loadRoot(t, w.b)
+	check(t, w.b.Delete(ctx, pack.Key(testSpace, root.Checkpoint.Root.Pack)))
+	tr := &Truncator{Store: Store{w.b, testSpace}, Delete: true, Clock: serverClock(t, w.b)}
+	if _, err := tr.Run(ctx); !errors.Is(err, ErrGone) || errors.Is(err, metalog.ErrRootChanged) || loadRoot(t, w.b).LogFloor != root.LogFloor {
+		t.Errorf("%v, floor %d", err, loadRoot(t, w.b).LogFloor)
+	}
+}
+
 // TestNothingCanBeDeleted: then it soon gives up, and the floor stays.
 func TestNothingCanBeDeleted(t *testing.T) {
 	w := memWorld(t, 35)
