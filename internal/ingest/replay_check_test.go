@@ -51,7 +51,8 @@ import (
 //     read. As long as the State had it, that record did not matter. Now Open cannot
 //     tell that it ever landed, so what was put into it since is set aside with it, and
 //     its commits do not count. That is the safe way: it is uploaded, at worst twice,
-//     when the record can be read (gone folder).
+//     when the record can be read. A commit that is sound counts as unreadable then, so
+//     files that have nothing to do with the folder can land twice too (gone folder).
 //   - A file is gone in the log, and older content of it has to be sent again, as nobody
 //     knows whether it was there before. That brings the file back. Until then it does
 //     not show here, but after a restart it does (dead).

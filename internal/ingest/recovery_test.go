@@ -365,21 +365,25 @@ func TestBroughtBack(t *testing.T) {
 			}
 			m.in.mu.Lock()
 			n := m.in.nodes[ino]
-			var create, write *txn
+			var both *txn
 			for _, x := range m.in.open {
-				if isCreate(x.ops[len(x.ops)-1]) {
-					create = x
-				} else if len(x.steps) > 0 {
-					write = x
+				if len(x.steps) == 2 && len(x.ops) == 2 && isCreate(x.ops[0]) {
+					both = x
 				}
 			}
-			lost := *create
+			if both == nil {
+				m.in.mu.Unlock()
+				t.Fatal("no transaction with the creation and the content")
+			}
+			// They go into one transaction, so this only happens if that ever changes.
+			lost, there := *both, *both
+			lost.steps, lost.ops = both.steps[:1:1], both.ops[:1:1]
+			there.steps, there.ops = both.steps[1:], both.ops[1:]
 			lost.err, lost.shows = metalog.ErrTxnSettled, make([]bool, len(lost.ops))
 			m.in.outcome(&lost)
 			if n.base.logIno == ino {
 				t.Error("the number is used again")
 			}
-			there := *write
 			to := ino
 			if elsewhere {
 				to = 77
@@ -1069,58 +1073,76 @@ func TestStagedBase(t *testing.T) {
 }
 
 // TestLateThenSent: a new file with a change of the mode is set aside for a while,
-// then sent. It lands, but not its content, as a pack is not in use any more. The
-// next commit has the content and the mode, and the process dies. By now the inode is
-// in the log. The commit must be sent again as it is, although the mode is late.
+// then sent. It is refused, as a pack is not in use any more. The next commit has the
+// file, its content and the mode, and the process dies. Or the file has landed alone
+// before (solo), and the commit has the other two. It must be sent again as it is,
+// although the mode is late.
 func TestLateThenSent(t *testing.T) {
-	bubble(t, func(c *Config) { c.InlineBytes = 1 }, func(t *testing.T, b *netStore, m *machine) {
-		data := noise(1, 100<<10)
-		m.save(root, "first", data)
-		m.flush()
-		b.down.Store(true)
-		ino := m.save(root, "f", data) // the chunks are there
-		mode := uint32(0o600)
-		check(t, m.in.SetAttr(bg, ino, &mode, nil))
-		m.crash()
-		undo := spoil(t, m, ofType(recCreate))
-		check(t, m.start(&gate{}))
-		m.crash()
-		undo()
-		m.takeEvents() // that it is set aside
-		b.down.Store(false)
-		o := newOther(t, b)
-		ids := map[pack.ID]bool{}
-		for _, refs := range m.st.chunks {
-			for _, ref := range refs {
-				ids[ref.Pack] = true
+	for _, solo := range []bool{false, true} {
+		bubble(t, func(c *Config) { c.InlineBytes = 1 }, func(t *testing.T, b *netStore, m *machine) {
+			data := noise(1, 100<<10)
+			m.save(root, "first", data)
+			m.flush()
+			b.down.Store(true)
+			ino := m.save(root, "f", data) // the chunks are there
+			mode := uint32(0o600)
+			check(t, m.in.SetAttr(bg, ino, &mode, nil))
+			m.crash()
+			undo := spoil(t, m, ofType(recCreate))
+			check(t, m.start(&gate{}))
+			m.crash()
+			undo()
+			m.takeEvents() // that it is set aside
+			b.down.Store(false)
+			o := newOther(t, b)
+			ids := map[pack.ID]bool{}
+			for _, refs := range m.st.chunks {
+				for _, ref := range refs {
+					ids[ref.Pack] = true
+				}
 			}
-		}
-		for id := range ids {
-			o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
-		}
-		check(t, o.log.Close(bg))
-		m.behind = true
-		check(t, m.start(&gate{}))
-		b.latency = time.Second
-		for sent, start := false, time.Now(); !sent; time.Sleep(time.Millisecond) {
-			if time.Since(start) > time.Hour {
-				t.Fatal("no such commit")
+			for id := range ids {
+				o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
 			}
+			check(t, o.log.Close(bg))
+			m.behind = true
+			b.down.Store(true)
+			check(t, m.start(&gate{}))
 			m.in.mu.Lock()
-			for _, x := range m.in.open {
-				sent = sent || len(x.steps) == 2 && x.steps[0].kind == stepWrite && !x.steps[0].node.created()
+			for _, n := range m.in.nodes {
+				n.solo = solo
 			}
 			m.in.mu.Unlock()
-		}
-		m.crash()
-		m.behind = false
-		check(t, m.start(&gate{}))
-		m.flush()
-		m.noEvents()
-		if have := logTree(t, b)["f"]; have != describe(metalog.TypeFile, mode, data, "") {
-			t.Errorf("the log has %s", have)
-		}
-	})
+			b.latency = time.Second
+			b.down.Store(false)
+			for sent, start := false, time.Now(); !sent; time.Sleep(time.Millisecond) {
+				if time.Since(start) > time.Hour {
+					t.Fatal("no such commit")
+				}
+				m.in.mu.Lock()
+				for _, x := range m.in.open {
+					if len(x.steps) == 0 { // only a pack
+						continue
+					}
+					s := x.steps[0]
+					if solo {
+						sent = sent || len(x.steps) == 2 && s.kind == stepWrite && !s.node.created()
+					} else {
+						sent = sent || len(x.steps) == 3 && s.kind == stepCreate && s.tries == 1
+					}
+				}
+				m.in.mu.Unlock()
+			}
+			m.crash()
+			m.behind = false
+			check(t, m.start(&gate{}))
+			m.flush()
+			m.noEvents()
+			if have := logTree(t, b)["f"]; have != describe(metalog.TypeFile, mode, data, "") {
+				t.Errorf("the log has %s", have)
+			}
+		})
+	}
 }
 
 // TestLateName: something new under the name c is set aside. The user, who does not

@@ -111,6 +111,7 @@ type Ingest struct {
 
 	doneMu sync.Mutex // one done record at a time; taken before mu
 
+	circle  bool          // see checkCircle
 	numbers atomic.Uint64 // see Numbers; changed with mu held
 }
 

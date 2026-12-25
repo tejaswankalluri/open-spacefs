@@ -18,7 +18,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
-var large = flag.Bool("large", false, "run the file of 1 GiB in full size")
+var large = flag.Bool("large", false, "run the load tests in full size, one of them with a file of 1 GiB")
 
 // load saves files of the given size and returns how long it took until all were
 // in the log.
@@ -79,7 +79,7 @@ func TestThroughput(t *testing.T) {
 	heavy(t)
 	for _, latency := range []time.Duration{20 * time.Millisecond, 450 * time.Millisecond} {
 		for _, rate := range []float64{50 << 20, 0} {
-			for _, c := range []struct{ files, size int }{{5000 / slow, 5 << 10}, {1, 48 << 20 / slow}} {
+			for _, c := range []struct{ files, size int }{{5000 / scale(), 5 << 10}, {1, 48 << 20 / scale()}} {
 				t.Run(fmt.Sprintf("%v/%.0f/%dx%d", latency, rate, c.files, c.size), func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						b := newStore(t)
@@ -111,7 +111,7 @@ func TestOutage(t *testing.T) {
 		b := newStore(t)
 		m := newMachine(t, b, nil)
 		defer m.stop()
-		m.mem.set(func() { m.mem.maxBytes, m.mem.maxPayload = 80<<20/slow, 4<<20 })
+		m.mem.set(func() { m.mem.maxBytes, m.mem.maxPayload = 80<<20/int64(scale()), 4<<20 })
 		m.save(root, "before", []byte("x"))
 		m.flush()
 		b.down.Store(true)
@@ -134,7 +134,7 @@ func TestOutage(t *testing.T) {
 		if !errors.Is(full, errDown) {
 			t.Errorf("%v does not say why", full)
 		}
-		if saved < 40/slow {
+		if saved < 40/scale() {
 			t.Errorf("only %d files were saved", saved)
 		}
 		ctx, cancel := context.WithCancel(bg)
@@ -148,7 +148,7 @@ func TestOutage(t *testing.T) {
 		if !bytes.Equal(m.readFile(m.open(root, "7")), noise(7, 1<<20)) {
 			t.Error("wrong bytes")
 		}
-		time.Sleep(20 * time.Hour / slow)
+		time.Sleep(20 * time.Hour / time.Duration(scale()))
 		want := m.seen()
 		b.down.Store(false)
 		m.flush()
@@ -199,9 +199,9 @@ func TestDeleteOffline(t *testing.T) {
 		b := newStore(t)
 		m := newMachine(t, b, nil)
 		defer m.stop()
-		m.mem.set(func() { m.mem.maxBytes, m.mem.maxPayload = 80<<20/slow, 4<<20 })
+		m.mem.set(func() { m.mem.maxBytes, m.mem.maxPayload = 80<<20/int64(scale()), 4<<20 })
 		b.down.Store(true)
-		for i := range 300 / slow {
+		for i := range 300 / scale() {
 			f := m.create(root, "tmp")
 			m.write(f, 0, noise(uint64(i), 1<<20))
 			check(t, m.in.Remove(bg, root, "tmp", false))
@@ -228,9 +228,9 @@ func TestPressure(t *testing.T) {
 		b.latency, b.rate = 50*time.Millisecond, 100<<20
 		m := newMachine(t, b, func(c *Config) { c.FlushBytes = 1 << 40; c.MaxAge = time.Hour })
 		defer m.stop()
-		m.mem.set(func() { m.mem.maxBytes = 72 << 20 / min(slow, 2) })
+		m.mem.set(func() { m.mem.maxBytes = 72 << 20 / int64(min(scale(), 2)) })
 		f := m.create(root, "f")
-		const size = 120 / slow
+		size := 120 / scale()
 		for i := range size {
 			m.write(f, int64(i)<<20, noise(uint64(i), 1<<20))
 		}
@@ -242,7 +242,7 @@ func TestPressure(t *testing.T) {
 				t.Fatal("wrong bytes")
 			}
 		}
-		if sent := b.packBytes.Load(); sent > size<<20*5/4 {
+		if sent := b.packBytes.Load(); sent > int64(size)<<20*5/4 {
 			t.Errorf("sent %d MiB for %d", sent>>20, size)
 		}
 	})
@@ -412,7 +412,7 @@ func TestBounds(t *testing.T) {
 		before := runtime.NumGoroutine()
 		var most uint64
 		goroutines := 0
-		for i := range 40 / slow {
+		for i := range 40 / scale() {
 			f := m.create(root, fmt.Sprint(i))
 			for j := range 8 {
 				m.write(f, int64(j)<<20, noise(uint64(i*8+j), 1<<20))

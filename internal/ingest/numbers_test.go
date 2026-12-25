@@ -644,9 +644,6 @@ func TestNumbers(t *testing.T) {
 				time.Sleep(time.Minute)
 				same(ctx, ErrNumbers)
 				ctx = WithNumbers(bg, m.in.Numbers())
-				if _, err := m.in.Lookup(ctx, m.now(d), "f"); err != nil {
-					put(m.now(d), "f")
-				}
 				check(t, call(ctx, m.now(d), m.now(f)))
 			})
 		})

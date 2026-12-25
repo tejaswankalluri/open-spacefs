@@ -21,6 +21,8 @@ const (
 	maxGroupBytes = 4 << 20
 	// smallBytes is the most payload of small files that is in memory.
 	smallBytes = 32 << 20
+	// maxFolders is the most new folders in one transaction, see makers.
+	maxFolders = 500
 	// maxExtents bounds the bookkeeping of a file with many small random writes.
 	maxExtents = 1 << 14
 	// lastN is the floor of a stream that has ended. It fits a signed integer.
@@ -43,7 +45,8 @@ type txn struct {
 	res     metalog.Result
 	err     error
 	effects []metalog.Effect
-	shows   []bool // see whereIs; only for those that may have landed earlier
+	taken   map[uint64]bool // numbers, see findTaken
+	shows   []bool          // see whereIs; only for those that may have landed earlier
 }
 
 // eligible reports whether a change to an open file need not wait for more.
@@ -313,6 +316,8 @@ func (g *Ingest) commitLoop() {
 				return
 			}
 			kick(g.commit) // there may be more
+		} else {
+			g.checkCircle()
 		}
 	}
 }
@@ -630,6 +635,128 @@ type seen struct {
 	inLog bool
 }
 
+var errCircle = errors.New("ingest: changes wait for each other and are not uploaded; this is a mistake in the program, a restart may help")
+
+// checkCircle reports if changes wait and none of them can ever go. That must not
+// happen, and nobody would hear of it.
+func (g *Ingest) checkCircle() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.open) > 0 {
+		return
+	}
+	waiting := 0
+	parked := g.blocked(func(*step) bool { return false })
+	for _, s := range g.steps {
+		if _, ok := parked[s]; ok || s.state == stepSettled {
+			continue
+		}
+		if s.held == nil && s.before(func(*step) bool { return false }) {
+			waiting = 0
+			break
+		}
+		waiting++
+	}
+	switch {
+	case waiting == 0:
+		g.circle = false
+	case !g.circle:
+		g.circle = true
+		g.cfg.Logger.Error(errCircle.Error(), "changes", waiting)
+		fallthrough
+	default:
+		g.lastErr = errCircle
+	}
+}
+
+// makers returns the creations without an outcome of all that s names by its number:
+// its file, the folder it goes to, and the folder it replaces. If the number is taken, the
+// creation is refused, and what names it would happen to the file or folder of
+// somebody else. So s may only go into the transaction of the creation, which is
+// refused as a whole, or has to wait. g.mu is held.
+func (g *Ingest) makers(s *step) (all []*step) {
+	add := func(c *step) {
+		if c != nil && c != s && c.state != stepSettled && !slices.Contains(all, c) {
+			all = append(all, c)
+		}
+	}
+	if s.node.created() {
+		add(s.node.steps[0])
+	}
+	// A file is replaced only if it has the content that ours has, so theirs is safe.
+	// That matters, as each of many saves by an editor replaces the one before it.
+	if o := s.other; o != nil && o.created() && o.steps[0].held != s && o.base.typ != metalog.TypeFile {
+		add(o.steps[0])
+	}
+	if s.kind == stepCreate || s.kind == stepRename || s.kind == stepWrite {
+		if u := g.dirs[g.logIno(s.parent)]; u != nil {
+			add(u.maker)
+		}
+	}
+	return all
+}
+
+// joinMaker returns the transaction of the group that has the creations s depends on,
+// if s may be a part of it. ok is false if s has to wait for their outcome.
+//
+// New folders go with the folder they are in, so that a deep tree does not take a commit
+// for each level. A new file goes with its content, name and attributes, as before: a
+// save by an editor takes one commit, and nobody sees half of it. Files in new folders
+// wait. If they went along, a content or a name that is refused would hold up the whole
+// tree.
+func (g *Ingest) joinMaker(s *step, in map[*step]*txn) (join *txn, ok bool) {
+	for _, c := range g.makers(s) {
+		t := in[c]
+		if t == nil || join != nil && join != t || c.node.solo {
+			return nil, false
+		}
+		join = t
+	}
+	n := s.node
+	switch {
+	case join == nil:
+		return nil, true
+	case n.solo:
+		return nil, false
+	case s.kind == stepCreate:
+		return join, n.base.typ == metalog.TypeDir && len(join.ops) < maxFolders
+	default:
+		return join, n.base.typ != metalog.TypeDir && n.created() && in[n.steps[0]] == join && (s.kind == stepRename || s.kind == stepAttr)
+	}
+}
+
+// split takes the content of a new file out of its creation, so that there is an
+// operation for each step. More can follow then.
+func (t *txn) split() {
+	if len(t.ops) == len(t.steps) {
+		return
+	}
+	c, s := *t.ops[0].(*metalog.Create), t.steps[1]
+	w := &metalog.Write{
+		Ino: c.Inode.Ino, Base: metalog.NewVersion(), Ver: c.Inode.Ver, Mtime: c.Inode.Mtime, Content: c.Inode.Content,
+		Parent: c.Inode.Parent, Name: c.Inode.Name, ParentName: c.ParentName, Mode: c.Inode.Mode,
+	}
+	c.Inode.Ver, c.Inode.Content, c.Inode.Mtime = w.Base, metalog.Content{}, s.node.base.mtime
+	t.ops = []metalog.Op{&c, w}
+}
+
+// inOrder puts the creations of folders into the order of their records, in which each
+// comes after the folder it is in. The record of a commit does not say which operation
+// is for which change.
+func (t *txn) inOrder() {
+	if len(t.steps) != len(t.ops) || slices.ContainsFunc(t.steps, func(s *step) bool { return s.kind != stepCreate }) {
+		return
+	}
+	ops := map[*step]metalog.Op{}
+	for i, s := range t.steps {
+		ops[s] = t.ops[i]
+	}
+	slices.SortFunc(t.steps, func(a, b *step) int { return cmp.Compare(a.seqs[0], b.seqs[0]) })
+	for i, s := range t.steps {
+		t.ops[i] = ops[s]
+	}
+}
+
 // formGroup turns what is ready into transactions, stores them in the WAL and
 // makes them the open group.
 //
@@ -638,7 +765,8 @@ type seen struct {
 // to wait for a content that may be refused (ErrPackNotLive), because that would
 // be sent again and come after it. Only changes of attributes and name go into
 // the transaction of the content itself, so that a save by an editor takes one
-// commit.
+// commit. And nothing goes ahead that names something new by its number, see
+// makers.
 func (g *Ingest) formGroup() {
 	now := time.Now()
 	g.mu.Lock()
@@ -654,7 +782,7 @@ func (g *Ingest) formGroup() {
 		g.stream, g.streamSeq = id, loc.Seq
 	}
 
-	var group []*txn
+	var packs, group []*txn // packs go first, as whoever uses one can be anywhere
 	in := map[*step]*txn{}
 	vers := map[*node]seen{}
 	ver := func(n *node) seen {
@@ -671,6 +799,26 @@ func (g *Ingest) formGroup() {
 			in[s] = t
 		}
 	}
+	writeOp := func(n *node, s *step, base uint64) *metalog.Write {
+		p := s.w.prep
+		for _, from := range []*packer{g.data, g.meta} {
+			uses := p.packs
+			if from == g.meta {
+				uses = p.meta
+			}
+			for _, o := range from.announce(uses) {
+				// Not certain, but whoever uses the pack is refused with it.
+				packs = append(packs, &txn{pack: o, from: from, ops: []metalog.Op{o.op(from.kind)}, certain: true})
+			}
+		}
+		bytes += 110 * (len(p.content.Chunks) + len(p.content.Pages))
+		w := &metalog.Write{
+			Ino: n.base.logIno, Base: base, Ver: metalog.NewVersion(), Mtime: s.w.mtime, Content: p.content,
+			Parent: g.logIno(s.parent), Name: s.name, ParentName: s.parentName, Mode: n.base.mode,
+		}
+		vers[n] = seen{ver: w.Ver}
+		return w
+	}
 	for _, s := range g.steps {
 		if bytes >= maxGroupBytes || steps >= maxGroupSteps {
 			break
@@ -679,10 +827,13 @@ func (g *Ingest) formGroup() {
 			continue
 		}
 		n := s.node
-		var join *txn
-		if k := len(n.steps); !n.solo && n.base.typ == metalog.TypeFile && (s.kind == stepAttr || s.kind == stepRename) && k > 0 {
+		join, ok := g.joinMaker(s, in)
+		if !ok {
+			continue
+		}
+		if k := len(n.steps); join == nil && !n.solo && n.base.typ == metalog.TypeFile && (s.kind == stepAttr || s.kind == stepRename) && k > 0 {
 			if i := slices.Index(n.steps, s); i > 0 {
-				if t := in[n.steps[i-1]]; t != nil && !t.certain && !isCreate(t.ops[0]) {
+				if t := in[n.steps[i-1]]; t != nil && !t.certain {
 					join = t
 				}
 			}
@@ -714,33 +865,25 @@ func (g *Ingest) formGroup() {
 				}
 			}
 			vers[n] = seen{ver: i.Ver}
-			// If the number is taken, what follows would happen to the other one.
+			// If the number is taken, it comes after what only follows its name.
 			t.certain = !n.foreign
 			op = &metalog.Create{Inode: i, ParentName: s.parentName}
+			if len(n.steps) > 1 && len(t.steps) == 1 && !n.solo && i.Type == metalog.TypeFile {
+				w := n.steps[1]
+				if w.kind == stepWrite && w.held == nil && w.before(func(d *step) bool { return d == s }) {
+					t.ops = []metalog.Op{op, writeOp(n, w, i.Ver)}
+					t.steps, t.certain = append(t.steps, w), false
+				}
+			}
 		case stepWrite:
-			p := s.w.prep
-			for _, from := range []*packer{g.data, g.meta} {
-				uses := p.packs
-				if from == g.meta {
-					uses = p.meta
-				}
-				for _, o := range from.announce(uses) {
-					// Not certain, but whoever uses the pack is refused with it.
-					add(&txn{pack: o, from: from, ops: []metalog.Op{o.op(from.kind)}, certain: true})
-				}
-			}
-			w := &metalog.Write{
-				Ino: n.base.logIno, Base: v.ver, Ver: metalog.NewVersion(), Mtime: s.w.mtime, Content: p.content,
-				Parent: g.logIno(s.parent), Name: s.name, ParentName: s.parentName, Mode: n.base.mode,
-			}
-			if _, ok := vers[n]; n.hidden && !ok {
+			_, again := vers[n]
+			w := writeOp(n, s, v.ver)
+			if n.hidden && !again {
 				w.Base = metalog.NewVersion() // which no file has
 				// If the file is gone, its name can be free, and is so for the user.
 				w.Name = besideName(s.name, n.base.typ, 1)
 			}
-			t.certain = p.certain
-			vers[n] = seen{ver: w.Ver}
-			bytes += 110 * (len(p.content.Chunks) + len(p.content.Pages))
+			t.certain = s.w.prep.certain
 			op = w
 		case stepAttr:
 			op = &metalog.SetAttr{Ino: n.base.logIno, Seen: v.ver, SeenInLog: v.inLog, Mode: s.attr.mode, Mtime: s.attr.mtime}
@@ -759,14 +902,20 @@ func (g *Ingest) formGroup() {
 		bytes += 100
 		steps += len(t.steps)
 		if join != nil {
+			join.split()
 			join.ops, join.steps = append(join.ops, op), append(join.steps, s)
 			in[s] = join
 			continue
 		}
-		t.ops = []metalog.Op{op}
+		if t.ops == nil {
+			t.ops = []metalog.Op{op}
+		}
 		add(t)
 	}
-
+	for _, t := range group {
+		t.inOrder()
+	}
+	group = append(packs, group...)
 	if len(group) == 0 {
 		return
 	}

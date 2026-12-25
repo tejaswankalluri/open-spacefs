@@ -42,7 +42,7 @@ func (l *lay) truncate(size int64) {
 func TestBuildRandom(t *testing.T) {
 	heavy(t)
 	synctest.Test(t, func(t *testing.T) {
-		for seed := range uint64(5/slow + 1) {
+		for seed := range uint64(5/scale() + 1) {
 			r := rand.New(rand.NewPCG(seed, 4))
 			b := newStore(t)
 			m := newMachine(t, b, nil)
@@ -190,7 +190,7 @@ func TestGrow(t *testing.T) {
 		data := noise(1, 5<<20)
 		m.save(root, "f", data)
 		m.flush()
-		const hole = 40 << 20 / slow
+		hole := int64(40 << 20 / scale())
 		var ends []int64
 		check(t, m.st.View(bg, func(v metalog.View) error {
 			c, err := v.Content(m.lookup(root, "f").Ino)
@@ -239,7 +239,7 @@ func TestEditMiddle(t *testing.T) {
 		b := newStore(t)
 		m := newMachine(t, b, nil)
 		defer m.stop()
-		const size = 32 << 20 / slow
+		size := 32 << 20 / scale()
 		for _, c := range []struct {
 			name string
 			data []byte
@@ -256,7 +256,7 @@ func TestEditMiddle(t *testing.T) {
 				off  int64
 				p    []byte
 			}{
-				{"overwrite 10 bytes", size/2 + 12345, noise(3, 10)},
+				{"overwrite 10 bytes", int64(size/2 + 12345), noise(3, 10)},
 				{"overwrite the start", 0, noise(4, 4096)},
 				{"append", int64(len(c.data)), noise(5, 10)},
 			} {

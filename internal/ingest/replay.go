@@ -597,6 +597,9 @@ func (r *replayer) apply() {
 		}
 	}
 	for _, t := range r.txns {
+		if len(t.steps) > 1 && t.steps[1].kind == stepCreate { // see inOrder
+			slices.SortFunc(t.steps, func(a, b *step) int { return cmp.Compare(a.seqs[0], b.seqs[0]) })
+		}
 		if !t.fits() {
 			var kinds []string
 			for _, s := range t.steps {
@@ -613,12 +616,12 @@ func (r *replayer) open() {
 	g := r.g
 	for _, t := range r.txns {
 		g.open = append(g.open, t)
-		for _, s := range t.steps {
+		for i, s := range t.steps {
 			if s.w != nil {
 				s.w.frozen = true
 			}
 			if s.kind == stepCreate {
-				i := t.ops[0].(*metalog.Create).Inode
+				i := t.ops[i].(*metalog.Create).Inode
 				g.setIno(s.node, i.Ino, s.node.base.typ == metalog.TypeDir) // see below
 				s.node.spent = true
 				if s.name != i.Name { // by beside
@@ -835,7 +838,7 @@ func (t *txn) fits() bool {
 		ok := false
 		switch op := t.ops[min(i, len(t.ops)-1)].(type) {
 		case *metalog.Create:
-			ok = i == 0 && s.kind == stepCreate || i == 1 && s.kind == stepWrite && s.node == t.steps[0].node
+			ok = i < len(t.ops) && s.kind == stepCreate || i == 1 && s.kind == stepWrite && s.node == t.steps[0].node
 			ok = ok && op.Inode.Type == s.node.base.typ
 		case *metalog.Write:
 			ok = s.kind == stepWrite
