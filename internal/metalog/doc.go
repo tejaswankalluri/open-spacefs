@@ -156,7 +156,7 @@
 //     be a stray segment of a sleeper.
 //
 // A Log never uses a segment, its own just written one included, unless it has
-// read ROOT less than RootMaxAge (1 h) before that moment and the segment is at
+// read ROOT less than RootMaxAge (10 min) before that moment and the segment is at
 // or above the floor. Otherwise it reads ROOT again first. As the segment was
 // then written or read before any deletion could begin, it is the first one of
 // its number. Time is measured by every clock that may notice sleep, and a wall
@@ -178,7 +178,7 @@
 // If the server does not send its time, only the local clocks are left. Then a
 // machine on which they all stood still can report a commit that nobody else will
 // ever read, until it meets the real history (ErrForked, ErrGap or
-// ErrNeedCheckpoint) or its ROOT is an hour old.
+// ErrNeedCheckpoint) or its ROOT is RootMaxAge old by its own clocks.
 //
 // Deleting is stricter, since it cannot be undone. MayTruncate needs the server's
 // time, and needs the local clock to agree with it to within MaxClockError. With
@@ -217,7 +217,7 @@
 //
 // If k segments in a row were lost and there are later ones, a commit sees only the
 // last of the k, so up to k-1 commits can be reported as done before it. A listing
-// sees any such gap. CatchUp lists the first time, every RootMaxAge, and when more
+// sees any such gap. CatchUp lists the first time, then once an hour, and when more
 // than a few segments are new. So call it before the first commit and regularly
 // after that. Then such commits can only happen in the hour after the loss.
 //
@@ -394,7 +394,7 @@
 //	 11 forget pack pack id
 //	 12 drop alias  u64 inode
 //	 13 drop stream stream id
-//	 14 reserved for voiding a transaction (ADR-023), ErrUnsupported in this build
+//	 14 reserved (ADR-023) and unused, always ErrUnsupported
 //
 //	place    dir | str name: where the inode is before the change; nothing for inode 1
 //	dir      flag: 0 = the directory written last (at first inode 1), 1 = another, u64
@@ -446,12 +446,45 @@
 // reads ROOT again, up to RootMaxAge later. Until then only the stopper holds it
 // up, and nothing does once that is deleted.
 //
+// # Newer formats
+//
+// Every format of ROOT keeps the four outer fields, their order and what the
+// checksum covers. So every build can tell a newer ROOT from a damaged one, and
+// all that a newer build needs to stop the older ones is a higher number. A build
+// that meets one returns ErrUnsupported from every call, without a look at the
+// body. It writes no segment and no ROOT, deletes nothing, and keeps the
+// transactions that are not in the log yet: they can still be committed by a build
+// that knows the format.
+//
+// Where a Log is open already, this takes until it reads ROOT again. No commit is
+// reported as done unless ROOT was read less than RootMaxAge before the segment
+// was stored, by the local clocks and by the server's. So if ROOT got a higher
+// format at the server's time T,
+//
+//   - no commit is reported as done that was stored at T+RootMaxAge or later,
+//   - and a listing made at T+2*RootMaxAge has every segment that was ever reported
+//     as done, unless the store lost it. The second RootMaxAge is for requests that
+//     were under way and for servers whose clocks differ a little.
+//
+// The repair of a log that nobody can read further (T6-D7) rests on this: it
+// raises the format, waits, and then has the log to itself. What counts for the
+// wait is the oldest build in use. So RootMaxAge may become less in a later build,
+// but never more, and the repair must go on waiting for the 10 minutes of this one.
+// The builds from before this rule trust a ROOT for an hour: while one of them may
+// be in use, the wait is two hours. That is also what MayTruncate and the importer
+// wait, whatever RootMaxAge is.
+//
+// A segment can still be added later, by a machine that was paused between its
+// look at ROOT and its PUT. That one is not reported as done. If the server does
+// not send its time, see "Log truncation" for what is left: a repair must then not
+// begin.
+//
 // # Costs
 //
 // A commit without competition is one PUT and, at the same time, one GET, however
 // many transactions are in it. A lost race adds one of each and a few GETs. HasNew
-// is one HEAD. All calls read ROOT once an hour; sending a pending segment again
-// adds nothing to that.
+// is one HEAD. All calls together read ROOT every 10 minutes, which is up to 4,320
+// GETs a month; sending a pending segment again adds nothing to that.
 //
 // CatchUp asks for the next segment, then for the next 2, then for the next 4, and
 // stops at the first that does not exist. Without news that is one GET, and one
@@ -464,7 +497,7 @@
 // On Cloudflare R2 a LIST or PUT is a class A request, of which 1 million a month
 // are free for all machines together, a GET or HEAD is class B with 10 million.
 // Polling with CatchUp every 2 seconds is 1.3 million class B and 720 class A
-// requests a month, every 5 seconds 520,000 and 720, every 30 seconds 87,000 and
+// requests a month, every 5 seconds 520,000 and 720, every 30 seconds 91,000 and
 // 720. So whoever polls (T6-16) should do it
 //
 //   - every 2 seconds while files were used in the last 60 seconds,

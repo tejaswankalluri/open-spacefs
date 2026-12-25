@@ -51,8 +51,10 @@ func TestCatchUpCosts(t *testing.T) {
 		{"six", 6, 0, 7, 0},
 		{"seven", 7, 0, 8, 1}, // the last one twice
 		{"many", 40, 0, 41, 1},
-		{"after 59 minutes", 0, 59 * time.Minute, 1, 0},
-		{"after an hour", 0, time.Minute, 1, 1}, // the GET is for ROOT
+		{"after 9 minutes", 0, 9 * time.Minute, 1, 0},
+		{"after 10 minutes", 0, time.Minute, 2, 0}, // one GET is for ROOT
+		{"after 59 minutes", 0, 49 * time.Minute, 2, 0},
+		{"after an hour", 0, time.Minute, 0, 1},
 		{"and again", 0, 0, 1, 0},
 		{"one after an hour", 1, time.Hour, 2, 1},
 	} {
@@ -95,7 +97,7 @@ func TestGapIsNoticed(t *testing.T) {
 	if m.pos().Seq != 1 {
 		t.Fatalf("at %d", m.pos().Seq)
 	}
-	clock.off.Add(int64(RootMaxAge))
+	clock.off.Add(int64(listMaxAge))
 	for range 3 {
 		wantErr(t, m.l.CatchUp(t.Context()), ErrGap)
 	}

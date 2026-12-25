@@ -104,7 +104,7 @@
 // Clients trust the ROOT they have read for metalog.RootMaxAge. As long as one may
 // have the real ROOT, nothing of the log is deleted: with the stopper gone it could
 // write to a drive that is not there any more, and be told that this worked. So only
-// a later call, when the tombstone is twice as old by the clock of the server, does
+// a later call, when the tombstone is two hours old by the clock of the server, does
 // the rest:
 //
 //  5. It changes the tombstone to "deleting", with its own ID.
