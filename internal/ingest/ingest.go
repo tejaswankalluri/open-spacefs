@@ -110,8 +110,8 @@ func Open(cfg Config) (*Ingest, error) {
 		return nil, err
 	}
 	st := cfg.WAL.Stats()
-	if st.LiveBytes > st.MaxBytes || st.LiveRecords > st.MaxRecords {
-		return nil, fmt.Errorf("%w: it holds %d bytes in %d records, its limits are %d and %d", ErrSmallWAL, st.LiveBytes, st.LiveRecords, st.MaxBytes, st.MaxRecords)
+	if tooSmall(cfg.WAL, st) {
+		return nil, fmt.Errorf("%w: it holds %d bytes in %d records, its limits are %d and %d, and the upload needs room too", ErrSmallWAL, st.LiveBytes, st.LiveRecords, st.MaxBytes, st.MaxRecords)
 	}
 	if st.TornBytes > 0 {
 		cfg.Logger.Warn("write log: dropped an incomplete tail that was never synced", "bytes", st.TornBytes)
@@ -142,6 +142,23 @@ func Open(cfg Config) (*Ingest, error) {
 	g.wg.Go(g.commitLoop)
 	g.kick()
 	return g, nil
+}
+
+// tooSmall reports whether the limits of w leave no room to upload what it holds.
+// They must have been made smaller since: append and intend keep more free.
+func tooSmall(w WAL, st wal.Stats) bool {
+	live := w.Live()
+	changes, n := st.LiveBytes, len(live)
+	for _, r := range live {
+		if r.Type == recIntent || r.Type == recNext || r.Type == recDone {
+			changes -= r.Length
+			n--
+		}
+	}
+	// A commit has its content twice, in the intent and in the new base. If one is
+	// open, there must be a done record for it.
+	return changes+w.MaxPayload() > st.MaxBytes || n+8 > st.MaxRecords ||
+		st.LiveBytes+4<<10+4*int64(len(live)) > st.MaxBytes || st.LiveRecords+2 > st.MaxRecords
 }
 
 // reset empties the pending state.

@@ -37,9 +37,9 @@ var (
 	ErrRemoved = errors.New("ingest: file was removed")
 	// ErrStopped wraps the error that stopped the upload, see Ingest.Resume.
 	ErrStopped = errors.New("ingest: upload stopped")
-	// ErrSmallWAL means that the caps in wal.Options are below what the WAL holds,
-	// so not even the upload could store what it needs to make room. Open the WAL
-	// with larger ones; Config.MaxBytes can be as small as you like.
+	// ErrSmallWAL means that the caps in wal.Options are below what the WAL holds, or
+	// so little above that the upload could not store what it needs to make room.
+	// Open the WAL with larger ones; Config.MaxBytes can be as small as you like.
 	ErrSmallWAL = errors.New("ingest: write log is above its own limits")
 
 	ErrNotExist = fmt.Errorf("ingest: %w", fs.ErrNotExist)

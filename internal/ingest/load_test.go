@@ -506,3 +506,52 @@ func TestBoundaries(t *testing.T) {
 		}
 	})
 }
+
+// TestJustAbove makes the limits of the WAL smaller, but not below what it holds.
+// What Open accepts must get to the log.
+func TestJustAbove(t *testing.T) {
+	refused, sent := 0, 0
+	try := func(t *testing.T, files, size int, limit func(w *memWAL, live wal.Stats)) {
+		t.Helper()
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			m.mem.set(func() { m.mem.maxPayload, m.mem.maxBytes = 1<<20, 64<<20 })
+			m.restart()
+			b.down.Store(true)
+			for i := range files {
+				m.save(root, fmt.Sprint(i), noise(uint64(i), size))
+			}
+			want := m.seen()
+			m.crash()
+			live := m.mem.Stats()
+			m.mem.set(func() { limit(m.mem, live) })
+			b.down.Store(false)
+			if err := m.start(&gate{}); err != nil {
+				wantErr(t, err, ErrSmallWAL)
+				refused++
+				return
+			}
+			sent++
+			time.Sleep(time.Hour)
+			if st := m.in.Stats(); st.Pending > 0 {
+				t.Errorf("after an hour: %+v", st)
+			} else if s := diff(logTree(t, b), want); s != "" {
+				t.Error(s)
+			}
+		})
+	}
+	for _, size := range []int{30_000, 1 << 19} {
+		for _, percent := range []int64{100, 103, 110, 120, 150} {
+			t.Run(fmt.Sprintf("files of %d, %d percent", size, percent), func(t *testing.T) {
+				try(t, 6<<20/size, size, func(w *memWAL, live wal.Stats) { w.maxBytes = live.LiveBytes * percent / 100 })
+			})
+		}
+	}
+	for _, more := range []int{0, 1, 3, 7, 8, 9, 12, 50} {
+		t.Run(fmt.Sprint(more, " more records"), func(t *testing.T) {
+			try(t, 100, 1, func(w *memWAL, live wal.Stats) { w.maxRecords = live.LiveRecords + more })
+		})
+	}
+	if refused < 4 || sent < 4 {
+		t.Errorf("%d refused, %d sent", refused, sent)
+	}
+}
