@@ -363,7 +363,10 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   `internal/metalog/`. Needs T6-03, T6-04. *Verify: N concurrent writers, no lost commit.*
   → **Done 2026-12-25**: two review rounds, format v1 frozen (ADR-023). Live R2: 1,000
   creates in 10 PUTs and 9.9 s; three writers converged at 0.68 commits/s.
-- [ ] T6-08 Dedup index and local namespace DB. Owns `internal/nsdb/`. Needs T6-07 record types.
+- [x] T6-08 Dedup index and local namespace DB. Owns `internal/nsdb/`. Needs T6-07 record types.
+  → **Done 2026-12-25**: two review rounds. 1M files: open 1 ms, lookup p99 under 50 µs,
+  11-20k creates/s depending on load (goal 20k). No segment lost in 1,523 simulated power
+  losses. Known: one flipped bit in a page's cell count can still hide rows (T6-D10).
 - [ ] T6-09 Streaming ingest: WAL → FastCDC → parallel packs → group commit. Owns
   `internal/ingest/`. Needs T6-04, T6-05, T6-07, T6-08.
 
@@ -407,14 +410,27 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Prototype: `TestR07VoidRecord` in the T6-07 review tests.
 - [ ] T6-D8 Server time from the store API (Date of a PUT and of the ROOT GET).
   **Before log deletion is enabled (T6-11, T6-13).**
-- [ ] T6-D6 Keep enough R2 connections open. The client keeps 16 idle connections per host
-  (minio default, `store/s3.go`), but the v3 read path runs 32 GETs at once, so the rest
-  reconnect. Raise it to cover reads plus uploads. **Before T6-16.**
+- [x] T6-D6 Keep enough R2 connections open (`internal/store/s3.go`).
+  → **Done 2026-12-25**: 128 idle connections per host instead of 16; five bursts of 48
+  parallel requests open 48 connections instead of 176. Live R2 store tests pass. The
+  daemon should call `Close` on the backend when it stops (T6-16).
 - [ ] T6-D9 Cheaper catch-up in `internal/metalog/`. Ask for segment pos+1 with a HEAD
   (class B) and LIST (class A, 1M a month free) only if it exists; the log has no gaps.
   Then lower `missingFor` in the read path from 10 s to about 1 s. **Before T6-16.**
-- [ ] T6-D5 Write log salvage tool. **Before T6-16 makes v3 the default.** One damaged old
-  record stops Open; give the owner a way to save every readable record and carry on.
+- [ ] T6-D10 Local index hardening (`internal/nsdb/`). A flipped bit in a page's cell count
+  hides rows from a lookup, and one in a small index makes a partly loaded database look
+  complete; either can publish a segment that others refuse. **Before v3 holds real data.**
+- [ ] T6-D11 Old client (v1/v2): the orphan sweep at mount works from a manifest list that can
+  be minutes old and deletes without checking again (`pipeline/recover.go`,
+  `deleteOrphans`), so mounting on one machine while another saves can delete the new
+  file's blocks. Found in the T6-14 review; the same is possible in the GC of a running
+  client (`refs.go`). *Fix before the next release if v1/v2 stays in use.*
+- [x] T6-D5 Write log salvage tool (`internal/wal/`, `OpenSalvage`).
+  → **Done 2026-12-25**: four review rounds. Reads a damaged log without changing it, writes
+  the readable records to a new log, and swaps it in with one atomic exchange or not at all
+  (killed 3,750 times, a complete log was always in place). The command comes in T6-16;
+  its steps are in the `Salvage` doc comment. Small follow-up: `Rewrite` should check that
+  the directory is still the one examined, or it can report losses that aren't real.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [ ] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold

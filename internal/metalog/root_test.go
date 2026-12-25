@@ -176,7 +176,7 @@ func TestUpdateRoot(t *testing.T) {
 			r.Checkpoint = &Checkpoint{Seq: seq, Nonce: fill16(1), Root: testRef(fill16(5), "p", 9)}
 			if floor != r.LogFloor {
 				r.LogFloor = floor
-				r.LogFloorAt += (TruncateGrace + time.Hour).Milliseconds()
+				r.LogFloorAt = cur.At.UnixMilli()
 			}
 			return nil
 		}
@@ -192,6 +192,9 @@ func TestUpdateRoot(t *testing.T) {
 	wantErr(t, err, ErrInvalid)
 
 	// The floor may rise again only when the segments below it can be gone.
+	first := cur.LogFloorAt
+	b.SetClock(func() time.Time { return time.UnixMilli(first).Add(TruncateGrace) })
+	cur = must[*StoredRoot](t)(LoadRoot(ctx, b, testSpace))
 	raise := func(floor uint64, later time.Duration) func(*Root) error {
 		return func(r *Root) error {
 			r.Checkpoint.Seq, r.LogFloor, r.LogFloorAt = 9, floor, r.LogFloorAt+later.Milliseconds()
@@ -201,12 +204,18 @@ func TestUpdateRoot(t *testing.T) {
 	for name, change := range map[string]func(*Root) error{
 		"without a new time":   raise(6, 0),
 		"too soon":             raise(6, TruncateGrace-time.Second),
-		"new time, same floor": raise(5, 2*TruncateGrace),
+		"new time, same floor": raise(5, TruncateGrace),
+		"long ago":             func(r *Root) error { _ = raise(6, 0)(r); r.LogFloorAt = 1; return nil },
+		"in the future":        raise(6, TruncateGrace+MaxClockError+time.Second),
 	} {
 		if _, err := UpdateRoot(ctx, b, testSpace, cur, change); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	unknown := *cur
+	unknown.At = time.Time{}
+	_, err = UpdateRoot(ctx, b, testSpace, &unknown, raise(6, TruncateGrace))
+	wantErr(t, err, ErrClock)
 	must[*StoredRoot](t)(UpdateRoot(ctx, b, testSpace, cur, raise(6, TruncateGrace)))
 	_, err = LoadRoot(ctx, b, "nowhere")
 	wantErr(t, err, ErrNoLog)

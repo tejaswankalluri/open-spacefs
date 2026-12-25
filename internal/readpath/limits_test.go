@@ -12,6 +12,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -657,6 +658,40 @@ func TestPageIsLoadedOnce(t *testing.T) {
 
 	close(open)
 	wg.Wait()
+	s.wantEmpty()
+}
+
+// TestFailedPageLoadIsNotJoined checks that a reader that comes after a load has
+// failed tries again, even if one that waited for it has not woken up yet.
+func TestFailedPageLoadIsNotJoined(t *testing.T) {
+	s := newSetup(t)
+	data, plain := packedFile(t, s.mem, 1, 20, 1000, 20)
+	c := paged(t, s.mem, plain, 20)
+	s.b.SetLatency(scaletest.OpGet, 50*time.Millisecond)
+	s.b.Inject(&scaletest.Fault{Op: scaletest.OpGet})
+	failed := make(chan error, 1)
+	go func() { _, err := s.open(c).ReadAt(t.Context(), make([]byte, 10), 0); failed <- err }()
+	var l *pageLoad
+	eventually(t, "the load", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if l = s.loads[c.Pages[0]]; l != nil {
+			l.waiters++ // stands for the reader that is slow to wake up
+		}
+		return l != nil
+	})
+	if err := <-failed; err == nil {
+		t.Fatal("the first read did not fail")
+	}
+	s.b.ClearFaults()
+	p := make([]byte, 1000)
+	if _, err := s.open(c).ReadAt(t.Context(), p, 0); err != nil || !bytes.Equal(p, data[:1000]) {
+		t.Errorf("a read that began after the failure: %v", err)
+	}
+	s.mu.Lock()
+	l.waiters--
+	s.mu.Unlock()
+	l.cancel()
 	s.wantEmpty()
 }
 

@@ -362,6 +362,13 @@ func (r *Fetcher) loadPage(ctx context.Context, p metalog.Page) (*page, error) {
 			if l.err != nil && r.ctx.Err() != nil {
 				l.err = ErrClosed
 			}
+			// Nobody may join a finished load: its error is for those who were
+			// waiting, and a reader that comes later tries again.
+			r.mu.Lock()
+			if r.loads[p] == l {
+				delete(r.loads, p)
+			}
+			r.mu.Unlock()
 			close(l.done)
 		}()
 	}
@@ -378,7 +385,7 @@ func (r *Fetcher) loadPage(ctx context.Context, p metalog.Page) (*page, error) {
 	defer r.mu.Unlock()
 	if l.waiters--; l.waiters == 0 {
 		l.cancel()
-		if r.loads[p] == l { // it is done or given up, so nobody may join it
+		if r.loads[p] == l { // it is given up, so nobody may join it
 			delete(r.loads, p)
 		}
 	}
