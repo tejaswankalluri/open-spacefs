@@ -78,9 +78,8 @@ type Registry struct {
 	mu     sync.Mutex
 	byPath map[string]*Entry
 
-	stop  chan struct{} // closed when Stop begins
-	ended atomic.Bool   // no change is taken any more
-	done  chan struct{}
+	stop chan struct{} // closed when Stop begins
+	done chan struct{}
 
 	// InUse reports whether a program has the file open for writing. It is nil if the
 	// transport cannot tell. Set it before the first write.
@@ -296,15 +295,15 @@ func (e *Entry) Size() int64 { return e.sess.Size() }
 
 // WriteAt stages bytes and marks the entry dirty.
 func (w *Registry) WriteAt(ent *Entry, p []byte, off int64) (int64, error) {
-	if w.ended.Load() {
-		return 0, w.refuse(ent)
+	if w.stopping() {
+		return 0, w.refuse(ent) // it must not count as a change, or Stop would never be done
 	}
 	if ent.onlyAppended() && !w.appends(ent, p, off) {
 		ent.setAppended(false)
 	}
 	n, err := ent.sess.WriteAt(p, off)
 	w.mutate(ent)
-	// Asked only now: either Stop sees the change, or the program gets an error.
+	// Asked again: either Stop sees the change, or the program gets an error.
 	if w.stopping() {
 		return 0, w.refuse(ent)
 	}
@@ -340,7 +339,7 @@ func (w *Registry) appends(ent *Entry, p []byte, off int64) bool {
 
 // Truncate resizes the session and marks dirty.
 func (w *Registry) Truncate(ent *Entry, size int64) error {
-	if w.ended.Load() {
+	if w.stopping() {
 		return w.refuse(ent)
 	}
 	ent.setAppended(false)

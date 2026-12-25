@@ -97,10 +97,6 @@ type saved struct {
 // in the folder, and not before.
 func (w *Registry) Stop(o StopOptions) {
 	close(w.stop)
-	// What still comes gets into the copies for a while, since the kernel may have kept it.
-	// But a program that writes on in spite of the errors must not keep Stop from ending.
-	late := time.AfterFunc(min(w.d.CommitIdle, defaultCommitIdle), func() { w.ended.Store(true) })
-	defer late.Stop()
 	started := time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
