@@ -29,8 +29,7 @@ type dirHandle struct {
 }
 
 type fileHandle struct {
-	node   *fscore.Node
-	path   string
+	node   *fscore.Node       // as it was at open
 	reader *fscore.FileReader // lazy RO reader (no write stack / clean file)
 	cr     *cache.CachedReader
 	ent    *writes.Entry // non-nil when opened for write or overlay
@@ -240,7 +239,7 @@ func (s *server) OpenFile(_ context.Context, op *fuseops.OpenFileOp) error {
 		return syscall.EISDIR
 	}
 	p := n.AbsPath()
-	h := &fileHandle{node: n, path: p}
+	h := &fileHandle{node: n}
 
 	// Kernel may open O_RDWR even for reads; treat write-intent when stack present
 	// and file already has a live session, or when OpenWrite is needed for append.
@@ -273,12 +272,13 @@ func (s *server) ReadFile(_ context.Context, op *fuseops.ReadFileOp) error {
 		n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
 		op.BytesRead = n
 		if err != nil && err != io.EOF {
-			return fmt.Errorf("vfs: overlay read %s@%d: %w", h.path, op.Offset, err)
+			return fmt.Errorf("vfs: overlay read %s@%d: %w", h.ent.Path(), op.Offset, err)
 		}
 		return nil
 	}
-	if s.writes != nil {
-		if ent := s.writes.EntryFor(h.path); ent != nil {
+	p, there := s.pathOf(h)
+	if there && s.writes != nil {
+		if ent := s.writes.EntryFor(p); ent != nil {
 			s.setEntry(h, ent)
 			n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
 			op.BytesRead = n
@@ -288,8 +288,8 @@ func (s *server) ReadFile(_ context.Context, op *fuseops.ReadFileOp) error {
 			return nil
 		}
 	}
-	if h.cr == nil && s.writeHost != nil {
-		h.cr = s.writeHost.CommittedReader(h.path)
+	if h.cr == nil && there && s.writeHost != nil {
+		h.cr = s.writeHost.CommittedReader(p)
 	}
 	if h.cr != nil {
 		n, err := h.cr.ReadAt(op.Dst, op.Offset)
@@ -332,7 +332,11 @@ func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
 		return fmt.Errorf("vfs: bad file handle %d", op.Handle)
 	}
 	if h.ent == nil {
-		ent, err := s.writes.OpenWrite(h.path, os.O_RDWR)
+		p, there := s.pathOf(h)
+		if !there {
+			return fuse.ENOENT
+		}
+		ent, err := s.writes.OpenWrite(p, os.O_RDWR)
 		if err != nil {
 			return fuseErr(err)
 		}
@@ -343,6 +347,16 @@ func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
 	}
 	_, err := s.writes.WriteAt(h.ent, op.Data, op.Offset)
 	return fuseErr(err)
+}
+
+// pathOf returns where the file of a handle is now. It may have been renamed since open, or
+// removed, and then another file may have its name.
+func (s *server) pathOf(h *fileHandle) (string, bool) {
+	n, err := s.tree.Get(h.node.Inode)
+	if err != nil {
+		return "", false
+	}
+	return n.AbsPath(), true
 }
 
 func (s *server) setEntry(h *fileHandle, ent *writes.Entry) {
@@ -446,7 +460,7 @@ func (s *server) CreateFile(_ context.Context, op *fuseops.CreateFileOp) error {
 		return fuseErr(err)
 	}
 	s.fillEntry(&op.Entry, n)
-	h := &fileHandle{node: n, path: p, ent: ent, write: true}
+	h := &fileHandle{node: n, ent: ent, write: true}
 	id := fuseops.HandleID(s.nextHandle.Add(1))
 	s.mu.Lock()
 	s.files[id] = h
@@ -501,15 +515,12 @@ func (s *server) Unlink(_ context.Context, op *fuseops.UnlinkOp) error {
 	}
 	node, nerr := s.tree.Resolve(p)
 	if nerr != nil {
-		if ent := s.writes.EntryFor(p); ent != nil {
-			return fuseErr(s.writes.RemoveUncommitted(p, ent))
-		}
 		return fuse.ENOENT
 	}
 	if node.IsDir {
 		return syscall.EISDIR
 	}
-	return fuseErr(s.writes.RemoveFile(p, node))
+	return fuseErr(s.writes.RemoveFile(p))
 }
 
 func (s *server) Rename(_ context.Context, op *fuseops.RenameOp) error {

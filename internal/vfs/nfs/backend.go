@@ -163,17 +163,12 @@ func (b *backend) Remove(filename string) error {
 	}
 	node, nerr := b.tree.Resolve(clean)
 	if nerr != nil {
-		// Absent from the tree — but an uncommitted session file lives only
-		// in the registry; removing it must succeed (POSIX unlink semantics).
-		if ent := b.w.EntryFor(clean); ent != nil {
-			return b.w.RemoveUncommitted(clean, ent)
-		}
 		return fs.ErrNotExist
 	}
 	if node.IsDir {
 		return b.w.RemoveDir(clean)
 	}
-	return b.w.RemoveFile(clean, node)
+	return b.w.RemoveFile(clean)
 }
 
 func (b *backend) MkdirAll(filename string, perm os.FileMode) error {

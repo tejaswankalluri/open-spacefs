@@ -6,6 +6,7 @@ package nfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
+	"github.com/tejaswankalluri/open-spacefs/internal/vfs/writes"
 	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
@@ -215,7 +217,7 @@ func TestFailedRenameChangesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := make([]byte, 20)
-			if n, err := fh.ReadAt(got, 0); err != nil || string(got[:n]) != want {
+			if n, err := fh.ReadAt(got, 0); err != nil && err != io.EOF || string(got[:n]) != want {
 				t.Errorf("%v: %s in the drive: %q, %v", op, path, got[:n], err)
 			}
 			fh.Close()
@@ -295,5 +297,184 @@ func TestTruncateNow(t *testing.T) {
 	}
 	if got, _ := stored(t, st, "a"); string(got) != "012" {
 		t.Errorf("not stored at once: %q", got)
+	}
+}
+
+func write(t *testing.T, fx *fixture, path, data string) *writes.Entry {
+	t.Helper()
+	ent, err := fx.b.w.OpenWrite(path, os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.b.w.WriteAt(ent, []byte(data), 0); err != nil {
+		t.Fatal(err)
+	}
+	return ent
+}
+
+func flush(t *testing.T, fx *fixture, ent *writes.Entry) {
+	t.Helper()
+	if err := fx.b.w.Flush(t.Context(), ent); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rm fails. The file is still there, and so are the changes of another program.
+func TestFailedRemoveChangesNothing(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"a": []byte("former")})
+	st.Inject(&scaletest.Fault{Op: scaletest.OpDelete, Match: isManifest})
+	ent := write(t, fx, "/a", "NEWER!")
+	if err := fx.b.Remove("/a"); err == nil {
+		t.Fatal("reports success")
+	}
+	flush(t, fx, ent)
+	wantStored(t, st, "a", "NEWER!")
+	st.ClearFaults()
+	if err := fx.b.Remove("/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.b.w.Flush(t.Context(), ent); !errors.Is(err, writes.ErrRemoved) {
+		t.Errorf("a removed file is stored: %v", err)
+	}
+	if _, ok := stored(t, st, "a"); ok {
+		t.Error("still in the bucket")
+	}
+}
+
+// The same while an upload of the file runs.
+func TestFailedRemoveDuringUpload(t *testing.T) {
+	in := scaletest.Wrap(store.NewMemory())
+	st := &slowFirst{Backend: in, held: make(chan struct{})}
+	fx := seedWithStore(t, map[string][]byte{"a": []byte("former")}, st)
+	in.Inject(&scaletest.Fault{Op: scaletest.OpDelete, Match: isManifest})
+	st.on.Store(true)
+	write(t, fx, "/a", "NEWER!")
+	<-st.held
+	if err := fx.b.Remove("/a"); err == nil {
+		t.Fatal("reports success")
+	}
+	time.Sleep(300 * time.Millisecond)
+	wantStored(t, st, "a", "NEWER!")
+}
+
+// The new file has changes that are not uploaded, and so has the one it replaces.
+func TestRenameWithChanges(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"doc": []byte("former")})
+	create(t, fx, "/tmp")
+	st.Inject(&scaletest.Fault{Op: scaletest.OpPut})
+	tmp, doc := write(t, fx, "/tmp", "new"), write(t, fx, "/doc", "NEWER!")
+	if err := fx.b.Rename("/tmp", "/doc"); err == nil {
+		t.Fatal("reports success")
+	}
+	if got, _ := stored(t, st, "doc"); string(got) != "former" {
+		t.Errorf("the bucket has lost the former version: %q", got)
+	}
+	st.ClearFaults()
+	flush(t, fx, doc)
+	flush(t, fx, tmp)
+	wantStored(t, st, "doc", "NEWER!")
+	wantStored(t, st, "tmp", "new")
+
+	write(t, fx, "/tmp", "NEW")
+	if err := fx.b.Rename("/tmp", "/doc"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := stored(t, st, "doc"); string(got) != "NEW" {
+		t.Errorf("not stored at once: %q", got)
+	}
+	if _, ok := stored(t, st, "tmp"); ok {
+		t.Error("the old name is still in the bucket")
+	}
+	if err := fx.b.w.Flush(t.Context(), doc); !errors.Is(err, writes.ErrRemoved) {
+		t.Errorf("the replaced file is stored: %v", err)
+	}
+	if err := fx.b.Rename("/doc", "/doc"); err != nil {
+		t.Error(err)
+	}
+	wantStored(t, st, "doc", "NEW")
+}
+
+// A replaced file that could not be deleted does not come back when the new one goes.
+func TestReplacedDoesNotComeBack(t *testing.T) {
+	for _, move := range []bool{false, true} {
+		fx, st := seedFaulty(t, map[string][]byte{"tmp": []byte("new"), "doc": []byte("former")})
+		st.Inject(&scaletest.Fault{Op: scaletest.OpDelete, Match: isManifest})
+		if err := fx.b.Rename("/tmp", "/doc"); err != nil {
+			t.Fatal(err)
+		}
+		gone := func() error { return fx.b.Remove("/doc") }
+		if move {
+			gone = func() error { return fx.b.Rename("/doc", "/x") }
+		}
+		if err := gone(); err == nil {
+			t.Error("reports success, but the replaced file is still there")
+		}
+		st.ClearFaults()
+		if err := gone(); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := stored(t, st, "doc"); ok {
+			t.Errorf("in the bucket: %q", got)
+		}
+	}
+}
+
+// slowDelete holds the first delete of a manifest.
+type slowDelete struct {
+	store.Backend
+	on   atomic.Bool
+	held chan struct{}
+}
+
+func (b *slowDelete) Delete(ctx context.Context, key string) error {
+	if isManifest(key) && b.on.CompareAndSwap(true, false) {
+		close(b.held)
+		time.Sleep(300 * time.Millisecond)
+	}
+	return b.Backend.Delete(ctx, key)
+}
+
+// A program writes and syncs while its file gets another name.
+func TestWriteDuringRename(t *testing.T) {
+	st := &slowDelete{Backend: store.NewMemory(), held: make(chan struct{})}
+	fx := seedWithStore(t, map[string][]byte{"tmp": []byte("one"), "doc": []byte("former")}, st)
+	st.on.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- fx.b.Rename("/tmp", "/doc") }()
+	<-st.held
+	flush(t, fx, write(t, fx, "/tmp", "two"))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	wantStored(t, st, "doc", "two")
+	if _, ok := stored(t, st, "tmp"); ok {
+		t.Error("the old name is in the bucket")
+	}
+}
+
+// Another program writes while a truncate fails.
+func TestFailedTruncateKeepsOtherChanges(t *testing.T) {
+	fx, st := seedFaulty(t, map[string][]byte{"log": []byte("line 1\n")})
+	ent, err := fx.b.w.OpenWrite("/log", os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Inject(&scaletest.Fault{Op: scaletest.OpPut})
+	st.SetLatency(scaletest.OpGet, 200*time.Millisecond)
+	done := make(chan error, 1)
+	go func() { _, err := fx.b.w.TruncateNow(t.Context(), "/log", 0); done <- err }()
+	for ent.Size() != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := fx.b.w.WriteAt(ent, []byte("line 2\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err == nil {
+		t.Error("truncate reports success")
+	}
+	st.ClearFaults()
+	flush(t, fx, ent)
+	if got, _ := stored(t, st, "log"); string(got) != "line 2\n" {
+		t.Errorf("stored: %q", got)
 	}
 }

@@ -741,8 +741,7 @@ func assertRemovedWins(t *testing.T, fx *fixture, p, uuid string) {
 
 // TestRemoveRacingCommitDoesNotResurrect pins the unlink-vs-commit TOCTOU: a
 // commit frozen before an unlink must never republish manifest, meta row, or
-// tree node once Remove has flagged the entry. Once marked removed, every
-// interleaving converges on "gone".
+// tree node after Remove. Every interleaving converges on "gone".
 func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 	// Timing sweep: Sync launched just before Remove samples whatever
 	// interleaving the scheduler picks (pre-check or mid-commit).
@@ -790,9 +789,8 @@ func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 		fh.Close()
 	}
 
-	// Deterministic mid-commit: hold compose's first block upload while
-	// Remove deletes manifest/meta/tree, then let the commit publish. The
-	// post-Commit removed check must roll the publication back.
+	// Deterministic mid-commit: hold the first block upload. If a commit runs
+	// then, Remove waits for it and deletes what it has published.
 	name := "racegated.bin"
 	p := "/" + name
 	base := make([]byte, int(2*testBS)+7777)
@@ -834,12 +832,16 @@ func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 		t.Fatalf("parked on %q, expected a block upload", parkedKey)
 	}
 
-	if err := fx.b.Remove(p); err != nil {
-		t.Fatalf("remove: %v", err)
+	removed := make(chan error, 1)
+	go func() { removed <- fx.b.Remove(p) }()
+	time.Sleep(100 * time.Millisecond)
+	first := len(removed) > 0 // the upload was that of the sweeper, before the commit
+	gs.releasePuts()
+	if err := <-syncDone; first && !errors.Is(err, writes.ErrRemoved) || !first && err != nil {
+		t.Fatalf("sync = %v, removed before the commit: %v", err, first)
 	}
-	gs.releasePuts() // commit now publishes into a deleted file's uuid
-	if err := <-syncDone; !errors.Is(err, writes.ErrRemoved) {
-		t.Fatalf("sync after removal = %v, want writes.ErrRemoved", err)
+	if err := <-removed; err != nil {
+		t.Fatalf("remove: %v", err)
 	}
 	assertRemovedWins(t, fx, p, uuid)
 
@@ -858,17 +860,12 @@ func TestRemoveRacingCommitDoesNotResurrect(t *testing.T) {
 	fh.Close()
 }
 
-func TestCreateOverExistingRetiresOldVersion(t *testing.T) {
+func TestCreateOverExistingReplacesContent(t *testing.T) {
 	old := bytes.Repeat([]byte{0x01}, 600)
 	fx := seed(t, map[string][]byte{"over/x.bin": old})
 
-	oldUUID := ""
-	if row, err := fx.db.GetFileByPath("s", "over/x.bin"); err == nil {
-		oldUUID = row.FileUUID
-	}
-
-	// Creating over the path starts a NEW identity; storage must stop serving
-	// the old manifest immediately.
+	// Creating over the path empties the file; storage must stop serving the
+	// old bytes, but the file is there all the time.
 	fh, err := fx.b.Create("/over/x.bin")
 	if err != nil {
 		t.Fatal(err)
@@ -879,10 +876,6 @@ func TestCreateOverExistingRetiresOldVersion(t *testing.T) {
 	rw := fh.(interface{ Sync() error })
 	if err := rw.Sync(); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := fx.store.Stat(context.Background(),
-		proto.ManifestKey("s", oldUUID)); !store.IsNotFound(err) && err == nil {
-		t.Error("old manifest survived Create-over-existing")
 	}
 	row, err := fx.db.GetFileByPath("s", "over/x.bin")
 	if err != nil || row.Size != 300 {

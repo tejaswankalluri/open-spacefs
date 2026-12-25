@@ -1,6 +1,18 @@
 package writes
 
 // Shared write registry (ADR-017). Transports wrap Entry with their handle model.
+//
+// Whatever replaces, renames or removes a file goes in this order, so that a failure or
+// the end of the daemon at any point loses nothing:
+//
+//  1. Take Entry.committing, see hold. Then no upload of the file runs, and none can
+//     bring back later what is removed now.
+//  2. Change the bucket: upload the new first, then delete the old.
+//  3. Only if that has worked, change what the drive shows: tree, rows and sessions. A
+//     file whose removal has failed is still there, with the changes that wait for upload.
+//
+// The exception is emptying a file for new content, as with O_TRUNC. Programs do that when
+// they do not need the old content.
 
 import (
 	"bytes"
@@ -10,8 +22,10 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,12 +68,13 @@ const (
 	defaultCommitIdle = 3 * time.Second
 	defaultSweepEvery = 500 * time.Millisecond
 	defaultAppendAge  = 60 * time.Second
+	replacedEvery     = time.Minute
 	maxRenameRetries  = 3
 )
 
-// ErrRemoved means the entry was unlinked while a commit involving it ran.
-// Callers treat it as completed-with-rollback, not as a retryable failure.
-var ErrRemoved = errors.New("ospacefs-writes: entry removed during commit")
+// ErrRemoved means that the file was removed, so there is nothing to commit. It is not a
+// failure.
+var ErrRemoved = errors.New("ospacefs-writes: the file was removed")
 
 // appleDoublePrefix marks macOS metadata companions ("._x", ".DS_Store").
 // They are accepted and discarded so Finder/xattr churn never reaches manifests
@@ -77,6 +92,13 @@ type Registry struct {
 
 	mu     sync.Mutex
 	byPath map[string]*Entry
+	// replaced has the ids of files whose place another one has taken, by path, as long as
+	// the bucket still has them. At a mount the newer one counts, but if that is removed,
+	// they would come back.
+	replaced      map[string][]string
+	replacedTried time.Time // by the sweeper
+
+	renaming sync.Mutex // held by Rename, which holds two entries
 
 	stop chan struct{} // closed when Stop begins
 	done chan struct{}
@@ -87,7 +109,6 @@ type Registry struct {
 }
 
 type Entry struct {
-	path string
 	sess *pipeline.Session
 	cr   atomic.Pointer[cache.CachedReader] // committed-data fallback; nil for new files
 
@@ -115,10 +136,8 @@ type Entry struct {
 
 	unsent atomic.Int64 // what Pending has seen last
 
-	// removed is set by the unlink flows before anything is released or
-	// deleted. In-flight commits check it after Commit returns and roll back
-	// any manifest they published, so a sweeper tick racing an unlink can
-	// never resurrect the file (locally or in object storage).
+	// removed is set when the file is gone from the bucket, by who holds committing. No
+	// commit may begin after that, or it would bring the file back.
 	removed atomic.Bool
 }
 
@@ -134,12 +153,13 @@ func New(space string, host Host, d Deps) *Registry {
 		d.AppendAge = defaultAppendAge
 	}
 	w := &Registry{
-		space:  space,
-		host:   host,
-		d:      d,
-		byPath: map[string]*Entry{},
-		stop:   make(chan struct{}),
-		done:   make(chan struct{}),
+		space:    space,
+		host:     host,
+		d:        d,
+		byPath:   map[string]*Entry{},
+		replaced: map[string][]string{},
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	go w.sweepLoop()
 	return w
@@ -167,6 +187,15 @@ func (w *Registry) sweepLoop() {
 func (w *Registry) sweep() {
 	ctx := context.Background()
 	now := time.Now()
+	if now.Sub(w.replacedTried) >= replacedEvery {
+		w.replacedTried = now
+		w.mu.Lock()
+		paths := slices.Collect(maps.Keys(w.replaced))
+		w.mu.Unlock()
+		for _, p := range paths {
+			_ = w.deleteReplaced(p) // removing or renaming the file does it, too
+		}
+	}
 	for _, ent := range w.snapshotEntries() {
 		if w.stopping() {
 			return // the rest is up to Stop
@@ -185,7 +214,7 @@ func (w *Registry) sweep() {
 			if _, err := w.commitEntry(ctx, ent); err != nil &&
 				!errors.Is(err, ErrRemoved) {
 				slog.Warn("ospacefs-writes: idle commit failed; will retry",
-					"path", ent.path, "err", err)
+					"path", ent.Path(), "err", err)
 			}
 		}
 	}
@@ -215,7 +244,7 @@ func (w *Registry) submitComplete(ent *Entry) {
 		ent.subMu.Unlock()
 		if err := w.d.Flusher.Submit(ent.sess, idx); err != nil {
 			slog.Warn("ospacefs-writes: flush submit failed",
-				"path", ent.path, "idx", idx, "err", err)
+				"path", ent.Path(), "idx", idx, "err", err)
 		}
 	}
 }
@@ -240,7 +269,6 @@ func (w *Registry) getOrAdd(p string, sess *pipeline.Session) *Entry {
 		return ent
 	}
 	ent := &Entry{
-		path:       p,
 		sess:       sess,
 		submitted:  map[int64]uint32{},
 		committing: make(chan struct{}, 1),
@@ -285,7 +313,7 @@ func (w *Registry) readerFor(p string) *cache.CachedReader {
 }
 
 // Path returns the cleaned absolute path for this entry.
-func (e *Entry) Path() string { return e.path }
+func (e *Entry) Path() string { return RelClean(e.sess.Path()) }
 
 // Session exposes the live pipeline session (transport adapters write through it).
 func (e *Entry) Session() *pipeline.Session { return e.sess }
@@ -298,10 +326,14 @@ func (w *Registry) WriteAt(ent *Entry, p []byte, off int64) (int64, error) {
 	if w.stopping() {
 		return 0, w.refuse(ent) // it must not count as a change, or Stop would never be done
 	}
-	if ent.onlyAppended() && !w.appends(ent, p, off) {
+	appends := ent.onlyAppended() && w.appends(ent, p, off)
+	if !appends {
 		ent.setAppended(false)
 	}
 	n, err := ent.sess.WriteAt(p, off)
+	if !appends {
+		ent.setAppended(false) // a commit in between has set it again
+	}
 	w.mutate(ent)
 	// Asked again: either Stop sees the change, or the program gets an error.
 	if w.stopping() {
@@ -344,6 +376,7 @@ func (w *Registry) Truncate(ent *Entry, size int64) error {
 	}
 	ent.setAppended(false)
 	err := ent.sess.Truncate(size)
+	ent.setAppended(false) // as in WriteAt
 	w.mutate(ent)
 	if w.stopping() {
 		return w.refuse(ent)
@@ -359,7 +392,7 @@ func (w *Registry) TruncateNow(ctx context.Context, p string, size int64) (*Entr
 	if err != nil || ent == nil {
 		return nil, err
 	}
-	clean := ent.dirtySince.Load() == 0
+	clean, seq := ent.dirtySince.Load() == 0, ent.sess.Seq()
 	if err := w.Truncate(ent, size); err != nil {
 		return ent, err
 	}
@@ -374,8 +407,8 @@ func (w *Registry) TruncateNow(ctx context.Context, p string, size int64) (*Entr
 	if ent.dirtySince.Load() == 0 { // the sweeper has done it since
 		return ent, nil
 	}
-	if node, nerr := w.host.Tree().Resolve(w.host.Clean(p)); nerr == nil && node.File != nil {
-		ent.sess.Reset(node.File.Size)
+	// Another program may have written since. Its close or fsync answers for that.
+	if node, nerr := w.host.Tree().Resolve(ent.Path()); nerr == nil && node.File != nil && ent.sess.Reset(node.File.Size, seq+1) {
 		ent.sess.MarkStored(ent.sess.Seq())
 		ent.dirtySince.Store(0)
 	}
@@ -444,7 +477,7 @@ func (w *Registry) Create(p string) (*Entry, error) {
 		return nil, w.refuse(nil)
 	}
 	if node, rerr := w.host.Tree().Resolve(clean); rerr == nil && !node.IsDir && node.File != nil {
-		w.retireVersion(node.File.UUID)
+		return w.OpenWrite(p, os.O_RDWR|os.O_TRUNC)
 	}
 	uuid := uuid.NewString()
 	sess, err := w.openSession(uuid, RelPath(clean), 0)
@@ -459,7 +492,9 @@ func (w *Registry) Create(p string) (*Entry, error) {
 		slog.Warn("ospacefs-writes: create meta row", "path", clean, "err", uerr)
 	}
 	if aerr := w.host.Tree().AddFile(row); aerr != nil {
-		slog.Warn("ospacefs-writes: create tree node", "path", clean, "err", aerr)
+		_ = w.d.DB.DeleteFile(w.space, row.Path)
+		_ = sess.Release()
+		return nil, aerr
 	}
 	ent := w.getOrAdd(clean, sess)
 	w.mutate(ent) // an empty file is also one
@@ -487,10 +522,9 @@ func (w *Registry) OpenWrite(p string, flag int) (*Entry, error) {
 		if err != nil {
 			return nil, err
 		}
-		if flag&os.O_TRUNC != 0 && node.File.Size > 0 {
+		if ent0 := w.getOrAdd(clean, sess); flag&os.O_TRUNC != 0 && ent0.Size() > 0 {
 			// Truncate is destructive: publish the emptied state
 			// synchronously so no later open can serve pre-truncate bytes.
-			ent0 := w.getOrAdd(clean, sess)
 			if terr := w.Truncate(ent0, 0); terr != nil { // tried again if the commit fails
 				return nil, terr
 			}
@@ -518,9 +552,46 @@ func (w *Registry) OpenWrite(p string, flag int) (*Entry, error) {
 
 // --- rename / remove / mkdir ---
 
-// rename republishes old as new: tree + meta rows move immediately, an active
-// session follows, the stored manifest follows via next commit (or immediately
-// when clean), and a replaced target is deleted with its blocks queued for GC.
+// hold returns the entry and the node of the file at a path, and keeps commits of it away
+// until release is called.
+func (w *Registry) hold(clean string) (ent *Entry, node *fscore.Node, release func(), err error) {
+	for {
+		node, err = w.host.Tree().Resolve(clean)
+		if err != nil || node.File == nil {
+			return nil, nil, nil, fs.ErrNotExist
+		}
+		sess, err := w.openSession(node.File.UUID, RelPath(clean), node.File.Size)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		ent = w.getOrAdd(clean, sess)
+		ent.committing <- struct{}{}
+		release = func() { <-ent.committing }
+		if w.EntryFor(clean) != ent { // removed or renamed meanwhile
+			release()
+			continue
+		}
+		if node, err = w.host.Tree().Resolve(clean); err != nil || node.File == nil {
+			w.forget(clean, ent)
+			release()
+			return nil, nil, nil, fs.ErrNotExist
+		}
+		return ent, node, release, nil
+	}
+}
+
+func (w *Registry) forget(clean string, ent *Entry) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.byPath[clean] == ent {
+		delete(w.byPath, clean)
+	}
+}
+
+// Rename gives a file another name, and replaces a file that has it already. If the
+// bucket has one of the two files, this is done there first, together with the changes
+// that wait for upload. If that fails, nothing has changed, here or there. A file that is
+// only here gets its new name with the first upload.
 func (w *Registry) Rename(oldPath, newPath string) error {
 	if IsMetaNoise(oldPath) || IsMetaNoise(newPath) {
 		return nil // metadata companions are transient by design
@@ -532,105 +603,87 @@ func (w *Registry) Rename(oldPath, newPath string) error {
 	if oldClean == "/" || newClean == "/" {
 		return syscall.EINVAL
 	}
-	node, nodeErr := w.host.Tree().Resolve(oldClean)
-	ent := w.EntryFor(oldClean)
-	if nodeErr != nil && ent == nil {
-		// Not in the tree and no active session: genuinely absent.
+	w.renaming.Lock()
+	defer w.renaming.Unlock()
+	if node, err := w.host.Tree().Resolve(oldClean); err != nil {
 		return fs.ErrNotExist
-	}
-	if nodeErr == nil && node.IsDir {
+	} else if node.IsDir {
 		return syscall.EPERM // v1: dirs are implicit; renaming them is meaningless
 	}
-	if nodeErr != nil {
-		// Uncommitted session file: registry is the source of truth. Move it
-		// and let the eventual commit publish under the new path.
-		w.mu.Lock()
-		delete(w.byPath, oldClean)
-		ent.path = newClean
-		w.byPath[newClean] = ent
-		w.mu.Unlock()
-		ent.sess.SetPath(RelPath(newClean))
-		slog.Info("ospacefs-writes: renamed (uncommitted)",
-			"space", w.space, "from", oldClean, "to", newClean)
+	target, terr := w.host.Tree().Resolve(newClean)
+	if terr == nil && target.IsDir {
+		return syscall.EISDIR
+	}
+	if oldClean == newClean {
 		return nil
 	}
-
-	row, err := w.d.DB.GetFileByPath(w.space, strings.TrimPrefix(oldClean, "/"))
-	if err != nil {
-		return fs.ErrNotExist
-	}
-	newRow := row
-
-	// Without unsaved changes the bucket comes first: if that fails, the program is
-	// told and nothing has changed, here or there. Otherwise the new name goes there
-	// with the changes.
-	stored := false
-	if ent != nil {
-		ent.committing <- struct{}{}
-	}
-	if ent == nil || ent.dirtySince.Load() == 0 {
-		var version int64
-		version, err = w.rewriteManifestPath(row.FileUUID, newClean)
-		if version > 0 {
-			newRow.MVersion = version
-		}
-		stored = true
-	}
-	if ent != nil {
-		<-ent.committing
-	}
-	if err != nil {
+	if err := w.deleteReplaced(oldClean); err != nil {
 		return fmt.Errorf("rename %s: %w", oldClean, err)
 	}
+	ent, node, release, err := w.hold(oldClean)
+	if err != nil {
+		return err
+	}
+	defer release()
 
-	// POSIX replace semantics: drop the target — both a committed
-	// tree entry and any uncommitted session living at the new path.
-	if ent := w.EntryFor(newClean); ent != nil {
-		ent.removed.Store(true) // its in-flight commit must not republish below
-		w.mu.Lock()
-		delete(w.byPath, newClean)
-		w.mu.Unlock()
-		_ = ent.sess.Release()
-	}
-	if tNode, terr := w.host.Tree().Resolve(newClean); terr == nil && !tNode.IsDir {
-		if rerr := w.removeFile(newClean, tNode, stored); rerr != nil {
-			return rerr
+	move := func(version int64) error { return w.renamed(ent, node, newClean, version) }
+	switch dirty := ent.dirtySince.Load() != 0; {
+	case !dirty:
+		version, err := w.rewriteManifestPath(node.File.UUID, newClean)
+		if err != nil {
+			return fmt.Errorf("rename %s: %w", oldClean, err)
 		}
-	}
-	if ent != nil && !stored {
-		// Before the old name goes, or a commit that ends now would bring it back.
+		ent.sess.SetPath(RelPath(newClean))
+		if err := move(max(version, node.File.Version)); err != nil {
+			return err
+		}
+	case node.File.Version == 0 && terr != nil:
 		ent.sess.SetPath(RelPath(newClean))
 		w.mutate(ent)
-	}
-	newRow.Path = strings.TrimPrefix(newClean, "/")
-	if uerr := w.d.DB.UpsertFile(newRow); uerr != nil {
-		return uerr
-	}
-	if aerr := w.host.Tree().AddFile(newRow); aerr != nil {
-		return aerr
-	}
-	if rerr := w.host.Tree().Remove(oldClean); rerr != nil {
-		slog.Warn("ospacefs-writes: tree remove after rename",
-			"path", oldClean, "err", rerr)
-	}
-
-	// An active write follows the rename.
-	w.mu.Lock()
-	if ent := w.byPath[oldClean]; ent != nil {
-		delete(w.byPath, oldClean)
-		ent.path = newClean
-		w.byPath[newClean] = ent
-		if stored {
-			ent.sess.SetPath(RelPath(newClean))
+		if err := move(0); err != nil {
+			return err
+		}
+	default:
+		ent.sess.SetPath(RelPath(newClean))
+		var merr error
+		_, err := w.commitHeld(context.Background(), ent, func() { merr = move(node.File.Version) })
+		w.d.Flusher.Report(err)
+		if err != nil {
+			ent.sess.SetPath(RelPath(oldClean))
+			return fmt.Errorf("rename %s: %w", oldClean, err)
+		}
+		if merr != nil {
+			return merr
 		}
 	}
-	w.mu.Unlock()
-
-	w.host.InvalidateReaders(oldClean)
-	w.host.InvalidateReaders(newClean)
-
 	slog.Info("ospacefs-writes: renamed", "space", w.space,
 		"from", oldClean, "to", newClean)
+	return nil
+}
+
+// renamed does here what the bucket has already. ent is held and has the new path.
+func (w *Registry) renamed(ent *Entry, node *fscore.Node, newClean string, version int64) error {
+	oldClean := node.AbsPath()
+	if err := w.removeFile(newClean, true); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	row := meta.FileRow{
+		FileUUID: node.File.UUID, Space: w.space, Path: RelPath(newClean),
+		Size: node.File.Size, Mtime: node.File.Mtime.Unix(), MVersion: version,
+	}
+	if err := w.d.DB.UpsertFile(row); err != nil {
+		return err
+	}
+	if err := w.host.Tree().Move(oldClean, row); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	delete(w.byPath, oldClean)
+	w.byPath[newClean] = ent
+	w.mu.Unlock()
+	w.host.InvalidateReaders(oldClean)
+	w.host.InvalidateReaders(newClean)
+	ent.cr.Store(nil) // opened again when needed
 	return nil
 }
 
@@ -681,51 +734,50 @@ func (w *Registry) rewriteManifestPath(uuidv, newPath string) (int64, error) {
 	return 0, fmt.Errorf("rename manifest rewrite conflicted %d times", maxRenameRetries)
 }
 
-// removeFile unlinks a file: release any active session, delete its manifest,
-// meta row, and tree leaf, and queue orphaned block keys for GC.
-func (w *Registry) RemoveFile(clean string, node *fscore.Node) error {
-	return w.removeFile(clean, node, false)
+// RemoveFile deletes a file: the manifest first, then the meta row, the tree leaf and the
+// session, and it queues the blocks for GC.
+func (w *Registry) RemoveFile(clean string) error {
+	if err := w.deleteReplaced(clean); err != nil {
+		return err
+	}
+	return w.removeFile(clean, false)
 }
 
-// removeFile does it here even if the bucket fails when another file has replaced it
+// removeFile removes it here even if the bucket fails when another file has replaced it
 // there: of two with one name the newer counts.
-func (w *Registry) removeFile(clean string, node *fscore.Node, replaced bool) error {
-	if node.File == nil {
-		return fs.ErrNotExist
-	}
-	keys := w.manifestKeys(node.File.UUID) // best-effort, before deletion
-
-	w.mu.Lock()
-	ent := w.byPath[clean]
-	if ent != nil {
-		delete(w.byPath, clean)
-	}
-	w.mu.Unlock()
-	if ent != nil {
-		// Flag before releasing/deleting: any commit already past its
-		// closed-check must observe this after Commit returns and roll back.
-		ent.removed.Store(true)
-		_ = ent.sess.Release()
-	}
-
-	if err := w.host.Store().Delete(context.Background(),
-		proto.ManifestKey(w.space, node.File.UUID)); err != nil &&
-		!store.IsNotFound(err) {
-		if !replaced {
-			return err
-		}
-		slog.Warn("ospacefs-writes: a replaced file stays in the bucket",
-			"path", clean, "uuid", node.File.UUID, "err", err)
-	}
-	if err := w.d.DB.DeleteFile(w.space, strings.TrimPrefix(clean, "/")); err != nil {
+func (w *Registry) removeFile(clean string, replaced bool) error {
+	ent, node, release, err := w.hold(clean)
+	if err != nil {
 		return err
+	}
+	defer release()
+	keys := w.manifestKeys(node.File.UUID) // best-effort, before deletion
+	err = w.deleteManifest(node.File.UUID)
+	if err != nil && !replaced {
+		return err
+	}
+	if err != nil {
+		slog.Warn("ospacefs-writes: a replaced file is still in the bucket; trying again",
+			"path", clean, "uuid", node.File.UUID, "err", err)
+		w.mu.Lock()
+		w.replaced[clean] = append(w.replaced[clean], node.File.UUID)
+		w.mu.Unlock()
+	}
+
+	ent.removed.Store(true)
+	w.forget(clean, ent)
+	_ = ent.sess.Release()
+	if derr := w.d.DB.DeleteFile(w.space, RelPath(clean)); derr != nil {
+		return derr
 	}
 	if err := w.host.Tree().Remove(clean); err != nil {
 		slog.Warn("ospacefs-writes: tree remove", "path", clean, "err", err)
 	}
-	if w.d.GC != nil && len(keys) > 0 {
+	switch {
+	case err != nil: // its blocks are still needed
+	case w.d.GC != nil && len(keys) > 0:
 		w.d.GC.EnqueueUnlink(w.space, keys)
-	} else if node.File.Size > 0 && len(keys) == 0 {
+	case node.File.Size > 0 && len(keys) == 0:
 		slog.Warn("ospacefs-writes: remove could not load block keys for GC",
 			"space", w.space, "path", clean, "uuid", node.File.UUID, "size", node.File.Size)
 	}
@@ -734,38 +786,31 @@ func (w *Registry) removeFile(clean string, node *fscore.Node, replaced bool) er
 	return nil
 }
 
-// removeUncommitted drops a session file that never reached storage: no
-// manifest, meta row, or blocks exist yet.
-func (w *Registry) RemoveUncommitted(clean string, ent *Entry) error {
-	w.mu.Lock()
-	if cur := w.byPath[clean]; cur == ent {
-		delete(w.byPath, clean)
-	} else {
-		ent = nil // raced away; nothing to release
+func (w *Registry) deleteManifest(uuid string) error {
+	err := w.host.Store().Delete(context.Background(), proto.ManifestKey(w.space, uuid))
+	if store.IsNotFound(err) {
+		return nil
 	}
-	w.mu.Unlock()
-	if ent != nil {
-		// Same discipline as removeFile: flag before the session dies.
-		ent.removed.Store(true)
-		_ = ent.sess.Release()
-	}
-	slog.Info("ospacefs-writes: removed (uncommitted)", "space", w.space, "path", clean)
-	return nil
+	return err
 }
 
-// retireVersion deletes a superseded manifest object and queues the block
-// keys it referenced for GC. Used when Create/Truncate destroy prior content:
-// storage must stop serving the old bytes immediately. Callers own meta-row
-// updates (Upsert overwrites in place; same-uuid flows keep the row).
-func (w *Registry) retireVersion(uuidv string) {
-	keys := w.manifestKeys(uuidv)
-	if err := w.host.Store().Delete(context.Background(),
-		proto.ManifestKey(w.space, uuidv)); err != nil && !store.IsNotFound(err) {
-		slog.Warn("ospacefs-writes: retire manifest delete", "uuid", uuidv, "err", err)
+// deleteReplaced deletes what the bucket still has under a path besides the file there.
+func (w *Registry) deleteReplaced(clean string) error {
+	w.mu.Lock()
+	uuids := w.replaced[clean]
+	w.mu.Unlock()
+	for _, uuid := range uuids {
+		if err := w.deleteManifest(uuid); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		left := slices.DeleteFunc(slices.Clone(w.replaced[clean]), func(u string) bool { return u == uuid })
+		if w.replaced[clean] = left; len(left) == 0 {
+			delete(w.replaced, clean)
+		}
+		w.mu.Unlock()
 	}
-	if w.d.GC != nil && len(keys) > 0 {
-		w.d.GC.EnqueueUnlink(w.space, keys)
-	}
+	return nil
 }
 
 func (w *Registry) manifestKeys(uuidv string) []string {
@@ -885,6 +930,12 @@ func (w *Registry) commit(ctx context.Context, ent *Entry) (*pipeline.CommitResu
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	return w.commitHeld(ctx, ent, nil)
+}
+
+// commitHeld is commit for who holds committing. stored is called when the bucket has the
+// new version, before anything here is changed.
+func (w *Registry) commitHeld(ctx context.Context, ent *Entry, stored func()) (*pipeline.CommitResult, error) {
 	started := time.Now().UnixNano()
 	ent.subMu.Lock()
 	appended := ent.appended
@@ -898,8 +949,6 @@ func (w *Registry) commit(ctx context.Context, ent *Entry) (*pipeline.CommitResu
 	}()
 	seq := ent.sess.Seq()
 	if ent.removed.Load() {
-		// The entry was unlinked before this commit started (possibly via a
-		// stale snapshot pointer); committing would resurrect the file.
 		return nil, ErrRemoved
 	}
 	if ent.broken.Load() && w.half(ent) {
@@ -915,37 +964,32 @@ func (w *Registry) commit(ctx context.Context, ent *Entry) (*pipeline.CommitResu
 	if err != nil {
 		return nil, err
 	}
-	if ent.removed.Load() {
-		// The unlink landed while Commit ran. Its manifest publish may have
-		// raced past the removal's own delete, so undo the publication here —
-		// checking only before Commit is not enough because the freeze happens
-		// inside Commit and the flag can flip at any later point.
-		w.rollbackPublished(res.Manifest)
-		return nil, ErrRemoved
+	if stored != nil {
+		stored()
 	}
 	man := res.Manifest
 	row := meta.FileRow{
 		FileUUID: man.FileUUID,
 		Space:    man.Space,
-		Path:     ent.sess.Path(), // it may have been renamed since
+		Path:     ent.sess.Path(),
 		Size:     man.Size,
 		Mtime:    man.MtimeUnix,
 		MVersion: man.Version,
 	}
 	if uerr := w.d.DB.UpsertFile(row); uerr != nil {
 		slog.Warn("ospacefs-writes: meta update after commit",
-			"path", ent.path, "err", uerr)
+			"path", ent.Path(), "err", uerr)
 	}
 	if aerr := w.host.Tree().AddFile(row); aerr != nil {
 		slog.Warn("ospacefs-writes: tree refresh after commit",
-			"path", ent.path, "err", aerr)
+			"path", ent.Path(), "err", aerr)
 	}
 	if w.d.Journal != nil {
 		_ = w.d.Journal.ManifestCommitted(man.Space, man.FileUUID, man.Version)
 	}
 	// Cached readers hold the old version; force re-open on next read.
-	w.host.InvalidateReaders(ent.path)
-	ent.cr.Store(w.readerFor(ent.path))
+	w.host.InvalidateReaders(ent.Path())
+	ent.cr.Store(w.readerFor(ent.Path()))
 	ent.subMu.Lock()
 	if ent.sess.Seq() == seq { // what came in the meantime needs another commit
 		ent.dirtySince.Store(0)
@@ -958,26 +1002,6 @@ func (w *Registry) commit(ctx context.Context, ent *Entry) (*pipeline.CommitResu
 	ent.submitted = make(map[int64]uint32)
 	ent.subMu.Unlock()
 	return res, nil
-}
-
-// rollbackPublished undoes a commit that raced an unlink: the just-published
-// manifest object is deleted and its blocks queued for GC. Best-effort — the
-// mount-time orphan sweep reaps anything left behind. Local meta/tree/journal
-// stay untouched so the removed file cannot come back.
-func (w *Registry) rollbackPublished(man *proto.Manifest) {
-	if err := w.host.Store().Delete(context.Background(),
-		proto.ManifestKey(man.Space, man.FileUUID)); err != nil &&
-		!store.IsNotFound(err) {
-		slog.Warn("ospacefs-writes: rollback of manifest published for removed file",
-			"space", man.Space, "uuid", man.FileUUID, "err", err)
-	}
-	if w.d.GC != nil && len(man.Blocks) > 0 {
-		keys := make([]string, 0, len(man.Blocks))
-		for _, blk := range man.Blocks {
-			keys = append(keys, blk.Key)
-		}
-		w.d.GC.EnqueueUnlink(man.Space, keys)
-	}
 }
 
 // Space returns the space name this registry serves.

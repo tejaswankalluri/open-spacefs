@@ -644,10 +644,14 @@ func (s *Session) Truncate(n int64) error {
 	return nil
 }
 
-// Reset forgets all changes. size is that of the committed version.
-func (s *Session) Reset(size int64) {
+// Reset forgets all changes up to seq. If there were others since, it does nothing. size
+// is that of the committed version.
+func (s *Session) Reset(size int64, seq uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.seq != seq {
+		return false
+	}
 	s.seq++
 	for idx, b := range s.blocks {
 		s.dropBlockLocked(idx, b)
@@ -655,6 +659,7 @@ func (s *Session) Reset(size int64) {
 	s.size, s.baseSize = size, size
 	s.lowWater.Store(math.MaxInt64)
 	s.mtime = time.Time{}
+	return true
 }
 
 // dropBlockLocked frees a block entirely. Spilled bytes are not punched out;

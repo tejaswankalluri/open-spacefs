@@ -220,6 +220,30 @@ func (t *Tree) AddDir(path string) error {
 	return nil
 }
 
+// Move gives the file at old the path and the state of row. It keeps its inode number,
+// since programs may have it open.
+func (t *Tree) Move(old string, row meta.FileRow) error {
+	n, err := t.Resolve(old)
+	if err != nil {
+		return err
+	}
+	if err := t.AddFile(row); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	parent := t.Root()
+	segs := splitPath(row.Path)
+	for _, seg := range segs[:len(segs)-1] {
+		parent = parent.Children[seg]
+	}
+	moved := *parent.Children[segs[len(segs)-1]]
+	delete(t.nodes, moved.Inode)
+	moved.Inode = n.Inode
+	parent.Children[moved.Name], t.nodes[n.Inode] = &moved, &moved
+	t.mu.Unlock()
+	return t.Remove(old)
+}
+
 // Remove deletes the leaf at path — a file or an EMPTY directory — pruning
 // directories that become empty up to the root. ErrNotFound when absent.
 func (t *Tree) Remove(path string) error {
@@ -261,7 +285,9 @@ func (t *Tree) Remove(path string) error {
 
 // dropNode unlinks a subtree from the inode table.
 func (t *Tree) dropNode(n *Node) {
-	delete(t.nodes, n.Inode)
+	if t.nodes[n.Inode] == n { // not if Move has given it to another
+		delete(t.nodes, n.Inode)
+	}
 	for _, c := range n.Children {
 		t.dropNode(c)
 	}

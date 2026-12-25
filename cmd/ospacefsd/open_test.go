@@ -184,3 +184,58 @@ func TestSignalDuringClose(t *testing.T) {
 	}
 	r.wantStored("a", noise(3000))
 }
+
+// A program has its file open while it gets another name.
+func TestRenameOfOpenFile(t *testing.T) {
+	r := newRig(t)
+	r.mount()
+	must(t, write(r.path("doc"), noise(3000), false))
+	f, err := os.Create(r.path("tmp"))
+	must(t, err)
+	defer f.Close()
+	early := open(t, r.path("tmp"), os.O_WRONLY|os.O_APPEND)
+	_, err = f.WriteString("one, ")
+	must(t, err)
+	must(t, os.Rename(r.path("tmp"), r.path("doc")))
+	r.wantStored("doc", []byte("one, ")) // from now on, or the kill of the daemon would lose both
+	_, err = f.WriteString("two, ")
+	must(t, err)
+	_, err = early.WriteString("three")
+	must(t, err)
+	if info, err := f.Stat(); err != nil || info.Size() != 15 {
+		t.Errorf("fstat: %v", err)
+	}
+	must(t, f.Truncate(14))
+	must(t, f.Close())
+	must(t, early.Close())
+	r.wantStored("doc", []byte("one, two, thre"))
+	if _, ok := r.b.file(t, "tmp"); ok {
+		t.Error("the old name is in the bucket")
+	}
+}
+
+// rm and mv fail without a network. What another program has written to the file is still
+// there, and it hears the truth from fsync.
+func TestFailedRemoveOfOpenFile(t *testing.T) {
+	r := newRig(t)
+	r.mount()
+	for _, name := range []string{"doc", "tmp"} {
+		must(t, write(r.path(name), noise(3000), false))
+	}
+	data := noise(3001)
+	f, g := open(t, r.path("doc"), os.O_RDWR), open(t, r.path("tmp"), os.O_RDWR)
+	_, err := f.Write(data)
+	must(t, err)
+	_, err = g.WriteString("changed")
+	must(t, err)
+	r.b.set(true, 0)
+	if os.Remove(r.path("doc")) == nil || os.Rename(r.path("tmp"), r.path("doc")) == nil {
+		t.Error("rm or mv reports success")
+	}
+	if f.Sync() == nil {
+		t.Error("fsync reports success")
+	}
+	r.b.set(false, 0)
+	must(t, f.Sync())
+	r.wantStored("doc", data)
+}
