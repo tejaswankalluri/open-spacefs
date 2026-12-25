@@ -381,7 +381,13 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
   The grace period before a pack is deleted must outlast any running fetch, and remaps must
   outlive every open file handle that still holds old content.
-- [ ] T6-14 Import of v1/v2 manifests. Needs T6-07.
+- [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
+  → **Done 2026-12-25** (`internal/importer/`): four review rounds. File data is not copied;
+  100,000 files cost about 415 class A and 100,000 class B requests. Finishes only without
+  problems or with exactly those accepted. Going back to the old version in two steps, never
+  once the new drive is in use. Old clients must be stopped on every machine first. For
+  T6-16: the commands of `importer.Checklist`; when mounting, open, CatchUp, then `Ready`;
+  on ErrUnsupported or ErrGap ask `importer.Removed`; new v3 spaces get the fence too.
 
 **Wave 4 — switch over**
 - [ ] T6-15 VFS integration and kernel caching on FUSE. Needs T6-09, T6-12.
