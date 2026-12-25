@@ -82,6 +82,9 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 // delete deletes objects, one after the other. Those that are given up are deleted in
 // the checkpoint that ROOT names, and neither that nor anything after it uses them. That
 // can't change any more: ids are used once, a state never goes back, and ROOT neither.
+// Those that a checkpoint has dropped are used by no checkpoint after it, as a new one
+// takes over pages only from the one that it replaces. Who still reads the old one has
+// had droppedWait to end.
 func (c *Collector) delete(ctx context.Context, p *permit, steps []Step, rep *Report) (err error) {
 	freed := int64(0)
 	defer func() {
@@ -92,7 +95,7 @@ func (c *Collector) delete(ctx context.Context, p *permit, steps []Step, rep *Re
 		}
 	}()
 	for _, s := range steps {
-		if s.Do != Delete || s.Reason != GivenUp {
+		if s.Do != Delete {
 			continue
 		}
 		if err := p.check(ctx); err != nil {
