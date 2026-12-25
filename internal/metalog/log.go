@@ -1134,18 +1134,22 @@ func aboveFloor(root *StoredRoot, seq uint64) error {
 	return nil
 }
 
+// reloadRoot reads ROOT. If that fails, or if it is not one for this Log, the known
+// one is not trusted any more either: on a machine whose clocks stand still it would
+// seem new for ever, and each call could send another segment.
 func (l *Log) reloadRoot(ctx context.Context, seq uint64) error {
 	at := l.clock()
 	root, err := LoadRoot(ctx, l.b, l.space)
-	if err != nil {
-		return err
-	}
-	if root.LogID != l.pos.LogID {
-		return fmt.Errorf("%w: the space now has log %s", ErrForked, root.LogID)
+	if err == nil && root.LogID != l.pos.LogID {
+		err = fmt.Errorf("%w: the space now has log %s", ErrForked, root.LogID)
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err != nil {
+		l.rootAt = stamp{}
+		return err
+	}
 	l.root, l.rootAt = root, at
-	l.mu.Unlock()
 	return aboveFloor(root, seq)
 }
 
@@ -1258,6 +1262,10 @@ func (l *Log) foundGap(ctx context.Context, seq uint64) error {
 // checkGap returns ErrGap if the known gap is still there. It costs no LIST.
 func (l *Log) checkGap(ctx context.Context) error {
 	if l.gap == l.pos.Seq+1 {
+		// ROOT may have a better reason to stop than what is found here.
+		if err := l.checkRoot(ctx, l.gap, time.Time{}); err != nil {
+			return err
+		}
 		got := l.read(ctx, l.gap, 2)
 		seg, after := got[0], got[1]
 		switch {
