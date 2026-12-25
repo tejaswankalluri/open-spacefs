@@ -448,3 +448,89 @@ func TestLateFolderReplaces(t *testing.T) {
 		})
 	}
 }
+
+// TestLateNewFile: a new file cannot be read for a while. Meanwhile the user makes another
+// one of its name. Then it is renamed and written to, cannot be read again, and the other
+// one is removed. Whether a process creates it under its first or its last name, it
+// has to get into the log once, whole and under the last name. See folded in checkReplay.
+func TestLateNewFile(t *testing.T) {
+	reached := 0
+	for _, again := range []string{"readable", "not readable again", "other removed before"} {
+		for _, dies := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, dies %v", again, dies), func(t *testing.T) {
+				bubble(t, func(c *Config) { c.MaxAge = time.Second }, func(t *testing.T, b *netStore, m *machine) {
+					b.down.Store(true)
+					m.save(root, "b", []byte("one "))
+					ofA := func(id uint64) func(*memRec) bool {
+						return func(r *memRec) bool { x, _ := parseIDs(r.Header); return x == id && r.Type == recCreate }
+					}
+					id, _ := parseIDs(lastOf(t, m, recCreate).Header)
+					restart := func(change func()) {
+						t.Helper()
+						m.crash()
+						change()
+						check(t, m.start(&gate{}))
+					}
+					var undo func()
+					restart(func() { undo = spoil(t, m, ofA(id)) })
+					m.save(root, "b", []byte("other"))
+					restart(func() { undo() })
+					var late string
+					for name := range m.seen() {
+						if strings.HasPrefix(name, "b (") {
+							late = name
+						}
+					}
+					if late == "" {
+						t.Fatalf("the user sees %v", m.seen())
+					}
+					write := func(at int64, s string) {
+						f := m.open(root, "d")
+						m.write(f, at, []byte(s))
+						check(t, f.Close())
+					}
+					remove := func() { check(t, m.in.Remove(bg, root, "b", false)) }
+					check(t, m.in.Rename(bg, root, late, root, "d"))
+					write(4, "two ")
+					if again == "other removed before" {
+						remove()
+					}
+					if again != "readable" {
+						restart(func() { undo = spoil(t, m, ofA(id)) })
+						restart(func() { undo() })
+					}
+					write(8, "three")
+					if again != "other removed before" {
+						remove()
+					}
+					m.in.mu.Lock()
+					kinds := ""
+					for _, s := range m.in.steps {
+						if s.state != stepSettled && s.node.base.id == id {
+							kinds += s.kind.String() + " "
+						}
+					}
+					m.in.mu.Unlock()
+					t.Log(kinds)
+					if strings.Contains(kinds, "rename") {
+						reached++
+					}
+					if dies {
+						restart(func() {})
+					}
+					b.down.Store(false)
+					m.flush()
+					if have := contents(t, b); !slices.Equal(have, []string{"one two three"}) {
+						t.Errorf("the log has %q", have)
+					}
+					if tr := logTree(t, b); len(tr) != 1 || tr["d"] == "" {
+						t.Errorf("the log has %v", tr)
+					}
+				})
+			})
+		}
+	}
+	if reached == 0 {
+		t.Error("no case creates the file under its first name")
+	}
+}

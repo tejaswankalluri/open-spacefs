@@ -367,8 +367,12 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   → **Done 2026-12-25**: two review rounds. 1M files: open 1 ms, lookup p99 under 50 µs,
   11-20k creates/s depending on load (goal 20k). No segment lost in 1,523 simulated power
   losses. Known: one flipped bit in a page's cell count can still hide rows (T6-D10).
-- [ ] T6-09 Streaming ingest: WAL → FastCDC → parallel packs → group commit. Owns
+- [x] T6-09 Streaming ingest: WAL → FastCDC → parallel packs → group commit. Owns
   `internal/ingest/`. Needs T6-04, T6-05, T6-07, T6-08.
+  → **Done 2026-12-25** (0786466): format in ADR-025; follow-ups in T6-D24, a rare mix-up with a new
+  conflict copy in T6-D35. 970 random runs of the review passed. The soak (2,800 runs) found one
+  case, which needs damage and a salvage (T6-D24, 18), so it did not hold up the merge.
+  Not run: files of 1 GiB (`-large`), macOS. The real R2 comes with T6-16.
 
 **Wave 3 — scale-out**
 - [x] T6-11 Paged checkpoints and on-demand folders. Needs T6-07, T6-08.
@@ -561,19 +565,59 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   stops when the drive becomes held; no `x.Close()` with `d.mu` held; waiting renames and
   removals behind a full write log can be cancelled; tests for the planted mistakes 02, 03, 04,
   05, 16, 17 and 18 of the review.
-- [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews (N15 to N21). After T6-09; check
-  first what its last commits have closed. `spread` and `Adopt` get slow with the square of the
-  number of files (N18), which matters for tens of thousands of files, so this one comes first.
-  After a restart, new folders wait one commit per level, and after about 20 levels each one
-  costs 10 s: 10,000 files in 40 levels took 3.5 minutes (simulated, 8 s with a Flush).
-  Open is slow when many waiting new files get new numbers (8,000 files: 8 to 11 s), because
-  `orderSteps` runs in every `setIno`; once after the loop should do (`TestR09ManyNumbers`).
-  After a damaged record, "gone folder" can still make a sound commit count as unreadable, and
-  unrelated files in it land twice (see T6-D28).
-  Then: a type 12 mark keeps Flush failing and no command drops it (N20); a folder that is
-  behind (N15); OpenBase with another version, and a stale read (N16, N17); the contract of
-  Adopt (N19); a replaced conflict copy comes back once after a crash (N21). Also the mutants
-  and the speed comparison that were postponed.
+- [ ] T6-D24 Follow-ups for `internal/ingest` from its reviews. 2 comes first, it matters for tens of
+  thousands of files. Tests named R09 are in .git/review-artifacts/t6-09.
+  1. Open gets slow with the square of the number of renumbered new files or folders: 8,000
+     folders 6.6 s, files 0.14 s. `orderSteps` should run once after the loop.
+     `TestR09ManyNumbers`
+  2. `spread` and `Adopt` get slow with the square of the number of files (N18).
+     `TestR09AdoptMany`, `TestR09AsideMany`
+  3. In a crash loop, the rest of a commit that was cut in half is sent again without taking
+     credit: 26 to 29 requests in 200 crashes with -race, 0 without. `TestCredit` counts them.
+  4. A folder that was set aside sends a rename with `Replace` = the user's folder of that name.
+     The log doesn't replace it, not even an empty one, as it stands under another name; the
+     change should not name it at all. Seeds 430150 and 440167 (430090 looks the same, not
+     analysed to the end). `TestLateFolderReplaces` passes.
+  5. After a restart, a rename onto a new file also waits for what the file that it replaces
+     waited for. Needless, nothing gets lost. Seed 200540 with -model.nsdb. `TestNeedlessWait`
+  6. A new file can be unreadable for a moment after a restart until its rename has landed, and
+     cause one unnecessary conflict event. Seeds 430076 and 420215, no directed test.
+  7. A type 12 mark, or a change that is parked or set aside, keeps Flush failing for good, and
+     no command shows or drops it (N20). Needs List, Save and Discard; the design is in my final
+     report. No test.
+  8. A folder that is behind (N15); OpenBase with another version (N16) and a stale read (N17);
+     the contract of Adopt (N19). `TestR09FolderBehind`, `TestR09OpenBaseTwo`
+  9. A replaced conflict copy comes back once after a crash (N21). `TestR09CopyUsed`
+  10. A new folder whose creation can't be read and that is gone in the log: files put into it
+      are set aside, and unrelated commits are sent twice (T6-D28 fixes the second half). No
+      test of its own.
+  11. A creation whose number lies in a damaged page of the checkpoint, and that is in a commit
+      already, stops the upload. No test.
+  12. SetAttr keeps the caller's pointers for mode and time; it should copy the values. No test.
+  13. After a restart, a refused creation of 10 nested folders needs one commit per level; many
+      separate saves over unsent files go one by one (100 saves: 100 commits). Measured by hand.
+      10,000 files in 40 new levels took 3.5 minutes (simulated, 8 s with a Flush).
+  14. The replay check compares nodes and not inode numbers, so it could miss a missing order
+      between a late node and a newer one of the same file. 610 random runs with the stricter
+      version found nothing. No test.
+  15. `TestFullVariants` has a fixed limit of 25 s and fails on a busy machine; it should watch
+      for progress. The default suite takes 35 to 46 s instead of 20 s, the race suite 2 to 4
+      minutes instead of 90 s.
+  16. Mutants that need to be planted again, as they didn't compile or their code has changed:
+      fold, seen, spread-folder, blocked-first, b10-any, b11-loopread, newer-false.
+  17. Better way for T6-D35 without a network: take over each outcome as it comes, not the whole
+      group at once.
+  18. **Before a command salvages a log.** A file can come back without its first bytes,
+      unreported, hiding the good one: a power loss brings back a part of its finished records,
+      the done record that calls them finished can't be read, and a salvage loses that done
+      record. Seed 700554 with -model.nsdb, `TestLostBarrier`; the fix (Open notes the done
+      record in `late`, Adopt sets aside what is before it) is begun on t6-d24-barrier. A second
+      way that this fix does not cover: the done record has a damaged payload but an intact
+      header, and the salvage runs before any process has worked; `Adopt` does not raise `end`
+      for it. Test `TestR09Revived` and a trial fix of `Adopt` for both ways:
+      review09_bi*_test.go and trial-fix-700554.diff in .git/review-artifacts/t6-09. Also there:
+      an older complete state of the file can come back as a conflict copy. Without damage it
+      can't happen (two agents, separately).
 - [x] T6-D26 **Loses data in today's version.** Blocks of a deleted or changed file are deleted from
   the bucket although a new file uses them. A delete queues the blocks for 5 s (an edit for
   300 s); `ensureChunk` finds such a block still there and doesn't upload it; the GC then asks
@@ -644,6 +688,19 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   the number of the first save is taken. Then the first save gets the name and the newest one
   lands beside it as a conflict copy, with an event (`TestReplacedNumberTaken`). If this task
   doesn't cover that, the whole chain has to go into one transaction.
+  From the author of T6-09:
+  - What identifies a log today: the random ID of the write log (`WAL.ID`, in every intent and
+    done record), the stream IDs with their transaction numbers (types 1 and 9), and the ids and
+    inode numbers in the records. A copy has all of them unchanged, so from inside it can't be
+    told from the original; that takes a mark outside, such as in the bucket.
+  - What a copy would have to change before it sends anything: a new write log ID, with its done
+    records and intents translated as `Adopt` does; a stream of its own, without ending the
+    inherited one; and new inode numbers for everything that isn't sent yet. An open commit is
+    the hard case: the original can send it too.
+  - It would have prevented B14, B15, B19, B20 and the cases with a number that was taken: the
+    replaced file (`TestReplacedNumberTaken`), the chain of saves, the hidden second file (seed
+    91182), and the replaced file with a rename of its own (`TestR09Mixed` with -r09.sound
+    -r09.take, seed 130021). Not B17, B18 and B21, which need no copy.
 - [ ] T6-D32 `Rename.resolve` in `internal/metalog`: a target that is not a file must never match a
   `ReplaceSeen` other than 0. Today a rename over one of our own new files whose number belongs
   to somebody else's symlink replaces that symlink. **Before real files go on a v3 drive**: this
@@ -654,11 +711,26 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   files, 75 MB: `npm install` 19.3 s on the drive, 17.6 s on the local disk; build 9.4 s and
   7.3 s. On an empty second computer the first build takes 192 s, with about 220 reads one after
   the other, the next one 11 s. `readpath.WarmUp` does it with few requests and is tested, but
-  the drive never calls it. Decide what starts it (a few small files read from one folder) and
-  what stops it (size, cache, free tier).
+  the drive never calls it. Better, by the
+  author of T6-15: after the second miss in the same pack fetch the whole pack (16 MiB at most);
+  its footer lists hash, place and length, and the cache finds chunks by hash. The files of this
+  build lie in at most about 20 packs. It needs a limit for scattered reads, must not push
+  out what is in use, and the file asked for must not wait for the whole pack.
 - [ ] T6-D34 Limits seen with npm, for the README: no hard links (EPERM; esbuild falls back to its
   start script); a file watcher does not notice changes of another computer, the files are
   right. Later: can the kernel be told so that inotify reports them?
+- [ ] T6-D35 Two programs and a brand-new conflict copy. **After v0.1, before real files**
+  (begun on t6-d35). Found in the review of T6-15 (`TestRVApplyGap`, `TestRVGapNoRepair` in
+  .git/review-artifacts/t6-15), fails every time when the gap is forced. Another machine's save
+  turns the open version of program A into a copy; before ingest has taken over that outcome,
+  program B opens the copy and writes, and A writes too. After a repair, or when one handle of A
+  is closed and another stays open, A goes on in B's version. No write is lost, but A's are
+  spread over two files. The gap was 0.1-34 ms in tests, but it can last as long as a network
+  failure if the log splits the group over two segments (by reading). A crash or restart does
+  not lead there, as no file stays open, but B's change then has no name until it is uploaded;
+  after that it is a second copy, with an event. Proposal: ingest does not show an entry whose
+  version is that of a write in the commit under way, as it does for new files already
+  (`Ingest.child`). Does not hold up the merges of T6-09 and T6-15: nobody uses v3 yet.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
