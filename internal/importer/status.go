@@ -3,6 +3,7 @@ package importer
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -20,12 +21,12 @@ import (
 // is a fence or not.
 //
 // The import does not write it, as it writes nothing outside the new drive.
-// Whoever starts an import should, before it, with PutIfAbsent and FenceBody.
+// Whoever starts an import must, before it, with PutIfAbsent and FenceBody.
 // Whoever creates a new space in storage v3 should do the same, before its ROOT, so
 // that no old client ever saves files there.
 //
 // Never delete it by hand: that would leave two drives that both seem to be valid.
-// GoBack deletes it, after it has removed the new drive.
+// GoBack deletes it, after it has closed the new drive for everybody.
 func FenceKey(space string) string {
 	return filesPrefix(space) + "MOVED-TO-STORAGE-V3-PLEASE-UPDATE-OSPACEFS" + manifestSuffix
 }
@@ -59,10 +60,23 @@ func StatusOf(v metalog.View) (Status, error) {
 	return Finished, nil
 }
 
-// Ready must be asked before a new drive is mounted. It costs a LIST request if
-// there was no import. It returns
+// NoFenceAdvice is what to tell a user if Ready returns ErrNotLocked. The names of
+// commands in braces are those of Checklist.
+const NoFenceAdvice = `The files of the old version are still there, but nothing locks old versions out of
+this drive any more. Stop old versions on every computer now.
+If nobody has used an old version since the move: {lock}, then {verify}. If that
+says OK, mount the drive.
+Otherwise do not mount it: it may be outdated, and files may have lost their data.
+If no computer has ever mounted the new drive, go back: {go-back}.
+`
+
+// Ready must be asked before a new drive is mounted, with a state that has just
+// caught up with the log. It costs a request or two. It returns
 //
 //   - nil if the import is finished or the space has no old drive,
+//   - ErrNotLocked if the import is finished, but there are old manifests and no
+//     fence. Then an old client may have changed the old drive and deleted blocks
+//     that the new one needs. See NoFenceAdvice,
 //   - ErrUnfinished or ErrNotImported if the new drive must not be mounted,
 //   - ErrOldFiles, with their number, if the drive has been in use without an import
 //     and the space has files of old clients too: either an old client saved them
@@ -75,37 +89,56 @@ func Ready(ctx context.Context, b store.Backend, space string, v metalog.View) e
 	if err != nil {
 		return fmt.Errorf("importer: %w", err)
 	}
-	switch st {
-	case Finished:
-		return nil
-	case Unfinished:
+	if st == Unfinished {
 		return ErrUnfinished
+	}
+	if st == Finished {
+		_, err := b.Stat(ctx, FenceKey(space))
+		if err == nil {
+			return nil
+		}
+		if !store.IsNotFound(err) {
+			return fmt.Errorf("importer: cannot check whether old versions are locked out: %w", err)
+		}
+		n, err := manifests(ctx, b, space, 1)
+		if err == nil && n > 0 {
+			err = ErrNotLocked
+		}
+		return err
 	}
 	pos, err := v.Position()
 	if err != nil {
 		return fmt.Errorf("importer: %w", err)
 	}
-	prefix, after, n := filesPrefix(space), "", 0
-	for {
-		objs, err := b.ListAfter(ctx, prefix, after, listPage)
+	if pos.Seq == 0 { // an import would have been the first to write
+		n, err := manifests(ctx, b, space, 1)
+		if err == nil && n > 0 {
+			err = ErrNotImported
+		}
+		return err
+	}
+	n, err := manifests(ctx, b, space, math.MaxInt)
+	if err == nil && n > 0 {
+		err = fmt.Errorf("%w: %d files", ErrOldFiles, n)
+	}
+	return err
+}
+
+// manifests counts the manifests of the old drive until there are enough.
+func manifests(ctx context.Context, b store.Backend, space string, enough int) (n int, err error) {
+	for after := ""; ; {
+		objs, err := b.ListAfter(ctx, filesPrefix(space), after, listPage)
 		if err != nil {
-			return fmt.Errorf("importer: %w", err)
+			return 0, fmt.Errorf("importer: cannot look for files of old versions: %w", err)
 		}
 		for _, o := range objs {
 			if strings.HasSuffix(o.Key, manifestSuffix) && o.Key != FenceKey(space) {
 				n++
 			}
 		}
-		if n > 0 && pos.Seq == 0 { // an import would have been the first to write
-			return ErrNotImported
+		if n >= enough || len(objs) < listPage {
+			return n, nil
 		}
-		if len(objs) == listPage {
-			after = objs[len(objs)-1].Key
-			continue
-		}
-		if n > 0 {
-			return fmt.Errorf("%w: %d files", ErrOldFiles, n)
-		}
-		return nil
+		after = objs[len(objs)-1].Key
 	}
 }

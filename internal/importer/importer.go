@@ -72,13 +72,24 @@ var (
 	// ErrOldFiles means that the new drive is in use without an import, and there
 	// are files that only old clients show, see Ready.
 	ErrOldFiles = errors.New("importer: the bucket has files of an old version of ospacefs that the new drive does not show")
-	// ErrGoingBack means that GoBack has begun to remove the new drive. Call it again.
-	ErrGoingBack = errors.New("importer: the new drive is being removed, finish going back to the old one")
+	// ErrGoingBack means that GoBack was interrupted. Call it again.
+	ErrGoingBack = errors.New("importer: going back to the old version was interrupted, do it again")
+	// ErrReopened means that GoBack has given the old drive back to the old version,
+	// and must be called once more before another import.
+	ErrReopened = errors.New("importer: the drive went back to the old version, go back once more to clean up before you move again")
+	// ErrNotLocked means that there is no fence, see FenceKey.
+	ErrNotLocked = errors.New("importer: old versions of ospacefs are not locked out of this drive")
 	// ErrDebris means that there are parts of a new drive, but not its beginning.
+	// GoBack names them and can remove them.
 	ErrDebris = errors.New("importer: there are parts of a removed new drive, go back to the old one first")
-	// ErrOnlyCopy means that the old drive has lost or damaged files which the new one
-	// still has. CopyOut saves them.
-	ErrOnlyCopy = errors.New("importer: some files are only in the new drive any more")
+	// ErrStray means that the log of the new drive has a segment that does not belong
+	// to it, for instance from a computer that slept while an earlier new drive was
+	// removed. Nobody can use this drive. GoBack names the segment and can remove it
+	// together with the drive.
+	ErrStray = errors.New("importer: the new drive has a log segment that does not belong to it, go back and move again")
+	// ErrOnlyCopy means that the old drive has lost, damaged or changed files which the
+	// new one still has as they were. CopyOut saves them.
+	ErrOnlyCopy = errors.New("importer: the old drive does not have some files as the new one has them")
 	// ErrOldEmpty means that only the new drive still knows the files.
 	ErrOldEmpty = errors.New("importer: the old drive has no files any more, the new one has the only list of them")
 	// ErrNothing means the space has no old drive.
@@ -123,6 +134,7 @@ type Options struct {
 	now        func() time.Time     // wall clock
 	mono       func() time.Duration // as time.Since: it stands still in sleep, and nobody can set it
 	grace      time.Duration        // see deleteGrace
+	unfenced   bool                 // import without a fence
 	txnOps     int
 	queueBytes int
 }
@@ -226,7 +238,7 @@ func (im *importer) run(ctx context.Context, dry bool) (rep *Report, err error) 
 		return nil, err
 	}
 	// The log comes first, to find out early that there is nothing to do.
-	if err := im.open(ctx, !dry && len(list.objs) > 0); err != nil {
+	if err := im.open(ctx, !dry && len(list.objs) > 0 && (list.fenced || im.o.unfenced)); err != nil {
 		return nil, err
 	}
 	if im.log != nil {
@@ -246,6 +258,9 @@ func (im *importer) run(ctx context.Context, dry bool) (rep *Report, err error) 
 	}
 	if !resumed && len(list.objs) == 0 {
 		return nil, fmt.Errorf("%w in space %q", ErrNothing, im.o.Space)
+	}
+	if !dry && !list.fenced && !im.o.unfenced {
+		return nil, ErrNotLocked
 	}
 
 	rep = &Report{Space: im.o.Space, DryRun: dry, Resumed: resumed}
@@ -329,6 +344,9 @@ func (im *importer) settle(ctx context.Context, t *tree, rep *Report) (*listing,
 		if err != nil || len(changed) > 0 || rep.DryRun {
 			return list, changed, err
 		}
+		if !list.fenced && !im.o.unfenced {
+			return nil, nil, ErrNotLocked
+		}
 		// The look itself may take long, but must not contain a pause: while the
 		// machine sleeps, only the wall clock goes on.
 		paused := func() bool {
@@ -342,10 +360,16 @@ func (im *importer) settle(ctx context.Context, t *tree, rep *Report) (*listing,
 		if err := im.check(ctx); err != nil {
 			return nil, nil, err
 		}
+		if err := im.strays(ctx); err != nil {
+			return nil, nil, err
+		}
 		if paused() {
 			continue
 		}
 		if err := im.finish(ctx); err != nil {
+			return nil, nil, err
+		}
+		if err := im.strays(ctx); err != nil {
 			return nil, nil, err
 		}
 		rep.Finished = true
@@ -360,6 +384,25 @@ func (im *importer) settle(ctx context.Context, t *tree, rep *Report) (*listing,
 		return nil, nil, nil
 	}
 	return nil, nil, fmt.Errorf("%w: more than %v passed after each look at it", ErrChanging, maxPause)
+}
+
+// strays returns ErrStray if there are segments that no client can read. Those that
+// arrive later are found by Verify, and by every computer that mounts the drive,
+// when it catches up.
+func (im *importer) strays(ctx context.Context) error {
+	objs, err := im.b.List(ctx, metalog.LogPrefix(im.o.Space))
+	if err != nil {
+		return fmt.Errorf("importer: %w", err)
+	}
+	if err := im.log.CatchUp(ctx); err != nil {
+		return openError(ctx, im.b, im.o.Space, err)
+	}
+	im.state.mu.RLock()
+	defer im.state.mu.RUnlock()
+	if n := len(objs); n > 0 && objs[n-1].Key > metalog.SegmentKey(im.o.Space, im.state.pos.Seq) {
+		return fmt.Errorf("%w: %s", ErrStray, objs[n-1].Key)
+	}
+	return nil
 }
 
 // check brings the state up to date and returns an error if something else than an
@@ -400,10 +443,13 @@ func unclear(problems []Problem) bool {
 // openError explains why a new drive cannot be opened or read. Among others that is
 // ErrNeedCheckpoint: the drive has been in use for long.
 func openError(ctx context.Context, b store.Backend, space string, err error) error {
-	if errors.Is(err, metalog.ErrUnsupported) {
-		if back, berr := IsGoingBack(ctx, b, space); berr == nil && back {
-			return ErrGoingBack
+	if errors.Is(err, metalog.ErrUnsupported) || errors.Is(err, metalog.ErrGap) {
+		if back := Removed(ctx, b, space); errors.Is(back, ErrGoingBack) || errors.Is(back, ErrReopened) {
+			return back
 		}
+	}
+	if errors.Is(err, metalog.ErrGap) || errors.Is(err, metalog.ErrForked) {
+		return fmt.Errorf("%w: %w", ErrStray, err)
 	}
 	return fmt.Errorf("importer: read the new drive: %w", err)
 }
@@ -572,10 +618,10 @@ func (im *importer) estimate(rep *Report, bytes int) {
 	const segment = 4 << 20 // the Log closes a batch at this size
 	e := im.b.used()
 	// The first listings, the reads and the last listings are the same. The log
-	// takes the start, the finish and the changes between, and is read once more
-	// before the changes and before the finish.
+	// takes the start, the finish and the changes between. Before the changes and
+	// around the finish, a few requests look for segments and at ROOT.
 	e.A += 4 + int64(bytes/segment) + 1
-	e.B++              // ROOT, at the end
+	e.B += 9 + int64(bytes/segment)
 	if im.log == nil { // the import looks for debris, makes ROOT, reads it again, and lists the segments
 		e.A += 3
 		e.B++
@@ -645,7 +691,8 @@ func (im *importer) commitError(ctx context.Context, err error) error {
 	if errors.As(err, &refused) && refused.Op == 0 && errors.Is(err, metalog.ErrNotFound) {
 		return ErrSuperseded
 	}
-	if err = openError(ctx, im.b, im.o.Space, err); errors.Is(err, ErrGoingBack) {
+	err = openError(ctx, im.b, im.o.Space, err)
+	if errors.Is(err, ErrGoingBack) || errors.Is(err, ErrReopened) || errors.Is(err, ErrStray) {
 		return err
 	}
 	return fmt.Errorf("importer: write the new drive: %w", errors.Unwrap(err))

@@ -110,7 +110,7 @@ func TestManySmallFiles(t *testing.T) {
 	if most := 4*pages + 20; rep.Used.A > most {
 		t.Errorf("%d class A requests, want at most %d", rep.Used.A, most)
 	}
-	if rep.Used.B > int64(n)+10 {
+	if rep.Used.B > int64(n)+10+int64(n/5000) {
 		t.Errorf("%d class B requests", rep.Used.B)
 	}
 	if e := dry.Estimate; e.A < rep.Used.A-5 || e.A > rep.Used.A+5 || e.B < rep.Used.B || e.B > rep.Used.B+1 {
@@ -310,7 +310,7 @@ func TestManyBlocks(t *testing.T) {
 	var rep *Report
 	grown := heap(func() { rep = must[*Report](t)(Import(context.Background(), o)) })
 	t.Logf("%d blocks: %v, %d MiB, %+v, estimate %+v", rep.Blocks, rep.Elapsed.Round(time.Millisecond), grown>>20, rep.Used, dry.Estimate)
-	if !rep.Finished || rep.Used.A > int64(2*(n/1000+1)+11) || rep.Used.B > 5 {
+	if !rep.Finished || rep.Used.A > int64(2*(n/1000+1)+11) || rep.Used.B > 13 {
 		t.Errorf("report %+v", rep)
 	}
 	if e := dry.Estimate; e.A < rep.Used.A || e.A > rep.Used.A+2 {

@@ -59,7 +59,6 @@ type state struct {
 	guard    uint64              // inode of the guard, 0 if there is none
 	owner    string              // its target, which names the stream of the import that made it
 	made     map[uint64]struct{} // inodes that imports created
-	touched  map[uint64]struct{} // inodes that something else created or changed
 	started  bool
 	inUse    bool // something else wrote before the import began
 	finished bool
@@ -72,7 +71,7 @@ func newState() *state {
 	return &state{
 		nodes: map[uint64]*node{}, copies: map[copyKey]uint64{}, alias: map[uint64]uint64{},
 		packs: map[pack.ID]*metalog.PackInfo{}, remaps: map[remapKey]*pack.Ref{},
-		floors: map[metalog.ID]uint64{}, txns: map[metalog.ID]map[uint64]uint64{}, made: map[uint64]struct{}{}, touched: map[uint64]struct{}{},
+		floors: map[metalog.ID]uint64{}, txns: map[metalog.ID]map[uint64]uint64{}, made: map[uint64]struct{}{},
 	}
 }
 
@@ -150,35 +149,12 @@ func (s *state) follow(seg *metalog.Segment) {
 		if !s.started {
 			s.inUse = true
 		}
-		if !ours {
-			s.touch(t)
-		}
 		if changes && !ours && !s.finished && s.foreign == "" {
 			s.foreign = fmt.Sprintf("transaction %s in segment %d", t.ID, seg.Seq)
 		}
 		if t.ID == finishTxn {
 			s.finished = true
 		}
-	}
-}
-
-// touch notes the inodes that something else than an import changed.
-func (s *state) touch(t *metalog.Txn) {
-	for _, r := range t.Records {
-		var ino uint64
-		switch r := r.(type) {
-		case *metalog.CreateRecord:
-			ino = r.Inode.Ino
-		case *metalog.AttrRecord:
-			ino = r.Ino
-		case *metalog.WriteRecord:
-			ino = r.Ino
-		case *metalog.RenameRecord:
-			ino = r.Ino
-		default:
-			continue
-		}
-		s.touched[ino] = struct{}{}
 	}
 }
 

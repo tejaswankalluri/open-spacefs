@@ -124,30 +124,6 @@ func readContents(ctx context.Context, b store.Backend, space string, inos []uin
 	})
 }
 
-// onlyHere returns the files that only the new drive can still give: those that an
-// import kept because the old drive has lost or damaged their manifests. damaged says
-// whether it has any such manifests. Only that is known if st is nil.
-func onlyHere(ctx context.Context, o *Options, b *counted, st *state) (kept []keptFile, damaged bool, err error) {
-	old := o.old(b)
-	list, err := old.list(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	t, problems, err := look(ctx, old, list, &Report{})
-	if err != nil {
-		return nil, false, err
-	}
-	if st == nil {
-		return nil, unclear(problems), nil
-	}
-	c, err := st.compare(t, unclear(problems))
-	if err != nil {
-		return nil, false, err
-	}
-	_, kept, err = old.leftovers(ctx, c)
-	return kept, unclear(problems), err
-}
-
 // readState reads the log of the new drive.
 func readState(ctx context.Context, o *Options, b *counted) (*state, error) {
 	st := newState()
@@ -166,46 +142,55 @@ func readState(ctx context.Context, o *Options, b *counted) (*state, error) {
 	return st, nil
 }
 
-// CopyOut copies files that would be lost if GoBack removed the new drive into the
-// local folder dir, which must exist: those that something else than an import
-// created or changed, and those that the old drive does not have any more. It is
-// meant for a drive that cannot be mounted because its import is unfinished. It
-// returns the paths of the copies, and never overwrites a local file. Links and
-// empty folders are not copied.
+// CopyOut copies the files that would be lost if GoBack removed the new drive into
+// the local folder dir, which must exist: those that GoBackReport.Lost names, whose
+// content the old drive does not have. It works also for a drive that cannot be
+// mounted, because its import is unfinished or GoBack has begun. It returns the
+// paths of the copies, and never overwrites a local file. An error may come with some
+// copies; there is one, too, if the log has segments that cannot be read or do not
+// continue it, since nobody can say what is missing then.
 func CopyOut(ctx context.Context, o Options, dir string) (copied []string, err error) {
 	b, err := o.prepare()
 	if err != nil {
 		return nil, err
 	}
-	st, err := readState(ctx, &o, b)
+	s, err := scan(ctx, &o, b)
 	if err != nil {
 		return nil, err
 	}
-	files, _, err := onlyHere(ctx, &o, b, st)
+	paths, _, err := s.onlyHere(ctx, &o, b)
 	if err != nil {
 		return nil, err
 	}
-	paths := map[string]bool{}
-	for _, f := range files {
-		paths[f.path] = true
+	var failed []error // one bad file must not keep the others from being saved
+	if s.unread > 0 {
+		failed = append(failed, fmt.Errorf("importer: the changes in %d log segments could not be read", s.unread))
 	}
-	var inos []uint64
-	for ino := range st.touched {
-		if n := st.nodes[ino]; n != nil && n.typ == metalog.TypeFile && !paths[st.path(ino)] {
-			inos = append(inos, ino)
+	if len(paths) == 0 {
+		return nil, errors.Join(failed...)
+	}
+	mem := metalog.NewMemState() // unlike s.state it has the contents
+	err = mem.Init(ctx, s.log[0].Prev)
+	for _, seg := range s.log {
+		if err == nil {
+			err = mem.Apply(ctx, seg)
 		}
 	}
-	if len(inos) > 0 {
-		contents, err := readContents(ctx, b, o.Space, inos)
-		if err != nil {
-			return nil, err
-		}
-		for ino, c := range contents {
-			files = append(files, keptFile{st.path(ino), c})
-		}
+	var files []keptFile
+	if err == nil {
+		err = mem.View(ctx, func(v metalog.View) error {
+			for ino, path := range paths {
+				c, err := v.Content(ino)
+				if err != nil {
+					return err
+				}
+				files = append(files, keptFile{path, *c})
+			}
+			return nil
+		})
 	}
-	if len(files) == 0 {
-		return nil, nil
+	if err != nil {
+		return nil, fmt.Errorf("importer: %w", err)
 	}
 	slices.SortFunc(files, func(a, b keptFile) int { return strings.Compare(a.path, b.path) })
 	root, err := os.OpenRoot(dir) // no name can lead out of it
@@ -223,7 +208,6 @@ func CopyOut(ctx context.Context, o Options, dir string) (copied []string, err e
 		return nil, fmt.Errorf("importer: %w", err)
 	}
 	defer fetch.Close()
-	var failed []error // one bad file must not keep the others from being saved
 	for _, f := range files {
 		if err := copyOut(ctx, fetch, root, f.path, f.content); err != nil {
 			if ctx.Err() != nil {

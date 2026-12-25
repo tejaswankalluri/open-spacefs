@@ -169,13 +169,14 @@ func finishAnywhere(t *testing.T, mem store.Backend) {
 }
 
 // ready is what a machine that wants to use the drive would find.
+// Most tests have no fence, and say here that there is one.
 func ready(t testing.TB, b store.Backend) error {
 	t.Helper()
 	if _, err := metalog.LoadRoot(context.Background(), b, space); errors.Is(err, metalog.ErrNoLog) {
 		return ErrNotImported
 	}
 	var err error
-	replicaOf(t, b).view(func(v metalog.View) error { err = Ready(context.Background(), b, space, v); return nil })
+	replicaOf(t, b).view(func(v metalog.View) error { err = Ready(context.Background(), withFence{b}, space, v); return nil })
 	return err
 }
 
