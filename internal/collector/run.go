@@ -1,0 +1,276 @@
+package collector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+)
+
+const (
+	// sweepEvery is longer than apart, so that each daily sweep counts.
+	sweepEvery = 24 * time.Hour
+	// askEvery is how often to look whether the lease or the alarm is gone.
+	askEvery = 6 * time.Hour
+	// retryFirst is how long to wait after an error. It doubles up to sweepEvery, as a
+	// sweep of a large drive downloads a lot.
+	retryFirst = time.Hour
+	// tries is how often a sweep begins again if something came in between.
+	tries = 3
+)
+
+// Log is what a Collector needs of the metalog.Log of the mount.
+type Log interface {
+	CatchUp(context.Context) error
+	Position(context.Context) (metalog.Position, error)
+	Commit(context.Context, metalog.Request) (metalog.Result, error)
+	Settled(stream metalog.ID, n uint64)
+}
+
+// Options is what a Collector works with.
+type Options struct {
+	Store checkpoint.Store
+	Log   Log
+	File  string // where it keeps what it knows
+	// Generation names the local namespace. It has to be another one each time that is
+	// built anew. All waits begin again then: the log may have lost its end, and what
+	// was dead may have been in use since.
+	Generation string
+	Rules      Rules
+	// Checkpoint makes a checkpoint now if there is anything new.
+	Checkpoint func(context.Context) error
+	// Saw is told of each ROOT, see checkpoint.Truncator.Saw. May be nil.
+	Saw func(*metalog.StoredRoot)
+	// News is told what a person has to know. It is in Status too. May be nil.
+	News   func(News)
+	Logger *slog.Logger
+
+	clock func() time.Time // of this machine, for tests
+}
+
+// Order says what Run may do.
+type Order struct {
+	// Act is the switch. Without it Run only looks. It writes nothing to the bucket
+	// then, but for an alarm.
+	Act bool
+}
+
+// Report is what Run has done, also if it ends with an error.
+type Report struct {
+	Plan *Plan // the last one, nil if there was none
+}
+
+// NewsKind says what a News is about.
+type NewsKind string
+
+const (
+	LogEndLost NewsKind = "log end lost"
+)
+
+// News is something that a person has to be told.
+type News struct {
+	Time time.Time `json:"time"` // by the clock of this machine
+	Kind NewsKind  `json:"kind"`
+	Text string    `json:"text"`
+}
+
+// Lease is what this machine knows about the lease.
+type Lease struct {
+	Mine  bool      `json:"mine"`
+	Until time.Time `json:"until,omitzero"` // by the server's clock
+}
+
+// Status is what a Collector knows without asking the store.
+type Status struct {
+	Last  Summary // of the last complete sweep; Time is zero if there was none
+	Lease Lease
+	News  []News // that nobody has acknowledged
+	Err   string // why the last sweep did not end, or empty
+	Freed int64  // bytes that this machine has deleted
+}
+
+// Collector sweeps one drive. All methods may be called at any time.
+type Collector struct {
+	o       Options
+	running chan struct{} // has room for one Run
+
+	write sync.Mutex // held while the file is written
+	mu    sync.Mutex // for f; what its pointers and maps lead to never changes
+	f     file
+}
+
+// Open reads the file of a Collector. If it is damaged, all waits begin again.
+func Open(o Options) (*Collector, error) {
+	if o.Log == nil || o.File == "" || o.Generation == "" || o.Checkpoint == nil {
+		return nil, errors.New("collector: options are missing")
+	}
+	if _, err := o.Rules.withDefaults(); err != nil {
+		return nil, err
+	}
+	if o.clock == nil {
+		o.clock = time.Now
+	}
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	c := &Collector{o: o, running: make(chan struct{}, 1)}
+	f, err := loadFile(o.File, o.Store.Space)
+	if err != nil {
+		o.Logger.Warn("collector: all waits begin again", "err", err)
+	}
+	if f == nil {
+		f = &file{Format: fileFormat, Space: o.Store.Space, Owner: metalog.NewID()}
+	}
+	if f.Generation != o.Generation {
+		f.Generation, f.Memory = o.Generation, f.Memory.restart()
+	}
+	c.f = *f
+	return c, nil
+}
+
+// update changes what is known, and saves it.
+func (c *Collector) update(change func(*file)) error {
+	c.write.Lock()
+	defer c.write.Unlock()
+	c.mu.Lock()
+	change(&c.f)
+	b, err := c.f.encode()
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return replace(c.o.File, b)
+}
+
+func (c *Collector) known() file {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.f
+}
+
+// Status never waits for a Run.
+func (c *Collector) Status() Status {
+	f := c.known()
+	return Status{Last: f.Last, Lease: f.Lease, News: slices.Clone(f.News), Err: f.Err, Freed: f.Freed}
+}
+
+// Acknowledge says that a person has read the news.
+func (c *Collector) Acknowledge() error { return c.update(func(f *file) { f.News = nil }) }
+
+// Due reports whether it is time for a Run. That is about once a day.
+func (c *Collector) Due() bool {
+	next, now := time.UnixMilli(c.known().Next), c.o.clock()
+	return !now.Before(next) || next.Sub(now) > 2*sweepEvery // the clock was set back
+}
+
+// tell saves news. The text is for a person.
+func (c *Collector) tell(kind NewsKind, text string, change func(*file)) error {
+	n := News{c.o.clock().UTC().Round(0), kind, text}
+	c.o.Logger.Warn("collector: "+text, "kind", kind)
+	err := c.update(func(f *file) {
+		change(f)
+		f.News = append(slices.Clone(f.News), n)
+		f.News = f.News[max(0, len(f.News)-maxNews):]
+	})
+	if err == nil && c.o.News != nil {
+		c.o.News(n)
+	}
+	return err
+}
+
+// Run sweeps once. It may take minutes and only one runs at a time. The Report is never
+// nil. Whatever ends it early, a later Run goes on where this one was.
+func (c *Collector) Run(ctx context.Context, o Order) (*Report, error) {
+	rep := &Report{}
+	select {
+	case c.running <- struct{}{}:
+		defer func() { <-c.running }()
+	case <-ctx.Done():
+		return rep, ctx.Err()
+	}
+	err := c.round(ctx, o, rep)
+	return rep, errors.Join(err, c.finish(ctx, err))
+}
+
+// finish notes how a Run has ended and when to try again.
+func (c *Collector) finish(ctx context.Context, err error) error {
+	return c.update(func(f *file) {
+		wait := sweepEvery
+		switch f.Err = ""; {
+		case err == nil:
+			f.Fails = 0
+		case ctx.Err() != nil:
+			wait = retryFirst // it was only interrupted
+		default:
+			f.Err = err.Error()
+			wait = min(retryFirst<<min(f.Fails, 10), sweepEvery)
+			f.Fails++
+		}
+		f.Next = c.o.clock().Add(wait).UnixMilli()
+	})
+}
+
+func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
+	rules, err := c.o.Rules.withDefaults()
+	if err != nil {
+		return err
+	}
+	plan, mem, err := c.sweep(ctx, rules)
+	if err != nil {
+		return err
+	}
+	rep.Plan = plan
+	// Before anything is done: the waits are in here.
+	return c.update(func(f *file) { f.Memory, f.Last = mem, plan.Summary() })
+}
+
+// sweep calls Sweep, and again if something came in between.
+func (c *Collector) sweep(ctx context.Context, rules Rules) (*Plan, *Memory, error) {
+	cfg := Config{Store: c.o.Store, Rules: rules, Local: c.position, clock: c.o.clock}
+	lost := 0
+	for n := 1; ; n++ {
+		old := c.known().Memory
+		plan, mem, err := Sweep(ctx, cfg, old)
+		switch {
+		case err == nil || ctx.Err() != nil:
+			return plan, mem, err
+		case errors.Is(err, ErrHistory) && lost < 2:
+			// If the listing was wrong, it is most likely right now.
+			if lost++; lost == 2 {
+				if err := c.lostEnd(old, err); err != nil {
+					return nil, nil, err
+				}
+			}
+			n = 0
+		case n < tries && (errors.Is(err, metalog.ErrRootChanged) || errors.Is(err, ErrBehind)):
+		default:
+			return nil, nil, err
+		}
+	}
+}
+
+// position is that of the machine's own Log, after it has caught up.
+func (c *Collector) position(ctx context.Context) (metalog.Position, error) {
+	if err := c.o.Log.CatchUp(ctx); err != nil {
+		return metalog.Position{}, err
+	}
+	return c.o.Log.Position(ctx)
+}
+
+// lostEnd is the way out of ErrHistory: the end of the log that an earlier sweep has
+// seen is gone, or a pack is live again that was not. What the memory says is about a
+// log that does not exist any more, so all waits begin again. The news are saved in
+// the same step, so that this never happens without anybody being told.
+func (c *Collector) lostEnd(old *Memory, why error) error {
+	text := fmt.Sprintf("The last changes in the log of this drive are gone. They were there on %s. "+
+		"Files that were saved shortly before may be back in an older version, or missing. "+
+		"No space is freed for the next days, as all waiting times begin again. (%v)",
+		time.UnixMilli(old.Time).UTC().Format("2006-01-02 15:04 MST"), why)
+	return c.tell(LogEndLost, text, func(f *file) { f.Memory = f.Memory.restart() })
+}

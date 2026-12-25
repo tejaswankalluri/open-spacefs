@@ -50,8 +50,8 @@
 // earlier sweeps stays as it was. That only delays.
 //
 // A plan may only be carried out if the machine's own Log has confirmed the end of the
-// log that Sweep has read. Without it there is something to look at, but Plan.Steps and
-// Memory.Save return an error.
+// log that Sweep has read. Without it there is something to look at, but Plan.Steps
+// returns an error, and a Collector does not keep the memory.
 //
 // # Memory
 //

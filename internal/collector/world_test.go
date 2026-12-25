@@ -71,6 +71,7 @@ type machine struct {
 
 	mem   *Memory
 	swept time.Time
+	dir   string // for the file of a Collector
 }
 
 func newWorld(t testing.TB, seed uint64, machines int) *world {
