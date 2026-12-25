@@ -128,7 +128,6 @@ func Open(cfg Config) (*Ingest, error) {
 	}
 	if !g.hasRoom(0) {
 		cfg.Logger.Warn("ingest: the write log holds more than it may, so everything is uploaded now and new changes wait", "bytes", st.UsedBytes, "limit", g.most)
-		g.pressure = true
 	}
 	g.wg.Go(g.planLoop)
 	g.wg.Go(g.commitLoop)

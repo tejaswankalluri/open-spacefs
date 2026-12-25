@@ -269,8 +269,9 @@ func whereIs(v metalog.View, op metalog.Op, renamed bool) (e metalog.Effect, sho
 		}
 		return at(n, n.Ino, metalog.Place{}), (o.Mode == nil || *o.Mode == n.Mode) && (o.Mtime == nil || *o.Mtime == n.Mtime), nil
 	case *metalog.Remove:
-		n, exact, err := find(o.Ino, o.Seen)
-		return e, n == nil || !exact, err
+		// If it is still there with another content, the removal was refused.
+		n, _, err := find(o.Ino, o.Seen)
+		return e, n == nil, err
 	case *metalog.AddPack:
 		p, err := v.Pack(o.Pack)
 		return e, p != nil, err
