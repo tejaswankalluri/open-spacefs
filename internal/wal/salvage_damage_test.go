@@ -354,7 +354,7 @@ func TestSalvageSpecialFiles(t *testing.T) {
 			noErr(t, create(p))
 			done := make(chan error, 1)
 			go func() {
-				s, err := OpenSalvage(dir)
+				s, err := OpenSalvage(dir, SalvageOptions{})
 				if err == nil {
 					if r := s.Report(); r.Live+r.Unknown != 5 || len(r.Damage) == 0 {
 						err = fmt.Errorf("%+v", r)
@@ -644,9 +644,7 @@ func TestSalvageLossDetails(t *testing.T) {
 	broken = fs.clone()
 	broken.set(wal(h.id), h.encode(segMagic))
 	examine(t, broken)
-	defer func(n int) { salvageMaxItems = n }(salvageMaxItems)
-	salvageMaxItems = 1000
-	if _, err := openSalvage("/wal", broken); err == nil || !strings.Contains(err.Error(), "more than 1000") {
+	if _, err := OpenSalvage("/wal", SalvageOptions{fs: broken, MaxItems: 1000}); !errors.Is(err, ErrSalvageLimit) || !strings.Contains(err.Error(), "more than 1000") {
 		t.Error(err)
 	}
 
@@ -723,7 +721,7 @@ func TestSalvageFlaky(t *testing.T) {
 		if left > 100 {
 			t.Fatal("never complete")
 		}
-		s, err := openSalvage("/wal", readOnlyFS{&flakyFS{fs, seg1, 4096, 8192, left}, t})
+		s, err := OpenSalvage("/wal", SalvageOptions{fs: readOnlyFS{&flakyFS{fs, seg1, 4096, 8192, left}, t}})
 		noErr(t, err)
 		target := filepath.Join(base, fmt.Sprint(left))
 		copied := map[uint64]bool{}
@@ -843,7 +841,7 @@ func TestRewriteThroughLinks(t *testing.T) {
 		{dir, filepath.Join(link, "a", "b", "new")}, {dir, filepath.Join(sub, "new")}, {dir, filepath.Join(sub, "a", "new")},
 		{dir, filepath.Join(dangling, "new")},
 	} {
-		s, err := OpenSalvage(c[0])
+		s, err := OpenSalvage(c[0], SalvageOptions{})
 		noErr(t, err)
 		if _, err := s.Rewrite(bg, c[1], func(SalvagedRecord) bool { return true }, nil); err == nil {
 			t.Errorf("%s written while salvaging %s", c[1], c[0])
@@ -861,7 +859,7 @@ func TestRewriteThroughLinks(t *testing.T) {
 		}
 	}
 	noErr(t, os.Symlink(base, filepath.Join(dir, "sub", "out")))
-	s, err := OpenSalvage(dir)
+	s, err := OpenSalvage(dir, SalvageOptions{})
 	noErr(t, err)
 	defer s.Close()
 	noErr(t, second(s.Rewrite(bg, filepath.Join(dir, "sub", "out", "new"), func(SalvagedRecord) bool { return true }, nil)))
@@ -941,7 +939,7 @@ func TestRewriteOrder(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "wal")
 	smallLog(t, dir)
-	s, err := OpenSalvage(dir)
+	s, err := OpenSalvage(dir, SalvageOptions{})
 	noErr(t, err)
 	defer s.Close()
 	parent := filepath.Join(base, "parent")

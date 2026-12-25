@@ -44,7 +44,7 @@ func newReplaceSetup(t *testing.T) (x replaceSetup) {
 	t.Helper()
 	x = damagedLog(t)
 	var err error
-	x.s, err = OpenSalvage(x.dir)
+	x.s, err = OpenSalvage(x.dir, SalvageOptions{})
 	noErr(t, err)
 	t.Cleanup(func() { x.s.Close() })
 	if err := x.s.Replace(x.aside); err == nil {
@@ -211,7 +211,7 @@ func TestReplaceTwice(t *testing.T) {
 	noErr(t, os.Remove(filepath.Join(x.dir, "lock")))
 	var repairs [3]*Salvage
 	for i := range repairs {
-		s, err := OpenSalvage(x.dir)
+		s, err := OpenSalvage(x.dir, SalvageOptions{})
 		noErr(t, err)
 		defer s.Close()
 		noErr(t, second(s.Rewrite(bg, fmt.Sprint(x.from, i), everything, nil)))
@@ -253,7 +253,7 @@ func TestReplaceTwice(t *testing.T) {
 	// but another repair may hold the lock.
 	x = damagedLog(t)
 	noErr(t, os.Remove(filepath.Join(x.dir, "lock")))
-	s, err := OpenSalvage(x.dir)
+	s, err := OpenSalvage(x.dir, SalvageOptions{})
 	noErr(t, err)
 	defer s.Close()
 	noErr(t, second(s.Rewrite(bg, x.from, everything, nil)))
@@ -336,7 +336,7 @@ func TestReplaceChild(t *testing.T) {
 	}
 	time.AfterFunc(20*time.Second, func() { os.Exit(3) }) // in case the parent died
 	base := filepath.Dir(dir)
-	s, err := OpenSalvage(dir)
+	s, err := OpenSalvage(dir, SalvageOptions{})
 	noErr(t, err)
 	noErr(t, second(s.Rewrite(bg, filepath.Join(base, "new"), everything, nil)))
 	os.Stdout.WriteString("R")

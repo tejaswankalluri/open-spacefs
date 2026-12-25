@@ -71,7 +71,7 @@ func (s *simFS) files() map[string][]byte {
 
 func mustSalvage(t testing.TB, fsys fsys) *Salvage {
 	t.Helper()
-	s, err := openSalvage("/wal", readOnlyFS{fsys, t})
+	s, err := OpenSalvage("/wal", SalvageOptions{fs: readOnlyFS{fsys, t}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,30 +706,30 @@ func TestSalvageFileChanges(t *testing.T) {
 
 func TestSalvageLock(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no")
-	if _, err := OpenSalvage(missing); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := OpenSalvage(missing, SalvageOptions{}); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(missing); err == nil {
 		t.Fatal("directory was created")
 	}
 	dir := t.TempDir()
-	if _, err := OpenSalvage(dir); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := OpenSalvage(dir, SalvageOptions{}); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
 	l, err := Open(dir, Options{})
 	noErr(t, err)
-	if _, err := OpenSalvage(dir); !errors.Is(err, ErrLocked) {
+	if _, err := OpenSalvage(dir, SalvageOptions{}); !errors.Is(err, ErrLocked) {
 		t.Fatal(err)
 	}
 	noErr(t, l.Close())
-	s, err := OpenSalvage(dir)
+	s, err := OpenSalvage(dir, SalvageOptions{})
 	noErr(t, err)
 	if _, err := Open(dir, Options{}); !errors.Is(err, ErrLocked) || s.Report().Unlocked {
 		t.Fatal(err)
 	}
 	noErr(t, s.Close())
 	noErr(t, os.Remove(filepath.Join(dir, "lock")))
-	s, err = OpenSalvage(dir)
+	s, err = OpenSalvage(dir, SalvageOptions{})
 	noErr(t, err)
 	defer s.Close()
 	if !s.Report().Unlocked {
@@ -776,7 +776,7 @@ func TestSalvageRewrite(t *testing.T) {
 	}
 	before := snapshot()
 
-	s, err := OpenSalvage(dir)
+	s, err := OpenSalvage(dir, SalvageOptions{})
 	noErr(t, err)
 	defer s.Close()
 	target := filepath.Join(base, "sub", "new")
@@ -1239,23 +1239,37 @@ func TestSalvageMemory(t *testing.T) {
 			t.Errorf("%d live, %d damaged, %d missing", r.Live, len(r.Damage), len(r.Missing))
 		}
 	})
-	defer func(n int) { salvageMaxItems = n }(salvageMaxItems)
-	salvageMaxItems = 1000
+	limited := func(fs *simFS) (*Salvage, error) {
+		return OpenSalvage("/wal", SalvageOptions{fs: readOnlyFS{fs, t}, MaxItems: 1000})
+	}
 	b = b[:segHeaderSize]
 	for i := range 2000 { // intact ones do not count
 		b = append(b, forgeFrame(l.ID(), uint64(i+1), "")...)
 	}
 	intact := base.clone()
 	intact.set(seg1, b)
-	if got, _ := examine(t, intact); len(got) != 2000 {
+	s, err := limited(intact)
+	noErr(t, err)
+	if got := salvaged(t, s); len(got) != 2000 {
 		t.Errorf("found %d", len(got))
 	}
-	if _, err := openSalvage("/wal", readOnlyFS{fs, t}); err == nil || errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "more than 1000") {
+	noErr(t, s.Close())
+	if _, err := limited(fs); !errors.Is(err, ErrSalvageLimit) || errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "more than 1000") {
 		t.Errorf("records: %v", err)
 	}
+	one := base.clone() // damaged place
+	one.set(rel(1), append(one.get(rel(1))[:relFirstMark], fill(3000*relSlotSize, 1)...))
+	s, err = limited(one)
+	noErr(t, err)
+	noErr(t, s.Close())
 	for name, mark := range map[string]func(i int) []byte{
 		"good marks": func(i int) []byte { return relEntry{relReleased, uint64(2*i + 1), 1}.encode(1) },
-		"bad marks":  func(i int) []byte { return fill(relSlotSize, byte(i%2)) },
+		"bad marks": func(i int) []byte {
+			if i%2 == 0 {
+				return fill(relSlotSize, 1)
+			}
+			return relEntry{relReleased, uint64(i/2 + 1), 1}.encode(1)
+		},
 	} {
 		fs := base.clone()
 		b := fs.get("/wal/" + relName(1))[:relFirstMark]
@@ -1263,10 +1277,14 @@ func TestSalvageMemory(t *testing.T) {
 			b = append(b, mark(i)...)
 		}
 		fs.set("/wal/"+relName(1), b)
-		if s, err := openSalvage("/wal", readOnlyFS{fs, t}); err == nil {
-			s.Close()
-			t.Errorf("%s: no limit", name)
+		if _, err := limited(fs); !errors.Is(err, ErrSalvageLimit) {
+			t.Errorf("%s: %v", name, err)
 		}
+		s, err := OpenSalvage("/wal", SalvageOptions{fs: fs, MaxItems: 3100})
+		if err != nil {
+			t.Fatalf("%s, higher limit: %v", name, err)
+		}
+		noErr(t, s.Close())
 	}
 }
 

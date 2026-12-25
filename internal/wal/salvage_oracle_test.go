@@ -311,7 +311,7 @@ func oracleCheck(t *testing.T, x *oracleLog, fs *simFS, what string) {
 		t.Helper()
 		t.Errorf("%s: %s", what, fmt.Sprintf(format, a...))
 	}
-	s, err := openSalvage("/wal", readOnlyFS{fs, t})
+	s, err := OpenSalvage("/wal", SalvageOptions{fs: readOnlyFS{fs, t}})
 	if err != nil {
 		if len(now) > 1 { // the lock file
 			fail("%v", err)

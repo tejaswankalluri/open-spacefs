@@ -414,7 +414,7 @@ func (m *model) salvage(power bool) map[uint64]SalvagedRecord {
 		vanished = vanished || marksVanished(was[path], is[path])
 	}
 	check := func(fs *simFS) map[uint64]SalvagedRecord {
-		s, err := openSalvage("/wal", readOnlyFS{fs, m.t})
+		s, err := OpenSalvage("/wal", SalvageOptions{fs: readOnlyFS{fs, m.t}})
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // nothing there but the lock
 		}

@@ -46,10 +46,8 @@ const (
 	salvageMaxFile = maxSegmentSize + salvageMaxHeader
 )
 
-// salvageMaxItems limits runs, copies, marks, losses and gaps in headers
-// together. The peak was measured at up to 200 bytes each, 800 MiB in total, most
-// of it while the lists are sorted and merged. Variable for tests.
-var salvageMaxItems = 4 << 20
+// markBatch is how many release marks are read before they are merged.
+const markBatch = 1 << 16
 
 type salvageSeg struct {
 	id        uint64
@@ -92,8 +90,9 @@ type salvageCopy struct {
 func (s *Salvage) track() error { return s.trackN(1) }
 
 func (s *Salvage) trackN(n int) error {
-	if s.items += n; s.items > salvageMaxItems {
-		return fmt.Errorf("wal: %s: more than %d fragments, relocated records and release marks", s.dir, salvageMaxItems)
+	if s.items += n; s.items > s.maxItems {
+		return fmt.Errorf("%w: %s has more than %d fragments, relocated records and release marks; "+
+			"a higher limit takes about 200 MiB of memory per million", ErrSalvageLimit, s.dir, s.maxItems)
 	}
 	return nil
 }
@@ -419,6 +418,13 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 		bad(0, min(segHeaderSize, f.size), "invalid header")
 	}
 
+	merged, twice := 0, false
+	merge := func() error {
+		before, overlap := merged, false
+		seg.own, overlap = mergeMarks(seg.own)
+		merged, twice = len(seg.own), twice || overlap
+		return s.trackN(merged - before)
+	}
 	var zero [relSlotSize]byte
 	hole := int64(0) // start of unused slots
 	off := int64(segHeaderSize)
@@ -438,17 +444,18 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 		switch {
 		case !ok || (off == segHeaderSize) != (e.kind == relDead) && e.kind <= relDead,
 			e.kind < relDead && (e.first == 0 || e.count == 0 || e.count > openEnd || e.first > openEnd-e.count):
+			n := len(seg.relDamage)
 			bad(off, off+relSlotSize, "damaged release mark")
-			err = s.track()
+			err = s.trackN(len(seg.relDamage) - n)
 		case off == segHeaderSize && e.kind == relDead:
 			seg.dead = true
 		case e.kind == relReleased || e.kind == relMoved:
-			if n := len(seg.own); n > 0 && seg.own[n-1].kind == e.kind && seg.own[n-1].first+seg.own[n-1].count == e.first {
-				seg.own[n-1].count += e.count
-				break
-			}
+			// Records are released in any order, one mark each, but once sorted
+			// and merged the marks take little room.
 			seg.own = append(seg.own, e)
-			err = s.track()
+			if len(seg.own) >= 2*merged+markBatch {
+				err = merge()
+			}
 		default:
 			err = fmt.Errorf("%s: %w", seg.relPath, errVersion)
 		}
@@ -465,16 +472,12 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 	case off != f.size:
 		bad(off, f.size, "damaged release mark")
 	}
-	// No record is marked twice in the same way, so this is a copy of another
-	// mark, and what was in its place is lost.
-	slices.SortFunc(seg.own, func(a, b relEntry) int {
-		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.first, b.first))
-	})
-	for i := 1; i < len(seg.own); i++ {
-		if a, b := seg.own[i-1], seg.own[i]; a.kind == b.kind && b.first-a.first < a.count {
-			bad(relFirstMark, off, "a release mark was overwritten")
-			break
-		}
+	if err := merge(); err != nil {
+		return err
+	}
+	seg.own = slices.Clone(seg.own) // without the room for more
+	if twice {
+		bad(relFirstMark, off, "a release mark was overwritten")
 	}
 	if f.excess > 0 {
 		bad(f.size, f.size+f.excess, "file is too large")
@@ -484,6 +487,26 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 	}
 	seg.marksOK = len(seg.relDamage) == 0
 	return nil
+}
+
+// mergeMarks sorts marks by kind and Seq, and joins those that follow each other.
+// It also reports whether any overlap. No record is marked twice in the same way,
+// so then one is a copy of another, and the mark it has overwritten is lost.
+func mergeMarks(rs ranges) (out ranges, overlap bool) {
+	slices.SortFunc(rs, func(a, b relEntry) int {
+		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.first, b.first))
+	})
+	out = rs[:0]
+	for _, r := range rs {
+		if n := len(out); n > 0 && out[n-1].kind == r.kind && r.first-out[n-1].first <= out[n-1].count {
+			prev := &out[n-1]
+			overlap = overlap || r.first-prev.first < prev.count
+			prev.count = max(prev.count, r.first-prev.first+r.count)
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, overlap
 }
 
 // frameID tells from its frames which log a segment without a header belongs to.

@@ -109,6 +109,8 @@ type SalvageReport struct {
 //  1. Make sure that nothing uses the log, and call OpenSalvage. ErrLocked means
 //     that something does. ErrUnsupported means that a newer build is needed; stop.
 //     Use the real path: Rewrite refuses a log that was opened through a link.
+//     ErrSalvageLimit means that it takes more memory than allowed. Say how much
+//     that was, and offer to try again with twice the MaxItems.
 //     The Salvage stays open, and thereby the log locked, until the last step.
 //  2. Show the Report: the damage, the damaged and missing records, whether
 //     synced data was lost, and how many records are unaccounted for. If
@@ -167,9 +169,9 @@ type Salvage struct {
 	synced    uint64 // highest LSN known to have been durable
 	// unsure is the first segment that may have held any record and whose
 	// release marks are damaged; 0 if there is none.
-	unsure     uint64
-	maxPayload int64
-	items      int // see salvageMaxItems
+	unsure          uint64
+	maxPayload      int64
+	items, maxItems int // see SalvageOptions
 
 	relocated ranges          // LSNs of relocated copies, once needed
 	inReport  map[uint64]bool // Seqs in report.Damaged
@@ -180,15 +182,33 @@ type Salvage struct {
 	cur *salvageFile // last file used by Read
 }
 
-// OpenSalvage examines the log in dir, reading it in full. Memory use does not
-// depend on the amount of data, but on the number of relocated records, damaged
-// places and release marks: each takes up to about 200 bytes. With more than 4
-// million of them in total, 800 MiB, it gives up with an error. Marks for
-// consecutive records that follow each other count as one.
-func OpenSalvage(dir string) (*Salvage, error) { return openSalvage(dir, osFS{}) }
+// SalvageOptions configures OpenSalvage. The zero value uses the defaults.
+type SalvageOptions struct {
+	// MaxItems limits memory use. The default is DefaultSalvageItems. An item is a
+	// relocated record, a damaged place, or a release mark, where marks for
+	// consecutive records count as one. Each takes up to about 200 bytes.
+	MaxItems int
 
-func openSalvage(dir string, fsys fsys) (_ *Salvage, err error) {
-	s := &Salvage{fs: fsys}
+	fs fsys
+}
+
+// DefaultSalvageItems allows for about 800 MiB of memory.
+const DefaultSalvageItems = 4 << 20
+
+// ErrSalvageLimit: the log cannot be examined within SalvageOptions.MaxItems. It
+// can be with a higher limit, given enough memory.
+var ErrSalvageLimit = errors.New("wal: more memory needed to examine the log")
+
+// OpenSalvage examines the log in dir, reading it in full. Memory use does not
+// depend on the amount of data, but on the number of items that MaxItems limits.
+func OpenSalvage(dir string, o SalvageOptions) (_ *Salvage, err error) {
+	if o.MaxItems <= 0 {
+		o.MaxItems = DefaultSalvageItems
+	}
+	if o.fs == nil {
+		o.fs = osFS{}
+	}
+	s := &Salvage{fs: o.fs, maxItems: o.MaxItems}
 	if s.dir, err = filepath.Abs(dir); err != nil {
 		return nil, fmt.Errorf("wal: %w", err)
 	}
