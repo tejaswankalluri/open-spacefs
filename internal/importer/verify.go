@@ -14,6 +14,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/readpath"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
 // VerifyOptions says how much file data Verify downloads: none by default.
@@ -60,19 +61,9 @@ func Verify(ctx context.Context, o Options, v VerifyOptions) (rep *VerifyReport,
 	if v.SampleBytes <= 0 {
 		v.SampleBytes = 100 << 20
 	}
-	st := newState()
-	log, err := metalog.Open(ctx, metalog.Config{Backend: b, Space: o.Space, Host: o.Host, State: st})
-	if errors.Is(err, metalog.ErrNoLog) {
-		return nil, ErrNotImported
-	}
+	st, err := readState(ctx, &o, b)
 	if err != nil {
-		return nil, fmt.Errorf("importer: open the new drive: %w", err)
-	}
-	err = log.CatchUp(ctx)
-	_ = log.Close(ctx) // nothing was submitted
-
-	if err != nil {
-		return nil, fmt.Errorf("importer: read the new drive: %w", err)
+		return nil, err
 	}
 
 	old := o.old(b)
@@ -97,15 +88,19 @@ func Verify(ctx context.Context, o Options, v VerifyOptions) (rep *VerifyReport,
 	if err != nil {
 		return rep, err
 	}
-	rep.Problems = append(problems, c.problems...)
+	_, kept, err := old.leftovers(ctx, c)
+	if err != nil {
+		return rep, err
+	}
+	rep.Problems = explain(problems, c.problems)
 	sortProblems(rep.Problems)
 	for _, ch := range c.changes {
 		rep.Differences = append(rep.Differences, st.describe(t, ch))
 	}
-	err = rep.sample(ctx, &o, b, st, t, v)
+	err = rep.sample(ctx, &o, b, st, t, kept, v)
 	if rep.SampledFiles > 0 {
-		rep.Warnings[0] = fmt.Sprintf("The data of %d of %d files was read and checked (%d of %d bytes).",
-			rep.SampledFiles, rep.Files, rep.SampledBytes, rep.Bytes)
+		rep.Warnings[0] = fmt.Sprintf("The data of %d of %d files was read and checked (%d bytes).",
+			rep.SampledFiles, rep.Files+len(kept), rep.SampledBytes)
 	}
 	return rep, err
 }
@@ -146,7 +141,7 @@ func (s *state) loadPages(ctx context.Context, b *counted, space string, paralle
 	return nil
 }
 
-func readPage(ctx context.Context, b *counted, space string, p metalog.Page) ([]metalog.Chunk, error) {
+func readPage(ctx context.Context, b store.Backend, space string, p metalog.Page) ([]metalog.Chunk, error) {
 	rc, err := b.Get(ctx, pack.Key(space, p.Ref.Pack), p.Ref.Off, p.Ref.StoredLen)
 	if err != nil {
 		return nil, err
@@ -163,8 +158,9 @@ func readPage(ctx context.Context, b *counted, space string, p metalog.Page) ([]
 }
 
 // sample reads some files the way the new drive will.
-func (r *VerifyReport) sample(ctx context.Context, o *Options, b *counted, st *state, t *tree, v VerifyOptions) error {
-	n := min(v.SampleFiles, len(t.files))
+func (r *VerifyReport) sample(ctx context.Context, o *Options, b *counted, st *state, t *tree, kept []keptFile, v VerifyOptions) error {
+	all := len(t.files) + len(kept)
+	n := min(v.SampleFiles, all)
 	if n <= 0 {
 		return nil
 	}
@@ -181,28 +177,33 @@ func (r *VerifyReport) sample(ctx context.Context, o *Options, b *counted, st *s
 
 	left := v.SampleBytes
 	buf := make([]byte, 1<<20)
-	for _, i := range rand.Perm(len(t.files))[:n] {
-		file := t.files[i]
-		content, ok := st.contentOf(t, i)
-		if !ok {
-			continue // already a difference
+	for _, i := range rand.Perm(all)[:n] {
+		var file keptFile
+		if i < len(t.files) {
+			content, ok := st.contentOf(t, i)
+			if !ok {
+				continue // already a difference
+			}
+			file = keptFile{t.files[i].path, content}
+		} else {
+			file = kept[i-len(t.files)]
 		}
-		h, err := f.Open(content)
+		h, err := f.Open(file.content)
 		if err != nil {
 			r.Differences = append(r.Differences, fmt.Sprintf("%q: read: %v", file.path, err))
 			continue
 		}
 		// Of a file that is too large, a piece at a random place.
-		from, size := int64(0), min(file.size, max(left, 1))
-		if size < file.size {
-			from = rand.N(file.size - size + 1)
+		from, size := int64(0), min(file.content.Size, max(left, 1))
+		if size < file.content.Size {
+			from = rand.N(file.content.Size - size + 1)
 		}
 		for off := from; off < from+size; {
 			var got int
 			got, err = h.ReadAt(ctx, buf[:min(int64(len(buf)), from+size-off)], off)
 			off += int64(got)
 			r.SampledBytes += int64(got)
-			if err != nil && !(errors.Is(err, io.EOF) && off == file.size) {
+			if err != nil && !(errors.Is(err, io.EOF) && off == file.content.Size) {
 				break
 			}
 			err = nil

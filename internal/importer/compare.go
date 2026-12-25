@@ -42,6 +42,8 @@ type comparison struct {
 	changes  []change // in the order in which they can be made
 	dirs     []uint64 // inode of each folder of the tree, 0 if it is not there
 	problems []Problem
+	// leftovers are the files among the problems, by the index there.
+	leftovers map[int]uint64
 }
 
 // compare finds what has to change in s to make it equal to t. Nothing has to
@@ -56,7 +58,7 @@ func (s *state) compare(t *tree, keep bool) (*comparison, error) {
 	if s.broken != nil {
 		return nil, s.broken
 	}
-	c := &comparison{dirs: make([]uint64, len(t.folders))}
+	c := &comparison{dirs: make([]uint64, len(t.folders)), leftovers: map[int]uint64{}}
 	for _, n := range s.nodes {
 		n.seen = false
 	}
@@ -160,6 +162,9 @@ func (s *state) compare(t *tree, keep bool) (*comparison, error) {
 		if !keep {
 			c.changes = append(c.changes, change{act: actRemove, ino: ino, ver: n.ver, reason: "only in the new drive"})
 		} else if empty {
+			if n.typ == metalog.TypeFile {
+				c.leftovers[len(c.problems)] = ino
+			}
 			c.problems = append(c.problems, Problem{Kind: Leftover, Path: s.path(ino), etag: fmt.Sprint(n.ver)})
 		}
 	}

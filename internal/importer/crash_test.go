@@ -45,14 +45,20 @@ type dying struct {
 }
 
 type write struct {
-	key         string
-	body        []byte
-	conditional bool
+	key  string
+	body []byte
+	how  string // "put", "create", "delete", or the ETag to replace
 }
 
 func (w *write) to(b store.Backend) (string, error) {
-	if w.conditional {
+	switch w.how {
+	case "create":
 		return b.PutIfAbsent(context.Background(), w.key, w.body)
+	case "delete":
+		return "", b.Delete(context.Background(), w.key)
+	case "put":
+	default:
+		return b.PutIfMatch(context.Background(), w.key, w.body, w.how)
 	}
 	return "", b.Put(context.Background(), w.key, bytes.NewReader(w.body), int64(len(w.body)))
 }
@@ -93,13 +99,22 @@ func (d *dying) alive() error {
 func (d *dying) Put(_ context.Context, key string, r io.Reader, _ int64) error {
 	body, err := io.ReadAll(r)
 	if err == nil {
-		_, err = d.write(&write{key, body, false})
+		_, err = d.write(&write{key, body, "put"})
 	}
 	return err
 }
 
 func (d *dying) PutIfAbsent(_ context.Context, key string, body []byte) (string, error) {
-	return d.write(&write{key, body, true})
+	return d.write(&write{key, body, "create"})
+}
+
+func (d *dying) PutIfMatch(_ context.Context, key string, body []byte, etag string) (string, error) {
+	return d.write(&write{key, body, etag})
+}
+
+func (d *dying) Delete(_ context.Context, key string) error {
+	_, err := d.write(&write{key, nil, "delete"})
+	return err
 }
 
 func (d *dying) GetWithInfo(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
@@ -387,9 +402,9 @@ func TestForeignChanges(t *testing.T) {
 		wantErr(t, ready(t, mem), ErrOldFiles)
 		before := replicaOf(t, mem).Digest()
 		_, err := Import(context.Background(), serial(t, mem))
-		wantErr(t, err, ErrForeign)
+		wantErr(t, err, ErrInUse)
 		_, err = DryRun(context.Background(), serial(t, mem))
-		wantErr(t, err, ErrForeign)
+		wantErr(t, err, ErrInUse)
 		if replicaOf(t, mem).Digest() != before {
 			t.Error("the drive was changed")
 		}

@@ -4,7 +4,8 @@
 // of the new one (package metalog). File data is neither copied nor downloaded:
 // the new files refer to the old blocks as legacy chunks. Nothing outside
 // spaces/{space}/v3/ is ever written or deleted, so the old drive stays usable
-// until its owner decides otherwise.
+// until its owner decides otherwise. The one exception is the fence, which GoBack
+// deletes last of all.
 //
 // # What is imported
 //
@@ -60,29 +61,62 @@
 //     announces it leaves a pack that no log mentions. Garbage collection removes
 //     such packs.
 //
-// # Starting over
+// # Something else writes to the new drive
 //
-// An import refuses a drive that something else has written to (ErrForeign). It
-// looks for that before each transaction and before the finish, and it never
-// removes an inode that no import has made. Ready keeps everybody from
-// mounting an unfinished drive, so this needs a broken program. The way out, which
-// is also the way to a second import after going back to the old client:
+// If the first segment of the log is not that of an import, the drive was in use
+// before (ErrInUse). It may hold the only copy of files, so an import does nothing,
+// and nobody may delete it. If an import has begun and something else writes before
+// it is finished, the import stops with ErrForeign. It looks for that before each
+// transaction and before the finish, and it never removes an inode that no import
+// has made. Ready keeps everybody from mounting an unfinished drive, so this needs a
+// broken program. CopyOut saves what was written, and GoBack removes the drive after
+// its caller has confirmed exactly which changes are given up.
 //
-//  1. Stop every program that uses the space, old and new, and wait five minutes
-//     for requests that may still be under way.
-//  2. Verify lists what is only in the new drive. If any of it is of value, copy it
-//     elsewhere, from a read-only mount.
-//  3. Delete all objects below metalog.Prefix(space), "spaces/{space}/v3/", and
-//     nothing else. The old drive is outside of it and stays as it is.
-//  4. Import again.
+// # Going back
 //
-// Never do this with a finished drive that was in use: the files changed since the
-// import exist only there.
+// GoBack is the only way to return to the old client, and to a second import. Just
+// deleting the fence would leave a new drive that says it is finished, while the old
+// one goes on and deletes blocks. GoBack works in this order:
+//
+//  1. It reads every segment of the log. Each transaction must be of an import,
+//     which its stream shows. ROOT must be as it was made, and there must be no
+//     uploaded data that the log does not mention.
+//  2. It puts a stopper at the next free place of the log: a segment of a format
+//     that no client knows. If something else gets that place first, it starts
+//     again. So nothing was written before the stopper that GoBack has not seen, and
+//     nothing can be confirmed after it, not even by a client that has the drive
+//     open.
+//  3. It replaces the ROOT it has seen by a tombstone, also of an unknown format. The
+//     decision is final now. Nobody can open the drive or make a new ROOT.
+//  4. It deletes everything else below v3/, the segments in their order. A client
+//     that had read the old ROOT finds a gap in the log, the stopper, or an empty
+//     drive, which Ready refuses, and never a shorter drive.
+//  5. It deletes ROOT, and when nothing is left below v3/, the fence.
+//
+// After a crash the next call continues: before step 3 it starts again, and later it
+// only deletes. Between steps 2 and 5 Import returns ErrGoingBack. Two calls at once
+// do not disturb each other: the later one writes its own tombstone and waits until
+// the last requests of the other one have ended. If step 1 finds an obstacle after a
+// stopper was set, ROOT is changed so that no call can bury it, and the stopper is
+// removed.
+//
+// What the bucket cannot show is a computer that has mounted the new drive but not
+// written to it, or has changes that it could not send yet. It may even write after
+// GoBack is done, since it trusts its ROOT for up to an hour. Such a write is never
+// taken for part of a drive: the next import finds it and returns ErrDebris, and
+// GoBack refuses to delete it. One that arrives while GoBack deletes is deleted, as
+// it can never be read. A late write of an interrupted import is debris, too, which
+// GoBack removes. So everything must be stopped first, and the way back is open only
+// until the first computer mounts the new drive.
+//
+// The new drive can have files that the old one has lost: an import keeps what an
+// earlier run had brought if manifests are damaged now. GoBack says which these are
+// (ErrOnlyCopy) and goes on only after its caller has confirmed exactly that.
 //
 // If the old drive has become empty after an import had begun, the import keeps
 // what it has and reports Emptied. Accepting that finishes the drive with the files
-// imported so far. If the files were deleted on purpose, start over instead: with
-// nothing left to import, step 3 leaves an empty space.
+// imported so far. GoBack refuses with ErrOldEmpty, because the new drive has the
+// only list of them.
 //
 // # Several files of one path
 //
@@ -97,8 +131,8 @@
 //
 // Changes made by an old client before the last two listings are picked up.
 // Changes made after them are in the old drive only. If more than a minute passes
-// between the last look and the finish, because the machine slept, the import
-// looks again. A sleep during the last write cannot be ruled out but is in the
+// between the last look and the finish, or the machine sleeps during that look, the
+// import looks again. A sleep during the last write cannot be ruled out but is in the
 // report (WarnLate).
 //
 // The new drive needs the old blocks. An old client deletes blocks that no
@@ -116,9 +150,9 @@
 //     lists what changed during the import.
 //   - FenceKey is a second line of defence, against old clients that are started
 //     later. It does nothing about one that is running already.
-//   - The way back, deleting the fence and using the old client again, is open only
-//     as long as nobody has used the new drive. Afterwards the old garbage
-//     collection would destroy blocks that the new drive still uses.
+//   - The way back, GoBack, is open only as long as nobody has used the new drive.
+//     Afterwards the old garbage collection would destroy blocks that the new drive
+//     still uses.
 //   - Nobody deletes anything below files/ or blocks/ by hand. If the manifests go
 //     first, the next old client that starts deletes all blocks.
 //
@@ -129,19 +163,23 @@
 //
 // # Old files beside a new drive
 //
-// If a space began with storage v3 and an old client mounted it and saved a file,
-// Ready returns ErrOldFiles, and an import returns ErrForeign. The new drive has
-// everything that was ever in it and none of its data is in blocks/, so it may be
-// mounted after a warning. To rescue the files: delete the fence if there is one,
-// mount the space with the old client on one machine, copy the files to a local
-// folder, delete them from the old drive, stop the old client, write the fence, and
-// copy them into the new drive. Creating new spaces with the fence prevents all
-// this.
+// If a new drive is in use without an import, and there are files of old clients in
+// the space, Ready returns ErrOldFiles with their number, and an import returns
+// ErrInUse. Either an old client saved files there later, or somebody used an old
+// drive with a new version without importing it. The new drive has everything that
+// was ever in it and none of its data is in blocks/, so it may be mounted after a
+// warning. To rescue the files: remove the fence if there is one, mount the space
+// with the old client on one machine, copy the files to a local folder, delete them
+// from the old drive, stop the old client, write the fence, and copy them into the
+// new drive. GoBack refuses here, so this is the one case in which the fence is
+// removed without it, and only for such a drive that no import has made. Creating
+// new spaces with the fence prevents all this.
 //
 // # What is not checked
 //
 // An import checks that every block is there and has the right size, not what is
-// in it. That would mean to download the drive. Verify with a sample does so for
+// in it, also for files that are kept from an earlier run. To know more it would
+// have to download the drive. Verify with a sample does so for
 // some files, and is recommended after every import. Afterwards the new drive
 // checks the hash of each block it reads.
 //

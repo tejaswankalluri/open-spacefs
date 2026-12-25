@@ -44,9 +44,10 @@ const (
 	// right, or somebody deleted its objects. What was imported is kept.
 	Emptied Kind = "the old drive is empty now"
 	// Leftover: an earlier run imported the file, and nobody can tell whether it is
-	// still in the old drive, because some manifests cannot be read. It is kept. Its
-	// blocks were not checked again.
+	// still in the old drive, because some manifests cannot be read. It is kept.
 	Leftover Kind = "only in the new drive"
+	// LeftoverNoData is a Leftover whose blocks are missing. Its data is lost.
+	LeftoverNoData Kind = "only in the new drive, and its data is missing"
 	// InTheWay: a Leftover has the name of this file or folder.
 	InTheWay Kind = "name taken by a leftover"
 )
@@ -80,7 +81,17 @@ type Problem struct {
 
 	etag string // of the manifest, or the version of a Leftover
 	with string // ETag of Imported
+	// Of Imported, in relation to this one: olderVersion, newerVersion or sameTime,
+	// and when it was written.
+	order string
+	when  string
 }
+
+const (
+	olderVersion = "older"
+	newerVersion = "newer"
+	sameTime     = "same time"
+)
 
 func (p Problem) String() string {
 	s := string(p.Kind)
@@ -101,6 +112,9 @@ const (
 	// WarnNotChecked is in every report of an import or dry run.
 	WarnNotChecked = "Of the data only the presence and the size of the blocks were checked, not their content. " +
 		"Verify the drive with a sample of files after the import."
+	// WarnNotInBucket is in every report of an import or dry run.
+	WarnNotInBucket = "Empty folders, links, permissions and changed file dates cannot come over: " +
+		"old versions of ospacefs kept them only on the computer where they were made, or not at all."
 	// WarnNoFence is there if Fenced is false.
 	WarnNoFence = "Nothing keeps old versions of ospacefs from mounting this drive. One that does can delete data that the new drive needs."
 	// WarnForeign means that something wrote to the new drive while it was finished.
@@ -154,7 +168,7 @@ func (r *Report) ProblemsID() string {
 	}
 	h := sha256.New()
 	for _, p := range r.Problems {
-		fmt.Fprintf(h, "%q %q %q %q %q %q\n", p.Kind, p.Key, p.Path, p.etag, p.Imported, p.with)
+		fmt.Fprintf(h, "%q %q %q %q %q %q %q\n", p.Kind, p.Key, p.Path, p.etag, p.Imported, p.with, p.order)
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }

@@ -477,7 +477,7 @@ func (o *oldDrive) eachBlock(ctx context.Context, fn func(pack.Hash, int64)) err
 
 // warnings returns what is to be said about the drive as a whole.
 func (o *oldDrive) warnings() []string {
-	out := []string{WarnNotChecked}
+	out := []string{WarnNotChecked, WarnNotInBucket}
 	if !o.fenced {
 		out = append(out, WarnNoFence)
 	}
@@ -503,6 +503,7 @@ type tree struct {
 	in      []int32 // the folder of each file
 	mtime   int64   // of the top folder
 	bytes   int64
+	kept    map[pack.Hash]int64 // blocks of leftovers, which must stay, too
 }
 
 func baseName(path string) string { return path[strings.LastIndexByte(path, '/')+1:] }
@@ -613,21 +614,51 @@ func (o *oldDrive) build(sizes map[pack.Hash]int64) (*tree, []Problem) {
 		p := l.Problem
 		if i, ok := t.find(p.Path); ok {
 			f := t.files[i]
-			p.Imported, p.with = f.key, f.etag
-			switch c := f.mod.Compare(l.mod); {
-			case c == 0:
-				p.Detail += fmt.Sprintf("; imported is %s, written at the same time, please check which one is right", f.key)
-			case c > 0:
-				p.Detail += fmt.Sprintf("; imported is the newer %s of %s", f.key, stamp(f.mod))
-			default:
-				p.Detail += fmt.Sprintf("; imported is an OLDER version, %s of %s, please check it", f.key, stamp(f.mod))
-			}
-		} else if p.Path != "" {
-			p.Detail += "; no file is imported for this path"
+			p.Imported, p.with, p.when = f.key, f.etag, stamp(f.mod)
+			p.order = [...]string{olderVersion, sameTime, newerVersion}[f.mod.Compare(l.mod)+1]
 		}
 		problems = append(problems, p)
 	}
 	return t, problems
+}
+
+// explain joins the problems of the old drive with those of the comparison, and says
+// for each file that was not imported what is in its place.
+func explain(old, compared []Problem) []Problem {
+	taken := map[string]bool{} // manifests that are not imported after all
+	kept := map[string]bool{}  // paths
+	for _, p := range compared {
+		switch p.Kind {
+		case InTheWay:
+			taken[p.Key] = true
+		case Leftover, LeftoverNoData:
+			kept[p.Path] = true
+		}
+	}
+	out := make([]Problem, 0, len(old)+len(compared))
+	for _, p := range old {
+		if taken[p.Imported] {
+			p.Imported, p.with, p.order = "", "", ""
+		}
+		switch {
+		case p.Kind == Emptied || p.Kind == FileIsFolder:
+		case p.order == sameTime:
+			p.Detail += fmt.Sprintf("; imported is %s, written at the same time, please check which one is right", p.Imported)
+		case p.order == newerVersion:
+			p.Detail += fmt.Sprintf("; imported is the newer %s of %s", p.Imported, p.when)
+		case p.order == olderVersion:
+			p.Detail += fmt.Sprintf("; imported is an OLDER version, %s of %s, please check it", p.Imported, p.when)
+		case p.Path == "":
+			p.Detail += "; nobody can tell which file this is, and an OLDER version of it may have been imported"
+		case kept[p.Path]:
+			p.Detail += "; the new drive keeps what an earlier import brought for this path"
+		default:
+			p.Detail += "; no file is imported for this path"
+		}
+		p.when = ""
+		out = append(out, p)
+	}
+	return append(out, compared...)
 }
 
 // find returns the index of the file with this path. The files are sorted by it.

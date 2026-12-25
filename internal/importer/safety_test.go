@@ -3,11 +3,13 @@ package importer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,7 +132,13 @@ func TestForeignWriteBeforePut(t *testing.T) {
 			}
 			continue
 		}
-		wantErr(t, err, ErrForeign)
+		if !errors.Is(err, ErrForeign) && !(nth == 2 && errors.Is(err, ErrInUse)) { // 1 is ROOT, 2 the start
+			t.Fatalf("write %d: %v", nth, err)
+		}
+		wantErr(t, ready(t, mem), map[bool]error{true: ErrOldFiles, false: ErrUnfinished}[nth == 2])
+		if n, _ := replicaOf(t, mem).lookup(GuardName); nth == 2 && n != nil {
+			t.Error("the import leaves its guard in a drive in use")
+		}
 	}
 }
 
@@ -181,7 +189,7 @@ func TestForeignWriteStopsImport(t *testing.T) {
 		o.step = hit
 		o.Progress = func(p Progress) { hit(p.Phase) }
 		_, err := Import(context.Background(), o)
-		wantErr(t, err, ErrForeign)
+		wantErr(t, err, map[bool]error{true: ErrInUse, false: ErrForeign}[at == "check"])
 		r, files, folders := replicaOf(t, mem), 0, 0
 		for i := range 8 {
 			if n, _ := r.lookup(fmt.Sprintf("d%d/e/f%d", i%3, i)); n != nil {
@@ -475,14 +483,17 @@ func TestSleepBeforeFinish(t *testing.T) {
 	wantErr(t, err, ErrChanging)
 }
 
+// empty deletes all files of the old drive, as the old client does.
+func empty(t testing.TB, mem store.Backend) {
+	for i := range 8 {
+		check(t, mem.Delete(context.Background(), proto.ManifestKey(space, fmt.Sprintf("id%d", i))))
+	}
+}
+
 // The old drive becomes empty after an import has begun, between two runs or
 // during one.
 func TestEmptied(t *testing.T) {
-	empty := func(t *testing.T, mem store.Backend) {
-		for i := range 8 {
-			check(t, mem.Delete(context.Background(), proto.ManifestKey(space, fmt.Sprintf("id%d", i))))
-		}
-	}
+
 	finish := func(t *testing.T, mem store.Backend, files drive) {
 		o := serial(t, mem)
 		rep, err := Import(context.Background(), o)
@@ -547,30 +558,16 @@ func TestOldFilesBesideNewDrive(t *testing.T) {
 	commitForeign(t, mem, userFile("my work"))
 	check(t, ready(t, mem))
 	putFile(t, mem, "x", "from the old client", []byte("a"), 1)
-	wantErr(t, ready(t, mem), ErrOldFiles)
-	_, err := Import(context.Background(), options(t, mem))
-	wantErr(t, err, ErrForeign)
+	putFile(t, mem, "y", "another", []byte("a"), 1)
+	err := ready(t, mem)
+	if wantErr(t, err, ErrOldFiles); !strings.Contains(err.Error(), "2 files") {
+		t.Error(err)
+	}
+	check(t, mem.Delete(context.Background(), proto.ManifestKey(space, "y")))
+	_, err = Import(context.Background(), options(t, mem))
+	wantErr(t, err, ErrInUse)
 	check(t, mem.Delete(context.Background(), proto.ManifestKey(space, "x"))) // rescued, as in doc.go
 	check(t, ready(t, mem))
-}
-
-// The way out of ErrForeign that doc.go describes.
-func TestStartOver(t *testing.T) {
-	mem := store.NewMemory()
-	smallDrive(t, mem)
-	_, err := Import(context.Background(), serial(t, &dying{Backend: mem, nth: 4}))
-	wantErr(t, err, errDead)
-	commitForeign(t, mem, userFile("user file"))
-	_, err = Import(context.Background(), serial(t, mem))
-	wantErr(t, err, ErrForeign)
-	v := must[*VerifyReport](t)(Verify(context.Background(), options(t, mem), VerifyOptions{}))
-	if !strings.Contains(strings.Join(v.Differences, "\n"), "user file") {
-		t.Errorf("differences %q", v.Differences)
-	}
-	for _, o := range must[[]store.ObjectInfo](t)(mem.List(context.Background(), metalog.Prefix(space))) {
-		check(t, mem.Delete(context.Background(), o.Key))
-	}
-	finishAnywhere(t, mem)
 }
 
 // atGet runs fn before the first GETs of a key.
@@ -722,7 +719,7 @@ func TestWarnings(t *testing.T) {
 	put(t, mem, FenceKey(space), []byte(FenceBody))
 	o.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
 	r = must[*Report](t)(DryRun(context.Background(), o))
-	if !slices.Equal(r.Warnings, []string{WarnNotChecked}) {
+	if !slices.Equal(r.Warnings, []string{WarnNotChecked, WarnNotInBucket}) {
 		t.Errorf("warnings %q", r.Warnings)
 	}
 	must[*Report](t)(Import(context.Background(), o))
@@ -811,4 +808,253 @@ func TestFenceDoesNotStopRunningClient(t *testing.T) {
 		gc.Close()
 		lostBlock(t, mem)
 	})
+}
+
+// The machine sleeps during the last look: the manifests are listed, the blocks not
+// yet. The time that a long listing takes is no pause.
+func TestSleepDuringLastLook(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		wall, mono time.Duration
+		rounds     int
+	}{
+		{"sleep", 3 * time.Hour, 0, 2},
+		{"clock set back", -3 * time.Hour, 0, 2},
+		{"long listing", 3 * time.Hour, 3 * time.Hour, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mem := store.NewMemory()
+			smallDrive(t, mem)
+			var mu sync.Mutex
+			now, mono, last, slept := time.Now(), time.Duration(0), false, false
+			listed := make(chan struct{}, 1)
+			b := &lastLook{Backend: mem, before: func(p string) {
+				mu.Lock()
+				hit := last && p == blocksPrefix(space)
+				mu.Unlock()
+				if !hit {
+					return
+				}
+				<-listed
+				mu.Lock()
+				defer mu.Unlock()
+				last = false
+				now, mono = now.Add(c.wall), mono+c.mono
+				if c.rounds == 2 {
+					putFile(t, mem, "new", "saved hours later", []byte("x"), 9)
+				}
+			}, after: func(p string) {
+				mu.Lock()
+				hit := last && p == filesPrefix(space)
+				mu.Unlock()
+				if hit {
+					listed <- struct{}{}
+				}
+			}}
+			o := serial(t, b)
+			o.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+			o.mono = func() time.Duration { mu.Lock(); defer mu.Unlock(); return mono }
+			looks := 0
+			o.step = func(what string) {
+				if what == "finishing" {
+					looks++
+				}
+				if what == "written" && !slept {
+					mu.Lock()
+					last, slept = true, true
+					mu.Unlock()
+				}
+			}
+			rep := must[*Report](t)(Import(context.Background(), o))
+			files, folders := oldDriveOf(t, mem)
+			replicaOf(t, mem).want(files, folders)
+			if rep.Rounds != c.rounds || looks != c.rounds || warned(rep, WarnLate) {
+				t.Errorf("%d looks, report %+v", looks, rep)
+			}
+		})
+	}
+}
+
+type lastLook struct {
+	store.Backend
+	before, after func(prefix string)
+}
+
+func (l *lastLook) ListAfter(ctx context.Context, p, a string, n int) ([]store.ObjectInfo, error) {
+	l.before(p)
+	objs, err := l.Backend.ListAfter(ctx, p, a, n)
+	l.after(p)
+	return objs, err
+}
+
+// After the last look: the clock goes backwards, or both clocks go on because the
+// machine is only slow. Both are too long.
+func TestPauseBeforeFinish(t *testing.T) {
+	for _, c := range []struct{ wall, mono time.Duration }{
+		{-2 * time.Minute, 0}, {2 * time.Minute, 0}, {2 * time.Minute, 2 * time.Minute},
+	} {
+		mem := store.NewMemory()
+		smallDrive(t, mem)
+		o := serial(t, mem)
+		now, mono, looks := time.Now(), time.Duration(0), 0
+		o.now = func() time.Time { return now }
+		o.mono = func() time.Duration { return mono }
+		o.step = func(what string) {
+			if what == "finishing" {
+				if looks++; looks == 1 {
+					now, mono = now.Add(c.wall), mono+c.mono
+				}
+			}
+		}
+		if must[*Report](t)(Import(context.Background(), o)); looks != 2 {
+			t.Errorf("%+v: %d looks", c, looks)
+		}
+	}
+}
+
+// The default clocks: one stands still while the machine sleeps, the other must not.
+func TestClocks(t *testing.T) {
+	o := Options{Space: space, Backend: store.NewMemory()}
+	must[*counted](t)(o.prepare())
+	if s := o.now().String(); strings.Contains(s, "m=") {
+		t.Errorf("the wall clock has a monotonic reading: %s", s)
+	}
+	a := o.mono()
+	time.Sleep(time.Millisecond)
+	if d := o.mono() - a; d < time.Millisecond || d > time.Minute {
+		t.Errorf("the monotonic clock went on by %v", d)
+	}
+}
+
+// Blocks are written before their manifest, so a recent block is a sign of an old
+// client that is still running.
+func TestRecentBlock(t *testing.T) {
+	const recent = "was last written to"
+	mem := store.NewMemory()
+	smallDrive(t, mem)
+	b := agedFiles{mem}
+	o := options(t, b)
+	if r := must[*Report](t)(DryRun(context.Background(), o)); !warned(r, recent) {
+		t.Errorf("warnings %q", r.Warnings)
+	}
+	o.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	if r := must[*Report](t)(DryRun(context.Background(), o)); warned(r, recent) {
+		t.Errorf("warnings %q", r.Warnings)
+	}
+}
+
+// agedFiles says that the manifests are old, and the blocks new.
+type agedFiles struct{ store.Backend }
+
+func (a agedFiles) ListAfter(ctx context.Context, p, after string, n int) ([]store.ObjectInfo, error) {
+	objs, err := a.Backend.ListAfter(ctx, p, after, n)
+	if p == filesPrefix(space) {
+		objs = still(objs)
+	}
+	return objs, err
+}
+
+// Another content of a kept file needs another confirmation.
+func TestLeftoverVersionInID(t *testing.T) {
+	mem := store.NewMemory()
+	putFile(t, mem, "1", "photo", []byte("first"), 1)
+	putFile(t, mem, "bad", "bad", []byte("b"), 2)
+	set("version", 0)(t, mem, "bad")
+	id := func(m store.Backend) string {
+		_, err := Import(context.Background(), options(t, m))
+		wantErr(t, err, ErrProblems)
+		check(t, m.Delete(context.Background(), proto.ManifestKey(space, "1")))
+		return must[*Report](t)(DryRun(context.Background(), options(t, m))).ProblemsID()
+	}
+	other := copyOf(t, mem)
+	putFile(t, other, "1", "photo", []byte("other"), 1)
+	a, b := id(mem), id(other)
+	if a == b {
+		t.Error("the same ID")
+	}
+}
+
+// A takeover replaces the guard. The import that lost it must see that by itself.
+func TestMine(t *testing.T) {
+	im := &importer{state: newState(), guard: 5}
+	im.state.started, im.state.guard = true, 5
+	check(t, im.mine())
+	im.state.guard = 6
+	wantErr(t, im.mine(), ErrSuperseded)
+}
+
+// A refused transaction may be the result of somebody else's write. That is the more
+// important reason.
+func TestCommitError(t *testing.T) {
+	im := &importer{state: newState(), o: Options{Space: space}, b: &counted{Backend: store.NewMemory()}}
+	im.state.started, im.state.guard = true, 5
+	refused := &metalog.RejectError{Op: 0, Err: metalog.ErrNotFound}
+	wantErr(t, im.commitError(context.Background(), refused), ErrSuperseded)
+	im.state.foreign = "a write"
+	wantErr(t, im.commitError(context.Background(), refused), ErrForeign)
+	im.state.foreign = ""
+	cause := errors.New("cause")
+	wantErr(t, im.commitError(context.Background(), cause), cause)
+}
+
+// "Imported" names only what really is in the new drive.
+func TestImportedInTheWay(t *testing.T) {
+	mem := store.NewMemory()
+	putFile(t, mem, "1", "d/precious", []byte("a"), 1)
+	putFile(t, mem, "2", "bad", []byte("b"), 2)
+	set("version", 0)(t, mem, "2")
+	o := options(t, mem)
+	_, err := Import(context.Background(), o)
+	wantErr(t, err, ErrProblems)
+	set("version", 0)(t, mem, "1")
+	putFile(t, mem, "3", "d", []byte("older"), 3)
+	time.Sleep(2 * time.Millisecond)
+	putFile(t, mem, "4", "d", []byte("newer"), 3)
+	rep, err := Import(context.Background(), o)
+	wantErr(t, err, ErrProblems)
+	found := 0
+	for _, p := range rep.Problems {
+		switch p.Kind {
+		case SamePath:
+			found++
+			if p.Imported != "" || !strings.HasSuffix(p.Detail, "no file is imported for this path") {
+				t.Errorf("%s", p)
+			}
+		case Damaged:
+			if p.Path == "d/precious" && !strings.HasSuffix(p.Detail, "keeps what an earlier import brought for this path") {
+				t.Errorf("%s", p)
+			}
+		}
+	}
+	if found != 1 {
+		t.Errorf("problems %v", rep.Problems)
+	}
+}
+
+// The damaged manifest becomes the newer one, with the same bytes.
+func TestOrderInID(t *testing.T) {
+	mem := store.NewMemory()
+	putFile(t, mem, "bad", "f", []byte("b"), 1)
+	set("version", 0)(t, mem, "bad")
+	time.Sleep(2 * time.Millisecond)
+	putFile(t, mem, "good", "f", []byte("g"), 1)
+	o := options(t, mem)
+	a := must[*Report](t)(DryRun(context.Background(), o))
+	time.Sleep(2 * time.Millisecond)
+	put(t, mem, proto.ManifestKey(space, "bad"), get(t, mem, proto.ManifestKey(space, "bad")))
+	b := must[*Report](t)(DryRun(context.Background(), o))
+	if a.ProblemsID() == b.ProblemsID() || !strings.Contains(a.Problems[0].Detail, "newer") || !strings.Contains(b.Problems[0].Detail, "OLDER") {
+		t.Errorf("%s: %s\n%s: %s", a.ProblemsID(), a.Problems[0], b.ProblemsID(), b.Problems[0])
+	}
+}
+
+// The newest manifest does not even say which file it is about.
+func TestUnknownPath(t *testing.T) {
+	mem := store.NewMemory()
+	putFile(t, mem, "good", "f", []byte("g"), 1)
+	put(t, mem, proto.ManifestKey(space, "cut"), []byte(`{"version":3,"file_`))
+	r := must[*Report](t)(DryRun(context.Background(), options(t, mem)))
+	if len(r.Problems) != 1 || r.Problems[0].Path != "" || !strings.Contains(r.Problems[0].Detail, "OLDER version of it may have been imported") {
+		t.Errorf("problems %v", r.Problems)
+	}
 }

@@ -310,7 +310,7 @@ func TestManyBlocks(t *testing.T) {
 	var rep *Report
 	grown := heap(func() { rep = must[*Report](t)(Import(context.Background(), o)) })
 	t.Logf("%d blocks: %v, %d MiB, %+v, estimate %+v", rep.Blocks, rep.Elapsed.Round(time.Millisecond), grown>>20, rep.Used, dry.Estimate)
-	if !rep.Finished || rep.Used.A > int64(2*(n/1000+1)+10) || rep.Used.B > 5 {
+	if !rep.Finished || rep.Used.A > int64(2*(n/1000+1)+11) || rep.Used.B > 5 {
 		t.Errorf("report %+v", rep)
 	}
 	if e := dry.Estimate; e.A < rep.Used.A || e.A > rep.Used.A+2 {

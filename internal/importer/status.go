@@ -24,9 +24,8 @@ import (
 // Whoever creates a new space in storage v3 should do the same, before its ROOT, so
 // that no old client ever saves files there.
 //
-// Deleting it opens the way back to the old client. That is safe only as long as
-// nobody has used the new drive. Afterwards the garbage collection of the old
-// client destroys blocks that the new drive still needs.
+// Never delete it by hand: that would leave two drives that both seem to be valid.
+// GoBack deletes it, after it has removed the new drive.
 func FenceKey(space string) string {
 	return filesPrefix(space) + "MOVED-TO-STORAGE-V3-PLEASE-UPDATE-OSPACEFS" + manifestSuffix
 }
@@ -50,13 +49,14 @@ func (s Status) String() string {
 // StatusOf reads the status from any State of the space that is up to date with
 // the log. It needs nothing that a partly loaded one could lack.
 func StatusOf(v metalog.View) (Status, error) {
-	if seq, err := v.TxnSeq(finishTxn); err != nil || seq != 0 {
-		return Finished, err
+	seq, err := v.TxnSeq(startTxn)
+	if err != nil || seq != startSeq { // or the drive was in use before
+		return NotStarted, err
 	}
-	if seq, err := v.TxnSeq(startTxn); err != nil || seq != 0 {
+	if seq, err = v.TxnSeq(finishTxn); err != nil || seq == 0 {
 		return Unfinished, err
 	}
-	return NotStarted, nil
+	return Finished, nil
 }
 
 // Ready must be asked before a new drive is mounted. It costs a LIST request if
@@ -64,10 +64,12 @@ func StatusOf(v metalog.View) (Status, error) {
 //
 //   - nil if the import is finished or the space has no old drive,
 //   - ErrUnfinished or ErrNotImported if the new drive must not be mounted,
-//   - ErrOldFiles if the drive has been in use without an import and an old client
-//     saved files beside it. All that was ever in the new drive is there, so it may
-//     be mounted if its user is told about the other files. See "Old files beside a
-//     new drive" in the package comment.
+//   - ErrOldFiles, with their number, if the drive has been in use without an import
+//     and the space has files of old clients too: either an old client saved them
+//     later, or this was an old drive and somebody mounted it without asking Ready.
+//     All that was ever in the new drive is there, so it may be mounted if its user
+//     is told about the other files. See "Old files beside a new drive" in the
+//     package comment.
 func Ready(ctx context.Context, b store.Backend, space string, v metalog.View) error {
 	st, err := StatusOf(v)
 	if err != nil {
@@ -83,23 +85,27 @@ func Ready(ctx context.Context, b store.Backend, space string, v metalog.View) e
 	if err != nil {
 		return fmt.Errorf("importer: %w", err)
 	}
-	prefix, after := filesPrefix(space), ""
+	prefix, after, n := filesPrefix(space), "", 0
 	for {
-		objs, err := b.ListAfter(ctx, prefix, after, 10)
+		objs, err := b.ListAfter(ctx, prefix, after, listPage)
 		if err != nil {
 			return fmt.Errorf("importer: %w", err)
 		}
 		for _, o := range objs {
 			if strings.HasSuffix(o.Key, manifestSuffix) && o.Key != FenceKey(space) {
-				if pos.Seq > 0 { // an import would have been the first to write
-					return ErrOldFiles
-				}
-				return ErrNotImported
+				n++
 			}
 		}
-		if len(objs) < 10 {
-			return nil
+		if n > 0 && pos.Seq == 0 { // an import would have been the first to write
+			return ErrNotImported
 		}
-		after = objs[len(objs)-1].Key
+		if len(objs) == listPage {
+			after = objs[len(objs)-1].Key
+			continue
+		}
+		if n > 0 {
+			return fmt.Errorf("%w: %d files", ErrOldFiles, n)
+		}
+		return nil
 	}
 }

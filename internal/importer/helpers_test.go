@@ -85,7 +85,8 @@ func randomBytes(rng *rand.Rand, n int) []byte {
 	return b
 }
 
-// fenced fails the test on any write outside the new drive.
+// fenced fails the test on any write outside the new drive, and on any DELETE. Only
+// GoBack may delete, see deleting.
 type fenced struct {
 	store.Backend
 	t testing.TB
@@ -421,7 +422,7 @@ func wantSame(t testing.TB, before, after map[string]string) {
 }
 
 func options(t testing.TB, b store.Backend) Options {
-	return Options{Space: space, Backend: fenced{b, t}, Host: "test", retryDelay: time.Microsecond}
+	return Options{Space: space, Backend: fenced{b, t}, Host: "test", retryDelay: time.Microsecond, grace: time.Microsecond}
 }
 
 // events counts the moments at which something can happen to an import.
