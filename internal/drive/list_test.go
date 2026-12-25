@@ -239,6 +239,48 @@ func TestListRename(t *testing.T) {
 	}
 }
 
+// TestListRenamedElsewhere has another machine rename files while their folder is listed.
+func TestListRenamedElsewhere(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	m, o := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(b, t.TempDir()))
+	ok(t, m.mkdir("d"))
+	for i := range 60 {
+		ok(t, m.put(fmt.Sprintf("d/%02d", i), ""))
+	}
+	m.flush()
+	m.settled()
+	eventually(t, "to see them", func() error { _, err := o.Resolve(bg, "d/59"); return err })
+	a, err := m.Resolve(bg, "d")
+	ok(t, err)
+	l, after := m.List(a.ID), ""
+	defer l.Close()
+	seen := map[string]bool{}
+	for reads := 0; ; reads++ {
+		if reads == 3 {
+			for i := 5; i < 60; i += 10 {
+				ok(t, o.rename(fmt.Sprintf("d/%02d", i), fmt.Sprintf("d/x%02d", i)))
+			}
+			o.flush()
+			eventually(t, "to see the new names", func() error { _, err := m.Resolve(bg, "d/x55"); return err })
+		}
+		n, err := l.Read(bg, after, 7, true, func(e *Entry) bool {
+			if e.Name <= after {
+				t.Errorf("%s after %s", e.Name, after)
+			}
+			after, seen[e.Name] = e.Name, true
+			return true
+		})
+		ok(t, err)
+		if n == 0 {
+			break
+		}
+	}
+	for i := range 60 {
+		eq(t, fmt.Sprint(i), seen[fmt.Sprintf("%02d", i)] || seen[fmt.Sprintf("x%02d", i)], true)
+	}
+}
+
 // TestListNumber has files get other numbers while they are listed.
 func TestListNumber(t *testing.T) {
 	t.Parallel()
