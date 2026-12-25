@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -182,39 +184,7 @@ func TestNewCopyWaits(t *testing.T) {
 			_ = a.Close()
 			m.flush()
 			m.settled()
-			got := m.tree()
-			t.Logf("%q", got)
-			copies := map[string]string{}
-			for n, s := range got {
-				if strings.HasPrefix(n, "x (") || n == "z" {
-					copies[n] = s
-				}
-			}
-			switch c := copies[name]; what {
-			case "write", "append":
-				if !strings.HasPrefix(c, "AAAAaaaa") || strings.Count(c, "BBBB") != 1 || len(copies) != 1 {
-					t.Errorf("%q", copies)
-				}
-			case "chmod":
-				if !strings.HasPrefix(c, "AAAAaaaa") || len(copies) != 1 {
-					t.Errorf("%q", copies)
-				}
-			case "rename":
-				if !strings.HasPrefix(copies["z"], "AAAAaaaa") || len(copies) != 1 {
-					t.Errorf("%q", copies)
-				}
-			case "replace":
-				if c != "y" || got["y"] != "" || len(copies) != 1 {
-					t.Errorf("%q", got)
-				}
-			case "remove":
-				if len(copies) != 0 {
-					t.Errorf("%q", copies)
-				}
-			}
-			if got["x"] != "THEIRS" {
-				t.Errorf("x has %q", got["x"])
-			}
+			checkCopies(t, m, name, what, "AAAAaaaa")
 		})
 	}
 }
@@ -224,7 +194,7 @@ func TestNewCopyWaits(t *testing.T) {
 func TestNewCopyEnds(t *testing.T) {
 	t.Parallel()
 	for what, change := range changesOfCopy {
-		for _, how := range []string{"limit", "interrupt", "repair", "close"} {
+		for _, how := range []string{"limit", "interrupt", "repair", "close", "crash"} {
 			t.Run(fmt.Sprintf("%s, %s", what, how), func(t *testing.T) {
 				t.Parallel()
 				m, a, name, goOn := newCopy(t)
@@ -244,6 +214,28 @@ func TestNewCopyEnds(t *testing.T) {
 				case "repair":
 					m.repair(m.engine(), metalog.ErrClosed)
 					go goOn() // the engine cannot end before
+				case "crash": // what a new process finds is what is on disk now
+					c := m.cfg
+					c.Dir = filepath.Join(t.TempDir(), "state")
+					ok(t, os.CopyFS(c.Dir, os.DirFS(m.cfg.Dir)))
+					c.Backend.(*noCommit).down.Store(true) // the old one does nothing more
+					go goOn()
+					m.halt(50 * time.Millisecond)
+					select {
+					case <-done:
+					case <-time.After(8 * time.Second):
+						t.Fatal("it waits on")
+					}
+					c.Backend.(*noCommit).down.Store(false)
+					m = boot(t, c)
+					if s := m.mustGet(name); s != "AAAA............" {
+						t.Errorf("after the crash: %q", s)
+					}
+					ok(t, change(bg, m, name))
+					m.flush()
+					m.settled()
+					checkCopies(t, m, name, what, "AAAA....")
+					return
 				case "close":
 					go func() {
 						defer close(closed)
@@ -279,18 +271,163 @@ func TestNewCopyEnds(t *testing.T) {
 				}
 				goOn()
 				if how != "repair" { // nothing was done, and it works now
-					if s := m.mustGet(name); s != "AAAA............" {
+					if s := noModes(m.treeAgain())[name]; s != "AAAA............" {
 						t.Errorf("%q", s)
 					}
-					ok(t, change(bg, m, name))
+					err := change(bg, m, name)
+					if errors.Is(err, ErrStale) { // see treeAgain
+						err = change(bg, m, name)
+					}
+					ok(t, err)
 				}
 				_ = a.Close()
 				m.flush()
 				m.settled()
-				if got := m.tree(); got["x"] != "THEIRS" {
-					t.Errorf("%q", got)
-				}
+				checkCopies(t, m, name, what, "AAAA....")
 			})
 		}
 	}
+}
+
+// checkCopies looks whether what a second program did to the copy is there once, and what
+// the first one wrote.
+func checkCopies(t *testing.T, m *machine, name, what, begin string) {
+	t.Helper()
+	all := m.treeAgain()
+	mode := all[name]
+	got := noModes(all)
+	copies := map[string]string{}
+	for n, s := range got {
+		if strings.HasPrefix(n, "x (") || n == "z" {
+			copies[n] = s
+		}
+	}
+	good := len(copies) == 1
+	switch c := copies[name]; what {
+	case "write", "append":
+		good = good && strings.HasPrefix(c, begin) && strings.Count(c, "BBBB") == 1
+	case "chmod":
+		good = good && strings.HasPrefix(c, begin) && strings.HasPrefix(mode, "600 ")
+	case "rename":
+		good = good && strings.HasPrefix(copies["z"], begin)
+	case "replace":
+		good = good && c == "y" && got["y"] == ""
+	case "remove":
+		good = len(copies) == 0
+	}
+	if !good || got["x"] != "THEIRS" {
+		t.Errorf("%q", got)
+	}
+}
+
+// TestNewCopyHeir: the ID with which a second program waits is given up, as the file of the
+// first one goes on there. Its change is done all the same, but a page of a mapped file does
+// not undo what the first one has written since.
+func TestNewCopyHeir(t *testing.T) {
+	t.Parallel()
+	for _, what := range []string{"write", "append", "truncate", "truncate by name", "page"} {
+		for _, more := range []bool{false, true} { // the first program writes once more
+			for _, repair := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, more %v, repair %v", what, more, repair), func(t *testing.T) {
+					t.Parallel()
+					m, a, name, goOn := newCopy(t)
+					h, err := m.open(name, Flags{Write: true, Append: what == "append"})
+					ok(t, err)
+					_, err = readAll(h)
+					ok(t, err)
+					page := []byte("AAAA........BBBB")
+					done := make(chan error, 1)
+					go func() {
+						var err error
+						switch what {
+						case "write":
+							_, err = h.WriteAt(bg, []byte("BBBB"), 12)
+						case "append":
+							_, err = h.WriteAt(bg, []byte("BBBB"), 16)
+						case "truncate":
+							err = h.Truncate(bg, 12)
+						case "truncate by name":
+							size := int64(12)
+							_, err = m.SetAttr(bg, h.ID(), SetAttr{Size: &size})
+						case "page":
+							_, err = h.WriteBack(bg, page, 0)
+						}
+						done <- err
+					}()
+					for m.landings.Load() == 0 {
+						time.Sleep(time.Millisecond)
+					}
+					want := "AAAA............"
+					if more {
+						_, err = a.WriteAt(bg, []byte("aaaa"), 4)
+						ok(t, err)
+						want = "AAAAaaaa........"
+					}
+					if repair {
+						// The new engine is asked before it has the outcome.
+						down := m.cfg.Backend.(*noCommit)
+						down.down.Store(true)
+						m.repair(m.engine(), metalog.ErrClosed)
+						time.AfterFunc(500*time.Millisecond, func() { down.down.Store(false) })
+					}
+					go goOn()
+					err = <-done
+					retired := h.Err() != nil
+					if what == "page" && more && errors.Is(err, ErrStale) {
+						// The program hears of it, and nothing is undone.
+					} else {
+						ok(t, err)
+						switch what {
+						case "write", "page":
+							want = want[:12] + "BBBB"
+						case "append":
+							want += "BBBB"
+						default:
+							want = want[:12]
+						}
+					}
+					t.Logf("retired %v, page %v", retired, err)
+					_ = h.Close()
+					// Its file may follow to the copy a moment later.
+					var s string
+					for range 200 {
+						if s, err = readAll(a); err != nil || s == want {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					if err != nil && !errors.Is(err, ErrStale) || err == nil && s != want {
+						t.Errorf("the first program reads %q, %v, not %q", s, err, want)
+					}
+					_ = a.Close()
+					m.flush()
+					m.settled()
+					if got := noModes(m.treeAgain()); got[name] != want || got["x"] != "THEIRS" || len(got) != 3 {
+						t.Errorf("%q, not %q", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// treeAgain is tree, but an ID can be given up between a listing and the open, and the next
+// lookup finds the other one, see "Numbers".
+func (m *machine) treeAgain() map[string]string {
+	m.t.Helper()
+	for range 3 {
+		if tree, err := m.walk(); !errors.Is(err, ErrStale) {
+			ok(m.t, err)
+			return tree
+		}
+	}
+	return m.tree()
+}
+
+// noModes takes away the modes that machine.tree puts in front of what files have.
+func noModes(tree map[string]string) map[string]string {
+	for name, s := range tree {
+		_, tree[name], _ = strings.Cut(s, " ")
+	}
+	return tree
 }

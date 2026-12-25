@@ -33,6 +33,8 @@ type file struct {
 	// content is in ingest and is opened there for each read.
 	ing  *ingest.File
 	kept *kept
+	// detached: ing was closed by a repair, with changes that are not in the log.
+	detached bool
 	// content is a committed version, if have is set.
 	content metalog.Content
 	have    bool
@@ -177,7 +179,7 @@ func (d *Drive) detach() {
 		if f.ing != nil {
 			st := f.ing.Stat() // first, as it may land before the next line
 			d.sameNumber(f, &st)
-			if !unsent(&st) {
+			if f.detached = unsent(&st); !f.detached {
 				if _, below, _, err := f.ing.ReadAt(nil, 0); err == nil {
 					f.landed(below, nil)
 				}
@@ -186,6 +188,37 @@ func (d *Drive) detach() {
 			f.ing, f.have = nil, false
 		}
 		f.stale.Store(true)
+		f.mu.Unlock()
+	}
+}
+
+// reattach opens in e, which nobody else has yet, what detach has closed with changes that are
+// not in the log. So ingest knows that the file is in use, and lets nobody change the
+// conflict copy that it may just have become, see "Locks". It asks no network. If it fails,
+// the file is opened when it is used next, as any other.
+func (d *Drive) reattach(e *engine) {
+	d.mu.Lock()
+	var fs []*file
+	for _, n := range d.ids {
+		if n.file != nil {
+			fs = append(fs, n.file)
+		}
+	}
+	d.mu.Unlock()
+	for _, f := range fs {
+		f.mu.Lock()
+		d.mu.Lock()
+		again := f.detached && f.writers > 0
+		d.mu.Unlock()
+		f.detached = false
+		if again && f.ing == nil && f.kept == nil && !f.lost && !f.retired.Load() {
+			ctx := d.numbered(d.ctx, e)
+			if v, err := f.look(ctx, e, e.opens(ctx)); err == nil && v.pending {
+				f.take(&v)
+			} else if err == nil {
+				_ = v.x.Close()
+			}
+		}
 		f.mu.Unlock()
 	}
 }
@@ -540,7 +573,38 @@ func (f *file) openBase(ctx context.Context, e *engine, ino uint64, v *version, 
 	return e.ing.OpenBase(ctx, ino, v.ver, v.content)
 }
 
+// unchanged returns ErrStale if x has another content than what was read of f. A page of a
+// mapped file has more in it than what the program has written, and would undo a change that
+// was made through another ID.
+func (f *file) unchanged(x *ingest.File) error {
+	st := x.Stat()
+	_, below, _, err := x.ReadAt(nil, 0)
+	if err != nil {
+		return stale(err)
+	}
+	if s := f.seen.Load(); unsent(&st) || s == nil || s.local || !sameContent(&s.content, &below) {
+		return ErrStale
+	}
+	return nil
+}
+
 func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
+	ctx = withWaited(ctx)
+	err := f.truncateOne(ctx, size, reader)
+	if errors.Is(err, ErrStale) {
+		if to := f.d.heir(ctx, f.n); to != nil {
+			defer f.d.unhold(to, true)
+			if err = to.truncateOne(ctx, size, reader); err == nil {
+				var c changes
+				c.inode(f.d.ino(to.n), true)
+				f.d.changed(&c)
+			}
+		}
+	}
+	return err
+}
+
+func (f *file) truncateOne(ctx context.Context, size int64, reader bool) error {
 	now := time.Now().UnixNano()
 	err := f.d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
 		return f.modify(ctx, e, false, reader, func(x *ingest.File) error {
@@ -792,38 +856,68 @@ func (h *Handle) write(ctx context.Context, p []byte, off int64, page bool) (int
 	if !h.flags.Write {
 		return 0, ErrNotWritable
 	}
-	f, d := h.f, h.f.d
+	f, n, d := h.f, h.f.n, h.f.d
 	now := time.Now().UnixNano()
 	atEnd, placed := false, false
 	if h.flags.Append {
 		d.mu.Lock()
-		atEnd = off == f.n.told || !page && f.n.maybeEnd(off)
+		atEnd = off == n.told || !page && n.maybeEnd(off)
 		d.mu.Unlock()
 	}
 	reader := !atEnd && (page || !h.flags.WriteOnly)
 	asked := off
-	err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
-		return f.modify(ctx, e, atEnd, reader, func(x *ingest.File) error {
-			if atEnd && !placed { // not again if a part was written and this is tried again
-				off, placed = x.Stat().Size, true
+	ctx = withWaited(ctx)
+	write := func(f *file, may func(*ingest.File) error) error {
+		err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
+			if page && may == nil && hasWaited(ctx) {
+				if err := d.shared(ctx, e, f.n); err != nil { // before f knows of it, see unchanged
+					return err
+				}
 			}
-			_, err := x.WriteAt(ctx, p, off, now)
-			return err
+			return f.modify(ctx, e, atEnd || may != nil, reader, func(x *ingest.File) error {
+				if may != nil {
+					if err := may(x); err != nil {
+						return err
+					}
+				}
+				if atEnd && !placed { // not again if a part was written and this is tried again
+					off, placed = x.Stat().Size, true
+				}
+				_, err := x.WriteAt(ctx, p, off, now)
+				return err
+			})
 		})
-	})
-	if errors.Is(err, errKept) {
-		f.mu.Lock()
-		err = f.kept.write(p, off, now)
-		f.mu.Unlock()
+		if errors.Is(err, errKept) {
+			f.mu.Lock()
+			err = f.kept.write(p, off, now)
+			f.mu.Unlock()
+		}
+		return err
+	}
+	err := write(f, nil)
+	moved := false
+	if errors.Is(err, ErrStale) {
+		if page && hasWaited(ctx) {
+			d.come(info{ino: d.ino(n)}) // then n has an heir
+		}
+		if to := d.heir(ctx, n); to != nil {
+			var may func(*ingest.File) error
+			if page {
+				may = f.unchanged
+			}
+			err, moved = write(to, may), true
+			f = to
+			defer d.unhold(to, true)
+		}
 	}
 	if err != nil {
 		return 0, err
 	}
 	d.mu.Lock()
-	f.n.wrote(asked+int64(len(p)), atEnd)
+	n.wrote(asked+int64(len(p)), atEnd)
 	ino := f.n.ino
 	d.mu.Unlock()
-	if off != asked {
+	if off != asked || moved {
 		var c changes
 		c.inode(ino, true)
 		d.changed(&c)

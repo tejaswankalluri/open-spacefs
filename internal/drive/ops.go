@@ -764,6 +764,7 @@ func (d *Drive) SetAttr(ctx context.Context, id uint64, s SetAttr) (Attr, error)
 	if err != nil {
 		return Attr{}, err
 	}
+	ctx = withWaited(ctx)
 	if s.Size != nil {
 		if n.typ != metalog.TypeFile {
 			return Attr{}, ingest.ErrIsDir
@@ -776,11 +777,30 @@ func (d *Drive) SetAttr(ctx context.Context, id uint64, s SetAttr) (Attr, error)
 		}
 	}
 	if s.Mode != nil || s.Mtime != nil {
-		if err := d.setAttr(ctx, n, &s); err != nil {
+		err := d.setAttr(ctx, n, &s)
+		if errors.Is(err, ErrStale) {
+			if to := d.heir(ctx, n); to != nil {
+				defer d.unhold(to, true)
+				if err = d.setAttr(ctx, to.n, &s); err == nil {
+					var c changes
+					c.inode(d.ino(to.n), false)
+					d.changed(&c)
+				}
+			}
+		}
+		if err != nil {
 			return Attr{}, err
 		}
 	}
-	return d.Stat(ctx, id)
+	a, err := d.Stat(ctx, id)
+	if errors.Is(err, ErrStale) {
+		if to := d.heir(ctx, n); to != nil { // the change is done
+			defer d.unhold(to, true)
+			a, err = d.Stat(ctx, to.n.id)
+			a.ID, a.Cache = id, false
+		}
+	}
+	return a, err
 }
 
 func (d *Drive) setAttr(ctx context.Context, n *node, s *SetAttr) error {

@@ -193,6 +193,7 @@ type Drive struct {
 	settling atomic.Pointer[func()] // once
 	// landWait is the constant, but in tests.
 	landWait atomic.Int64
+	landings atomic.Int64 // how often a call waited so
 	// times has when the entries of a folder changed last, as the log has no such
 	// time.
 	times map[uint64]int64
@@ -728,6 +729,10 @@ func (e *engine) load(ctx context.Context, fn func(context.Context) error) error
 		}
 		var landing *ingest.LandingError
 		if errors.As(err, &landing) {
+			if w, _ := ctx.Value(waitedKey{}).(*atomic.Bool); w != nil {
+				w.Store(true)
+			}
+			d.landings.Add(1)
 			if until.IsZero() {
 				until = time.Now().Add(time.Duration(d.landWait.Load()))
 			}
@@ -866,6 +871,7 @@ func (d *Drive) replace(e *engine, why error) {
 	for wait := time.Second / 4; ; wait = min(2*wait, time.Minute) {
 		n, err := d.openEngine(d.ctx, patience)
 		if err == nil {
+			d.reattach(n)
 			d.mu.Lock()
 			closed := d.closed
 			if !closed {
@@ -877,6 +883,7 @@ func (d *Drive) replace(e *engine, why error) {
 			close(d.ready)
 			d.mu.Unlock()
 			if closed {
+				d.detach()
 				d.shut(n, nil)
 				return
 			}
