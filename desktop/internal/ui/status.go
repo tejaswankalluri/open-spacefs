@@ -147,7 +147,7 @@ func describe(r mountRow) Space {
 		s.Notes = append(s.Notes, Note{m.Text, m.Next})
 	}
 	if s.State == Attention {
-		s.Text = "Needs you. " + s.Text
+		s.Text = "Needs you" // the notes say why; "uploading" would contradict them
 	}
 	const most = 3
 	for i, ev := range slices.Backward(st.Events) {

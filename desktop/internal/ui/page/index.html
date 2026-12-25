@@ -75,13 +75,12 @@
     <h2 id="setup-title">Your bucket</h2>
     <p class="quiet" id="setup-about">Your files are kept there. The access key must be allowed to read and write objects.</p>
 
-    <div class="say bad" id="setup-error" role="alert" hidden><p></p></div>
-    <div class="say good" id="setup-good" role="status" hidden><p>The bucket can be used.</p></div>
-
-    <fieldset class="choice">
+    <fieldset>
       <legend>Service</legend>
-      <label><input type="radio" name="service" value="r2" checked><span>Cloudflare R2</span></label>
-      <label><input type="radio" name="service" value="s3"><span>Amazon S3 or another</span></label>
+      <div class="choice">
+        <label><input type="radio" name="service" value="r2" checked><span>Cloudflare R2</span></label>
+        <label><input type="radio" name="service" value="s3"><span>Amazon S3 or another</span></label>
+      </div>
     </fieldset>
 
     <div class="field" data-for="r2">
@@ -115,13 +114,16 @@
       </div>
       <p class="help" id="secret-help" hidden>One is saved. Leave this empty to keep it.</p>
     </div>
-    <button type="submit" class="main" id="save">Check and save</button>
+    <div class="say bad" id="setup-error" role="alert" hidden><p></p></div>
+    <div class="ends start">
+      <button type="submit" class="main" id="save">Check and save</button>
+      <button type="button" id="save-anyway" hidden>Save anyway</button>
+    </div>
   </form>
 
   <section aria-labelledby="look-title">
     <h2 id="look-title">Look</h2>
-    <fieldset class="choice" id="theme">
-      <legend class="unseen">Look</legend>
+    <fieldset class="choice" id="theme" aria-labelledby="look-title">
       <label><input type="radio" name="theme" value="system"><span>Like the system</span></label>
       <label><input type="radio" name="theme" value="light"><span>Light</span></label>
       <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>

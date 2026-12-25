@@ -55,6 +55,8 @@ type Input struct {
 	Bucket    string `json:"bucket"`
 	AccessKey string `json:"accessKeyID"`
 	Secret    string `json:"secret"`
+	// SaveAnyway saves without a check, for somebody without a connection.
+	SaveAnyway bool `json:"saveAnyway"`
 }
 
 // values are the input of ospacefs setup --stdin.

@@ -45,7 +45,7 @@ func TestPageSetup(t *testing.T) {
 	f := newFake(t)
 	f.says("config get", `{"storage.endpoint":"","storage.secret_access_key":""}`)
 	f.fails("spaces list", "not-configured", "ospacefs does not know your bucket and its access key yet.", "Enter them with: ospacefs setup")
-	f.fails("setup --stdin", "check-key", "The values are saved, but the check has failed. The access key is refused: it or the secret is wrong, or it is not allowed to use this bucket.", "Correct the values, or check the internet connection.")
+	f.fails("setup --stdin", "check-key", "The access key is refused: it or the secret is wrong, or it is not allowed to use this bucket.", "Nothing was saved.")
 	_, url := serve(t, f)
 	p := newBrowser(t).tab(url, 1000, 700)
 	p.has("Connect your bucket")

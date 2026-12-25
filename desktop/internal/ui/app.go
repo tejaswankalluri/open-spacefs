@@ -45,6 +45,7 @@ type State struct {
 	ListError *program.Message `json:"listError,omitempty"`
 	Bytes     *int64           `json:"bytes,omitempty"` // of all spaces
 	Creating  string           `json:"creating,omitempty"`
+	Warning   *program.Message `json:"warning,omitempty"` // of the settings
 
 	Theme string `json:"theme"`
 	Hint  bool   `json:"hint"` // say once that spaces stay mounted without the app
@@ -74,6 +75,7 @@ type App struct {
 	listing  bool
 	stale    bool // something was uploaded since the list
 	creating string
+	warning  *program.Message
 	acts     map[string]*act
 	prefs    prefs
 	seen     time.Time // when the page has asked last
@@ -276,7 +278,7 @@ func (a *App) State() State {
 		// Whether it must be set up is known at the latest after the first list.
 		Ready:   a.ready && (a.problem != nil || a.setup || a.settings.Endpoint+a.settings.Account != "" || a.listErr != nil || !a.listed.IsZero()),
 		Problem: a.problem, Setup: a.setup, Bucket: a.settings.Bucket,
-		Spaces: merge(a.names, a.sizes, a.status), Listing: a.listing, Listed: a.listed, ListError: a.listErr, Creating: a.creating,
+		Spaces: merge(a.names, a.sizes, a.status), Listing: a.listing, Listed: a.listed, ListError: a.listErr, Creating: a.creating, Warning: a.warning,
 		Theme: a.prefs.Theme,
 	}
 	if s.Theme == "" {
@@ -482,7 +484,7 @@ func (a *App) Settings() Settings {
 	return a.settings
 }
 
-// Save saves the values and checks them. The secret goes only into the standard input of
+// Save checks the values and saves them if they work, or anyway if the user says so. The secret goes only into the standard input of
 // ospacefs.
 func (a *App) Save(in Input) error {
 	a.mu.Lock()
@@ -501,16 +503,24 @@ func (a *App) Save(in Input) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), checkWait)
 	defer cancel()
-	m := message(p.Run(ctx, data, new(struct{}), "setup", "--stdin"))
-	if m == nil || strings.HasPrefix(m.Code, "check-") { // saved
-		a.readSettings(ctx, p)
-		a.update(func() { a.names, a.sizes, a.listed = nil, map[string]int64{}, time.Time{} }) // of another bucket perhaps
-		if m == nil {
-			a.update(func() { a.setup, a.listErr = false, nil })
-		}
-		poke(a.relist)
+	args := []string{"setup", "--stdin"}
+	if in.SaveAnyway {
+		args = append(args, "--save-anyway")
 	}
+	var out struct {
+		Warnings []*program.Message `json:"warnings"`
+	}
+	m := message(p.Run(ctx, data, &out, args...))
 	if m == nil {
+		a.readSettings(ctx, p)
+		a.update(func() {
+			a.setup, a.listErr, a.warning = false, nil, nil
+			if len(out.Warnings) > 0 {
+				a.warning = out.Warnings[0]
+			}
+			a.names, a.sizes, a.listed = nil, map[string]int64{}, time.Time{} // of another bucket perhaps
+		})
+		poke(a.relist)
 		return nil
 	}
 	if in.Secret != "" { // ospacefs does not say it, but this is the last place to look

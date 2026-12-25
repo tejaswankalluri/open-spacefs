@@ -101,7 +101,7 @@ button.icon { border-color: transparent; padding: 5px; width: 34px; justify-cont
 #spaces { list-style: none; padding: 0; }
 .space { display: grid; grid-template-columns: 16px minmax(0, 1fr) 76px 316px; column-gap: 14px; align-items: center; padding: 14px 0; border-top: 1px solid var(--line); }
 .space:last-child { border-bottom: 1px solid var(--line); }
-.space h2 { overflow-wrap: anywhere; }
+.space h2 { overflow-wrap: anywhere; outline: none; }
 .space .state { align-self: start; margin-top: 4px; color: var(--quiet); }
 .space[data-state="uploaded"] .state, .space[data-state="uploading"] .state { color: var(--accent); }
 .space[data-state="attention"] .state, .space[data-state="offline"] .state { color: var(--warn); }
@@ -134,9 +134,9 @@ footer { margin-top: 14px; min-height: 1.5em; }
 .field .wrong { color: var(--bad); margin-top: 4px; }
 .with-button { display: flex; gap: 8px; }
 .with-button button { min-height: 38px; min-width: 66px; justify-content: center; }
-.choice { border: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+fieldset { border: 0; padding: 0; min-width: 0; }
+.choice { display: flex; flex-wrap: wrap; gap: 8px; }
 .choice label { position: relative; display: inline-flex; }
-.choice legend { float: left; width: 100%; margin-bottom: -3px; }
 .choice input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; }
 .choice span { border: 1px solid var(--edge); border-radius: 8px; padding: 6px 14px; }
 .choice :checked + span { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); font-weight: 560; }
@@ -146,6 +146,7 @@ dialog { margin: auto; width: min(420px, calc(100vw - 48px)); border: 1px solid 
 dialog::backdrop { background: rgb(0 0 0 / 0.4); }
 dialog .field { margin-top: 14px; }
 .ends { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.ends.start { justify-content: flex-start; }
 
 @media (max-width: 700px) {
   main { padding: 24px 20px; }

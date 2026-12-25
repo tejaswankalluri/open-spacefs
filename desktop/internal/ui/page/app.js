@@ -72,7 +72,7 @@ function render() {
   show("home");
   setText($("bucket"), s.bucket ? "In the bucket " + s.bucket : "");
   $("hint").hidden = !s.hint;
-  const wrong = createWrong || s.listError || s.problem;
+  const wrong = createWrong || s.listError || s.problem || s.warning;
   $("list-error").hidden = !wrong;
   if (wrong) {
     setText($("list-error-text"), wrong.text);
@@ -88,7 +88,7 @@ function render() {
   if (s.listing && !known) sum = "Asking the bucket for your spaces";
   else if (known && s.spaces.length) {
     const at = new Date(s.listed).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    sum = `${s.spaces.length === 1 ? "1 space takes" : s.spaces.length + " spaces take"} ${bytes(s.bytes)} in the bucket, as of ${at}.`;
+    sum = `${s.spaces.length === 1 ? "1 space takes" : s.spaces.length + " spaces take"} ${bytes(s.bytes)} in the bucket, with what is left over from deleted files. As of ${at}.`;
   }
   if (s.creating) sum = "Creating " + s.creating;
   setText($("sum"), sum);
@@ -114,10 +114,13 @@ function renderSpaces(spaces) {
 
 function newRow(name) {
   const row = { name, state: make("span", "state"), text: make("p", "quiet"), size: make("span", "size"), does: make("div", "does"), more: make("div", "more"), buttons: {}, was: null, shown: "" };
-  row.li = make("li", "space", row.state, make("div", "", make("h2", "", name), row.text), row.size, row.does, row.more);
+  row.name = make("h2", "", name);
+  row.name.tabIndex = -1; // for the focus while there is no button
+  row.li = make("li", "space", row.state, make("div", "", row.name, row.text), row.size, row.does, row.more);
   for (const [what, label] of [["open", "Open folder"], ["sync", "Sync now"], ["unmount", "Unmount"], ["mount", "Mount"]]) {
     const b = make("button", "", label, make("span", "unseen", " " + name));
     b.type = "button";
+    b.dataset.what = what;
     b.addEventListener("click", async () => {
       const wrong = await call(what, { name });
       if (wrong) { row.wrong = wrong; say(name + ": " + wrong.text); } else row.wrong = null;
@@ -136,19 +139,13 @@ function fillRow(row, s) {
   row.li.dataset.state = s.state;
   row.li.toggleAttribute("data-busy", Boolean(s.busy));
   setText(row.text, text);
-  setText(row.size, s.bytes === undefined ? "" : bytes(s.bytes));
+  setText(row.size, !s.bytes ? "" : bytes(s.bytes));
   const can = { open: s.canOpen, sync: s.canSync && s.state !== "uploaded", unmount: s.canUnmount, mount: s.canMount };
-  const focused = Object.values(row.buttons).includes(document.activeElement);
-  for (const [what, b] of Object.entries(row.buttons)) {
-    // While something is being done, its button stays, so that nothing jumps.
-    const doing = { Mounting: "mount", Unmounting: "unmount", Uploading: "sync" }[s.busy] === what;
-    b.hidden = !can[what] && !doing;
-    b.disabled = doing;
-  }
-  if (focused && document.activeElement === document.body) {
-    const next = Object.values(row.buttons).find((b) => !b.hidden && !b.disabled);
-    if (next) next.focus();
-  }
+  // The focus stays in the row when its button goes: first on the name, then on a new button.
+  const all = Object.values(row.buttons);
+  const focused = document.activeElement === row.name || all.includes(document.activeElement) && !can[document.activeElement.dataset.what];
+  for (const b of all) b.hidden = !can[b.dataset.what];
+  if (focused) (!s.busy && all.find((b) => !b.hidden) || row.name).focus();
 
   const wrong = s.error || row.wrong;
   const key = JSON.stringify([s.notes, wrong, s.about]);
@@ -173,7 +170,7 @@ function fillRow(row, s) {
 // The settings.
 
 const form = $("setup");
-const fieldOf = { "bad-endpoint": "endpoint", "bad-region": "region", "bad-bucket": "bucket-name", "check-bucket": "bucket-name", "bad-access-key": "key", "check-key": "key", "bad-secret": "secret" };
+const fieldOf = { "bad-endpoint": "endpoint", "bad-region": "region", "bad-bucket": "bucket-name", "check-bucket": "bucket-name", "bad-access-key": "key", "check-key-id": "key", "bad-secret": "secret", "check-secret": "secret" };
 
 function chooseService() {
   const service = form.elements.service.value;
@@ -202,7 +199,7 @@ async function openSettings() {
   setText($("settings-title"), state.setup ? "Connect your bucket" : "Settings");
   $("setup-title").classList.toggle("unseen", state.setup);
   clearErrors(form);
-  $("setup-error").hidden = $("setup-good").hidden = true;
+  $("setup-error").hidden = $("save-anyway").hidden = true;
   for (const r of document.querySelectorAll('[name="theme"]')) r.checked = r.value === state.theme;
   render();
   let s = {};
@@ -239,27 +236,30 @@ $("show").addEventListener("click", () => {
 });
 
 form.addEventListener("change", (e) => { if (e.target.name === "service") chooseService(); });
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
+form.addEventListener("submit", (e) => { e.preventDefault(); save(false); });
+$("save-anyway").addEventListener("click", () => save(true));
+
+async function save(anyway) {
   clearErrors(form);
-  $("setup-error").hidden = true;
-  const values = Object.fromEntries(new FormData(form));
+  $("setup-error").hidden = $("save-anyway").hidden = true;
+  const values = { ...Object.fromEntries(new FormData(form)), saveAnyway: anyway };
   $("save").disabled = true;
-  setText($("save"), "Checking the bucket");
+  setText($("save"), anyway ? "Saving" : "Checking the bucket");
   const wrong = await call("setup", values);
   $("save").disabled = false;
   setText($("save"), "Check and save");
   if (!wrong) {
+    await look(); // before the form closes, or it would open again
     closeSettings();
-    say("The bucket can be used.");
-    return look();
+    return say(anyway ? "The settings are saved." : "The bucket can be used.");
   }
+  $("save-anyway").hidden = !wrong.code.startsWith("check-");
   let id = fieldOf[wrong.code];
   if (id === "endpoint" && values.service === "r2") id = "account";
   if (id) return mark($(id), wrong);
   $("setup-error").hidden = false;
   setText($("setup-error").firstElementChild, [wrong.text, wrong.next].filter(Boolean).join(" "));
-});
+}
 
 $("theme").addEventListener("change", async (e) => {
   document.documentElement.dataset.theme = state.theme = e.target.value;
