@@ -291,15 +291,7 @@ func (w *Registry) getOrAdd(p string, sess *pipeline.Session) *Entry {
 		ent.appended = node.File.Version > 0 && node.File.Size > 0
 	}
 	sess.SetBackfill(func(idx int64, dst []byte) error {
-		cr := w.committed(ent)
-		if cr == nil {
-			return errNoBase
-		}
-		_, err := cr.ReadAt(dst, idx*sess.BlockSize())
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		return nil
+		return w.readStored(ent, dst, idx*sess.BlockSize())
 	})
 	w.byPath[p] = ent
 	return ent
@@ -429,39 +421,47 @@ func (w *Registry) TruncateNow(ctx context.Context, p string, size int64) (*Entr
 	return ent, err
 }
 
-// ReadAt overlays staged/uploaded bytes onto committed data.
+// ReadAt overlays staged/uploaded bytes onto committed data. It reads less than asked for
+// only at the end of the file: the kernel takes a short read for the end, and the next
+// append would go there.
 func (w *Registry) ReadAt(ent *Entry, p []byte, off int64) (int, error) {
-	total := 0
+	total, bs := 0, ent.sess.BlockSize()
 	for total < len(p) {
 		cur := off + int64(total)
-		if cur >= ent.sess.Size() {
-			break
-		}
 		n, err := ent.sess.ReadAt(p[total:], cur)
 		total += n
-		switch {
-		case err == nil:
-		case errors.Is(err, pipeline.ErrNotStaged):
-			cr := w.committed(ent)
-			if cr == nil { // the end of the file would look like the truth
-				return total, errNoBase
-			}
-			m, rerr := cr.ReadAt(p[total:], off+int64(total))
-			total += m
-			if rerr != nil && !errors.Is(rerr, io.EOF) {
-				return total, rerr
-			}
-		default:
+		if !errors.Is(err, pipeline.ErrNotStaged) {
 			return total, err
 		}
-		if n == 0 && total < len(p) {
-			break
+		// Only up to the end of the block, since the next one may have changes.
+		cur += int64(n)
+		span := min(int64(len(p)-total), bs-cur%bs, ent.sess.Size()-cur)
+		if span <= 0 {
+			continue // the file has become shorter just now
 		}
-	}
-	if total < len(p) {
-		return total, io.EOF
+		if err := w.readStored(ent, p[total:total+int(span)], cur); err != nil {
+			return total, err
+		}
+		total += int(span)
 	}
 	return total, nil
+}
+
+// readStored fills p from the stored version, and with zeros behind its end.
+func (w *Registry) readStored(ent *Entry, p []byte, off int64) error {
+	cr := w.committed(ent)
+	if cr == nil {
+		return errNoBase
+	}
+	n, err := cr.ReadAt(p, off)
+	switch {
+	case errors.Is(err, io.EOF):
+		clear(p[n:])
+		return nil
+	case err == nil && n < len(p):
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // MetaNoise is true when Create/OpenWrite should sink the path (AppleDouble).

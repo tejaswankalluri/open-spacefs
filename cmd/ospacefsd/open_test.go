@@ -239,3 +239,26 @@ func TestFailedRemoveOfOpenFile(t *testing.T) {
 	must(t, f.Sync())
 	r.wantStored("doc", data)
 }
+
+// A stored file grows with a gap, and others read it and add to it before it is uploaded.
+func TestGapInOpenFile(t *testing.T) {
+	r := newRig(t)
+	r.mount()
+	old := noise(10000)
+	must(t, write(r.path("a"), old, false))
+	r.wantRun(0, []string{"unmount", testSpace}, "unmounted")
+	r.mount()
+	f, log := open(t, r.path("a"), os.O_RDWR), open(t, r.path("a"), os.O_WRONLY|os.O_APPEND)
+	const end = 1 << 20
+	_, err := f.WriteAt([]byte("end"), end)
+	must(t, err)
+	want := make([]byte, end+3)
+	copy(want, old)
+	copy(want[end:], "end")
+	r.wantFile(r.path("a"), want)
+	_, err = log.WriteString("more")
+	must(t, err)
+	must(t, f.Close())
+	must(t, log.Close())
+	r.wantStored("a", append(want, "more"...))
+}

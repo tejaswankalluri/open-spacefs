@@ -504,3 +504,32 @@ func TestHoleBehindAStoredEnd(t *testing.T) {
 		t.Errorf("after truncate: %d bytes, want %d", len(got), testBS*3)
 	}
 }
+
+// Each read gives all that was asked for, with the changes in it, wherever it begins.
+func TestReadWithChanges(t *testing.T) {
+	old := bytes.Repeat([]byte("o"), int(testBS)*2+100)
+	fx, _ := seedFaulty(t, map[string][]byte{"a": old})
+	ent, err := fx.b.w.OpenWrite("/a", os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, testBS*4+3)
+	copy(want, old)
+	for off, data := range map[int64]string{testBS + 100: "changed", testBS * 4: "end"} {
+		if _, err := fx.b.w.WriteAt(ent, []byte(data), off); err != nil {
+			t.Fatal(err)
+		}
+		copy(want[off:], data)
+	}
+	size := int64(len(want))
+	for _, off := range []int64{0, 1, testBS - 1, testBS, testBS + 103, testBS*2 + 50, testBS*2 + 100, testBS * 3, testBS * 4} {
+		for _, n := range []int64{1, testBS, testBS * 2, size, size + 10} {
+			got := make([]byte, n)
+			n, err := fx.b.w.ReadAt(ent, got, off)
+			end := min(off+int64(len(got)), size)
+			if err != nil && err != io.EOF || !bytes.Equal(got[:n], want[off:end]) {
+				t.Errorf("%d bytes from %d: %d right bytes wanted, got %d, %v", len(got), off, end-off, n, err)
+			}
+		}
+	}
+}
