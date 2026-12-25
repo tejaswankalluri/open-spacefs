@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -342,22 +344,48 @@ func TestSetupStdin(t *testing.T) {
 	url := c.b.HTTP.URL
 	for in, code := range map[string]string{
 		"": "bad-input", `{"secret":"` + secret + `"}`: "bad-input", `{"secret_access_key":` + secret: "bad-input",
-		values("", "", "", ""):                   "bad-bucket",
-		values("", "b", "k", secret):             "bad-endpoint",
-		values("ftp://x", "b", "k", secret):      "bad-endpoint",
-		values(url, "", "k", secret):             "bad-bucket",
-		values(url, "b", "", secret):             "bad-access-key",
-		values(url, "b", "k", ""):                "bad-secret",
-		values(url, "b", "k", secret+" "+secret): "bad-secret",
+		values("", "", "", ""):              "bad-bucket",
+		values("", "b", "k", secret):        "bad-endpoint",
+		values("ftp://x", "b", "k", secret): "bad-endpoint",
+		values(url, "", "k", secret):        "bad-bucket",
+		"null":                              "bad-bucket", "{} {}": "bad-input",
+		values(url, "b", s3test.AccessKey, secret): "bad-bucket", // too short
+		values(url, "b", "", secret):               "bad-access-key",
+		values(url, "b", "k", ""):                  "bad-secret",
+		values(url, "b", "k", secret+" "+secret):   "bad-secret",
 	} {
 		setup(2, in, `"code": "`+code+`"`, "Nothing was saved")
 		if _, err := os.Stat(c.config()); err == nil {
 			t.Fatalf("%q was saved", in)
 		}
 	}
-	setup(1, values(url, s3test.Bucket, "wrong", secret), `"code": "check-key"`, "The values are saved", "The access key is refused")
-	setup(1, values(url, "nope", s3test.AccessKey, secret), `"code": "check-bucket"`, "The values are saved")
-	setup(1, values("http://127.0.0.1:1", s3test.Bucket, s3test.AccessKey, secret), `"code": "check-connection"`, "The values are saved")
+	// A check that fails leaves the settings as they are, also if there are none.
+	bad := map[string]string{
+		values(url, s3test.Bucket, "wrong", secret):                           "check-key-id",
+		values(url, "nope", s3test.AccessKey, secret):                         "check-bucket",
+		values("http://127.0.0.1:1", s3test.Bucket, s3test.AccessKey, secret): "check-connection",
+	}
+	for in, code := range bad {
+		setup(1, in, `"code": "`+code+`"`, "Nothing was saved")
+		if _, err := os.Stat(c.config()); err == nil {
+			t.Fatalf("%s: saved", code)
+		}
+	}
+	setup(0, values(url, s3test.Bucket, s3test.AccessKey, secret), `"status": "ok"`)
+	works := c.saved()
+	for in, code := range bad {
+		if setup(1, in, `"code": "`+code+`"`); c.saved() != works {
+			t.Errorf("%s: saved %+v", code, c.saved())
+		}
+	}
+	cmd := c.cmd("--json", "setup", "--stdin", "--save-anyway")
+	cmd.Env = append(cmd.Env, "SPACEFS_BUCKET=other")
+	cmd.Stdin = strings.NewReader(`{"bucket": "nope"}`)
+	c.check(cmd, 0, `"status": "unchecked"`, "The variable SPACEFS_BUCKET is set")
+	if c.saved().Bucket != "nope" {
+		t.Errorf("saved %+v", c.saved())
+	}
+	c.run(2, []string{"setup", "--save-anyway"}, "only for --stdin")
 	setup(0, values(url+"/"+s3test.Bucket, "", s3test.AccessKey, ""), `"status": "ok"`) // the saved secret
 	want := config.Storage{Endpoint: url, Bucket: s3test.Bucket, AccessKeyID: s3test.AccessKey, SecretAccessKey: secret}
 	if c.saved() != want {
@@ -371,6 +399,29 @@ func TestSetupStdin(t *testing.T) {
 	}
 	setup(0, `{"region": ""}`, `"status": "ok"`)
 	if want.Region = ""; c.saved() != want {
+		t.Errorf("saved %+v", c.saved())
+	}
+}
+
+// An app that is closed during the check stops it, and the values that worked are still there.
+func TestSetupStdinStopped(t *testing.T) {
+	c := newComputer(t)
+	c.configure()
+	was := c.saved()
+	l, err := net.Listen("tcp", "127.0.0.1:0") // takes connections, and never answers
+	must(t, err)
+	defer l.Close()
+	cmd := c.cmd("--json", "setup", "--stdin")
+	cmd.Stdin = strings.NewReader(`{"endpoint": "http://` + l.Addr().String() + `", "secret_access_key": "other"}`)
+	go func() {
+		conn, err := l.Accept()
+		if err == nil {
+			defer conn.Close()
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			_, _ = io.Copy(io.Discard, conn)
+		}
+	}()
+	if c.check(cmd, 130, `"code": "stopped"`, "Nothing was saved"); c.saved() != was {
 		t.Errorf("saved %+v", c.saved())
 	}
 }

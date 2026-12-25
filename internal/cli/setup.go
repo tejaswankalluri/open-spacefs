@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
@@ -21,7 +22,8 @@ import (
 
 // SetupCmd asks for what ospacefs needs to know of the bucket.
 type SetupCmd struct {
-	Stdin bool `name:"stdin" help:"Ask nothing, and read the values as JSON from the standard input: endpoint, region, bucket, access_key_id, secret_access_key. What is left out stays as it is"`
+	Stdin      bool `name:"stdin" help:"Ask nothing, and read the values as JSON from the standard input: endpoint, region, bucket, access_key_id, secret_access_key. What is left out stays as it is. They are saved only if the bucket can be used"`
+	SaveAnyway bool `name:"save-anyway" help:"With --stdin: save the values without asking the bucket, for example without an internet connection"`
 }
 
 // exitInterrupted is what shells use for Ctrl-C.
@@ -30,6 +32,9 @@ const exitInterrupted = 130
 func (c *SetupCmd) Run(ctx *Context) error {
 	if c.Stdin {
 		return c.fromStdin(ctx)
+	}
+	if c.SaveAnyway {
+		return exitf(ExitUsage, "--save-anyway is only for --stdin")
 	}
 	if !isTerminal(ctx.Stdin) {
 		return &ExitError{ExitUsage, &messages.Error{Message: messages.Message{
@@ -56,10 +61,8 @@ func (c *SetupCmd) Run(ctx *Context) error {
 		return err
 	}
 	fmt.Fprintf(ctx.Stderr, "\nSaved in %s\n", path)
-	for _, name := range []string{"ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "PREFIX", "REGION"} {
-		if name = "SPACEFS_" + name; os.Getenv(name) != "" {
-			fmt.Fprintf(ctx.Stderr, "Note: the variable %s is set, here or in the file that SPACEFS_ENV_FILE names. The other commands use it instead of what is saved.\n", name)
-		}
+	for _, name := range setVariables() {
+		fmt.Fprintf(ctx.Stderr, "Note: the variable %s is set, here or in the file that SPACEFS_ENV_FILE names. The other commands use it instead of what is saved.\n", name)
 	}
 	fmt.Fprintln(ctx.Stderr, "Checking the bucket ...")
 	run, stop := interruptible()
@@ -83,6 +86,16 @@ func (c *SetupCmd) Run(ctx *Context) error {
 	return nil
 }
 
+// setVariables returns those that go before what is saved.
+func setVariables() (names []string) {
+	for _, name := range []string{"ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "PREFIX", "REGION"} {
+		if name = "SPACEFS_" + name; os.Getenv(name) != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // fromStdin is for programs. The secret must not be an argument, which everybody on the
 // computer can read.
 func (c *SetupCmd) fromStdin(ctx *Context) error {
@@ -98,8 +111,19 @@ func (c *SetupCmd) fromStdin(ctx *Context) error {
 	}
 	dec := json.NewDecoder(io.LimitReader(ctx.Stdin, 64<<10))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil { // the error could have a part of the secret
+	err := dec.Decode(&in)
+	if err == nil {
+		if _, err = dec.Token(); err == io.EOF {
+			err = nil
+		} else {
+			err = errors.New("more than one value")
+		}
+	}
+	if err != nil { // the error could have a part of the secret
 		return refuse("bad-input", "The values are not the JSON that ospacefs setup --stdin reads.")
+	}
+	if err := config.LoadEnvFile(); err != nil { // for the warnings
+		return err
 	}
 	cfg, path, err := loadConfigForEdit(ctx)
 	if err != nil {
@@ -137,31 +161,56 @@ func (c *SetupCmd) fromStdin(ctx *Context) error {
 	if s.Endpoint == "" {
 		return refuse("bad-endpoint", "The endpoint is missing.")
 	}
+	if s3utils.CheckValidBucketName(s.Bucket) != nil {
+		return refuse("bad-bucket", "A bucket cannot have this name.")
+	}
+	status := "unchecked"
+	if !c.SaveAnyway { // before saving: the values from before may be the ones that work
+		run, stop := interruptible()
+		defer stop()
+		if err := verify(run, *s); run.Err() != nil {
+			return &ExitError{exitInterrupted, &messages.Error{Message: messages.Message{Code: "stopped", Text: "The check was stopped.", Next: "Nothing was saved."}}}
+		} else if err != nil {
+			code, text := whatIsWrong(err)
+			return &messages.Error{Message: messages.Message{Code: code, Text: text, Next: "Nothing was saved.", Detail: err.Error()}}
+		}
+		status = "ok"
+	}
 	if err := config.Save(path, cfg); err != nil {
 		return err
 	}
-	run, stop := interruptible()
-	defer stop()
-	if err := verify(run, *s); err != nil {
-		code, text := whatIsWrong(err)
-		return &messages.Error{Message: messages.Message{
-			Code: code, Text: "The values are saved, but the check has failed. " + text,
-			Next: "Correct the values, or check the internet connection.", Detail: err.Error(),
-		}}
-	}
 	if ctx.JSON {
-		return ctx.printJSON(map[string]string{"status": "ok", "path": path, "bucket": s.Bucket, "endpoint": s.Endpoint})
+		var warnings []messages.Message
+		for _, name := range setVariables() {
+			warnings = append(warnings, messages.Message{Code: "variable-set", Text: "The variable " + name + " is set. ospacefs uses it instead of what is saved.", Next: "Remove it to use the saved value."})
+		}
+		return ctx.printJSON(struct {
+			Status   string             `json:"status"`
+			Path     string             `json:"path"`
+			Bucket   string             `json:"bucket"`
+			Endpoint string             `json:"endpoint"`
+			Warnings []messages.Message `json:"warnings,omitempty"`
+		}{status, path, s.Bucket, s.Endpoint, warnings})
+	}
+	if c.SaveAnyway {
+		ctx.println("Saved in %s", path)
+		return nil
 	}
 	ctx.println("The bucket %q can be used.", s.Bucket)
 	return nil
 }
 
-// whatIsWrong also returns a code for programs. With each of them the values are saved.
+// whatIsWrong also returns a code for programs. check-key is for services that do not say
+// which of the two is wrong.
 func whatIsWrong(err error) (code, text string) {
 	var refused minio.ErrorResponse
 	if errors.As(err, &refused) {
 		switch refused.Code {
-		case "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "Unauthorized":
+		case "InvalidAccessKeyId":
+			return "check-key-id", "The access key is refused: the bucket does not know this ID."
+		case "SignatureDoesNotMatch":
+			return "check-secret", "The access key is refused: the secret does not belong to this ID."
+		case "AccessDenied", "Unauthorized":
 			return "check-key", "The access key is refused: it or the secret is wrong, or it is not allowed to use this bucket."
 		}
 	} else if strings.HasSuffix(err.Error(), "does not exist") { // see store.S3.Probe
