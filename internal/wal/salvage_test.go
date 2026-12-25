@@ -51,6 +51,7 @@ func (r readOnlyFS) Lock(path string, create bool) (io.Closer, error) {
 
 func (r readOnlyFS) MkdirAll(string) error       { r.t.Error("MkdirAll"); return errDead }
 func (r readOnlyFS) Rename(string, string) error { r.t.Error("Rename"); return errDead }
+func (r readOnlyFS) Exchange(a, b string) error  { return r.Rename(a, b) }
 func (r readOnlyFS) Remove(string) error         { r.t.Error("Remove"); return errDead }
 func (r readOnlyFS) SyncDir(string) error        { r.t.Error("SyncDir"); return errDead }
 
@@ -197,9 +198,10 @@ func salvageLog(t testing.TB, rng *rand.Rand) (*simFS, salvageTruth) {
 	return fs, truth
 }
 
-// damageFiles returns the paths it changed.
-func damageFiles(fs *simFS, rng *rand.Rand) map[string]bool {
-	hit := map[string]bool{}
+// damageFiles returns the paths it changed, and those in which it wrote a block
+// to a wrong place.
+func damageFiles(fs *simFS, rng *rand.Rand) (hit, misplaced map[string]bool) {
+	hit, misplaced = map[string]bool{}, map[string]bool{}
 	names := slices.Sorted(maps.Keys(fs.files()))
 	names = append(names, slices.DeleteFunc(slices.Clone(names), func(s string) bool { return !strings.HasSuffix(s, ".wal") })...)
 	for range 1 + rng.IntN(5) {
@@ -213,7 +215,12 @@ func damageFiles(fs *simFS, rng *rand.Rand) map[string]bool {
 		if rng.IntN(4) == 0 {
 			at = rng.IntN(min(len(b), 200)) // headers
 		}
-		switch rng.IntN(8) {
+		switch rng.IntN(9) {
+		case 8:
+			size := 64 << rng.IntN(5)
+			from, to := rng.IntN(len(b))/size*size, at/size*size
+			copy(b[to:], slices.Clone(b[from:min(len(b), from+size)]))
+			misplaced[path] = true
 		case 0:
 			delete(fs.names, path)
 			continue
@@ -235,7 +242,14 @@ func damageFiles(fs *simFS, rng *rand.Rand) map[string]bool {
 		}
 		fs.set(path, b)
 	}
-	return hit
+	return hit, misplaced
+}
+
+// headerIntact reports whether one of the two files of a segment has its header.
+func headerIntact(files map[string][]byte, path string) bool {
+	_, wal, _ := decodeSegHeader(files[path], segMagic)
+	_, rel, _ := decodeSegHeader(files[strings.TrimSuffix(path, ".wal")+".rel"], relMagic)
+	return wal || rel
 }
 
 // marksVanished reports whether the end of a file of release marks was lost in a
@@ -265,9 +279,9 @@ func TestSalvageRandomDamage(t *testing.T) {
 			}()
 			rng := rand.New(rand.NewPCG(seed, 5))
 			fs, truth := salvageLog(t, rng)
-			hit := map[string]bool{}
+			hit, misplaced := map[string]bool{}, map[string]bool{}
 			if rng.IntN(8) != 0 {
-				hit = damageFiles(fs, rng)
+				hit, misplaced = damageFiles(fs, rng)
 				hitNames = slices.Sorted(maps.Keys(hit))
 			}
 			before := fs.files()
@@ -289,7 +303,14 @@ func TestSalvageRandomDamage(t *testing.T) {
 				newest[f.seq] = f
 			}
 			for seq, f := range intact {
-				if _, ok := got[seq]; !ok {
+				if _, ok := got[seq]; ok {
+					continue
+				}
+				// A misplaced block can hide some if nothing says where the segment
+				// starts, but not without a trace.
+				named := slices.ContainsFunc(rep.Damaged, func(r SalvagedRecord) bool { return r.Seq == seq }) ||
+					slices.ContainsFunc(rep.Missing, func(r SeqRange) bool { return r.First <= f.lsn && f.lsn <= r.Last })
+				if !misplaced[f.path] || headerIntact(before, f.path) || !named {
 					t.Errorf("record %d at %s:%d not found", seq, f.path, f.off)
 				}
 			}
@@ -327,8 +348,12 @@ func TestSalvageRandomDamage(t *testing.T) {
 					nested++
 					f, err := s.file(s.segs[func() int { i, _ := s.find(r.Segment); return i }()])
 					noErr(t, err)
-					if h, _ := decodeFrameHeader(f.peek(r.Location.Offset - frameHeaderSize)); !lostLSN[h.lsn] {
+					h, _ := decodeFrameHeader(f.peek(r.Location.Offset - frameHeaderSize))
+					if !misplaced[f.path] && !lostLSN[h.lsn] {
 						t.Errorf("record %d found inside a payload", seq)
+					}
+					if !slices.ContainsFunc(truth.frames, func(t trueFrame) bool { return t.path == f.path && t.lsn == h.lsn }) {
+						t.Errorf("record %d is from another segment", seq)
 					}
 				}
 				switch {
@@ -473,7 +498,7 @@ func TestSalvageDoubtful(t *testing.T) {
 	delete(fs.names, "/wal/"+relName(3))
 	got, _ := examine(t, fs)
 	for _, seq := range []uint64{old.Seq, loc.Seq + 1} {
-		if r, ok := got[seq]; !ok || !r.Doubtful || r.State != StateUnknown {
+		if r, ok := got[seq]; !ok || !r.Doubtful || r.State != StateUnknown || !strings.Contains(r.Why, "old data") {
 			t.Errorf("record %d: %v %+v", seq, ok, r)
 		}
 	}
@@ -522,7 +547,7 @@ func TestSalvageFailedRelocation(t *testing.T) {
 	b = slices.Clone(header.get(rel))
 	b[20] ^= 1
 	header.set(rel, b)
-	check("mark intact, header damaged", header, StateReleased, StateUnknown)
+	check("header damaged", header, StateUnknown, StateUnknown) // may be of another log
 }
 
 func TestSalvageMissingEnd(t *testing.T) {
@@ -670,8 +695,8 @@ func TestSalvageFileChanges(t *testing.T) {
 	}
 	b[loc.Offset-1] ^= 1
 	fs.set(seg1, b)
-	if err := s.Records(func(SalvagedRecord) error { return nil }); !errors.Is(err, ErrCorrupt) {
-		t.Errorf("header: %v", err)
+	if got := salvaged(t, s); len(got) != 1 || got[2].Seq != 2 || len(s.Report().Damaged) != 1 || !s.Report().SyncedLoss {
+		t.Errorf("header: %v, %+v", got, s.Report())
 	}
 	r.Length = 1 << 40
 	if _, err := s.Read(r); err == nil {
@@ -847,8 +872,9 @@ func TestSalvageRewriteFails(t *testing.T) {
 	mustAppend(t, l, []byte("a"))
 	noErr(t, l.Close())
 	s := mustSalvage(t, fs)
-	for n := 1; ; n++ {
-		target := filepath.Join(t.TempDir(), "new")
+	base := t.TempDir()
+	for n := 1; n < 50; n++ {
+		target := filepath.Join(base, fmt.Sprint(n))
 		f := &syncFailFS{osFS{}, n}
 		err := s.rewrite(bg, f, target, func(SalvagedRecord) bool { return true }, nil)
 		_, partial := os.Lstat(target + ".partial")
@@ -865,7 +891,9 @@ func TestSalvageRewriteFails(t *testing.T) {
 			}
 		}
 	}
+	t.Fatal("never succeeds")
 }
+
 func forgeFrame(logID, lsn uint64, payload string) []byte {
 	b := make([]byte, frameHeaderSize)
 	h := frameHeader{lsn: lsn, seq: lsn, length: uint32(len(payload)), payloadCRC: crc32.Checksum([]byte(payload), castagnoli), logID: logID}
@@ -878,12 +906,14 @@ func forgeFrame(logID, lsn uint64, payload string) []byte {
 func TestSalvageForgedFrames(t *testing.T) {
 	for name, c := range map[string]struct {
 		id, lsn uint64 // id is added to that of the log
+		seq     uint64 // if not lsn
 		payload bool   // damage the payload of the record, not its header
 		last    bool   // the record is the last one in its segment
 	}{
 		"another log":        {id: 2, lsn: 3},
 		"same LSN":           {lsn: 2},
 		"too far ahead":      {lsn: 5},
+		"impossible Seq":     {lsn: 3, seq: 4},
 		"length is known":    {lsn: 3, payload: true},
 		"beyond the segment": {lsn: 3, last: true},
 	} {
@@ -895,7 +925,12 @@ func TestSalvageForgedFrames(t *testing.T) {
 			size = 500
 		}
 		// The ID is only known now.
-		loc := mustAppend(t, l, slices.Concat(fill(100, 0), forgeFrame(l.logID+c.id, c.lsn, "forged"), fill(100+size, 0)))
+		forged := forgeFrame(l.logID+c.id, c.lsn, "forged")
+		if h, _ := decodeFrameHeader(forged); c.seq > 0 {
+			h.seq = c.seq
+			h.encode(forged)
+		}
+		loc := mustAppend(t, l, slices.Concat(fill(100, 0), forged, fill(100+size, 0)))
 		if next := mustAppend(t, l, fill(100, '3')); (next.Segment == 2) != c.last {
 			t.Fatal("setup")
 		}
@@ -984,6 +1019,7 @@ func TestSalvageLostMarks(t *testing.T) {
 		"too short":            func(b []byte) []byte { return b[:2048] },
 		"cut within a mark":    func(b []byte) []byte { return b[:5000] },
 		"flipped bit":          func(b []byte) []byte { b[1000] ^= 1; return b },
+		"misplaced marks":      func(b []byte) []byte { copy(b[1024:1536], b[2048:]); return b },
 		"dead mark":            func(b []byte) []byte { b[segHeaderSize] ^= 1; return b },
 	} {
 		fs := base.clone()

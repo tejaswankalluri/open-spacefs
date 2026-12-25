@@ -407,7 +407,7 @@ func (m *model) salvage(power bool) map[uint64]SalvagedRecord {
 	}
 	damaged := m.fs.clone()
 	was := damaged.files()
-	hit := damageFiles(damaged, m.rng)
+	hit, _ := damageFiles(damaged, m.rng)
 	is := damaged.files()
 	vanished := false
 	for path := range hit {

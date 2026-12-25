@@ -144,6 +144,30 @@
 // One damaged record of which the loss would matter keeps the whole log from
 // being opened. OpenSalvage reads such a log without changing it, finds every
 // intact record, and says what is lost and which records may already have been
-// released. Rewrite puts the chosen ones into a new log. Salvage describes the
-// steps for a program that does this.
+// released. Rewrite puts the chosen ones into a new log, and Replace puts that in
+// the place of the old one. Salvage describes the steps for a program that does
+// this.
+//
+// A record reported as live is intact and has no sign of a release. That is not
+// proof, because release marks can be lost without a trace:
+//
+//   - A .rel file was cut off at a multiple of 32 bytes, at 4096 or beyond.
+//   - Its last marks were overwritten with zeros, back to some multiple of 32.
+//   - The file, or its last block, is an older version of itself: a write was
+//     lost, or the file was restored from elsewhere. That includes a power loss
+//     shortly after a Release, whose marks are not synced.
+//
+// In all these cases the file looks as if the records had never been released.
+// Replaying one of them can put old data over newer data. So before live records
+// are used, those known to be committed must be left out, and if the metadata
+// cannot tell whether newer data was committed since, the user has to be asked.
+// Marks lost in any other way are noticed, and the records concerned unknown.
+//
+// Marks do not name their log. If a .rel file consists of blocks from two logs,
+// the header decides, and records can be taken for released that are not.
+//
+// Salvage has one more limit. If both files of a segment have lost their header,
+// and the end of the segment before is not known either, a block that was written
+// to the wrong place in it can hide intact records that follow. They are then
+// reported as missing.
 package wal

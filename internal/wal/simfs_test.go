@@ -273,6 +273,8 @@ func (s *simFS) Rename(from, to string) error {
 	return nil
 }
 
+func (s *simFS) Exchange(string, string) error { return errors.ErrUnsupported }
+
 func (s *simFS) Remove(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

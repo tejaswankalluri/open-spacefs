@@ -52,11 +52,19 @@ func Open(dir string, o Options) (*Log, error) {
 	if err != nil {
 		return nil, fmt.Errorf("wal: %w", err)
 	}
+	if err := checkReplacing(o.fs, dir); err != nil {
+		return nil, err
+	}
 	if err := o.fs.MkdirAll(dir); err != nil {
 		return nil, fmt.Errorf("wal: create directory: %w", err)
 	}
 	lock, err := o.fs.Lock(filepath.Join(dir, "lock"), true)
 	if err != nil {
+		return nil, err
+	}
+	// Again, as it may have begun just before the directory was locked.
+	if err := checkReplacing(o.fs, dir); err != nil {
+		lock.Close()
 		return nil, err
 	}
 	for try := 0; ; try++ {

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 )
 
 // How true frames are told from data that looks like one. The log ID excludes
@@ -22,14 +21,18 @@ import (
 // the record, and lower than anything in later segments. Hence:
 //
 //   - After an intact frame its payload is skipped, never searched.
-//   - After damage, only frames with a higher LSN than all before are accepted.
 //   - The first LSN of the segment is a lower bound. Its header has it, and so
-//     has its .rel file. The end of the segment before is as good. If all of
-//     them are gone, an old frame could pass, so what is found is doubtful.
+//     has its .rel file. The end of the segment before is as good. LSNs are never
+//     used twice, so a frame between that and the end of the segment is one of
+//     this segment's, byte for byte, wherever in the file it turns up. It is
+//     accepted if no intact one with the same LSN was found before.
+//   - If none of these is known, an old frame could pass, so what is found is
+//     doubtful, and only accepted with a higher LSN than all before.
 //   - A frame needs 80 bytes, which limits how far the LSN can have advanced.
 //
-// What can still pass is a copy of a frame that itself was lost, in the same
-// damaged region. That is the lost record, byte for byte.
+// So a block written to the wrong place, with frames from further on, does not
+// hide those in between, except in a doubtful segment: there they cannot be told
+// from old ones.
 
 // openEnd stands for an unknown highest LSN. It leaves room for sums.
 const openEnd = math.MaxInt64
@@ -39,10 +42,12 @@ const openEnd = math.MaxInt64
 const (
 	salvageMaxHeader = 16 << 20 // of a segment header: 700,000 gaps
 	salvageMaxList   = 100_000  // of each list in the report
+	// A .rel file is smaller: two marks take less than the smallest record.
+	salvageMaxFile = maxSegmentSize + salvageMaxHeader
 )
 
-// salvageMaxItems limits runs, copies, marks and losses together, which take 24
-// to about 100 bytes each. Variable for tests.
+// salvageMaxItems limits runs, copies, marks, losses and gaps in headers
+// together, which take 24 to about 100 bytes each. Variable for tests.
 var salvageMaxItems = 16 << 20
 
 type salvageSeg struct {
@@ -58,8 +63,8 @@ type salvageSeg struct {
 	relHdr    segHeader
 	marksOK   bool // no release mark can have been overlooked
 	dead      bool // everything in it is released or relocated
-	moved     bool // some of it is relocated
 	own       ranges
+	movedSeqs ranges
 	runs      []salvageRun
 	lost      bool // it may have held frames that were not found
 	relDamage []Damage
@@ -83,8 +88,10 @@ type salvageCopy struct {
 }
 
 // track counts one more item kept in memory.
-func (s *Salvage) track() error {
-	if s.items++; s.items > salvageMaxItems {
+func (s *Salvage) track() error { return s.trackN(1) }
+
+func (s *Salvage) trackN(n int) error {
+	if s.items += n; s.items > salvageMaxItems {
 		return fmt.Errorf("wal: %s: more than %d fragments, relocated records and release marks", s.dir, salvageMaxItems)
 	}
 	return nil
@@ -98,34 +105,38 @@ func (s *Salvage) damage(path string, off, n int64, reason string) {
 	s.report.Damage = append(s.report.Damage, Damage{path, off, n, reason})
 }
 
+// salvageName is a .wal or .rel file.
+type salvageName struct {
+	id   uint64
+	path string
+	hdr  segHeader
+	ok   bool // the header is intact
+	err  error
+}
+
 // load reads everything but the frames.
 func (s *Salvage) load() error {
 	names, err := s.fs.ReadDir(s.dir)
 	if err != nil {
 		return fmt.Errorf("wal: %w", err)
 	}
-	segs := map[uint64]*salvageSeg{}
+	slices.Sort(names)
+	var wals, rels []salvageName
 	hint := false
 	for _, name := range names {
-		isWal, isRel := strings.HasSuffix(name, ".wal"), strings.HasSuffix(name, ".rel")
 		hint = hint || name == "synced"
 		id, ok := parseID(name)
-		if !ok || !isWal && !isRel {
-			continue
+		switch path := filepath.Join(s.dir, name); {
+		case !ok:
+		case name == segName(id):
+			wals = append(wals, salvageName{id: id, path: path})
+		case name == relName(id):
+			rels = append(rels, salvageName{id: id, path: path})
 		}
-		seg := segs[id]
-		if seg == nil {
-			seg = &salvageSeg{id: id, path: filepath.Join(s.dir, segName(id)), relPath: filepath.Join(s.dir, relName(id))}
-			segs[id] = seg
-			s.segs = append(s.segs, seg)
-		}
-		seg.hasWal = seg.hasWal || isWal
-		seg.hasRel = seg.hasRel || isRel
 	}
-	if len(segs) == 0 && !hint {
+	if len(wals)+len(rels) == 0 && !hint {
 		return fmt.Errorf("wal: no log in %s: %w", s.dir, fs.ErrNotExist)
 	}
-	slices.SortFunc(s.segs, func(a, b *salvageSeg) int { return cmp.Compare(a.id, b.id) })
 
 	// The ID that most files agree on. The newest wins a tie.
 	votes := map[uint64]int{}
@@ -141,37 +152,62 @@ func (s *Salvage) load() error {
 	if hintID != 0 {
 		vote(hintID)
 	}
-	for _, seg := range s.segs {
-		if seg.hasRel {
-			if err := s.loadRel(seg); err != nil {
+	headers := func(files []salvageName, magic string) error {
+		for i := range files {
+			if err := s.loadHeader(&files[i], magic); err != nil {
 				return err
 			}
-			if seg.relHdrOK {
-				vote(seg.relHdr.logID)
+			if files[i].ok {
+				vote(files[i].hdr.logID)
 			}
 		}
-		if seg.hasWal {
-			if err := s.loadHeader(seg); err != nil {
-				return err
-			}
-			if seg.hdrOK {
-				vote(seg.hdr.logID)
+		return nil
+	}
+	if err := headers(rels, relMagic); err != nil {
+		return err
+	}
+	if err := headers(wals, segMagic); err != nil {
+		return err
+	}
+	for _, f := range wals {
+		if !f.ok && f.err == nil {
+			if id := s.frameID(f.path, votes); id != 0 {
+				vote(id)
 			}
 		}
 	}
-	if len(votes) == 0 {
-		for _, seg := range s.segs {
-			if seg.hasWal && !seg.skip {
-				id, err := s.firstFrameID(seg)
-				if err != nil {
-					return err
-				}
-				if id != 0 {
-					vote(id)
-				}
-			}
+
+	for i := range wals {
+		if s.strayHeader(wals[i], wals, rels) {
+			wals[i].hdr, wals[i].ok = segHeader{}, false
 		}
 	}
+	segs := map[uint64]*salvageSeg{}
+	at := func(id uint64) *salvageSeg {
+		seg := segs[id]
+		if seg == nil {
+			seg = &salvageSeg{id: id, path: filepath.Join(s.dir, segName(id)), relPath: filepath.Join(s.dir, relName(id))}
+			segs[id] = seg
+			s.segs = append(s.segs, seg)
+		}
+		return seg
+	}
+	for _, f := range s.place(wals) {
+		seg := at(f.id)
+		seg.path, seg.hasWal, seg.hdr, seg.hdrOK = f.path, true, f.hdr, f.ok
+		if f.err != nil {
+			seg.skip = true
+			s.damage(f.path, 0, 0, f.err.Error())
+		}
+	}
+	for _, f := range s.place(rels) {
+		seg := at(f.id)
+		seg.relPath, seg.hasRel, seg.relHdr, seg.relHdrOK = f.path, true, f.hdr, f.ok
+		if err := s.loadRel(seg); err != nil {
+			return err
+		}
+	}
+	slices.SortFunc(s.segs, func(a, b *salvageSeg) int { return cmp.Compare(a.id, b.id) })
 
 	if hintID == s.id {
 		s.synced = hintLSN
@@ -184,13 +220,22 @@ func (s *Salvage) load() error {
 			s.damage(seg.path, 0, segHeaderSize, "segment belongs to another log")
 		}
 		if seg.relHdrOK && seg.relHdr.logID != s.id {
-			seg.relHdrOK, seg.marksOK, seg.dead, seg.moved, seg.own = false, false, false, false, nil
+			seg.relHdrOK = false
 			seg.relDamage = []Damage{{seg.relPath, 0, segHeaderSize, "belongs to another log"}}
 		}
+		if !seg.relHdrOK {
+			// Nothing says which log the marks belong to.
+			seg.marksOK, seg.dead, seg.own = false, false, nil
+		}
 		for _, e := range seg.own {
+			last := e.first + e.count - 1
+			s.marked = max(s.marked, last)
 			if e.kind == relReleased {
 				s.released = append(s.released, e)
+				continue
 			}
+			seg.movedSeqs = append(seg.movedSeqs, e)
+			s.synced = max(s.synced, last) // copies are synced before they are relied on
 		}
 		seg.own = seg.own.normalize()
 		if seg.hdrOK {
@@ -219,6 +264,21 @@ func (s *Salvage) load() error {
 			s.damage(seg.relPath, 0, 0, "file is missing")
 		}
 	}
+	// Records that were relocated must have a copy in a newer segment, unless one
+	// of those was deleted.
+	gone := uint64(0)
+	if n := len(s.explained); n > 0 {
+		gone = s.explained[n-1].first + s.explained[n-1].count - 1
+	}
+	for _, seg := range slices.Backward(s.segs) {
+		if seg.id < gone {
+			break
+		}
+		s.moved = append(s.moved, seg.movedSeqs...)
+		if seg.dead {
+			break
+		}
+	}
 	return nil
 }
 
@@ -244,17 +304,17 @@ func (s *Salvage) loadHint(exists bool) (id, lsn uint64, err error) {
 	if err != nil {
 		return 0, 0, fmt.Errorf("%s: %w", path, err)
 	}
-	if !ok {
+	if !ok || lsn > openEnd {
 		s.damage(path, 0, f.size, "invalid contents")
+		return 0, 0, nil
 	}
 	return id, lsn, nil
 }
 
-func (s *Salvage) loadHeader(seg *salvageSeg) error {
-	f, err := s.open(seg.path, 64<<10)
+func (s *Salvage) loadHeader(n *salvageName, magic string) error {
+	f, err := s.open(n.path, segHeaderSize)
 	if err != nil {
-		s.damage(seg.path, 0, 0, err.Error())
-		seg.skip = true
+		n.err = err
 		return nil
 	}
 	defer f.f.Close()
@@ -262,16 +322,83 @@ func (s *Salvage) loadHeader(seg *salvageSeg) error {
 	if len(b) == segHeaderSize {
 		b = f.head(segHeaderLen(b))
 	}
-	hdr, ok, err := decodeSegHeader(b, segMagic)
-	if err != nil {
-		return fmt.Errorf("%s: %w", seg.path, err)
+	hdr, ok, err := decodeSegHeader(b, magic)
+	if ok && magic == relMagic && len(hdr.absent) > 0 {
+		err = errVersion // a newer build put something here
 	}
-	seg.hdr, seg.hdrOK = hdr, ok && hdr.id == seg.id && hdr.valid()
+	if err != nil {
+		return fmt.Errorf("%s: %w", n.path, err)
+	}
+	if ok && hdr.valid() && hdr.first <= openEnd {
+		n.hdr, n.ok = hdr, true
+		return s.trackN(3 * len(hdr.absent)) // kept in three places
+	}
 	return nil
 }
 
-// loadRel reads release marks. Each has its own checksum and segment ID, so they
-// are good even if the file's header is not.
+// strayHeader reports whether the header of a file with the wrong name comes
+// from a stored copy of an older segment, of which a block was written to the
+// beginning of this one. The file then has frames that are too new for it.
+func (s *Salvage) strayHeader(f salvageName, others ...[]salvageName) bool {
+	if !f.ok || f.hdr.logID != s.id || f.hdr.id >= f.id {
+		return false
+	}
+	next := uint64(openEnd) // first LSN after the segment that the header is for
+	for _, files := range others {
+		for _, o := range files {
+			if o.ok && o.hdr.logID == s.id && o.hdr.id > f.hdr.id {
+				next = min(next, o.hdr.first)
+			}
+		}
+	}
+	file, err := s.open(f.path, 1<<20)
+	if err != nil {
+		return false
+	}
+	defer file.f.Close()
+	_, _, found := file.search(segHeaderSize, func(_ int64, h frameHeader) bool {
+		return h.logID == s.id && h.lsn >= next
+	})
+	return found
+}
+
+// place decides which segment each file belongs to. That is what its header
+// says rather than its name, unless there is a file with that name already.
+func (s *Salvage) place(files []salvageName) []salvageName {
+	taken := map[uint64]bool{}
+	var out, misnamed []salvageName
+	for _, f := range files {
+		if f.ok && f.hdr.logID == s.id && f.hdr.id != f.id {
+			misnamed = append(misnamed, f)
+			continue
+		}
+		taken[f.id] = true
+		out = append(out, f)
+	}
+	var rest []salvageName
+	for _, f := range misnamed {
+		if taken[f.hdr.id] {
+			rest = append(rest, f)
+			continue
+		}
+		s.damage(f.path, 0, 0, fmt.Sprintf("wrong name, belongs to segment %d", f.hdr.id))
+		f.id = f.hdr.id
+		taken[f.id] = true
+		out = append(out, f)
+	}
+	for _, f := range rest {
+		if taken[f.id] {
+			s.damage(f.path, 0, 0, fmt.Sprintf("ignored, one more file of segment %d", f.hdr.id))
+			continue
+		}
+		f.hdr, f.ok = segHeader{}, false
+		taken[f.id] = true
+		out = append(out, f)
+	}
+	return out
+}
+
+// loadRel reads release marks. Its header has been read already.
 func (s *Salvage) loadRel(seg *salvageSeg) error {
 	f, err := s.open(seg.relPath, 64<<10)
 	if err != nil {
@@ -287,18 +414,6 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 		}
 		seg.relDamage = append(seg.relDamage, Damage{seg.relPath, from, to - from, reason})
 	}
-	b := f.head(segHeaderSize)
-	if len(b) == segHeaderSize {
-		b = f.head(segHeaderLen(b))
-	}
-	hdr, ok, err := decodeSegHeader(b, relMagic)
-	if ok && len(hdr.absent) > 0 {
-		err = errVersion // a newer build put something here
-	}
-	if err != nil {
-		return fmt.Errorf("%s: %w", seg.relPath, err)
-	}
-	seg.relHdr, seg.relHdrOK = hdr, ok && hdr.id == seg.id && hdr.valid()
 	if !seg.relHdrOK {
 		bad(0, min(segHeaderSize, f.size), "invalid header")
 	}
@@ -320,14 +435,14 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 		}
 		e, ok := decodeRelEntry(slot, seg.id)
 		switch {
-		case !ok || (off == segHeaderSize) != (e.kind == relDead) && e.kind <= relDead:
+		case !ok || (off == segHeaderSize) != (e.kind == relDead) && e.kind <= relDead,
+			e.kind < relDead && (e.first == 0 || e.count == 0 || e.count > openEnd || e.first > openEnd-e.count):
 			bad(off, off+relSlotSize, "damaged release mark")
 			err = s.track()
 		case off == segHeaderSize && e.kind == relDead:
 			seg.dead = true
 		case e.kind == relReleased || e.kind == relMoved:
 			seg.own = append(seg.own, e)
-			seg.moved = seg.moved || e.kind == relMoved
 			err = s.track()
 		default:
 			err = fmt.Errorf("%s: %w", seg.relPath, errVersion)
@@ -345,6 +460,20 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 	case off != f.size:
 		bad(off, f.size, "damaged release mark")
 	}
+	// No record is marked twice in the same way, so this is a copy of another
+	// mark, and what was in its place is lost.
+	slices.SortFunc(seg.own, func(a, b relEntry) int {
+		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.first, b.first))
+	})
+	for i := 1; i < len(seg.own); i++ {
+		if a, b := seg.own[i-1], seg.own[i]; a.kind == b.kind && b.first-a.first < a.count {
+			bad(relFirstMark, off, "a release mark was overwritten")
+			break
+		}
+	}
+	if f.excess > 0 {
+		bad(f.size, f.size+f.excess, "file is too large")
+	}
 	for _, r := range f.unreadable {
 		bad(int64(r.first), int64(r.first+r.count), "cannot be read: "+f.err.Error())
 	}
@@ -352,15 +481,27 @@ func (s *Salvage) loadRel(seg *salvageSeg) error {
 	return nil
 }
 
-// firstFrameID is the last resort for a log without any intact file header.
-func (s *Salvage) firstFrameID(seg *salvageSeg) (uint64, error) {
-	f, err := s.open(seg.path, 1<<20)
+// frameID tells from its frames which log a segment without a header belongs to.
+// The first record of the file is certain not to be inside another one. Failing
+// that, any frame of a log that other files belong to is better than one that
+// may come from a stored copy of something else.
+func (s *Salvage) frameID(path string, votes map[uint64]int) uint64 {
+	f, err := s.open(path, 1<<20)
 	if err != nil {
-		return 0, nil // already reported
+		return 0
 	}
 	defer f.f.Close()
-	_, h, _ := f.search(segHeaderSize, func(int64, frameHeader) bool { return true })
-	return h.logID, nil
+	first := uint64(0)
+	_, h, ok := f.search(segHeaderSize, func(pos int64, h frameHeader) bool {
+		if first == 0 {
+			first = h.logID
+		}
+		return pos == segHeaderSize || votes[h.logID] > 0
+	})
+	if ok {
+		return h.logID
+	}
+	return first
 }
 
 // scan finds the intact frames of all segments, and what is missing.
@@ -444,6 +585,8 @@ func (s *Salvage) scan() error {
 				if !seg.hasWal {
 					s.damage(seg.path, 0, 0, "segment is missing")
 				}
+				// Its marks should say that it is dead. They may be old ones.
+				s.setUnsure(seg.id)
 				lose(known+1, limits[i+1])
 			}
 		}
@@ -453,7 +596,7 @@ func (s *Salvage) scan() error {
 	}
 	// The newest segment is never deleted, and records are relocated only to
 	// newer segments.
-	if n := len(s.segs); n > 0 && (s.segs[n-1].dead || s.segs[n-1].moved) {
+	if n := len(s.segs); n > 0 && (s.segs[n-1].dead || len(s.segs[n-1].movedSeqs) > 0) {
 		s.damage(filepath.Join(s.dir, segName(prevID+1)), 0, 0, "segment is missing")
 		lose(known+1, openEnd)
 	}
@@ -464,6 +607,10 @@ func (s *Salvage) scan() error {
 			s.maxLost = last
 		}
 		s.lost = append(s.lost, relEntry{first: first, count: last - first + 1})
+	}
+	if s.marked > max(known, s.maxLost) {
+		s.damage(s.dir, 0, 0, "records with release marks are missing at the end")
+		lose(known+1, s.marked)
 	}
 	if s.synced > max(known, s.maxLost) {
 		s.damage(s.dir, 0, 0, "synced records are missing at the end")
@@ -484,7 +631,8 @@ func (s *Salvage) setUnsure(id uint64) {
 
 // scanSegment finds the intact frames of a segment. They have LSNs above low, up
 // to limit, and up to exactly end if that is known. Later says that there are
-// newer segments, and clean that nothing between low and this one was lost. It returns the highest LSN seen.
+// newer segments, and clean that nothing between low and this one was lost. It
+// returns the highest LSN seen.
 func (s *Salvage) scanSegment(seg *salvageSeg, low, limit uint64, later, clean bool, end uint64, endKnown bool, lose func(first, last uint64)) (last uint64, err error) {
 	f, err := s.open(seg.path, 1<<20)
 	if err != nil {
@@ -516,8 +664,23 @@ func (s *Salvage) scanSegment(seg *salvageSeg, low, limit uint64, later, clean b
 		badFrom, reason = 0, "invalid segment header"
 	}
 	unknownFirst := next == 0
+
+	// After a block was written to the wrong place, frames from further on come
+	// first. Gaps has the LSNs up to last of which no intact frame was found in
+	// passing, and late those that then turned up. If doubtful, it only has those
+	// of damaged frames that were accepted.
+	var gaps ranges
+	late := map[uint64]bool{}
+	gap := func(first, last uint64) {
+		if n := len(gaps); n > 0 && gaps[n-1].first+gaps[n-1].count == first {
+			gaps[n-1].count += last - first + 1
+		} else if first <= last {
+			gaps = append(gaps, relEntry{first: first, count: last - first + 1})
+		}
+	}
 	plausible := func(pos int64, h frameHeader) bool {
-		if h.logID != s.id || h.seq == 0 || h.seq > h.lsn || h.lsn <= last || h.lsn > limit || h.length > maxSegmentSize {
+		if h.logID != s.id || h.seq == 0 || h.seq > h.lsn || h.lsn > limit || h.length > maxSegmentSize ||
+			h.lsn <= last && (!gaps.contains(h.lsn) || late[h.lsn]) {
 			return false
 		}
 		if next == 0 {
@@ -534,8 +697,39 @@ func (s *Salvage) scanSegment(seg *salvageSeg, low, limit uint64, later, clean b
 			}
 		}
 	}
+	// Headers found by searching may claim overlapping payloads. The budget keeps
+	// the time linear; without such headers half of it would be plenty.
+	budget, exhausted := 4*f.size, false
+	intact := func(pos int64, h frameHeader, proven bool) bool {
+		n := int64(h.length)
+		if n > f.size-pos-frameHeaderSize {
+			return false
+		}
+		if !proven && n > budget {
+			if !exhausted {
+				exhausted = true
+				s.damage(seg.path, pos, f.size-pos, "too many damaged records to check all")
+			}
+			return false
+		}
+		ok := f.intact(pos+frameHeaderSize, n, h.payloadCRC)
+		if !ok && !proven {
+			budget -= n
+		}
+		return ok
+	}
 	tail := true // the damage at the end may contain more frames
+	prev := low  // LSN of the intact frame that ended at off, if badFrom < 0
 	for off < f.size {
+		if prev < last && badFrom < 0 && !doubtful {
+			// Copies of these were found before, in the wrong place.
+			h, ok := decodeFrameHeader(f.peek(off))
+			if ok && h.logID == s.id && h.lsn == prev+1 && !plausible(off, h) && intact(off, h, false) {
+				off += frameHeaderSize + int64(h.length)
+				prev++
+				continue
+			}
+		}
 		if err := s.track(); err != nil {
 			return 0, err
 		}
@@ -552,24 +746,25 @@ func (s *Salvage) scanSegment(seg *salvageSeg, low, limit uint64, later, clean b
 		if pos > off && badFrom < 0 {
 			badFrom, reason = off, "invalid record"
 		}
+		if h.lsn > last {
+			first := last + 1
+			if !doubtful {
+				gap(first, h.lsn-1)
+			}
+			miss(first, h.lsn-1) // some may have been in older segments
+			last = h.lsn
+		} else {
+			late[h.lsn] = true
+		}
 		if pos == segHeaderSize {
 			doubtful = false // nothing comes before it that could contain it
 		}
-		// As many frames as there is room for can have been lost before it.
-		first := last + 1
-		if room := uint64(pos-segHeaderSize) / frameHeaderSize; h.lsn > room {
-			first = max(first, h.lsn-room)
-		}
-		miss(first, h.lsn-1)
-		last = h.lsn
 		unknownFirst = false
-		if !doubtful {
-			s.synced = max(s.synced, h.synced)
-		}
+		s.synced = max(s.synced, h.synced) // true even in an old frame
 
 		stop := pos + frameHeaderSize + int64(h.length)
 		proven := exact && pos == anchor && h.lsn == next
-		if stop <= f.size && f.intact(pos+frameHeaderSize, int64(h.length), h.payloadCRC) {
+		if intact(pos, h, proven) {
 			if badFrom >= 0 {
 				s.damage(seg.path, badFrom, pos-badFrom, reason)
 				badFrom = -1
@@ -577,13 +772,18 @@ func (s *Salvage) scanSegment(seg *salvageSeg, low, limit uint64, later, clean b
 			if s.found(seg, pos, stop, h, doubtful) {
 				s.items-- // nothing new to remember
 			}
-			off = stop
+			off, prev = stop, h.lsn
 			if proven {
 				anchor, next = stop, next+1
 			}
 			continue
 		}
 		s.copies = append(s.copies, salvageCopy{h.seq, h.lsn, seg, pos, true, doubtful})
+		if late[h.lsn] {
+			delete(late, h.lsn) // an intact one may still follow
+		} else {
+			gap(h.lsn, h.lsn)
+		}
 		if badFrom < 0 {
 			badFrom, reason = pos, "damaged record payload"
 		}
@@ -597,6 +797,9 @@ func (s *Salvage) scanSegment(seg *salvageSeg, low, limit uint64, later, clean b
 			reason = "incomplete record payload"
 			off, tail = f.size, false
 		}
+	}
+	if len(late) > 0 {
+		slices.SortFunc(seg.runs, func(a, b salvageRun) int { return cmp.Compare(a.lsn, b.lsn) })
 	}
 	if badFrom >= 0 && badFrom < f.size || !seg.hdrOK && badFrom == 0 {
 		s.damage(seg.path, badFrom, f.size-badFrom, reason)
@@ -615,12 +818,18 @@ func (s *Salvage) scanSegment(seg *salvageSeg, low, limit uint64, later, clean b
 		if badFrom >= 0 {
 			miss(last+1, limit)
 		} else if !seg.dead {
+			if !seg.marksOK {
+				s.setUnsure(seg.id)
+			}
 			lose(last+1, limit)
 		}
 	case badFrom >= 0 && tail:
 		miss(last+1, min(limit, last+uint64(max(0, f.size-badFrom)+frameHeaderSize-1)/frameHeaderSize))
 	}
 	seg.lost = seg.lost || badFrom >= 0 && !endKnown
+	if f.excess > 0 {
+		s.damage(seg.path, f.size, f.excess, "file is too large")
+	}
 	for _, r := range f.unreadable.normalize() {
 		s.damage(seg.path, int64(r.first), int64(r.count), "cannot be read: "+f.err.Error())
 	}
@@ -651,15 +860,7 @@ func (s *Salvage) sum() error {
 	err := s.walk(func(rec SalvagedRecord, intact bool) error {
 		switch {
 		case !intact:
-			if len(r.Damaged) < salvageMaxList {
-				r.Damaged = append(r.Damaged, rec)
-			} else {
-				r.Truncated = true
-			}
-			// Records are synced before they are relocated.
-			if rec.State != StateReleased && rec.Seq <= s.synced {
-				r.SyncedLoss = true
-			}
+			s.lostRecord(rec)
 		case rec.State == StateLive:
 			r.Live++
 			r.LiveBytes += rec.Length
@@ -675,6 +876,8 @@ func (s *Salvage) sum() error {
 	if err != nil {
 		return err
 	}
+	// A record that was moved had a Seq of its own, even if all copies are gone.
+	s.lost = append(s.lost, s.moved...).normalize()
 	var known ranges // Seqs and LSNs of what was found
 	for _, c := range s.copies {
 		known = append(known, relEntry{first: c.seq, count: 1}, relEntry{first: c.lsn, count: 1})
@@ -699,8 +902,29 @@ func (s *Salvage) sum() error {
 	return nil
 }
 
+// lostRecord adds a damaged record to the report, unless it is there already.
+func (s *Salvage) lostRecord(rec SalvagedRecord) {
+	// Records are synced before they are relocated.
+	if rec.State != StateReleased && rec.Seq <= s.synced {
+		s.report.SyncedLoss = true
+	}
+	if s.inReport[rec.Seq] {
+		return
+	}
+	if len(s.report.Damaged) >= salvageMaxList {
+		s.report.Truncated = true
+		return
+	}
+	if s.inReport == nil {
+		s.inReport = map[uint64]bool{}
+	}
+	s.inReport[rec.Seq] = true
+	s.report.Damaged = append(s.report.Damaged, rec)
+}
+
 // walk calls fn for every record in Seq order. Frames that were never relocated
-// already are in that order on disk; the others are merged in from memory.
+// already are in that order in seg.runs; the others are merged in from memory.
+// What cannot be read any more goes to the report instead.
 func (s *Salvage) walk(fn func(r SalvagedRecord, intact bool) error) error {
 	rest := s.copies
 	take := func() []salvageCopy {
@@ -713,6 +937,19 @@ func (s *Salvage) walk(fn func(r SalvagedRecord, intact bool) error) error {
 		return g
 	}
 	var group []salvageCopy
+	// h is nil if the header can no longer be read.
+	natural := func(c salvageCopy, h *frameHeader) error {
+		for len(rest) > 0 && rest[0].seq < c.seq {
+			if err := s.emit(take(), nil, fn); err != nil {
+				return err
+			}
+		}
+		group = append(group[:0], c)
+		if len(rest) > 0 && rest[0].seq == c.seq {
+			group = append(group, take()...)
+		}
+		return s.emit(group, h, fn)
+	}
 	for _, seg := range s.segs {
 		if len(seg.runs) == 0 {
 			continue
@@ -724,27 +961,29 @@ func (s *Salvage) walk(fn func(r SalvagedRecord, intact bool) error) error {
 			}
 			defer f.f.Close()
 			for _, run := range seg.runs {
-				off := run.off
-				for i := range run.n {
+				off, lsn := run.off, run.lsn
+				for lsn < run.lsn+run.n {
 					h, ok := decodeFrameHeader(f.peek(off))
-					if !ok || h.lsn != run.lsn+i {
-						return &CorruptError{seg.path, off, "contents changed since they were first read"}
-					}
-					if h.seq == h.lsn {
-						for len(rest) > 0 && rest[0].seq < h.seq {
-							if err := s.emit(take(), nil, fn); err != nil {
+					if !ok || h.logID != s.id || h.lsn != lsn {
+						resume, next := s.resume(f, run, off, lsn)
+						for ; lsn < next; lsn++ {
+							if s.isRelocated(lsn) {
+								continue // the copy is reported by its Seq
+							}
+							if err := natural(salvageCopy{lsn, lsn, seg, off, false, run.doubtful}, nil); err != nil {
 								return err
 							}
 						}
-						group = append(group[:0], salvageCopy{h.seq, h.lsn, seg, off, false, run.doubtful})
-						if len(rest) > 0 && rest[0].seq == h.seq {
-							group = append(group, take()...)
-						}
-						if err := s.emit(group, &h, fn); err != nil {
+						off = resume
+						continue
+					}
+					if h.seq == h.lsn {
+						if err := natural(salvageCopy{lsn, lsn, seg, off, false, run.doubtful}, &h); err != nil {
 							return err
 						}
 					}
 					off += frameHeaderSize + int64(h.length)
+					lsn++
 				}
 			}
 			return nil
@@ -761,36 +1000,76 @@ func (s *Salvage) walk(fn func(r SalvagedRecord, intact bool) error) error {
 	return nil
 }
 
+// resume finds the next frame of a run after the one with the given LSN, at off,
+// has become unreadable. It returns the end of the run if there is none.
+func (s *Salvage) resume(f *salvageFile, run salvageRun, off int64, lsn uint64) (int64, uint64) {
+	defer func(n int64) { f.size = n }(f.size)
+	f.size = min(f.size, run.end)
+	pos, h, ok := f.search(off+1, func(_ int64, h frameHeader) bool {
+		return h.logID == s.id && h.lsn > lsn && h.lsn < run.lsn+run.n
+	})
+	if !ok {
+		return run.end, run.lsn + run.n
+	}
+	return pos, h.lsn
+}
+
+// isRelocated reports whether the frame with this LSN is a relocated copy.
+func (s *Salvage) isRelocated(lsn uint64) bool {
+	if s.relocated == nil {
+		s.relocated = ranges{}
+		for _, c := range s.copies {
+			if c.seq != c.lsn {
+				s.relocated = append(s.relocated, relEntry{first: c.lsn, count: 1})
+			}
+		}
+		s.relocated = s.relocated.normalize()
+	}
+	return s.relocated.contains(lsn)
+}
+
 // emit reports the record of which g are all known copies, oldest first. H is
 // the header of the first one, if at hand.
 func (s *Salvage) emit(g []salvageCopy, h *frameHeader, fn func(SalvagedRecord, bool) error) error {
-	best := 0 // the newest intact copy, or else the newest
 	doubtful := true
-	for i, c := range g {
-		if !c.bad || g[best].bad {
-			best = i
-		}
+	for _, c := range g {
 		doubtful = doubtful && c.doubtful
 	}
-	c := g[best]
-	if h == nil || best > 0 {
-		f, err := s.file(c.seg)
-		if err != nil {
-			return err
-		}
-		fh, ok := decodeFrameHeader(f.peek(c.off))
-		if !ok || fh.lsn != c.lsn {
-			return &CorruptError{c.seg.path, c.off, "contents changed since they were first read"}
-		}
-		h = &fh
-	}
-	r := SalvagedRecord{
-		Record:   Record{h.hdr, Location{Seq: h.seq, Segment: c.seg.id, Offset: c.off + frameHeaderSize, Length: int64(h.length)}},
-		Doubtful: doubtful,
-		crc:      h.payloadCRC,
-	}
+	r := SalvagedRecord{Doubtful: doubtful}
 	r.State, r.Why = s.state(g)
-	return fn(r, !c.bad)
+	changed := false
+	for {
+		best := 0 // the newest intact copy, or else the newest
+		for i, c := range g {
+			if !c.bad || g[best].bad {
+				best = i
+			}
+		}
+		c := g[best]
+		var fh frameHeader
+		ok := h != nil && best == 0
+		if ok {
+			fh = *h
+		} else {
+			f, err := s.file(c.seg)
+			if err != nil {
+				return err
+			}
+			fh, ok = decodeFrameHeader(f.peek(c.off))
+			ok = ok && fh.logID == s.id && fh.lsn == c.lsn
+		}
+		if !ok && !c.bad {
+			g[best].bad, changed = true, true // there may be another copy
+			continue
+		}
+		r.Record = Record{fh.hdr, Location{Seq: c.seq, Segment: c.seg.id, Offset: c.off + frameHeaderSize, Length: int64(fh.length)}}
+		r.crc = fh.payloadCRC
+		if !ok || c.bad && changed {
+			s.lostRecord(r)
+			return nil
+		}
+		return fn(r, !c.bad)
+	}
 }
 
 // state decides from all known copies of a record, oldest first. The newest one
@@ -851,6 +1130,7 @@ type salvageFile struct {
 	f          file
 	path       string
 	size       int64
+	excess     int64 // size beyond salvageMaxFile, which is not looked at
 	buf        []byte
 	start      int64
 	n          int
@@ -868,7 +1148,9 @@ func (s *Salvage) open(path string, buf int) (*salvageFile, error) {
 		f.Close()
 		return nil, fmt.Errorf("cannot be opened: %w", err)
 	}
-	return &salvageFile{f: f, path: path, size: size, buf: make([]byte, min(int64(buf), size))}, nil
+	excess := max(0, size-salvageMaxFile)
+	size -= excess
+	return &salvageFile{f: f, path: path, size: size, excess: excess, buf: make([]byte, min(int64(buf), size))}, nil
 }
 
 // file is for random access to one segment after another.
