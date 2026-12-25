@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jacobsa/fuse"
@@ -36,7 +37,6 @@ type WriteStack struct {
 	Deps     writes.Deps
 	Cache    *cache.Cache
 	MaxAhead int
-	registry *writes.Registry
 }
 
 // Mounted is a live mount; use Join to block until unmounted.
@@ -69,7 +69,7 @@ func Mount(opts Options, backend store.Backend, tree *fscore.Tree) (*Mounted, er
 			readers:  newReaderCache(512),
 		}
 		reg := writes.New(opts.Space, host, opts.Write.Deps)
-		opts.Write.registry = reg
+		reg.InUse = srv.writing
 		srv.writes = reg
 		srv.writeHost = host
 		srv.blockCache = opts.Write.Cache
@@ -85,11 +85,16 @@ func Mount(opts Options, backend store.Backend, tree *fscore.Tree) (*Mounted, er
 			ReadOnly:    readOnly,
 			ErrorLogger: log.New(os.Stderr, "ospacefs-vfs: ", log.LstdFlags),
 			Options:     nil,
+			// With that cache the kernel keeps what programs write to itself for up to
+			// 30 s and then hands over many writes at once. Until then the file looks
+			// unchanged and in between as if nobody wrote to it, so that it would be
+			// stored half changed.
+			DisableWritebackCaching: true,
 		},
 	)
 	if err != nil {
 		if srv.writes != nil {
-			srv.writes.Shutdown(context.Background())
+			srv.writes.Stop(writes.StopOptions{})
 		}
 		return nil, fmt.Errorf("vfs: mount %s: %w", opts.MountPoint, err)
 	}
@@ -101,15 +106,46 @@ func (m *Mounted) Join(ctx context.Context) error {
 	return m.mfs.Join(ctx)
 }
 
-// Unmount detaches the filesystem and drains write sessions if any.
-func (m *Mounted) Unmount() error {
-	if m.srv != nil && m.srv.writes != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		m.srv.writes.Shutdown(ctx)
+// Unmount detaches the filesystem. It fails while a program has a file open. What is not
+// uploaded then is up to Writes().Stop.
+func (m *Mounted) Unmount() error { return fuse.Unmount(m.mfs.Dir()) }
+
+// quiet is how long no write may come until HandOver takes it that there are no more.
+const quiet = 300 * time.Millisecond
+
+// HandOver makes the kernel hand over what programs have changed through memory maps. It
+// is for when Unmount has failed, which does it otherwise. Not every kernel waits until
+// the writes are through, so HandOver looks for itself.
+func (m *Mounted) HandOver(ctx context.Context) {
+	done := make(chan error, 1)
+	go func() { done <- syncfs(m.mfs.Dir()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			slog.Warn("vfs: sync before the end", "err", err)
+		}
+	case <-ctx.Done():
+		slog.Warn("vfs: the kernel may still have changes of open files")
+		return
 	}
-	return fuse.Unmount(m.mfs.Dir())
+	for since := time.Now(); ; {
+		if t := time.Unix(0, m.srv.lastWrite.Load()); t.After(since) {
+			since = t
+		}
+		wait := time.Until(since.Add(quiet))
+		if wait <= 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
+
+// Writes returns the registry of the files that are written.
+func (m *Mounted) Writes() *writes.Registry { return m.srv.writes }
 
 // Dir reports the active mount point.
 func (m *Mounted) Dir() string { return m.mfs.Dir() }
@@ -144,31 +180,27 @@ func (h *fuseHost) Clean(p string) string {
 	}
 	return p
 }
-func (h *fuseHost) InvalidateReaders(p string) {
+func (h *fuseHost) InvalidateReaders(uuid string) {
 	if h.readers != nil {
-		h.readers.Remove(p)
+		h.readers.Remove(uuid)
 	}
 }
 
-func (h *fuseHost) CommittedReader(p string) *cache.CachedReader {
+func (h *fuseHost) CommittedReader(f *fscore.FileEntry) *cache.CachedReader {
 	if h.cacheH == nil {
 		return nil
 	}
-	node, err := h.tree.Resolve(p)
-	if err != nil || node.File == nil {
-		return nil
-	}
-	cr, cerr := h.readers.getOrAdd(p, func() (*cache.CachedReader, error) {
+	cr, cerr := h.readers.getOrAdd(f, func() (*cache.CachedReader, error) {
 		// The store adapter retries transient failures itself.
-		r, rerr := fscore.OpenReader(context.Background(), h.store, node.File)
+		r, rerr := fscore.OpenReader(context.Background(), h.store, f)
 		if rerr != nil {
 			return nil, rerr
 		}
-		return cache.NewCachedReader(h.cacheH, r, node.File.Space, node.File.UUID,
-			node.File.Version, cache.ReaderOpts{MaxReadahead: h.maxAhead})
+		return cache.NewCachedReader(h.cacheH, r, f.Space, f.UUID, r.Version(),
+			cache.ReaderOpts{MaxReadahead: h.maxAhead})
 	})
 	if cerr != nil {
-		slog.Warn("vfs: committed reader", "path", p, "err", cerr)
+		slog.Warn("vfs: committed reader", "uuid", f.UUID, "err", cerr)
 		return nil
 	}
 	return cr
@@ -176,28 +208,44 @@ func (h *fuseHost) CommittedReader(p string) *cache.CachedReader {
 
 // Minimal reader cache (mirrors nfs/rofile.go) so FUSE commits invalidate cleanly.
 type readerCache struct {
-	byPath map[string]*cache.CachedReader
+	mu   sync.Mutex // not held while a reader is opened
+	byID map[string]*cache.CachedReader
 }
 
 func newReaderCache(_ int) *readerCache {
-	return &readerCache{byPath: map[string]*cache.CachedReader{}}
+	return &readerCache{byID: map[string]*cache.CachedReader{}}
 }
 
-func (rc *readerCache) getOrAdd(p string, add func() (*cache.CachedReader, error)) (*cache.CachedReader, error) {
-	if r, ok := rc.byPath[p]; ok && r != nil {
+// getOrAdd returns the reader of a file. One of an older version is replaced.
+func (rc *readerCache) getOrAdd(f *fscore.FileEntry, add func() (*cache.CachedReader, error)) (*cache.CachedReader, error) {
+	rc.mu.Lock()
+	r := rc.byID[f.UUID]
+	rc.mu.Unlock()
+	if r != nil && r.Version() >= f.Version {
 		return r, nil
 	}
-	r, err := add()
+	added, err := add()
 	if err != nil {
 		return nil, err
 	}
-	rc.byPath[p] = r
-	return r, nil
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if r = rc.byID[f.UUID]; r != nil {
+		if r.Version() >= added.Version() {
+			_ = added.Release()
+			return r, nil
+		}
+		_ = r.Release()
+	}
+	rc.byID[f.UUID] = added
+	return added, nil
 }
 
-func (rc *readerCache) Remove(p string) {
-	if r, ok := rc.byPath[p]; ok {
+func (rc *readerCache) Remove(uuid string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if r, ok := rc.byID[uuid]; ok {
 		_ = r.Release()
-		delete(rc.byPath, p)
+		delete(rc.byID, uuid)
 	}
 }

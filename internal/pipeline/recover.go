@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,11 +16,12 @@ import (
 // RecoverStats reports what one mount-time sweep found and did (logged by the
 // daemon, asserted by tests).
 type RecoverStats struct {
-	JournalEntries      int
-	InterruptedWrites   int // files with stage_block but no later manifest_commit
-	StagingFilesRemoved int
-	OrphansDeleted      int
-	GhostRowsRemoved    int // meta rows whose manifest does not exist in storage
+	JournalEntries    int
+	InterruptedWrites int    // files with stage_block but no later manifest_commit
+	StagingFilesKept  int    // moved to UnsavedDir
+	KeptIn            string // the folder with them
+	OrphansDeleted    int
+	GhostRowsRemoved  int // meta rows whose manifest does not exist in storage
 }
 
 // RecoverOpts tunes a sweep; zero values are production defaults.
@@ -34,13 +33,15 @@ type RecoverOpts struct {
 
 // Recover runs architecture §5.3 on mount for one space:
 //
+//  0. What the last daemon has left in stagingDir/spaces/<space> may be changes that
+//     nobody else has. It is moved to UnsavedDir, before anything needs the network
+//     or forgets the names. If the error is ErrStaged, there must be no mount, since
+//     a new daemon would get in their way.
 //  1. Journal replay/clean: entries whose write completed are dropped; files
 //     with staged blocks but no newer manifest_commit count as interrupted —
 //     nothing to redo (block PUTs are idempotent, manifest commits atomic),
 //     only evidence to discard.
-//  2. Staging wipe: every spill file under stagingDir/spaces/<space> is stale,
-//     because no sessions exist while the daemon is starting.
-//  3. Throttled orphan scan: block objects not referenced by any current
+//  2. Throttled orphan scan: block objects not referenced by any current
 //     manifest are deleted up to MaxOrphanDeletes; leftovers wait for the
 //     next mount.
 func Recover(ctx context.Context, b store.Backend, db *meta.DB,
@@ -58,6 +59,16 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 	}
 	stats := &RecoverStats{}
 
+	kept, dir, err := keepStaged(db, stagingDir, space)
+	stats.StagingFilesKept, stats.KeptIn = kept, dir
+	if err != nil {
+		return stats, err
+	}
+	if kept > 0 {
+		log.Error("pipeline: the last daemon did not end properly; what it had not uploaded was kept, with parts missing",
+			"space", space, "files", kept, "in", dir)
+	}
+
 	manifestUUIDs, referenced, err := storageIndex(ctx, b, space)
 	if err != nil {
 		return stats, err
@@ -74,12 +85,6 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 		return stats, err
 	}
 
-	removed, wipeErr := wipeStaging(stagingDir, space)
-	if wipeErr != nil {
-		return stats, wipeErr
-	}
-	stats.StagingFilesRemoved = removed
-
 	orphans, err := deleteOrphans(ctx, b, space, referenced, opts.MaxOrphanDeletes)
 	if err != nil {
 		return stats, err
@@ -91,15 +96,15 @@ func Recover(ctx context.Context, b store.Backend, db *meta.DB,
 		"journal_entries", stats.JournalEntries,
 		"interrupted_writes", stats.InterruptedWrites,
 		"ghost_rows_removed", stats.GhostRowsRemoved,
-		"staging_files_removed", stats.StagingFilesRemoved,
+		"staging_files_kept", stats.StagingFilesKept,
 		"orphans_deleted", stats.OrphansDeleted,
 	)
 	return stats, nil
 }
 
 // replayJournal classifies each file's entries and clears them all: completed
-// writes need no further action, interrupted ones only lose their spill files
-// (already gone in step 2) and leave idempotent block PUTs for the orphan scan.
+// writes need no further action, interrupted ones have lost their spill files
+// (moved in step 0) and leave idempotent block PUTs for the orphan scan.
 func replayJournal(db *meta.DB, space string, entries, interrupted *int) error {
 	list, err := db.JournalList(space)
 	if err != nil {
@@ -233,31 +238,6 @@ func reconcileRows(db *meta.DB, space string, knownUUIDs map[string]bool) (int, 
 func isManifestKey(key, prefix string) bool {
 	uuid := key[len(prefix):]
 	return uuid != "" && !strings.Contains(uuid, "/") && strings.HasSuffix(uuid, ".manifest.json")
-}
-
-// wipeStaging removes stale spill files of this space. At mount time no
-// session exists, so everything under staging/spaces/<space> is debris from a
-// previous process (ADR-014).
-func wipeStaging(stagingDir, space string) (int, error) {
-	dir := filepath.Join(stagingDir, "spaces", space)
-	ents, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("pipeline: staging read %s: %w", dir, err)
-	}
-	removed := 0
-	for _, e := range ents {
-		if e.IsDir() {
-			continue // defensive: never recurse into surprises
-		}
-		if rmErr := os.Remove(filepath.Join(dir, e.Name())); rmErr != nil && !os.IsNotExist(rmErr) {
-			return removed, fmt.Errorf("pipeline: staging remove %s: %w", e.Name(), rmErr)
-		}
-		removed++
-	}
-	return removed, nil
 }
 
 // deleteOrphans removes unreferenced block objects up to the bound.

@@ -1,4 +1,4 @@
-// Package writes holds the ADR-017 path-keyed write registry shared by the
+// Package writes holds the ADR-017 write registry shared by the
 // NFS (macOS) and FUSE (Linux) transports.
 package writes
 
@@ -13,7 +13,10 @@ type Host interface {
 	Tree() *fscore.Tree
 	Store() store.Backend
 	Clean(p string) string
-	InvalidateReaders(p string)
-	// CommittedReader returns a CachedReader for backfill/overlay; nil if none.
-	CommittedReader(p string) *cache.CachedReader
+	// InvalidateReaders forgets the reader of a file, by its id.
+	InvalidateReaders(uuid string)
+	// CommittedReader returns a reader of the stored version of a file, which is the one
+	// asked for or a newer one; nil if none can be read. It must not look at paths, since
+	// another file may have the path.
+	CommittedReader(f *fscore.FileEntry) *cache.CachedReader
 }

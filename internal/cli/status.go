@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -71,15 +72,25 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		}
 		rows = append(rows, row)
 	}
+	unsaved, err := unsavedFiles(ctx, c.Space)
+	if err != nil { // the rest is of use without it
+		fmt.Fprintf(ctx.Stderr, "cannot tell whether there are files that did not get into the bucket: %v\n", err)
+	}
 	waiting, err := c.waiting(ents, damaged)
 	if err != nil {
 		return err
 	}
 	if c.Space != "" && len(rows)+len(waiting) == 0 {
+		for _, r := range unsaved {
+			fmt.Fprintln(ctx.Stderr, r)
+		}
 		return exitf(ExitNotMounted, "not mounted: %s", c.Space)
 	}
 	if ctx.JSON {
 		out := map[string]any{"mounts": rows}
+		if len(unsaved) > 0 {
+			out["unsaved"] = unsaved
+		}
 		if len(waiting) > 0 {
 			out["waiting"] = waiting
 		}
@@ -87,7 +98,6 @@ func (c *StatusCmd) Run(ctx *Context) error {
 	}
 	if len(rows)+len(waiting) == 0 {
 		ctx.println("no mounts")
-		return nil
 	}
 	for _, r := range rows {
 		if r.Alive == nil {
@@ -105,12 +115,15 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		line := fmtStatus(r.Space, r.PID, alive, r.MountPoint)
 		if r.Daemon != nil {
 			cs := r.Daemon.Cache
-			line += fmtStatusCache(cs.Hits, cs.Misses, cs.BytesUsed, cs.Budget)
+			line += fmtStatusCache(cs.Hits, cs.Misses, cs.BytesUsed, cs.Budget) + pendingText(r.Daemon.Pending)
 		}
 		if r.Error != "" {
 			line += " err=" + r.Error
 		}
 		ctx.println("%s", line)
+	}
+	for _, r := range unsaved {
+		ctx.println("%s", r)
 	}
 	for _, w := range waiting {
 		w.print(ctx)

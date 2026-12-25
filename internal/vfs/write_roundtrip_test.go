@@ -61,7 +61,7 @@ func TestWritesRegistryRoundTrip(t *testing.T) {
 		GC: gc, BlockSize: 512 << 10,
 		CommitIdle: 50 * time.Millisecond, SweepEvery: 10 * time.Millisecond,
 	})
-	t.Cleanup(func() { reg.Shutdown(context.Background()) })
+	t.Cleanup(func() { reg.Stop(writes.StopOptions{Dir: t.TempDir(), Patience: time.Minute}) })
 
 	payload := bytes.Repeat([]byte("fuse-rw-"), 200)
 	ent, err := reg.Create("/linux.bin")
@@ -124,5 +124,5 @@ func (h *memHost) Clean(p string) string {
 	}
 	return filepath.ToSlash(filepath.Clean(p))
 }
-func (h *memHost) InvalidateReaders(string)                   {}
-func (h *memHost) CommittedReader(string) *cache.CachedReader { return nil }
+func (h *memHost) InvalidateReaders(string)                              {}
+func (h *memHost) CommittedReader(*fscore.FileEntry) *cache.CachedReader { return nil }

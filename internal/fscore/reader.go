@@ -45,6 +45,9 @@ func OpenReader(ctx context.Context, b store.Backend, f *FileEntry) (*FileReader
 // Size reports the file size per its manifest.
 func (r *FileReader) Size() int64 { return r.man.Size }
 
+// Version reports the version of its manifest.
+func (r *FileReader) Version() int64 { return r.man.Version }
+
 // ReadAt implements io.ReaderAt over block spans. Safe for concurrent use;
 // each call is independent and stateless.
 func (r *FileReader) ReadAt(p []byte, off int64) (int, error) {

@@ -84,6 +84,7 @@ func (c *MountCmd) Run(ctx *Context) error {
 		}
 		return &ExitError{ExitDaemonFailed, err}
 	}
+	sayUnsaved(ctx, e.Space)
 	if ctx.JSON {
 		return ctx.printJSON(e)
 	}
@@ -109,6 +110,7 @@ func ensureDaemonConfig(ctx *Context, cfg *config.Config) (string, error) {
 // UnmountCmd stops a supervised daemon.
 type UnmountCmd struct {
 	Target string `arg:"" help:"Space name or mountpoint directory"`
+	Force  bool   `name:"force" help:"Do not wait for uploads. Files that are not uploaded are listed and kept in a folder on this computer. Drives of the new format do not need it"`
 
 	Wait time.Duration `name:"wait" default:"5m" hidden:"" help:"New format: how long the upload may take. What is left stays on this computer"`
 }
@@ -128,14 +130,7 @@ func (c *UnmountCmd) Run(ctx *Context) error {
 	if e.Format != daemonctl.FormatOld {
 		return c.unmountNew(ctx, e)
 	}
-	if err := daemonctl.Unmount(e); err != nil {
-		return err
-	}
-	if ctx.JSON {
-		return ctx.printJSON(map[string]string{"unmounted": e.Space})
-	}
-	ctx.println("unmounted %s", e.Space)
-	return nil
+	return c.unmountOld(ctx, e)
 }
 
 // notFound is for an error of FindByMountOrSpace.

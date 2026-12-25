@@ -15,7 +15,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 )
 
-// readerCache memoizes per-path CachedReaders so repeated Open/Close cycles
+// readerCache memoizes per-file CachedReaders so repeated Open/Close cycles
 // from go-nfs (one open per kernel READ op) reuse pinned readers instead of
 // re-fetching manifests. Evicted entries are properly closed (unpinned).
 type readerCache struct {
@@ -32,22 +32,24 @@ func newReaderCache(size int) *readerCache {
 	return rc
 }
 
-func (rc *readerCache) getOrAdd(p string, add func() (*cache.CachedReader, error)) (*cache.CachedReader, error) {
-	if r, ok := rc.lru.Get(p); ok && r != nil {
+// getOrAdd returns the reader of a file. One of an older version is replaced.
+func (rc *readerCache) getOrAdd(f *fscore.FileEntry, add func() (*cache.CachedReader, error)) (*cache.CachedReader, error) {
+	if r, ok := rc.lru.Get(f.UUID); ok && r.Version() >= f.Version {
 		return r, nil
 	}
 	r, err := add()
 	if err != nil {
 		return nil, err
 	}
-	rc.lru.Add(p, r)
+	rc.lru.Remove(f.UUID) // Add would not release it
+	rc.lru.Add(f.UUID, r)
 	return r, nil
 }
 
-// Remove drops one path's reader (commit/invalidation): the LRU evict
+// Remove drops one file's reader (commit/invalidation): the LRU evict
 // callback releases it without poisoning.
-func (rc *readerCache) Remove(p string) {
-	rc.lru.Remove(p)
+func (rc *readerCache) Remove(uuid string) {
+	rc.lru.Remove(uuid)
 }
 
 // roFile is a billy.File view over one CachedReader.

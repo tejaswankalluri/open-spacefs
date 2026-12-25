@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path"
 	"sync"
 	"sync/atomic"
@@ -29,12 +28,11 @@ type dirHandle struct {
 }
 
 type fileHandle struct {
-	node   *fscore.Node
-	path   string
+	node   *fscore.Node       // as it was at open
 	reader *fscore.FileReader // lazy RO reader (no write stack / clean file)
 	cr     *cache.CachedReader
 	ent    *writes.Entry // non-nil when opened for write or overlay
-	write  bool
+	write  bool          // written to, and not closed since. Guarded by server.mu
 }
 
 type server struct {
@@ -55,6 +53,8 @@ type server struct {
 	nextHandle atomic.Uint64
 	dirs       map[fuseops.HandleID]*dirHandle
 	files      map[fuseops.HandleID]*fileHandle
+
+	lastWrite atomic.Int64 // unix nano
 }
 
 func (s *server) node(id fuseops.InodeID) (*fscore.Node, error) {
@@ -75,8 +75,11 @@ func (s *server) fillEntry(e *fuseops.ChildInodeEntry, n *fscore.Node) {
 func (s *server) attrs(n *fscore.Node) fuseops.InodeAttributes {
 	a := s.tree.Attributes(n)
 	if s.writes != nil && !n.IsDir {
-		if ent := s.writes.EntryFor(n.AbsPath()); ent != nil {
+		if ent := s.writes.EntryOf(n.File.UUID); ent != nil {
 			a.Size = uint64(ent.Size())
+			if t := ent.Session().Mtime(); !t.IsZero() {
+				a.Mtime, a.Ctime = t, t
+			}
 		}
 	}
 	return a
@@ -117,28 +120,32 @@ func (s *server) SetInodeAttributes(ctx context.Context, op *fuseops.SetInodeAtt
 		if n.IsDir {
 			return syscall.EISDIR
 		}
-		ent := s.writes.EntryFor(p)
-		if ent == nil {
-			ent, err = s.writes.OpenWrite(p, os.O_RDWR)
-			if err != nil || ent == nil {
-				return fuseErr(err)
+		var ent *writes.Entry
+		if op.Handle != nil && *op.Size != 0 {
+			// The program has the file open, so close tells it whether this worked.
+			ent, err = s.writes.OpenNode(n)
+			if err == nil && ent != nil {
+				err = s.writes.Truncate(ent, int64(*op.Size))
 			}
+		} else {
+			var cancel context.CancelFunc
+			ctx, cancel = patient(ctx)
+			ent, err = s.writes.TruncateNow(ctx, p, int64(*op.Size))
+			cancel()
 		}
-		if err := s.writes.Truncate(ent, int64(*op.Size)); err != nil {
+		if err != nil || ent == nil {
 			return fuseErr(err)
 		}
-		// Destructive truncates on NFS commit immediately; mirror that.
-		if *op.Size == 0 {
-			_ = s.writes.Flush(ctx, ent)
+		if op.Handle != nil {
+			s.mu.Lock()
+			if h := s.files[*op.Handle]; h != nil {
+				h.ent = ent
+			}
+			s.mu.Unlock()
 		}
 	}
 	if op.Mtime != nil && !n.IsDir && n.File != nil {
-		row, gerr := s.writes.DB().GetFileByPath(s.space, writes.RelPath(p))
-		if gerr == nil {
-			row.Mtime = op.Mtime.Unix()
-			_ = s.writes.DB().UpsertFile(row)
-			_ = s.tree.AddFile(row)
-		}
+		_ = s.writes.SetMtime(p, *op.Mtime)
 	}
 	// Mode changes are acknowledged without persistence (ADR-017).
 	op.Attributes = s.attrs(n)
@@ -230,16 +237,8 @@ func (s *server) OpenFile(_ context.Context, op *fuseops.OpenFileOp) error {
 	if n.IsDir {
 		return syscall.EISDIR
 	}
-	p := n.AbsPath()
-	h := &fileHandle{node: n, path: p}
-
-	// Kernel may open O_RDWR even for reads; treat write-intent when stack present
-	// and file already has a live session, or when OpenWrite is needed for append.
-	if s.writes != nil {
-		if ent := s.writes.EntryFor(p); ent != nil {
-			h.ent = ent
-		}
-	}
+	h := &fileHandle{node: n}
+	s.entryOf(h)
 	id := fuseops.HandleID(s.nextHandle.Add(1))
 	s.mu.Lock()
 	s.files[id] = h
@@ -260,30 +259,16 @@ func (s *server) ReadFile(_ context.Context, op *fuseops.ReadFileOp) error {
 		op.BytesRead = 0
 		return nil
 	}
-	if h.ent != nil && s.writes != nil {
-		n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
+	if ent := s.entryOf(h); ent != nil {
+		n, err := s.writes.ReadAt(ent, op.Dst, op.Offset)
 		op.BytesRead = n
 		if err != nil && err != io.EOF {
-			return fmt.Errorf("vfs: overlay read %s@%d: %w", h.path, op.Offset, err)
+			return fmt.Errorf("vfs: overlay read %s@%d: %w", ent.Path(), op.Offset, err)
 		}
 		return nil
 	}
-	if s.writes != nil {
-		if ent := s.writes.EntryFor(h.path); ent != nil {
-			h.ent = ent
-			n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
-			op.BytesRead = n
-			if err != nil && err != io.EOF {
-				return err
-			}
-			return nil
-		}
-	}
-	if h.cr == nil && s.writeHost != nil {
-		h.cr = s.writeHost.CommittedReader(h.path)
-	}
-	if h.cr != nil {
-		n, err := h.cr.ReadAt(op.Dst, op.Offset)
+	if cr := s.storedReader(h); cr != nil {
+		n, err := cr.ReadAt(op.Dst, op.Offset)
 		op.BytesRead = n
 		if err != nil && err != io.EOF {
 			return err
@@ -312,51 +297,131 @@ func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
 	if s.readOnly || s.writes == nil {
 		return syscall.EPERM
 	}
+	defer func() { s.lastWrite.Store(time.Now().UnixNano()) }()
 	s.mu.Lock()
 	h, ok := s.files[op.Handle]
+	if ok {
+		h.write = true
+	}
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("vfs: bad file handle %d", op.Handle)
 	}
-	if h.ent == nil {
-		ent, err := s.writes.OpenWrite(h.path, os.O_RDWR)
-		if err != nil {
+	ent := s.entryOf(h)
+	if ent == nil {
+		var err error
+		if ent, err = s.writes.OpenNode(h.node); err != nil {
 			return fuseErr(err)
 		}
-		if ent == nil {
-			return nil // meta noise sink
-		}
+		s.mu.Lock()
 		h.ent = ent
-		h.write = true
+		s.mu.Unlock()
 	}
-	_, err := s.writes.WriteAt(h.ent, op.Data, op.Offset)
+	_, err := s.writes.WriteAt(ent, op.Data, op.Offset)
 	return fuseErr(err)
 }
 
+// entryOf returns the entry of the file that a handle has open, or nil if it has none. The
+// file may have been renamed since, and another one may have its name.
+func (s *server) entryOf(h *fileHandle) *writes.Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h.ent == nil && s.writes != nil && h.node.File != nil {
+		h.ent = s.writes.EntryOf(h.node.File.UUID)
+	}
+	return h.ent
+}
+
+// storedReader returns a reader of the stored version of that file, or nil.
+func (s *server) storedReader(h *fileHandle) *cache.CachedReader {
+	s.mu.Lock()
+	cr := h.cr
+	s.mu.Unlock()
+	if cr != nil || s.writeHost == nil || h.node.File == nil {
+		return cr
+	}
+	cr = s.writeHost.CommittedReader(h.node.File)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h.cr = cr
+	return cr
+}
+
+// writing reports whether a program has written to a file and has it still open.
+func (s *server) writing(ent *writes.Entry) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range s.files {
+		if h.write && h.ent == ent {
+			return true
+		}
+	}
+	return false
+}
+
+// interruptTime is how long an upload goes on that a program waits for, after a signal to
+// the program.
+const interruptTime = 30 * time.Second
+
+// patient returns a context that does not end with ctx at once. ctx ends with any signal to
+// the program, also with one that means nothing, such as the timer of git or those that Go
+// sends to itself. close would report an error although all is well. But Ctrl+C has to
+// work without a network, and the kernel does not say which signal it was.
+func patient(ctx context.Context) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-out.Done():
+		case <-time.After(interruptTime):
+			cancel()
+		}
+	})
+	return out, func() { stop(); cancel() }
+}
+
 func (s *server) FlushFile(ctx context.Context, op *fuseops.FlushFileOp) error {
+	return s.flush(ctx, op.Handle, true)
+}
+
+func (s *server) flush(ctx context.Context, id fuseops.HandleID, closed bool) error {
 	if s.writes == nil {
 		return nil
 	}
 	s.mu.Lock()
-	h, ok := s.files[op.Handle]
+	h, ok := s.files[id]
+	if ok && closed {
+		h.write = false // until another copy of the handle is written to
+	}
 	s.mu.Unlock()
 	if !ok || h.ent == nil {
 		return nil
 	}
+	ctx, cancel := patient(ctx)
+	defer cancel()
 	return fuseErr(s.writes.Flush(ctx, h.ent))
 }
 
+// SyncFile uploads the changes of the file, also those that came through another handle.
 func (s *server) SyncFile(ctx context.Context, op *fuseops.SyncFileOp) error {
-	return s.FlushFile(ctx, &fuseops.FlushFileOp{Handle: op.Handle, Inode: op.Inode})
+	s.mu.Lock()
+	h := s.files[op.Handle]
+	s.mu.Unlock()
+	if h != nil {
+		s.entryOf(h)
+	}
+	return s.flush(ctx, op.Handle, false)
 }
 
 func (s *server) ReleaseFileHandle(_ context.Context, op *fuseops.ReleaseFileHandleOp) error {
 	s.mu.Lock()
 	h := s.files[op.Handle]
 	delete(s.files, op.Handle)
+	written := h != nil && h.write
 	s.mu.Unlock()
-	if h != nil && h.ent != nil && s.writes != nil {
-		// Best-effort commit on last close so cp completes before unmount races.
+	if written && h.ent != nil && s.writes != nil {
+		// What came after the last close, as from mmap. Otherwise there is nothing to do:
+		// this runs after close has returned, and would upload what the next program is
+		// just writing.
 		_ = s.writes.Flush(context.Background(), h.ent)
 	}
 	return nil
@@ -387,7 +452,7 @@ func (s *server) CreateFile(_ context.Context, op *fuseops.CreateFileOp) error {
 		return fuseErr(err)
 	}
 	s.fillEntry(&op.Entry, n)
-	h := &fileHandle{node: n, path: p, ent: ent, write: true}
+	h := &fileHandle{node: n, ent: ent, write: true}
 	id := fuseops.HandleID(s.nextHandle.Add(1))
 	s.mu.Lock()
 	s.files[id] = h
@@ -442,15 +507,12 @@ func (s *server) Unlink(_ context.Context, op *fuseops.UnlinkOp) error {
 	}
 	node, nerr := s.tree.Resolve(p)
 	if nerr != nil {
-		if ent := s.writes.EntryFor(p); ent != nil {
-			return fuseErr(s.writes.RemoveUncommitted(p, ent))
-		}
 		return fuse.ENOENT
 	}
 	if node.IsDir {
 		return syscall.EISDIR
 	}
-	return fuseErr(s.writes.RemoveFile(p, node))
+	return fuseErr(s.writes.RemoveFile(p))
 }
 
 func (s *server) Rename(_ context.Context, op *fuseops.RenameOp) error {
@@ -495,6 +557,9 @@ func fuseErr(err error) error {
 	}
 	if errors.Is(err, writes.ErrRemoved) {
 		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return syscall.EINTR
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {

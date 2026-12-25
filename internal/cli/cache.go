@@ -86,9 +86,6 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 		if err := os.RemoveAll(dir); err != nil {
 			return fmt.Errorf("clear cache %s: %w", dir, err)
 		}
-		// Staging spill for the space.
-		staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
-		_ = os.RemoveAll(staging)
 		return nil
 	})
 	if err != nil {
@@ -97,7 +94,8 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	if mounted {
 		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
 	}
-
+	// What may be the only copy of a file stays.
+	sayUnsaved(ctx, c.Space)
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{"cleared": c.Space, "dir": dir})
 	}

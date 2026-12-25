@@ -12,13 +12,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/chunker"
+	"github.com/tejaswankalluri/open-spacefs/proto"
 )
 
 // ErrNotStaged is returned by Session.ReadAt when a requested range must be
@@ -43,16 +46,24 @@ const (
 )
 
 // block is one dirty unit. Bytes live either in buf (RAM) or, once spilled,
-// at idx*blockSize in the session's spill file. gen counts mutations so the
-// flusher can detect a block that changed while its upload was in flight.
+// at idx*blockSize in the session's spill file. Each mutation gives it a gen that no
+// block of the session had before, so the flusher can detect a block that changed, or
+// was dropped and written anew, while its upload was in flight.
 type block struct {
 	buf      []byte
 	length   int64 // valid prefix of the block
 	gen      uint32
 	state    blockState
-	key      string // uploaded content key (hex sha256), valid iff state==blockUploaded
+	stored   *Claim // of the uploaded content, set iff state==blockUploaded
 	upGen    uint32 // gen captured by the successful upload
 	resident bool
+}
+
+// become changes the state to one without an uploaded version.
+func (b *block) become(state blockState) {
+	b.state = state
+	b.stored.Release()
+	b.stored = nil
 }
 
 // Session is the staged write-state of one file. Safe for concurrent use.
@@ -61,7 +72,7 @@ type block struct {
 type Session struct {
 	space     string
 	uuid      string
-	path      string // slash path in the space; immutable for the session
+	path      atomic.Value // string, the slash path in the space
 	blockSize int64
 	baseSize  int64 // committed size the overlay falls back against
 	// cdc is nil in v1 mode. Set, the session commits v2 manifests through
@@ -71,8 +82,8 @@ type Session struct {
 
 	// backfill, when set, seeds a freshly-touched block with the committed
 	// bytes it should inherit (partial overwrites inside existing files).
-	// A non-nil error means nothing usable was loaded: the block stays
-	// unstaged so reads fall through to committed data instead of zeros.
+	// A non-nil error means nothing usable was loaded: the write fails unless
+	// it replaces all of them.
 	// lowWater is the smallest size any Truncate ever applied: committed
 	// bytes at or beyond it were logically discarded and must not backfill.
 	backfill atomic.Pointer[func(idx int64, dst []byte) error]
@@ -82,8 +93,14 @@ type Session struct {
 	mu     sync.Mutex
 	size   int64
 	blocks map[int64]*block
+	gens   uint32 // the last gen of a block
 	spill  *os.File
 	closed bool
+	seq    uint64    // counts changes of the bytes, the size and the path
+	mtime  time.Time // of the last change of the bytes or the size, or what a program has set
+	// stored says that the bucket has everything. The spill file has another name
+	// then, so that it is not kept if the daemon ends without cleaning up.
+	stored bool
 }
 
 // SetBackfill installs the committed-data seeding hook (NFS layer). Must be
@@ -103,7 +120,7 @@ func (s *Session) Space() string { return s.space }
 func (s *Session) UUID() string { return s.uuid }
 
 // Path returns the slash path this session publishes the file under.
-func (s *Session) Path() string { return s.path }
+func (s *Session) Path() string { return s.path.Load().(string) }
 
 // SetPath republishes the session under a new path (rename with an active
 // write). The stored manifest picks the new path up at the next commit; a
@@ -111,8 +128,78 @@ func (s *Session) Path() string { return s.path }
 // writer's rename flow).
 func (s *Session) SetPath(p string) {
 	s.mu.Lock()
-	s.path = p
+	s.path.Store(p)
+	s.seq++
 	s.mu.Unlock()
+}
+
+// Seq returns a number that every change raises. A commit has everything only if it
+// is still the same afterwards.
+func (s *Session) Seq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
+}
+
+// changed must be called before every change of the bytes or the size, under mu.
+func (s *Session) changed() error {
+	if s.stored && s.spill != nil {
+		old := s.spillPath()
+		s.stored = false
+		if err := os.Rename(old, s.spillPath()); err != nil {
+			s.stored = true
+			return fmt.Errorf("pipeline: staging: %w", err)
+		}
+	}
+	s.stored = false
+	s.seq++
+	s.mtime = time.Now()
+	return nil
+}
+
+// Mtime returns when the file was changed last. It is zero if that was not here.
+func (s *Session) Mtime() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mtime
+}
+
+// SetMtime sets it to what a program wants. The next change sets it again. A commit that
+// runs may have the time before, so it does not count as having everything.
+func (s *Session) SetMtime(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mtime = t
+	s.seq++
+}
+
+// sameTime reports whether a stored version has the time of the last change, if there was
+// one here.
+func (s *Session) sameTime(man *proto.Manifest) bool {
+	t := s.Mtime()
+	return t.IsZero() || t.Unix() == man.MtimeUnix
+}
+
+// mtimeUnix is Mtime for a manifest.
+func (s *Session) mtimeUnix() int64 {
+	if t := s.Mtime(); !t.IsZero() {
+		return t.Unix()
+	}
+	return time.Now().Unix()
+}
+
+// MarkStored says that the bucket has everything up to seq.
+func (s *Session) MarkStored(seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seq != seq || s.stored || s.closed {
+		return
+	}
+	old := s.spillPath()
+	s.stored = true
+	if s.spill != nil && os.Rename(old, s.spillPath()) != nil {
+		s.stored = false // it is kept without need then
+	}
 }
 
 // BlockSize returns the fixed block size staging was opened with.
@@ -169,11 +256,14 @@ func (fv *FrozenView) DirtyCount() int {
 	return n
 }
 
-// freeze captures a consistent view under the session lock. It never fails:
-// a closed session yields an empty view (Commit rejects that beforehand).
+// freeze captures a consistent view under the session lock. It is nil for a closed
+// session: without its blocks, the old ones would be taken.
 func (s *Session) freeze() *FrozenView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
 	fv := &FrozenView{
 		Size:     s.size,
 		BaseSize: s.baseSize,
@@ -183,7 +273,7 @@ func (s *Session) freeze() *FrozenView {
 	for idx, b := range s.blocks {
 		fb := FrozenBlock{Length: b.length, Gen: b.gen}
 		if b.state == blockUploaded {
-			fb.Key = b.key
+			fb.Key = b.stored.Key()
 		}
 		if b.state == blockCommitted {
 			fb.Committed = true
@@ -193,16 +283,21 @@ func (s *Session) freeze() *FrozenView {
 	return fv
 }
 
-// uploadedKeyIfGen returns the block's uploaded key only if it is still the
-// upload made at generation gen — i.e., no rewrite/truncate touched it since.
-func (s *Session) uploadedKeyIfGen(idx int64, gen uint32) (string, bool) {
+func (s *Session) nextGen() uint32 {
+	s.gens++
+	return s.gens
+}
+
+// uploadedIfGen returns a claim to the block's uploaded version only if it is still
+// the upload made at generation gen — i.e., no rewrite/truncate touched it since.
+func (s *Session) uploadedIfGen(idx int64, gen uint32) *Claim {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.blocks[idx]
 	if b == nil || b.state != blockUploaded || b.upGen != gen {
-		return "", false
+		return nil
 	}
-	return b.key, true
+	return b.stored.again()
 }
 
 // BlockGen exposes a block's mutation generation so callers can dedupe work
@@ -238,8 +333,14 @@ func (s *Session) backfillLen(idx int64) int64 {
 
 // spillPath is where this session's spilled blocks live (ADR-014).
 func (s *Session) spillPath() string {
-	return filepath.Join(s.st.opts.Dir, "spaces", s.space, s.uuid+".staging")
+	name := s.uuid + ".staging"
+	if s.stored {
+		name += storedSuffix
+	}
+	return filepath.Join(s.st.opts.Dir, "spaces", s.space, name)
 }
+
+const storedSuffix = ".stored"
 
 func (s *Session) spillOpen() (*os.File, error) {
 	if s.spill != nil {
@@ -258,13 +359,17 @@ func (s *Session) spillOpen() (*os.File, error) {
 }
 
 // grow reserves a buffer able to hold [0,want) of a block, charging the
-// staging pool for the delta. Returns the (possibly same) slice.
+// staging pool for the delta. Returns the (possibly same) slice. What is behind the
+// length of the block is zeros, also if a longer version was there before.
 func (s *Session) grow(b *block, want int64) ([]byte, error) {
 	if int64(cap(b.buf)) >= want {
 		// Store the extended view. copy(nb, b.buf) on the next realloc uses
 		// len, not b.length; a returned-only reslice dropped the 96–128 KiB
 		// NFS write (cmp char 98305) when cap next doubled to 256 KiB.
 		b.buf = b.buf[:want]
+		if want > b.length {
+			clear(b.buf[b.length:])
+		}
 		return b.buf, nil
 	}
 	// Grow geometrically but never past the block size: tiny appends should
@@ -280,21 +385,18 @@ func (s *Session) grow(b *block, want int64) ([]byte, error) {
 		next = s.blockSize
 	}
 	nb := make([]byte, want, next)
-	src := b.buf
-	if b.length > int64(len(src)) {
-		src = src[:b.length]
-	}
-	copy(nb, src)
+	copy(nb, b.buf[:b.length])
 	s.st.take(int64(cap(nb)) - int64(cap(b.buf)))
 	b.buf = nb
 	b.resident = true
 	return nb, nil
 }
 
-func (s *Session) blockForWrite(idx int64) (*block, error) {
+// blockForWrite returns block idx for a write of [bo, bo+want).
+func (s *Session) blockForWrite(idx, bo, want int64) (*block, error) {
 	b := s.blocks[idx]
 	if b == nil {
-		b = &block{resident: true}
+		b = &block{resident: true, gen: s.nextGen()}
 		s.blocks[idx] = b
 		// First touch of this block in an existing file: inherit the
 		// committed bytes below the low-water mark so partial overwrites
@@ -305,13 +407,15 @@ func (s *Session) blockForWrite(idx int64) (*block, error) {
 				if err != nil {
 					return nil, err
 				}
+				// Seeded bytes are valid staged data: track them so reads,
+				// snapshots and spill see the full inherited prefix.
+				b.length = n
 				if ferr := (*fn)(idx, buf); ferr != nil {
-					slog.Warn("pipeline: backfill read failed",
-						"uuid", s.uuid, "idx", idx, "err", ferr)
-				} else {
-					// Seeded bytes are valid staged data: track them so reads,
-					// snapshots and spill see the full inherited prefix.
-					b.length = n
+					b.length = 0
+					if bo > 0 || want < n { // zeros would take the place of the rest
+						s.dropBlockLocked(idx, b)
+						return nil, fmt.Errorf("pipeline: %s#%d: read what is around the change: %w", s.uuid, idx, ferr)
+					}
 				}
 			}
 		}
@@ -366,6 +470,9 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 	if s.closed {
 		return 0, ErrClosed
 	}
+	if err := s.changed(); err != nil {
+		return 0, err
+	}
 	total := 0
 	for total < len(p) {
 		cur := off + int64(total)
@@ -375,7 +482,7 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 		if rem := s.blockSize - bo; want > rem {
 			want = rem
 		}
-		b, err := s.blockForWrite(idx)
+		b, err := s.blockForWrite(idx, bo, want)
 		if err != nil {
 			return int64(total), err
 		}
@@ -387,11 +494,10 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 		if bo+want > b.length {
 			b.length = bo + want
 		}
-		b.gen++
+		b.gen = s.nextGen()
 		if b.state != blockDirty {
 			// An uploaded (or in-flight) version is no longer current.
-			b.state = blockDirty
-			b.key = ""
+			b.become(blockDirty)
 		}
 		total += int(want)
 		if off+int64(total) > s.size {
@@ -443,10 +549,10 @@ func (s *Session) ReadAt(p []byte, off int64) (int, error) {
 			}
 			copy(p[total:], data[bo:bo+span])
 		case cur >= s.baseSize:
-			// Extension hole: never committed, never written → zeros.
-			for i := int64(0); i < span; i++ {
-				p[int64(total)+i] = 0
-			}
+			// Extension hole: never committed, never written → zeros. The next
+			// block may have bytes.
+			span = min(span, s.blockSize-bo)
+			clear(p[total : total+int(span)])
 		default:
 			return total, fmt.Errorf("pipeline: block %d: %w", idx, ErrNotStaged)
 		}
@@ -518,7 +624,7 @@ func (s *Session) UploadedKey(idx int64) (string, bool) {
 	if b == nil || b.state != blockUploaded {
 		return "", false
 	}
-	return b.key, true
+	return b.stored.Key(), true
 }
 
 // Truncate adjusts the logical size. Blocks wholly past the new size are
@@ -536,6 +642,9 @@ func (s *Session) Truncate(n int64) error {
 	if s.closed {
 		return ErrClosed
 	}
+	if err := s.changed(); err != nil {
+		return err
+	}
 	for {
 		lw := s.lowWater.Load()
 		if n >= lw || s.lowWater.CompareAndSwap(lw, n) {
@@ -551,15 +660,32 @@ func (s *Session) Truncate(n int64) error {
 		cut := n % s.blockSize
 		if cut < b.length {
 			b.length = cut
-			b.gen++
+			b.gen = s.nextGen()
 			if b.state != blockDirty {
-				b.state = blockDirty
-				b.key = ""
+				b.become(blockDirty)
 			}
 		}
 	}
 	s.size = n
 	return nil
+}
+
+// Reset forgets all changes up to seq. If there were others since, it does nothing. size
+// is that of the committed version.
+func (s *Session) Reset(size int64, seq uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seq != seq {
+		return false
+	}
+	s.seq++
+	for idx, b := range s.blocks {
+		s.dropBlockLocked(idx, b)
+	}
+	s.size, s.baseSize = size, size
+	s.lowWater.Store(math.MaxInt64)
+	s.mtime = time.Time{}
+	return true
 }
 
 // dropBlockLocked frees a block entirely. Spilled bytes are not punched out;
@@ -568,6 +694,7 @@ func (s *Session) dropBlockLocked(idx int64, b *block) {
 	if b.resident {
 		s.st.give(int64(cap(b.buf)))
 	}
+	b.stored.Release()
 	delete(s.blocks, idx)
 }
 
@@ -583,6 +710,7 @@ func (s *Session) snapshot(idx int64) (data []byte, gen uint32, ok bool) {
 	}
 	raw, err := s.bytesLocked(b, idx)
 	if err != nil {
+		slog.Error("pipeline: staged bytes cannot be read", "err", err)
 		return nil, 0, false
 	}
 	cp := make([]byte, len(raw))
@@ -592,8 +720,9 @@ func (s *Session) snapshot(idx int64) (data []byte, gen uint32, ok bool) {
 
 // markUploaded records a successful upload. It reports whether the block was
 // mutated while the upload ran (gen mismatch): callers must re-enqueue such
-// blocks so the object store ends up matching the newest bytes.
-func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool) {
+// blocks so the object store ends up matching the newest bytes. The session takes a
+// claim of its own.
+func (s *Session) markUploaded(idx int64, gen uint32, uploaded *Claim) (restaged bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.blocks[idx]
@@ -603,9 +732,10 @@ func (s *Session) markUploaded(idx int64, gen uint32, key string) (restaged bool
 	if b.gen != gen {
 		return true
 	}
-	b.state = blockUploaded
+	uploaded = uploaded.again() // before the old one ends, which can be the same
+	b.become(blockUploaded)
+	b.stored = uploaded
 	b.upGen = gen
-	b.key = key
 	return false
 }
 
@@ -622,8 +752,7 @@ func (s *Session) markCommitted(idx int64, gen uint32) bool {
 	if b == nil || b.gen != gen {
 		return false
 	}
-	b.state = blockCommitted
-	b.key = ""
+	b.become(blockCommitted)
 	return true
 }
 
@@ -652,10 +781,7 @@ func (s *Session) Release() error {
 	}
 	s.closed = true
 	for idx, b := range s.blocks {
-		if b.resident {
-			s.st.give(int64(cap(b.buf)))
-		}
-		delete(s.blocks, idx)
+		s.dropBlockLocked(idx, b)
 	}
 	var err error
 	if s.spill != nil {
