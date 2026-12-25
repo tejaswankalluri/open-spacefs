@@ -373,6 +373,8 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   digest in it. On a divergence it rebuilds its local state before it blames the log.
 - [ ] T6-12 Read path: file record → chunk cache → merged range reads. Needs T6-06, T6-07.
 - [ ] T6-13 GC lease, retiring, remap, compaction. Needs T6-11.
+  The grace period before a pack is deleted must outlast any running fetch, and remaps must
+  outlive every open file handle that still holds old content.
 - [ ] T6-14 Import of v1/v2 manifests. Needs T6-07.
 
 **Wave 4 — switch over**
@@ -405,6 +407,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D6 Keep enough R2 connections open. The client keeps 16 idle connections per host
   (minio default, `store/s3.go`), but the v3 read path runs 32 GETs at once, so the rest
   reconnect. Raise it to cover reads plus uploads. **Before T6-16.**
+- [ ] T6-D9 Cheaper catch-up in `internal/metalog/`. Ask for segment pos+1 with a HEAD
+  (class B) and LIST (class A, 1M a month free) only if it exists; the log has no gaps.
+  Then lower `missingFor` in the read path from 10 s to about 1 s. **Before T6-16.**
 - [ ] T6-D5 Write log salvage tool. **Before T6-16 makes v3 the default.** One damaged old
   record stops Open; give the owner a way to save every readable record and carry on.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
