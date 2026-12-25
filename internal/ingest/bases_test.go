@@ -14,7 +14,14 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
-func init() { afterStep = checkBases }
+func init() {
+	afterStep = func(g *Ingest) {
+		checkBases(g)
+		if len(g.steps) < 200 && stepsMade.Add(1)%8 == 0 {
+			checkReplay(g)
+		}
+	}
+}
 
 var stepsMade atomic.Uint64
 

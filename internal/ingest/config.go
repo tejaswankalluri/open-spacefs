@@ -114,6 +114,13 @@ type Config struct {
 	// without locks, from the upload or from Open, and must not wait for either, nor
 	// for Close. Conflict copies of a content are not told here, see Event.
 	//
+	// Whoever keeps numbers has to exclude this for the whole of each call that takes
+	// one: from reading its own table until the Ingest has returned. If OnNumber comes in
+	// between, the call can meet the file of somebody else. A File needs none of that, as
+	// it stays with its inode. The lock for it must not be one that OnLanded takes, and
+	// must not be held during Flush, which waits for the upload, and so for OnNumber. A
+	// change waits for the upload only if the WAL is full, and then for FullWait at most.
+	//
 	// Open may tell something again, as it does not know whether an Ingest before it
 	// got to that. By then the old number may lead to another file. So ignore what
 	// this process was told before.
@@ -130,6 +137,10 @@ type Config struct {
 	//
 	// The State is ahead of this, as the log applies a commit before it answers. A
 	// conflict copy can be found under its own number and name a little earlier.
+	//
+	// Two creations are not told: that of a file which others have deleted meanwhile, if
+	// what was written to it has brought it back, which is told as the "write"; and that
+	// of a folder which Open finds in the log without knowing the commit.
 	//
 	// It is called before the outcome is stored. After a crash in between the next Open
 	// submits the change again and then tells the outcome again, also within the same

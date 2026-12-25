@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -54,8 +55,9 @@ func TestFolderNumber(t *testing.T) {
 					first := d
 					m.mem.noDone.Store(!stored)
 					time.Sleep(time.Minute)
-					if len(m.numbers) > 0 != stored {
-						t.Fatalf("stored %v, told %v", stored, m.numbers)
+					synctest.Wait()
+					if told := m.told(); len(told) > 0 != stored {
+						t.Fatalf("stored %v, told %v", stored, told)
 					}
 					d = m.lookup(root, "d").Ino
 					if d != m.now(first) {
@@ -170,8 +172,8 @@ func TestToldAgain(t *testing.T) {
 		m.in.mu.Lock()
 		x, y := m.in.logIno(d), m.in.logIno(f)
 		m.in.mu.Unlock()
-		if x == d || y == f || len(m.numbers) > 0 {
-			t.Fatal(x, y, m.numbers)
+		if x == d || y == f || len(m.told()) > 0 {
+			t.Fatal(x, y, m.told())
 		}
 		// As if the sync after the record had failed.
 		m.mem.noDone.Store(false)
@@ -193,7 +195,7 @@ func TestToldAgain(t *testing.T) {
 		b.down.Store(true)
 		m.restart()
 		if m.now(d) != x || m.now(f) != y {
-			t.Errorf("told %v, want %d for %d and %d for %d", m.numbers, x, d, y, f)
+			t.Errorf("told %v, want %d for %d and %d for %d", m.told(), x, d, y, f)
 		}
 		if s := m.lookup(root, "f"); s.Ino != y || s.LogIno != y {
 			t.Errorf("%+v", s)
@@ -272,16 +274,16 @@ func TestDamagedNumber(t *testing.T) {
 		check(t, m.start(&gate{}))
 		b.down.Store(false)
 		time.Sleep(time.Minute)
-		if st := m.in.Stats(); st.Pending < 100 || !errors.Is(st.LastErr, errDown) || len(m.numbers) > 0 {
-			t.Errorf("%+v, told %v", st, m.numbers)
+		if st := m.in.Stats(); st.Pending < 100 || !errors.Is(st.LastErr, errDown) || len(m.told()) > 0 {
+			t.Errorf("%+v, told %v", st, m.told())
 		}
 		part.fail = nil
 		m.flush()
 		if s := diff(logTree(t, b), want); s != "" {
 			t.Error(s)
 		}
-		if len(m.numbers) != 3 || m.now(d) == d || m.now(inos[7]) == inos[7] || m.now(inos[50]) == inos[50] {
-			t.Errorf("told %v", m.numbers)
+		if len(m.told()) != 3 || m.now(d) == d || m.now(inos[7]) == inos[7] || m.now(inos[50]) == inos[50] {
+			t.Errorf("told %v", m.told())
 		}
 		if part.loads > 40 {
 			t.Errorf("%d loads", part.loads)
@@ -333,7 +335,7 @@ func TestSpentTwice(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 			if now := m.lookup(root, "f").LogIno; had[now] || m.now(ino) != now || i == 0 && now != ino {
-				t.Errorf("round %d has number %d, told %v", i, now, m.numbers)
+				t.Errorf("round %d has number %d, told %v", i, now, m.told())
 			} else {
 				had[now] = true
 			}

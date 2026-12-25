@@ -382,6 +382,16 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 			l.m.t.Errorf("%s is submitted before its intent is on disk", r.ID)
 		}
 	}
+	if l.m.running.Load() {
+		// Only before the first of a commit. A delay between them could make two segments
+		// of it, and the tests of the credit count these.
+		if in := l.m.in; in.mu.TryLock() {
+			if len(in.steps) < 500 && len(in.open) > 0 && in.open[0].id == r.ID {
+				checkReplay(in)
+			}
+			in.mu.Unlock()
+		}
+	}
 	l.m.mu.Lock()
 	if l.m.txns == nil {
 		l.m.txns = map[metalog.TxnID]bool{}
@@ -1045,6 +1055,12 @@ func (m *machine) checkLanded() {
 	}
 }
 
+func (m *machine) told() [][2]uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.numbers)
+}
+
 // now is the number of what had the number ino once.
 func (m *machine) now(ino uint64) uint64 {
 	m.mu.Lock()
@@ -1174,6 +1190,18 @@ func describe(typ metalog.FileType, mode uint32, data []byte, target string) str
 // seen is the namespace as the user of the machine sees it.
 func (m *machine) seen() tree {
 	m.t.Helper()
+	for {
+		// The numbers must not change on the way.
+		n := len(m.told())
+		same := func() bool { return len(m.told()) == n }
+		if out := m.walk(same); same() {
+			return out
+		}
+	}
+}
+
+func (m *machine) walk(same func() bool) tree {
+	m.t.Helper()
 	out := tree{}
 	var walk func(dir uint64, path string)
 	walk = func(dir uint64, path string) {
@@ -1199,12 +1227,18 @@ func (m *machine) seen() tree {
 				continue
 			}
 			s, err := m.in.Lookup(bg, dir, name)
+			if !same() {
+				return
+			}
 			if err != nil || s.Name != name || s.Ino != m.in.callerIno(ino) {
 				m.t.Fatalf("lookup %q: %+v, %v; listed as %d", name, s, err, ino)
 			}
 			var data []byte
 			if s.Type == metalog.TypeFile {
 				f, err := m.in.Open(bg, s.Ino)
+				if !same() {
+					return
+				}
 				check(m.t, err)
 				data = m.readFile(f)
 				check(m.t, f.Close())

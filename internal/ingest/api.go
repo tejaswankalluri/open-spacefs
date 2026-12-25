@@ -39,6 +39,7 @@ type Stat struct {
 func (g *Ingest) view(ctx context.Context, fn func(metalog.View) error) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	defer g.stepped()
 	return g.cfg.State.View(ctx, fn)
 }
 
@@ -460,7 +461,6 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 		g.remember(n)
 		n.handles++
 		f = &File{g: g, n: n}
-		g.stepped()
 		return nil
 	})
 	return f, err

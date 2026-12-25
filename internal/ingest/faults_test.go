@@ -818,9 +818,10 @@ func TestMergedRename(t *testing.T) {
 	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 		o := newOther(t, b)
 		defer o.log.Close(bg)
+		sub := m.mkdir(root, "sub")
+		m.flush()                  // or it can go into a commit of its own before the file
 		f := m.create(root, "tmp") // is not sent while it is open
 		m.write(f, 0, []byte("x"))
-		sub := m.mkdir(root, "sub")
 		check(t, m.in.Rename(bg, root, "tmp", sub, "doc"))
 		theirs := metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "tmp", Type: metalog.TypeFile, Mode: 0o644, Ver: metalog.NewVersion()}
 		o.do(&metalog.Create{Inode: theirs})

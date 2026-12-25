@@ -432,6 +432,7 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		if n.base.typ == metalog.TypeFile {
 			n.base.content, n.base.size, n.base.mtime = o.Inode.Content, o.Inode.Content.Size, o.Inode.Mtime
 		}
+		g.seen(n)
 		n.dead = false  // it was, if something before it removed the file
 		if e.Ino != 0 { // a file with another number is a copy, see whereIs
 			g.setIno(n, e.Ino, n.base.typ == metalog.TypeDir)
@@ -451,6 +452,7 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		if e.Ino != 0 {
 			g.setIno(n, e.Ino, true)
 		}
+		g.seen(n)
 		c := n.steps[0]
 		n.spent = false
 		g.finish(c.seqs...)
@@ -498,6 +500,20 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 func (g *Ingest) refused(s *step, err error) {
 	ino := g.callerIno(s.node.base.logIno)
 	g.cfg.OnLanded(Landing{Result: RefusedChange, Op: s.kind.String(), Ino: ino, Now: ino, Parent: g.callerIno(s.node.base.parent), Name: s.node.base.name, Err: err})
+}
+
+// seen is called when the creation of n lands. The late changes of n are carried out,
+// as it was new, and the user has seen it with them since. The next process must not
+// refuse them, though it finds n in the log. A rename that spares a file stays late, or
+// it would replace that after all.
+func (g *Ingest) seen(n *node) {
+	for _, s := range n.steps {
+		if s.kind != stepWrite && !s.spares {
+			for _, seq := range s.seqs {
+				delete(g.late, seq)
+			}
+		}
+	}
 }
 
 func isCreate(op metalog.Op) bool { _, ok := op.(*metalog.Create); return ok }

@@ -104,6 +104,8 @@ type Ingest struct {
 
 	replaying    bool
 	replayIntent uint64 // see step.intent; 0 except during Open
+	// replayFold is what the commit of the record says about it, if it has one.
+	replayFold fold
 
 	doneMu sync.Mutex // one done record at a time; taken before mu
 }
@@ -133,15 +135,7 @@ func Open(cfg Config) (*Ingest, error) {
 	if st.TornBytes > 0 {
 		cfg.Logger.Warn("write log: dropped an incomplete tail that was never synced", "bytes", st.TornBytes)
 	}
-	g := &Ingest{
-		cfg: cfg, chunker: mustChunker(),
-		credit: credit{size: cfg.Credit, every: cfg.CreditEvery},
-		plan:   make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
-		inside: map[uint64]movedIno{}, late: map[uint64]struct{}{}, nextN: 1,
-	}
-	g.ctx, g.cancel = context.WithCancel(context.Background())
-	g.data = newPacker(g, pack.KindData, cfg.Uploads+1)
-	g.meta = newPacker(g, pack.KindMeta, 2)
+	g := newIngest(cfg)
 	if err := g.replay(); err != nil {
 		g.cancel()
 		return nil, err
@@ -165,6 +159,19 @@ func Open(cfg Config) (*Ingest, error) {
 	g.wg.Go(g.commitLoop)
 	g.kick()
 	return g, nil
+}
+
+func newIngest(cfg Config) *Ingest {
+	g := &Ingest{
+		cfg: cfg, chunker: mustChunker(),
+		credit: credit{size: cfg.Credit, every: cfg.CreditEvery},
+		plan:   make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
+		inside: map[uint64]movedIno{}, late: map[uint64]struct{}{}, nextN: 1,
+	}
+	g.ctx, g.cancel = context.WithCancel(context.Background())
+	g.data = newPacker(g, pack.KindData, cfg.Uploads+1)
+	g.meta = newPacker(g, pack.KindMeta, 2)
+	return g
 }
 
 // tooSmall reports whether the limits of w leave no room to upload what it holds.
