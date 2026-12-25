@@ -60,7 +60,8 @@ type world struct {
 
 type owned struct {
 	packs []pack.ID
-	until time.Time // zero while it is in ROOT
+	live  map[pack.ID]int64 // bytes of the pages in use
+	until time.Time         // zero while it is in ROOT
 }
 
 type machine struct {
@@ -599,7 +600,11 @@ func (w *world) seeRoot() {
 	if n := len(w.owned); n > 0 {
 		w.owned[n-1].until = w.now()
 	}
-	w.owned, w.root = append(w.owned, owned{packs: lists.Own}), root.Checkpoint.Seq
+	own := owned{live: map[pack.ID]int64{}}
+	for _, x := range lists.Own {
+		own.packs, own.live[x.ID] = append(own.packs, x.ID), x.Live
+	}
+	w.owned, w.root = append(w.owned, own), root.Checkpoint.Seq
 }
 
 // reader is all that a sweep gets: it cannot write. It may say that something does
@@ -975,6 +980,10 @@ func (w *world) compare(p *Plan) {
 		live := int64(0)
 		for pl := range used[x.ID] {
 			live += pl.n
+		}
+		if x.Reason == Own { // compare is called with the checkpoint in ROOT
+			w.seeRoot()
+			live = w.owned[len(w.owned)-1].live[x.ID]
 		}
 		if x.Live < live || x.Live != live && !paged[x.ID] && !remapped[x.ID] {
 			w.t.Fatalf("pack %s has %d bytes in use, not %d", x.ID, x.Live, live)

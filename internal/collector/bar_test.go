@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -264,5 +265,62 @@ func TestNotReadable(t *testing.T) {
 	var lease *LeaseError
 	if rep, err := open(t, o).Run(ctx, Order{Act: true}); !errors.As(err, &lease) || rep.Barred != 0 || w2.state(ids[0]) != 0 {
 		t.Errorf("without the lease: %+v, %v", rep, err)
+	}
+}
+
+// TestBarAfterWeeks: before each request of a run with packs to bar the machine sleeps for
+// weeks. Another one
+// replaces the checkpoint and deletes the old pages, the owners of two packs come after all, and
+// the lease is free again when the machine wakes up.
+func TestBarAfterWeeks(t *testing.T) {
+	barredLate, gone := 0, 0
+	for at, slept := 0, true; slept; at++ {
+		w, _, o, ids := unnamed(t, 150, pack.KindData, pack.KindData, pack.KindMeta, pack.KindData)
+		slept = false
+		var entered []pack.ID
+		o.Store.Backend = &actor{reader: &reader{w: w, at: at, do: func() {
+			slept = true
+			other := w.machines[1]
+			other.catchUp()
+			for _, id := range []pack.ID{ids[1], ids[2]} {
+				if s := w.state(id); s == 0 {
+					must[metalog.Result](t)(other.commit(&metalog.AddPack{Pack: id, Size: 9, Kind: pack.KindData}))
+					entered = append(entered, id)
+				}
+			}
+			old := w.storedRoot().Checkpoint
+			for n := range 40 {
+				if n >= 6 && !w.exists(old.Root.Pack) {
+					gone++
+					break
+				}
+				w.ahead += day + time.Minute
+				for range 12 {
+					other.file("b", 1)
+				}
+				w.write()
+				oo := other.options(w.b)
+				run(t, open(t, oo), Order{Act: true, TakeLease: true})
+			}
+			w.ahead += 9 * day
+		}}}
+		o.Checkpoint = w.machines[0].options(w.b).Checkpoint
+		rep, err := open(t, o).Run(ctx, Order{Act: true})
+		if errors.Is(err, checkpoint.ErrGone) || err != nil && !isTurnedAway(err) && !errors.Is(err, metalog.ErrRootChanged) && !errors.Is(err, metalog.ErrNeedCheckpoint) {
+			t.Errorf("at %d: %v", at, err)
+		}
+		if slept && rep.Barred > 0 {
+			barredLate++
+		}
+		// A pack whose owner has entered it must not be barred.
+		for _, id := range []pack.ID{ids[1], ids[2]} {
+			if slices.Contains(entered, id) && w.state(id) == metalog.PackBarred {
+				t.Errorf("at %d: barred, though its owner was first", at)
+			}
+		}
+		w.wellRead()
+	}
+	if barredLate == 0 || gone == 0 {
+		t.Errorf("barred after the sleep %d times, old checkpoint gone %d times: this tests nothing", barredLate, gone)
 	}
 }

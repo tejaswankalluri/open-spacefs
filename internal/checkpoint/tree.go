@@ -14,7 +14,7 @@ var (
 	// leafTarget is the size a leaf gets when it is written. A smaller one costs
 	// less for each change and more in map pages.
 	leafTarget = 32 << 10
-	// A merge that touches leaves of at most this size, or of directFactor times the
+	// A merge that touches stored leaves of at most this size, or of directFactor times the
 	// size of the changes, goes straight into the base run.
 	directBytes  int64 = 256 << 10
 	directFactor int64 = 8
@@ -319,11 +319,15 @@ func touched(run []*leaf, changes []row) []*leaf {
 // apply brings the changes, which are sorted, into the table. The caller has
 // brought rows and sum up to date.
 func (c *client) apply(ctx context.Context, t *table, changes []row) error {
-	if len(changes) == 0 {
-		return nil
+	if len(changes) > 0 {
+		if err := c.place(ctx, t, changes); err != nil {
+			return err
+		}
 	}
-	if err := c.place(ctx, t, changes); err != nil {
-		return err
+	if t.hides() {
+		if err := c.settle(ctx, t); err != nil {
+			return err
+		}
 	}
 	// While there is a second run nobody can tell.
 	if n := countRows(t.runs[runBase]); len(t.runs[runChanges]) == 0 && n != t.rows {
@@ -346,8 +350,17 @@ func (c *client) place(ctx context.Context, t *table, changes []row) error {
 		size += int64(rowSize(r))
 	}
 	base, second := bytesOf(t.runs[runBase]), bytesOf(t.runs[runChanges])
+	// A leaf that this writer made and has not stored yet costs nothing to change. That
+	// goes for the payload of small files, which foldInline moves into packs: without this
+	// it would be stored once more, below markers that say it is gone.
+	var hit int64
+	for _, l := range touched(t.runs[runBase], changes) {
+		if l.data == nil {
+			hit += l.size()
+		}
+	}
 	var err error
-	switch hit := bytesOf(touched(t.runs[runBase], changes)); {
+	switch {
 	case hit <= max(directBytes, directFactor*size):
 		// The base gets the newest rows, so the second run must not hide them.
 		if err = c.merge(ctx, t, runBase, changes); err == nil {
@@ -357,10 +370,27 @@ func (c *client) place(ctx context.Context, t *table, changes []row) error {
 	case second+size <= max(minChanges, base/changesPart):
 		return c.merge(ctx, t, runChanges, changes)
 	}
-	// Bring the second run into the base.
 	if err := c.merge(ctx, t, runChanges, changes); err != nil {
 		return err
 	}
+	return c.settle(ctx, t)
+}
+
+// hides reports whether the second run hides so much of the first that it pays to merge
+// them. In table 2 a marker of a few bytes may hide the content of a small file, so the
+// size of the second run says nothing there. All rows of the base that are too many are
+// hidden, and they are taken to be of average length.
+func (t *table) hides() bool {
+	n := countRows(t.runs[runBase])
+	if t.id != tContents || n <= t.rows {
+		return false
+	}
+	base := bytesOf(t.runs[runBase])
+	return float64(base)*float64(n-t.rows)/float64(n) > float64(max(minChanges, base/changesPart))
+}
+
+// settle merges the second run into the base.
+func (c *client) settle(ctx context.Context, t *table) error {
 	for run := t.runs[runChanges]; len(run) > 0; {
 		n := min(len(run), window)
 		pages, err := c.load(ctx, run[:n])

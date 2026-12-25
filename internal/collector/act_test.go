@@ -360,6 +360,14 @@ func TestDeleteDropped(t *testing.T) {
 	if own := rep.Plan.ids(Own); len(own) == 0 || w.left(own) != len(own) {
 		t.Error("the checkpoint has lost packs")
 	}
+	lists := must[*checkpoint.Lists](t)(must[*checkpoint.Reader](t)(checkpoint.OpenReader(ctx, w.store(), w.storedRoot(), 0)).Lists(ctx))
+	for _, own := range lists.Own {
+		for _, x := range rep.Plan.Packs {
+			if x.ID == own.ID && (x.Live != own.Live || x.Size != own.Size || x.Live == 0) {
+				t.Errorf("%+v in the plan, %+v in the checkpoint", x, own)
+			}
+		}
+	}
 	check(t, must[*checkpoint.Reader](t)(checkpoint.OpenReader(ctx, w.store(), w.storedRoot(), 0)).Verify(ctx))
 
 	// The next checkpoint can be made, and is whole.

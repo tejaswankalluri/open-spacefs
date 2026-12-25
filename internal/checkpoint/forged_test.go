@@ -238,6 +238,7 @@ func TestForgedSegments(t *testing.T) {
 		wr.f, err = newFold(ctx, c, nil, logID)
 		check(t, err)
 		var since []*metalog.Segment // the good ones after the checkpoint
+		var had []string             // the pages of wr.base
 		for round := range 120 {
 			var batch []*metalog.Segment
 			var want error
@@ -287,8 +288,12 @@ func TestForgedSegments(t *testing.T) {
 			}
 			check(t, wr.f.flushGlobals(ctx))
 			at := must[*metalog.Checkpoint](t)(wr.store(ctx))
+			if wr.base != nil && !slices.Equal(leavesOf(wr.base), had) {
+				t.Fatalf("seed %d round %d: the writer has changed pages of the reader it began with", seed, round)
+			}
 			wr.base = must[*Reader](t)(c.open(ctx, logID, *at))
 			check(t, wr.base.Verify(ctx))
+			had = leavesOf(wr.base)
 			if readerDigest(t, wr.base) != m.Digest() {
 				t.Fatalf("seed %d round %d: the checkpoint differs", seed, round)
 			}

@@ -45,7 +45,9 @@ type Pack struct {
 	Kind   pack.Kind
 	State  metalog.PackState // 0 if the log does not know it
 	Files  int               // contents that refer to it, also replaced ones after the checkpoint
-	Live   int64             // bytes they use
+	// Live are the bytes they use, or for Own those of the pages in use. The rest of such a
+	// pack goes with a later checkpoint.
+	Live   int64
 	Reason Reason
 	// Since is when it was first found to be garbage, and Due when the wait is over.
 	// Without a Due it waits for the next checkpoint, or for nothing.
@@ -120,9 +122,9 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 		Format: memoryFormat, Space: f.space, LogID: f.root.LogID, Time: f.now.UnixMilli(), End: f.end.Seq, EndNonce: f.end.Nonce,
 		Checkpoint: f.seq, Packs: map[pack.ID]Entry{}, Lists: f.uses.lists,
 	}
-	own, dropped := map[pack.ID]bool{}, map[pack.ID]bool{}
-	for _, id := range f.base.Own {
-		own[id] = true
+	own, dropped := map[pack.ID]int64{}, map[pack.ID]bool{}
+	for _, x := range f.base.Own {
+		own[x.ID] = x.Live
 	}
 	for _, x := range f.base.Dropped {
 		dropped[x.ID] = true
@@ -164,9 +166,10 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 				p.Alarm = append(p.Alarm, id)
 			}
 		}
+		live, named := own[id]
 		switch {
-		case own[id]:
-			x.Reason = Own
+		case named:
+			x.Reason, x.Live = Own, min(live, x.Size)
 		case use != nil && info.State == metalog.PackRetiring:
 			x.Reason = Stuck
 			p.HalfEmpty += x.Size - x.Live
