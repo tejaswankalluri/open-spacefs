@@ -50,8 +50,9 @@ type machine struct {
 func newStore() *scaletest.Instrumented { return scaletest.Wrap(store.NewMemory()) }
 
 func testConfig(b store.Backend, dir string) Config {
+	_, _ = metalog.CreateRoot(bg, b, "s") // it may be there, and the network may be down
 	return Config{
-		Backend: b, Space: "s", Host: "host", Dir: dir, Create: true,
+		Backend: b, Space: "s", Host: "host", Dir: dir,
 		Cache: chunkcache.Options{DiskBytes: 64 << 20, RAMBytes: 8 << 20},
 		WAL:   wal.Options{SegmentSize: 16 << 20, MaxBytes: 128 << 20},
 		Poll:  50 * time.Millisecond, PollIdle: 50 * time.Millisecond, StartWait: time.Second, RepairWait: 10 * time.Second,

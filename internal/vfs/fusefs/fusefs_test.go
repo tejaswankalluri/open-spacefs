@@ -22,6 +22,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
@@ -62,9 +63,10 @@ func start(t testing.TB, b store.Backend, state string, tn tune) *mount {
 	if tn.fs != nil {
 		tn.fs(&o)
 	}
+	_, _ = metalog.CreateRoot(context.Background(), b, "s") // it may be there
 	fs := New(o)
 	c := drive.Config{
-		Backend: b, Space: "s", Host: "host", Dir: state, Create: true, OnChange: fs.Changed, Logger: l,
+		Backend: b, Space: "s", Host: "host", Dir: state, OnChange: fs.Changed, Logger: l,
 		Cache: chunkcache.Options{DiskBytes: 256 << 20, RAMBytes: 32 << 20},
 		WAL:   wal.Options{SegmentSize: 16 << 20, MaxBytes: 512 << 20},
 		Poll:  100 * time.Millisecond, PollIdle: 100 * time.Millisecond,

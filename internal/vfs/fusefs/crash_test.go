@@ -26,6 +26,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
@@ -174,8 +175,9 @@ func child(args []string) {
 	}
 	l := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	fs := New(Options{FSName: args[3], Logger: l})
+	_, _ = metalog.CreateRoot(context.Background(), &diskStore{dir: args[0]}, "s") // it may be there
 	d, err := drive.Open(context.Background(), drive.Config{
-		Backend: &diskStore{dir: args[0]}, Space: "s", Dir: args[1], Create: true, OnChange: fs.Changed, Logger: l,
+		Backend: &diskStore{dir: args[0]}, Space: "s", Dir: args[1], OnChange: fs.Changed, Logger: l,
 		Ingest: func(c *ingest.Config) {
 			c.Interval, c.Linger, c.CreditEvery = 20*time.Millisecond, 5*time.Millisecond, -1
 		},

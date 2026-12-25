@@ -33,9 +33,6 @@ type Config struct {
 	Dir string
 	// CacheDir has the chunk cache, which can be deleted at any time. Dir/cache.
 	CacheDir string
-	// Create makes the log of the space if there is none.
-	Create bool
-
 	// OnEvent is told about conflicts and changes that were refused. It must not
 	// block, and an event may come twice.
 	OnEvent func(ingest.Event)
@@ -200,13 +197,6 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, places: map[metalog.Place]*touch{}, unsure: true,
 		streams: map[metalog.ID]bool{}, times: map[uint64]int64{}, flow: make(chan struct{}),
-	}
-	if cfg.Create {
-		if _, err := metalog.LoadRoot(ctx, cfg.Backend, cfg.Space); errors.Is(err, metalog.ErrNoLog) {
-			if _, err := metalog.CreateRoot(ctx, cfg.Backend, cfg.Space); err != nil {
-				return nil, err
-			}
-		}
 	}
 	close(d.flow)
 	d.ctx, d.cancel = context.WithCancel(context.Background())

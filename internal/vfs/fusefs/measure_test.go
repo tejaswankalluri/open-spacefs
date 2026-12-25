@@ -22,6 +22,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
@@ -234,7 +235,9 @@ func TestMeasureLarge(t *testing.T) {
 func TestMeasureMount(t *testing.T) {
 	measure(t)
 	b := newStore()
-	c := drive.Config{Backend: b, Space: "s", Host: "h", Dir: t.TempDir(), Create: true, Upkeep: 20 * time.Millisecond,
+	_, err := metalog.CreateRoot(context.Background(), b, "s")
+	ok(t, err)
+	c := drive.Config{Backend: b, Space: "s", Host: "h", Dir: t.TempDir(), Upkeep: 20 * time.Millisecond,
 		Policy: checkpoint.Policy{Segments: 8, Backlog: 8, Records: 1 << 30, Spread: time.Millisecond},
 		Ingest: func(i *ingest.Config) { i.Interval, i.Linger, i.CreditEvery = time.Millisecond, time.Millisecond, -1 }}
 	d, err := drive.Open(context.Background(), c)
@@ -275,7 +278,6 @@ func TestMeasureMount(t *testing.T) {
 			_ = st.Close()
 		})
 	}
-	c.Create = false
 	for range 2 {
 		c.Dir = t.TempDir()
 		var d *drive.Drive

@@ -19,12 +19,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/drive"
+	"github.com/tejaswankalluri/open-spacefs/internal/importer"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/vfs/fusefs"
 )
@@ -76,11 +79,11 @@ func run() error {
 			return err
 		}
 		for _, p := range []string{"files/", "blocks/"} {
-			old, err := b.ListAfter(ctx, "spaces/"+*space+"/"+p, "", 1)
+			old, err := b.ListAfter(ctx, "spaces/"+*space+"/"+p, "", 2)
 			if err != nil {
 				return err
 			}
-			if len(old) > 0 {
+			if slices.ContainsFunc(old, func(o store.ObjectInfo) bool { return o.Key != importer.FenceKey(*space) }) {
 				return fmt.Errorf("space %q has files of the present format, take another name", *space)
 			}
 		}
@@ -96,10 +99,15 @@ func run() error {
 	if err := os.MkdirAll(*at, 0o755); err != nil {
 		return err
 	}
+	if *create {
+		if err := makeSpace(ctx, b, *space); err != nil {
+			return err
+		}
+	}
 	host, _ := os.Hostname()
 	fs := fusefs.New(fusefs.Options{Logger: l})
 	d, err := drive.Open(ctx, drive.Config{
-		Backend: b, Space: *space, Host: host, Dir: *state, Create: *create, Logger: l, OnChange: fs.Changed,
+		Backend: b, Space: *space, Host: host, Dir: *state, Logger: l, OnChange: fs.Changed,
 		OnEvent: func(e ingest.Event) {
 			l.Warn("a change went elsewhere", "kind", e.Kind.String(), "op", e.Op, "name", e.Name, "err", e.Err)
 		},
@@ -118,6 +126,20 @@ func run() error {
 	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	return errors.Join(err, d.Close(cctx))
+}
+
+// makeSpace makes an empty drive if there is none. The fence comes first, so that no
+// old client saves files there.
+func makeSpace(ctx context.Context, b store.Backend, space string) error {
+	if _, err := metalog.LoadRoot(ctx, b, space); !errors.Is(err, metalog.ErrNoLog) {
+		return err
+	}
+	_, err := b.PutIfAbsent(ctx, importer.FenceKey(space), []byte(importer.FenceBody))
+	if err != nil && !store.IsPreconditionFailed(err) {
+		return fmt.Errorf("write the fence: %w", err)
+	}
+	_, err = metalog.CreateRoot(ctx, b, space)
+	return err
 }
 
 // serve returns when the file system is no longer mounted.
