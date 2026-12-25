@@ -702,6 +702,20 @@ func TestNothingCanBeDeleted(t *testing.T) {
 	if wantErr(t, err, errRefused); n != maxFailed || did.Deleted > 0 || did.RaiseTo > 0 || loadRoot(t, w.b).LogFloor != floor {
 		t.Errorf("%d requests, %+v", n, did)
 	}
+
+	// Now it can, and it says how much that was.
+	size := func() (n int64) {
+		for _, x := range must[[]store.ObjectInfo](t)(w.b.List(ctx, metalog.LogPrefix(testSpace))) {
+			n += x.Size
+		}
+		return n
+	}
+	tr.Store.Backend = w.b
+	before := size()
+	did = must[TruncatePlan](t)(tr.Run(ctx))
+	if did.Deleted != int(floor-1) || did.Bytes != before-size() {
+		t.Errorf("%+v, but %d bytes are gone", did, before-size())
+	}
 }
 
 var errRefused = errors.New("test: access denied")

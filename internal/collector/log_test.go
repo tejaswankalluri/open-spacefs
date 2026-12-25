@@ -27,14 +27,6 @@ func (w *world) first() uint64 {
 	}
 }
 
-func (w *world) logBytes() (n int64) {
-	w.t.Helper()
-	for _, x := range must[[]store.ObjectInfo](w.t)(w.b.List(ctx, metalog.LogPrefix(testSpace))) {
-		n += x.Size
-	}
-	return n
-}
-
 // daily is a world in which m saves something each day, and the first segment of each
 // of these days.
 func daily(t *testing.T, seed uint64, days int) (w *world, m *machine, began []uint64) {
@@ -85,11 +77,7 @@ func TestSegmentsWait(t *testing.T) {
 				w.write()
 				seen := w.first()
 				last := must[store.ObjectInfo](t)(w.b.Stat(ctx, metalog.SegmentKey(testSpace, seen)))
-				before := w.logBytes()
 				rep := run(t, open(t, o), tt.order)
-				if gone := before - w.logBytes(); rep.Deleted == 0 && rep.Freed != gone {
-					t.Errorf("day %d: %d bytes are gone, the report says %d", n, gone, rep.Freed)
-				}
 				freed, segments = freed+rep.Freed, segments+rep.Segments
 				if rep.Segments > 0 && w.storedRoot().LogFloor <= w.first() {
 					t.Errorf("day %d: the floor was not raised after the deletion", n)
