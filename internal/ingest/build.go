@@ -134,6 +134,9 @@ func (b *build) read(c metalog.Chunk) ([]byte, error) {
 	}
 	data, err := b.g.cfg.Reader.ReadChunk(b.ctx, c)
 	if err != nil {
+		if b.gone(c) {
+			err = fmt.Errorf("%w: a part of the old content of the file was deleted for good: %w", errDamaged, err)
+		}
 		return nil, err
 	}
 	// What is wrong here would be committed for good, under a hash that fits.
@@ -141,6 +144,21 @@ func (b *build) read(c metalog.Chunk) ([]byte, error) {
 		return nil, fmt.Errorf("ingest: read path returned wrong bytes for chunk %s", c.Hash)
 	}
 	return data, nil
+}
+
+// gone reports whether the log says that nobody can read c any more. That happens
+// to a content that is not the last one, some time after it was replaced.
+func (b *build) gone(c metalog.Chunk) (gone bool) {
+	ref, ok := c.Ref()
+	return ok && b.g.cfg.State.View(b.ctx, func(v metalog.View) error {
+		ref, err := metalog.ResolveRef(v, ref)
+		if err != nil {
+			return err
+		}
+		p, err := v.Pack(ref.Pack)
+		gone = err == nil && (p == nil || p.State == metalog.PackDeleted)
+		return err
+	}) == nil && gone
 }
 
 // keeps reports whether the chunker would cut old chunk i again if it began at

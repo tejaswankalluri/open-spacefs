@@ -158,6 +158,10 @@
 // So does the inode number: File.Ino is then that of the copy, and the old number
 // is the file of the other machine.
 //
+// A program may have read a version before it opens the file for writing, and
+// another one may have arrived since. OpenBase takes the version that it has
+// read, so that this is a conflict too.
+//
 // After a restart that finds a transaction landed, its effect is looked up. If
 // others have changed or deleted the result since, it cannot be told apart from
 // one that went where it should, and there is no event; a rename by someone else

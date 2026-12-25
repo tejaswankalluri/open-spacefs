@@ -378,7 +378,33 @@ type File struct {
 }
 
 // Open opens a file for reading and writing.
-func (g *Ingest) Open(ctx context.Context, ino uint64) (f *File, err error) {
+func (g *Ingest) Open(ctx context.Context, ino uint64) (*File, error) {
+	return g.openFile(ctx, ino, 0, nil)
+}
+
+// OpenBase is Open for a caller that has read version ver of the file, with this
+// content, which must not change any more. If the State has another version by
+// now, changes are based on ver all the same, so they become a conflict copy and
+// not a mix of both. In these cases it is the same as Open:
+//
+//   - The file is open here already, or its content has local changes. All who have
+//     it open share that.
+//   - ver is 0, so the caller has read nothing.
+//
+// It does not matter whether the State has heard of ver: versions have no order,
+// and the log decides when the change arrives. If the file is gone, the result is
+// ErrNotExist, also if there is another one under its name.
+//
+// The old content may be deleted for good some time after it was replaced. If it is
+// needed then, because only a part of a chunk was written, the change is Parked.
+func (g *Ingest) OpenBase(ctx context.Context, ino, ver uint64, content metalog.Content) (*File, error) {
+	if _, err := metalog.AppendContent(nil, &content); err != nil {
+		return nil, fmt.Errorf("%w: old content: %w", ErrInvalid, err)
+	}
+	return g.openFile(ctx, ino, ver, &content)
+}
+
+func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog.Content) (f *File, err error) {
 	err = g.view(ctx, func(v metalog.View) error {
 		if g.closed {
 			return ErrClosed
@@ -401,6 +427,9 @@ func (g *Ingest) Open(ctx context.Context, ino uint64) (f *File, err error) {
 				return ErrNotExist
 			}
 			n.base.ver, n.base.inLog = i.Ver, true
+			if ver != 0 && ver != i.Ver {
+				n.base.ver, c = ver, content
+			}
 			n.base.content, n.base.size, n.base.hasContent = *c, c.Size, true
 			n.refresh()
 		}

@@ -642,3 +642,170 @@ func TestReadDuringRelease(t *testing.T) {
 		}
 	})
 }
+
+// content returns the version and content of a file as the State of m has them.
+func (m *machine) content(ino uint64) (ver uint64, c metalog.Content) {
+	m.t.Helper()
+	check(m.t, m.st.View(bg, func(v metalog.View) error {
+		n, err := v.Inode(ino)
+		if err != nil {
+			return err
+		}
+		p, err := v.Content(ino)
+		ver, c = n.Ver, *p
+		return err
+	}))
+	return ver, c
+}
+
+// TestOpenBase: a program has read a file, another machine saves a new version,
+// and then the program changes a part of what it has read.
+func TestOpenBase(t *testing.T) {
+	run := func(name string, fn func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content)) {
+		t.Run(name, func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				ino := m.save(root, "f", []byte("version 1"))
+				m.flush()
+				ver, was := m.content(ino)
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				fn(t, b, m, o, ino, ver, was)
+			})
+		})
+	}
+	// edit writes an X over the first byte.
+	edit := func(t *testing.T, m *machine, ino, ver uint64, was metalog.Content) {
+		t.Helper()
+		f, err := m.in.OpenBase(bg, ino, ver, was)
+		check(t, err)
+		m.write(f, 0, []byte("X"))
+		check(t, f.Close())
+	}
+	in := func(t *testing.T, b *netStore, want ...string) {
+		t.Helper()
+		have := slices.Sorted(slices.Values(contents(t, b)))
+		if !slices.Equal(have, want) {
+			t.Errorf("the log has %q, want %q", have, want)
+		}
+	}
+	for _, crash := range []bool{false, true} {
+		run(fmt.Sprint("changed, crash ", crash), func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+			o.edit(o.at("f"), "VERSION 2")
+			check(t, m.log.CatchUp(bg))
+			b.down.Store(true)
+			edit(t, m, ino, ver, was)
+			if crash {
+				m.crash()
+				check(t, m.start(&gate{}))
+			}
+			f, err := m.in.Open(bg, ino)
+			check(t, err)
+			if s := m.readFile(f); string(s) != "Xersion 1" {
+				t.Errorf("the program sees %q", s)
+			}
+			check(t, f.Close())
+			b.down.Store(false)
+			m.flush()
+			in(t, b, "VERSION 2", "Xersion 1")
+			if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Conflict || e[0].Ino != ino || e[0].NewIno == ino {
+				t.Errorf("%+v", e)
+			}
+		})
+	}
+	run("not changed", func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+		edit(t, m, ino, ver, was)
+		m.flush()
+		in(t, b, "Xersion 1")
+		m.noEvents()
+	})
+	run("nothing read", func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+		o.edit(o.at("f"), "VERSION 2")
+		check(t, m.log.CatchUp(bg))
+		edit(t, m, ino, 0, metalog.Content{})
+		m.flush()
+		in(t, b, "XERSION 2")
+		m.noEvents()
+	})
+	run("newer than the State", func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+		o.edit(o.at("f"), "VERSION 2")
+		n := o.at("f")
+		edit(t, m, ino, n.Ver, metalog.NewContent(metalog.InlineChunk([]byte("VERSION 2"))))
+		m.flush()
+		in(t, b, "XERSION 2")
+		m.noEvents()
+	})
+	run("open here", func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+		o.edit(o.at("f"), "VERSION 2")
+		check(t, m.log.CatchUp(bg))
+		f := m.open(root, "f")
+		edit(t, m, ino, ver, was)
+		if s := m.readFile(f); string(s) != "XERSION 2" {
+			t.Errorf("%q", s)
+		}
+		check(t, f.Close())
+	})
+	run("only its mode was changed here", func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+		o.edit(o.at("f"), "VERSION 2")
+		check(t, m.log.CatchUp(bg))
+		b.down.Store(true)
+		mode := uint32(0o600)
+		check(t, m.in.SetAttr(bg, ino, &mode, nil))
+		edit(t, m, ino, ver, was)
+		m.crash()
+		b.down.Store(false)
+		check(t, m.start(&gate{}))
+		m.flush()
+		in(t, b, "VERSION 2", "Xersion 1")
+	})
+	run("gone", func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+		n := o.at("f")
+		o.do(&metalog.Remove{Ino: ino, Seen: n.Ver})
+		o.do(&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: root, Name: "f", Type: metalog.TypeFile, Ver: 5}})
+		check(t, m.log.CatchUp(bg))
+		_, err := m.in.OpenBase(bg, ino, ver, was)
+		wantErr(t, err, ErrNotExist)
+	})
+	run("no content", func(t *testing.T, b *netStore, m *machine, o *other, ino, ver uint64, was metalog.Content) {
+		_, err := m.in.OpenBase(bg, ino, ver, metalog.Content{Size: was.Size})
+		wantErr(t, err, ErrInvalid)
+	})
+
+	// The old content is in a pack that is deleted before it is needed.
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		ino := m.save(root, "f", noise(1, 3<<20))
+		m.flush()
+		ver, was := m.content(ino)
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		o.edit(o.at("f"), "VERSION 2")
+		packs := map[pack.ID]bool{}
+		for _, c := range was.Chunks {
+			ref, _ := c.Ref()
+			packs[ref.Pack] = true
+		}
+		for id := range packs {
+			o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+			o.do(&metalog.SetPackState{Pack: id, State: metalog.PackDeleted})
+			check(t, b.Backend.Delete(bg, pack.Key(space, id)))
+		}
+		check(t, m.log.CatchUp(bg))
+		f, err := m.in.OpenBase(bg, ino, ver, was)
+		check(t, err)
+		m.write(f, 5, []byte("a part"))
+		check(t, f.Close())
+		time.Sleep(time.Minute)
+		if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Parked || e[0].Op != "write" || !errors.Is(e[0].Err, errDamaged) {
+			t.Errorf("%+v", e)
+		}
+		n := m.reader.bytes.Load()
+		if err := m.in.Flush(bg); err == nil {
+			t.Error("Flush says that all is uploaded")
+		}
+		m.save(root, "other", []byte("x"))
+		time.Sleep(time.Hour)
+		m.noEvents()
+		if m.reader.bytes.Load() != n || m.in.Stats().Pending != 1 {
+			t.Errorf("%+v", m.in.Stats())
+		}
+	})
+}
