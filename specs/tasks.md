@@ -831,7 +831,8 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   renames onto a file that has just arrived. Rare, decide later.
 - [x] T6-D41 Go 1.27 (`go 1.27.0`, `toolchain go1.27.5`). **Done 2026-12-26.** No change of the code. The
   tests found three that depended on timing or order, all with Go 1.26 too: `TestDiskFaultsPassThrough`
-  and `TestReadReleased` are repaired; `twoFolders` (`TestFoldAsSent`) follows on t6-fold.
+  and `TestReadReleased` are repaired; `twoFolders` (`TestFoldAsSent`)
+  as well (0daa698).
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
