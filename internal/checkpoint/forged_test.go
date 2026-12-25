@@ -94,6 +94,16 @@ func (f *forger) record(v metalog.View) metalog.Record {
 	case k < 9:
 		x := metalog.Inode{Ino: f.next, Parent: f.dir(v), Name: f.name(), Type: metalog.TypeDir, Mode: mode, Mtime: mtime}
 		f.next = metalog.NewIno()
+		switch r.IntN(12) {
+		case 0: // one that was used before, and mostly is not any more
+			for range 20 {
+				if x.Ino = f.inos[r.IntN(len(f.inos))]; f.odd() || must[*metalog.Inode](f.t)(v.Inode(x.Ino)) == nil {
+					break
+				}
+			}
+		case 1:
+			x.Ino = ino
+		}
 		switch r.IntN(5) {
 		case 0, 1:
 			x.Type, x.Ver, x.Content = metalog.TypeFile, metalog.NewVersion(), f.content(v)
@@ -106,7 +116,9 @@ func (f *forger) record(v metalog.View) metalog.Record {
 		case 2:
 			x.Type, x.Target = metalog.TypeSymlink, "t"
 		}
-		f.inos = append(f.inos, x.Ino)
+		if !slices.Contains(f.inos, x.Ino) {
+			f.inos = append(f.inos, x.Ino)
+		}
 		return &metalog.CreateRecord{Inode: x}
 	case k < 12 && (isFile || f.odd()):
 		return &metalog.WriteRecord{Ino: ino, At: at, Base: ver, Ver: metalog.NewVersion(), Mtime: mtime, Content: f.content(v)}
@@ -206,7 +218,7 @@ func segmentSeq(t testing.TB, m *metalog.MemState) (seq uint64) {
 func TestForgedSegments(t *testing.T) {
 	tiny(t)
 	defer func(n int64) { lookAhead, directFactor = true, n }(directFactor)
-	var good, bad, stored, second int
+	var good, bad, stored, second, twice int
 	for seed := range uint64(*worlds * size(16, 4)) {
 		lookAhead = seed%2 == 0
 		if directBytes, directFactor = 1500, 8; seed%4 < 2 { // all changes go to the second run at first
@@ -225,6 +237,7 @@ func TestForgedSegments(t *testing.T) {
 		var err error
 		wr.f, err = newFold(ctx, c, nil, logID)
 		check(t, err)
+		var since []*metalog.Segment // the good ones after the checkpoint
 		for round := range 120 {
 			var batch []*metalog.Segment
 			var want error
@@ -243,7 +256,25 @@ func TestForgedSegments(t *testing.T) {
 				good++
 				m = next
 			}
+			before := len(since)
+			since = append(since, batch...)
+			if want != nil {
+				since = since[:len(since)-1]
+			}
 			err := wr.f.batch(ctx, batch)
+			if err == nil && (want != nil || f.r.IntN(4) == 0) {
+				err = wr.f.prove(ctx)
+			}
+			if err != nil && (want == nil || wr.f.pos.Seq+1 != segmentSeq(t, m)) {
+				// A number was taken for new and is not. This may also show at an earlier
+				// segment. The fold is lost, as is the whole checkpoint in Write.
+				twice++
+				var ferr error
+				wr.f, ferr = newFold(ctx, c, wr.base, logID)
+				check(t, ferr)
+				check(t, wr.f.batch(ctx, since[:before]))
+				check(t, wr.f.batch(ctx, since[before:]))
+			}
 			if (err == nil) != (want == nil) || err != nil && errors.Is(want, metalog.ErrDiverged) != errors.Is(err, metalog.ErrDiverged) {
 				t.Fatalf("seed %d round %d: got %v, a full state says %v", seed, round, err, want)
 			}
@@ -267,9 +298,13 @@ func TestForgedSegments(t *testing.T) {
 					second++
 				}
 			}
+			since = nil
 			wr.f, err = newFold(ctx, c, wr.base, logID)
 			check(t, err)
 		}
 	}
-	t.Logf("%d good segments, %d bad ones, %d checkpoints, %d second runs", good, bad, stored, second)
+	t.Logf("%d good segments, %d bad ones, %d of them because a number is in use, %d checkpoints, %d second runs", good, bad, twice, stored, second)
+	if twice == 0 {
+		t.Error("no number was used twice")
+	}
 }

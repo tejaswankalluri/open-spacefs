@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -38,8 +39,11 @@ type fold struct {
 	// hints say where the pages have an inode. A wrong one costs a look at the
 	// index.
 	hints map[uint64]metalog.Place
-	// made are numbers that the segments at hand create.
-	made map[uint64]bool
+	// made are numbers whose first appearance in the segments at hand is that they
+	// are created. They are taken for new. unproved are those that were created, until
+	// prove has looked at the index.
+	made     map[uint64]bool
+	unproved []uint64
 
 	// Of one attempt:
 	missing map[*leaf]bool
@@ -106,6 +110,7 @@ func (f *fold) clear() {
 	f.nodes, f.names, f.counts, f.fresh = map[uint64]*node{}, map[metalog.Place]uint64{}, map[uint64]int64{}, map[uint64]bool{}
 	f.leaves, f.hints, f.made = map[*leaf][]row{}, map[uint64]metalog.Place{}, map[uint64]bool{}
 	f.missing, f.owned = map[*leaf]bool{}, map[any]bool{}
+	f.unproved = nil
 }
 
 // put sets m[k] in a way that can be undone.
@@ -131,10 +136,12 @@ func remove[K comparable, V any](f *fold, m map[K]V, k K) {
 // batch applies segments that follow each other.
 func (f *fold) batch(ctx context.Context, segs []*metalog.Segment) error {
 	clear(f.made)
+	named := map[uint64]bool{}
 	for _, s := range segs {
 		for i := range s.Txns {
 			for _, r := range s.Txns[i].Records {
 				f.hint(r)
+				f.note(r, named)
 			}
 		}
 	}
@@ -215,8 +222,6 @@ func (f *fold) hint(r metalog.Record) {
 		}
 	}
 	switch r := r.(type) {
-	case *metalog.CreateRecord:
-		f.made[r.Inode.Ino] = true
 	case *metalog.WriteRecord:
 		at(r.Ino, r.At)
 	case *metalog.AttrRecord:
@@ -231,6 +236,59 @@ func (f *fold) hint(r metalog.Record) {
 	case *metalog.RelocateRecord:
 		at(r.Ino, r.At)
 	}
+}
+
+// note finds out which numbers the segments at hand create. Those that a record
+// before that names in another way are not among them: if one is removed and then
+// used again, as is allowed, or named too early, only the pages can tell. named has
+// all that were named so far.
+func (f *fold) note(r metalog.Record, named map[uint64]bool) {
+	name := func(inos ...uint64) {
+		for _, ino := range inos {
+			named[ino] = true
+		}
+	}
+	switch r := r.(type) {
+	case *metalog.CreateRecord:
+		name(r.Inode.Parent)
+		if ino := r.Inode.Ino; !named[ino] && f.nodes[ino] == nil {
+			f.made[ino] = true
+		}
+		name(r.Inode.Ino)
+	case *metalog.WriteRecord:
+		name(r.Ino)
+	case *metalog.AttrRecord:
+		name(r.Ino)
+	case *metalog.RenameRecord:
+		name(r.Ino, r.Replaced, r.Parent)
+	case *metalog.RemoveRecord:
+		name(r.Ino)
+	case *metalog.RelocateRecord:
+		name(r.Ino)
+	case *metalog.AliasRecord:
+		name(r.Ino, r.To)
+	}
+}
+
+// prove looks up the numbers that were taken for new. If the pages have one, the
+// log uses it for two inodes, and a full state has long refused that. Numbers are
+// random, so each may cost a page. Therefore this is done once for all that are
+// going to be flushed together.
+func (f *fold) prove(ctx context.Context) error {
+	keys := make([]string, len(f.unproved))
+	for i, ino := range f.unproved {
+		keys[i] = inoKey(ino)
+	}
+	slices.Sort(keys)
+	found, err := f.c.first(ctx, f.tables[tInos], keys)
+	if err != nil {
+		return err
+	}
+	if found != "" {
+		return fmt.Errorf("%w: create: inode %d exists", metalog.ErrDiverged, binary.BigEndian.Uint64([]byte(found)))
+	}
+	f.unproved = nil
+	return nil
 }
 
 // lookAhead can be switched off by tests, so that all is found out by missing it.
@@ -369,10 +427,7 @@ func (f *fold) SetPosition(p metalog.Position) error {
 
 func (f *fold) Inode(ino uint64) (*metalog.Inode, error) {
 	if f.made[ino] && f.nodes[ino] == nil {
-		// Numbers are random. To look each new one up would read most of the index.
-		// If one is there already, the number of rows will not fit once the index is
-		// merged; until then a full nsdb has long refused the segment.
-		return nil, errAsk(ino)
+		return nil, nil // see prove
 	}
 	n, err := f.node(ino)
 	if err != nil || n == nil || n.now == nil {
@@ -470,20 +525,13 @@ func (f *fold) ChildCount(ino uint64) (int64, error) {
 	return n + int64(len(overlay(runs[runBase], runs[runChanges], false))), nil
 }
 
-// exists refuses a number that the segments at hand create, but not before now.
-// ApplySegment takes it for one that is not loaded and leaves the check out.
-func (f *fold) exists(dir uint64) error {
-	if n := f.nodes[dir]; f.made[dir] && (n == nil || n.now == nil) {
-		return fmt.Errorf("%w: inode %d does not exist yet", metalog.ErrDiverged, dir)
-	}
-	return nil
-}
-
 func (f *fold) PutInode(n *metalog.Inode) error {
-	if err := f.exists(n.Parent); err != nil {
-		return err
-	}
 	old := f.nodes[n.Ino]
+	if old == nil { // so Inode has answered from made
+		had := len(f.unproved)
+		f.undo = append(f.undo, func() { f.unproved = f.unproved[:had] })
+		f.unproved = append(f.unproved, n.Ino)
+	}
 	e := &entry{Inode: *n}
 	e.Content = metalog.Content{Size: n.Content.Size}
 	x := &node{now: e}
@@ -504,7 +552,9 @@ func (f *fold) PutInode(n *metalog.Inode) error {
 		if old != nil && old.now != nil {
 			f.unlink(old.now)
 		} else if n.Type == metalog.TypeDir {
+			// The number may have been that of a folder, which was empty in the end.
 			put(f, f.fresh, n.Ino, true)
+			put(f, f.counts, n.Ino, 0)
 		}
 		put(f, f.names, e.place(), n.Ino)
 		put(f, f.counts, n.Parent, f.counts[n.Parent]+1)
@@ -573,7 +623,7 @@ func (f *fold) MoveContent(ino uint64, c metalog.Content) error {
 // Patch is only called for an inode that Inode did not find for lack of a page.
 // The attempt is going to be repeated.
 func (f *fold) Patch(ino uint64, c *metalog.Change) error {
-	return f.exists(ino)
+	return nil
 }
 
 func (f *fold) CopyOf(origin, ver uint64) (uint64, error) {
@@ -582,9 +632,6 @@ func (f *fold) CopyOf(origin, ver uint64) (uint64, error) {
 func (f *fold) Alias(ino uint64) (uint64, error) { return f.g.aliases[ino], nil }
 
 func (f *fold) PutAlias(ino, to uint64) error {
-	if err := f.exists(to); err != nil {
-		return err
-	}
 	put(f, f.g.aliases, ino, to)
 	return nil
 }
@@ -704,6 +751,9 @@ func (s changeSet) sorted() []row {
 // flush brings the inodes that changed into the pages. The fold can go on after
 // that.
 func (f *fold) flush(ctx context.Context) error {
+	if err := f.prove(ctx); err != nil {
+		return err
+	}
 	// A long content is stored beside the others of its folder, so if the file moves
 	// it has to be read.
 	for {
