@@ -616,6 +616,10 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   setgid; one slow read can delay all notifications; `trydrive` leaves a dead mount when its
   terminal is closed. Not tested yet: other users, retries of the notifier, memory with many
   open files, 100,000 files after a restart.
+  From the last review: the sentence on `syncfs` in the package doc (it starts sending mapped
+  changes, but returns before they have arrived); TestAppendStaleEnd fails now and then on a
+  busy machine; TestLateAnswer and TestLateListing should skip on kernels whose listings carry
+  no attributes (6.8), before CI runs them.
 - [ ] T6-D22 Today's version: if the answer of the bucket to a rename or truncate is lost, the
   program hears of a failure although the bucket has changed, and the drive then shows
   something else than the bucket (`internal/vfs/writes`). Look again before giving up. v3 does
