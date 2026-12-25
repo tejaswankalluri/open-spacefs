@@ -967,7 +967,7 @@ func (m *machine) sweep() *Plan {
 		m.load()
 	case b.told > 0:
 		w.n.noPlan++
-	case b.do == nil && (errors.Is(err, metalog.ErrRootChanged) || errors.Is(err, metalog.ErrClock)): // days have passed between two lines
+	case b.do == nil && errors.Is(err, metalog.ErrRootChanged):
 		w.n.changed++
 	case log.behind && errors.Is(err, ErrBehind):
 		w.n.behind++
