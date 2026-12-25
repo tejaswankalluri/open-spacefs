@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -87,9 +88,34 @@ func OtherVersion(drive string) *Error {
 func NoDrive(drive, bucket string) *Error {
 	return &Error{Message{
 		Code: "no-drive",
-		Text: fmt.Sprintf("There is no drive with the name %q in the bucket %q, so nothing was mounted.", drive, bucket),
+		Text: fmt.Sprintf("There is no drive with the name %q in the bucket %q.", drive, bucket),
 		Next: fmt.Sprintf("To make it, run: ospacefs create %s. To see which names there are: ospacefs spaces list", drive),
 	}}
+}
+
+// StillChanging is for a look at a drive that gets new lists of files again and again.
+func StillChanging(drive string) *Error {
+	return &Error{Message{
+		Code: "still-changing",
+		Text: fmt.Sprintf("%q is changing too fast to be looked at. Nothing was done.", drive),
+		Next: "Try again in a few minutes.",
+	}}
+}
+
+// DataMissing is Explain for lost data, with the names of the files.
+func DataMissing(e *collector.DamageError, a About) Message {
+	const most = 10
+	m := Explain(e, a)
+	for i, path := range e.Files {
+		if i == most {
+			break
+		}
+		m.Text += fmt.Sprintf("\n  %q", path)
+	}
+	if more := len(e.Files) - most + e.More; more > 0 && len(e.Files) >= most {
+		m.Text += fmt.Sprintf("\n  and %d more", more)
+	}
+	return m
 }
 
 // NotConfigured is for all that needs the bucket when the settings do not name it, or no key.
