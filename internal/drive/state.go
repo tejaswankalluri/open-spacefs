@@ -221,6 +221,7 @@ type submitter interface {
 	Submit(metalog.Request) *metalog.Ticket
 	Settled(stream metalog.ID, n uint64)
 	CatchUp(ctx context.Context) error
+	NewIno() uint64
 }
 
 func newOwnLog(d *Drive) *ownLog {
@@ -252,6 +253,17 @@ func (o *ownLog) Submit(r metalog.Request) *metalog.Ticket {
 	o.d.streams[r.ID.Stream] = true
 	o.d.mu.Unlock()
 	return o.log.Submit(r)
+}
+
+// NewIno gives a number for something new. Without a log nobody can say whether it is
+// free. If it is not, the log refuses the creation, and ingest takes another one.
+func (o *ownLog) NewIno() uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.log == nil {
+		return metalog.NewIno()
+	}
+	return o.log.NewIno()
 }
 
 func (o *ownLog) Settled(stream metalog.ID, n uint64) {

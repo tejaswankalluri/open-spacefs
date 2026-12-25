@@ -765,6 +765,17 @@ A new version number. Readers of v1 refuse it cleanly as unsupported.
 13. **Waits before something is deleted** (truncation, removing a drive) are constants of
     2 hours. They are at least twice the longest time that any build in use trusts a ROOT,
     and do not shrink with the interval.
+14. **No inode number is published unjudged** (added with T6-D20). A segment that creates an
+    inode that exists stops every complete state for good. So before a writer publishes a
+    Create, it must know that the number is free. If its state is partly loaded and doesn't know
+    the number, it looks it up in the checkpoint. The one exception is a number that the same
+    open Log has made itself and that no segment has used since: it was random, and the Log has
+    seen every segment from then on. The exception ends when a segment uses the number, when the
+    state jumps to a checkpoint, and when the Log is closed. This covers copied and restored
+    state folders. The number of a removed inode is free again for all states alike. The number
+    of a merged or replaced folder is not. The format is unchanged, and readers still never skip
+    a segment that doesn't fit. Builds from before this rule can publish a taken number, so none
+    of them may write to a v3 drive that holds real data.
 
 ### Consequences
 
@@ -778,6 +789,9 @@ A new version number. Readers of v1 refuse it cleanly as unsupported.
   the local state before blaming the log and check it before writing a checkpoint
   (T6-11), and a repair command (T6-D7)
 − Log deletion needs the server's time from the store API first (T6-D8)
+− After a restart, new files that were still waiting cost reads of the checkpoint: for 1,000
+  files, 54 on a drive of 200,000 files and 363 (44 MB) with a million (simulated). New files
+  otherwise cost none.
 
 ## ADR-024: Checkpoint format v1 and its rules for deletion
 

@@ -314,7 +314,9 @@ func killed(t *testing.T, d *DB, m *maker, flatMax int) {
 		t.Errorf("the WAL has %d bytes, of which %d frames are marked: nothing was measured", size, mark.frames)
 	}
 	start := time.Now()
-	must[bool](t)(checkWAL(filepath.Join(dir, "live")))
+	if _, _, err := checkWAL(filepath.Join(dir, "live")); err != nil {
+		t.Fatal(err)
+	}
 	own := time.Since(start)
 	start = time.Now()
 	x := openDB(t, dir)

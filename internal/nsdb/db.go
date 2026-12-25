@@ -71,7 +71,7 @@ var (
 // implements metalog.State.
 type DB struct {
 	dir   string
-	lock  *os.File
+	lock  io.Closer
 	aside *Aside
 	// suspect is the segment that a condemned database failed on, for the new one.
 	suspect metalog.Position
@@ -95,6 +95,7 @@ type DB struct {
 	awaited  atomic.Int32  // how many callers want one
 	// Open all the time, so that neither can fail for want of a file handle.
 	markFile, walFile *os.File
+	pages             *pageList
 
 	due atomic.Bool // a Check is, as the database was not closed; see closedMark
 
@@ -149,6 +150,7 @@ func Open(dir string) (*DB, error) {
 		}
 	}
 	if err != nil {
+		followPages(d.path(), nil)
 		d.lock.Close()
 		return nil, err
 	}
@@ -184,11 +186,21 @@ func (d *DB) openLive() (c *conn, err error) {
 	if err := checkHeader(d.path()); err != nil {
 		return nil, err
 	}
-	clean, err := checkWAL(d.live())
+	m, closed, err := checkWAL(d.live())
 	if err != nil {
 		return nil, err
 	}
-	d.due.Store(!clean) // before anything can write another mark
+	d.pages = &pageList{}
+	due, listed, list := m.closed()
+	if closed && listed {
+		if l, ok := loadPages(d.live(), list); ok {
+			d.pages = l
+		} else {
+			due = true
+		}
+	}
+	d.due.Store(due || !closed) // before anything can write another mark
+	followPages(d.path(), d.pages)
 	if d.markFile, err = os.OpenFile(filepath.Join(d.live(), markFile), os.O_WRONLY, 0); err != nil {
 		return nil, fmt.Errorf("nsdb: %w", err)
 	}

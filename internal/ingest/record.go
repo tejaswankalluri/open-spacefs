@@ -111,11 +111,13 @@ type doneRec struct {
 	live []uint64 // ascending
 	// late are changes that were set aside once, ascending. See replayer.op.
 	late []uint64
-	// moved are inodes that others know under another number, see setIno.
+	// moved are numbers in records that lead to another one now, see setIno.
 	moved []movedIno
 }
 
-type movedIno struct{ from, to uint64 }
+// movedIno says that from in a record before that with the number before means to. A
+// later one means what others have under from. 0 is the record that this is in.
+type movedIno struct{ from, to, before uint64 }
 
 type writer struct{ b []byte }
 
@@ -567,6 +569,7 @@ func (d *doneRec) encode() []byte {
 	for _, m := range d.moved {
 		w.num(m.from)
 		w.num(m.to)
+		w.num(m.before)
 	}
 	return w.b
 }
@@ -576,7 +579,7 @@ func decodeDone(b []byte) (d doneRec, err error) {
 	d.wal, d.credit, d.sent = r.id(), r.time(), r.num()
 	d.live, d.late = r.seqs(), r.seqs()
 	for range r.count() {
-		d.moved = append(d.moved, movedIno{r.num(), r.num()})
+		d.moved = append(d.moved, movedIno{r.num(), r.num(), r.num()})
 	}
 	return d, r.end("done")
 }

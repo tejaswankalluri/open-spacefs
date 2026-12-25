@@ -41,6 +41,7 @@ func (g *Ingest) settle() bool {
 	var events []Event
 	var refs []pack.Ref
 	g.mu.Lock()
+	g.repeated = nil
 	for _, o := range dead {
 		g.data.kill(o)
 	}
@@ -59,6 +60,14 @@ func (g *Ingest) settle() bool {
 		events = append(events, g.outcome(t)...)
 		g.finish(t.seq)
 	}
+	if slices.ContainsFunc(g.open, func(t *txn) bool { return t.id.Stream == g.stream && errors.Is(t.err, metalog.ErrTxnSettled) }) {
+		// The folder with the WAL was copied while this process ran, and the copy is in
+		// use: it has ended the stream, as it takes it for that of its own past. Go on
+		// in a new one, which the copy does not know.
+		g.cfg.Logger.Warn("ingest: a copy of this write log is in use elsewhere")
+		g.old = append(g.old, oldStream{id: g.stream, seq: g.streamSeq})
+		g.stream = metalog.ID{}
+	}
 	g.open = nil
 	for n := range touched {
 		n.refresh()
@@ -68,6 +77,7 @@ func (g *Ingest) settle() bool {
 		g.forget(n)
 	}
 	stream, next := g.stream, g.nextN
+	g.stepped()
 	g.mu.Unlock()
 
 	for _, e := range events {
@@ -76,6 +86,7 @@ func (g *Ingest) settle() bool {
 	if !g.store() {
 		return false
 	}
+	g.tellNumbers()
 
 	// Only now that all outcomes are stored may the log forget them.
 	for _, o := range g.oldStreams() {
@@ -135,8 +146,36 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 	old := g.old // only changed under doneMu, which is held
 	g.mu.Unlock()
 	ended := make([]bool, len(old))
+	loader, _ := g.cfg.State.(metalog.Loader) // if it holds only a part
+	var need []*metalog.NotLoadedError
+	for range 4 { // the inode, its alias or copy, and that one
+		need = nil
+		if dead, err = g.examineIn(old, ended, &need); err != nil || len(need) == 0 || loader == nil {
+			break
+		}
+		if err := loader.Load(g.ctx, need); err != nil && !g.isDamaged(err) {
+			return nil, fmt.Errorf("look up what became of older changes: %w", err)
+		} else if err != nil {
+			// That must not stop everything: what is not found is sent again, at worst as
+			// a second copy.
+			g.cfg.Logger.Warn("ingest: cannot look up what became of older changes", "inodes", len(need), "err", err)
+			break
+		}
+	}
+	if err == nil {
+		g.mu.Lock()
+		for i := range old {
+			old[i].ended = ended[i]
+		}
+		g.mu.Unlock()
+	}
+	return dead, err
+}
+
+// examineIn does the work of examine in one View. need gets what the State would
+// have to load to be sure.
+func (g *Ingest) examineIn(old []oldStream, ended []bool, need *[]*metalog.NotLoadedError) (dead []*outPack, err error) {
 	err = g.cfg.State.View(g.ctx, func(v metalog.View) error {
-		dead = nil
 		seen := map[*outPack]bool{}
 		for at, t := range g.open {
 			t.effects = t.res.Effects
@@ -144,7 +183,7 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 				t.effects = make([]metalog.Effect, len(t.ops))
 				t.shows = make([]bool, len(t.ops))
 				for i, op := range t.ops {
-					if t.effects[i], t.shows[i], err = whereIs(v, op, renamedAfter(g.open, at, i)); err != nil {
+					if t.effects[i], t.shows[i], err = whereIs(v, op, renamedAfter(g.open, at, i), need); err != nil {
 						return err
 					}
 				}
@@ -180,13 +219,6 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 		}
 		return nil
 	})
-	if err == nil {
-		g.mu.Lock()
-		for i := range old {
-			old[i].ended = ended[i]
-		}
-		g.mu.Unlock()
-	}
 	return dead, err
 }
 
@@ -212,12 +244,14 @@ func renamedAfter(group []*txn, txn, op int) bool {
 
 // whereIs finds out what became of op, which may have landed long ago. shows says
 // that the State has its result. If not, it never landed, or someone has changed
-// it since. If renamed is set, we did.
-func whereIs(v metalog.View, op metalog.Op, renamed bool) (e metalog.Effect, shows bool, err error) {
+// it since. If renamed is set, we did. An inode that is not loaded counts as gone
+// and is added to need.
+func whereIs(v metalog.View, op metalog.Op, renamed bool, need *[]*metalog.NotLoadedError) (e metalog.Effect, shows bool, err error) {
 	inode := func(ino uint64) (*metalog.Inode, error) {
 		n, err := v.Inode(ino)
-		if errors.Is(err, metalog.ErrNotLoaded) {
-			err = nil
+		var m *metalog.NotLoadedError
+		if errors.As(err, &m) {
+			*need, err = append(*need, m), nil
 		}
 		return n, err
 	}
@@ -295,8 +329,11 @@ func whereIs(v metalog.View, op metalog.Op, renamed bool) (e metalog.Effect, sho
 func (g *Ingest) outcome(t *txn) (events []Event) {
 	again := func(s *step) {
 		s.state = stepPending
-		if s.kind == stepCreate {
+		if s.kind == stepCreate && s.node.spent {
 			g.renumber(s.node)
+		}
+		if s.tries = min(s.tries+1, 100); s.tries >= 3 {
+			g.repeated = fmt.Errorf("ingest: %v of %q was sent %d times: %w", s.kind, s.node.view.name, s.tries, t.err)
 		}
 	}
 	if t.err == nil || errors.Is(t.err, metalog.ErrTxnSettled) {
@@ -328,7 +365,12 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 			again(s)
 			g.rebuild(s)
 		}
-	case errors.Is(t.err, metalog.ErrInodeExists),
+	case errors.Is(t.err, metalog.ErrInodeExists):
+		events = append(events, g.noteTaken(s))
+		for _, s := range t.steps {
+			again(s)
+		}
+	case s.kind != stepCreate && s.w == nil && s.node.created(), // the creation was refused, this was for theirs
 		errors.Is(t.err, metalog.ErrChanged) && s.w == nil && g.decideAgain(t):
 		for _, s := range t.steps {
 			again(s)
@@ -347,6 +389,7 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 		events = append(events, g.event(Parked, s, t.err))
 	default:
 		events = append(events, g.event(Refused, s, t.err))
+		g.refused(s, t.err)
 		if s.kind == stepRemove {
 			g.unhold(s.node, s, false)
 		} else if s.other != nil {
@@ -357,10 +400,22 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 	return events
 }
 
+// noteTaken gives what s creates another number, as somebody else has used the one it
+// has, such as a copy of this folder. Theirs can be elsewhere by now, so that nobody
+// would hear of a second one without the event.
+func (g *Ingest) noteTaken(s *step) Event {
+	e := g.event(Conflict, s, nil)
+	g.taken[s.node.base.logIno] = true
+	g.renumber(s.node)
+	e.NewIno = s.node.base.logIno
+	return e
+}
+
 // landed applies s to the base of its file and returns an event if it went
 // elsewhere than it was meant to. e is zero if that is not known.
 func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 	n := s.node
+	known := g.callerIno(n.base.logIno)
 	n.solo = false
 	// Attributes follow the content, whose event says where that is.
 	if e.Diverted && s.kind != stepAttr && (s.kind != stepWrite || !isCreate(op)) {
@@ -384,7 +439,7 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 	case *metalog.Write:
 		n.base.content, n.base.hasContent = o.Content, true
 		n.base.ver, n.base.inLog = o.Ver, e.Ino != 0
-		n.dead = false
+		n.dead, n.hidden = false, false
 		if !n.created() {
 			if e.Ino != 0 {
 				g.setIno(n, e.Ino, false)
@@ -416,14 +471,33 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		n.base.parent, n.base.name = e.Parent, e.Name
 	}
 	if ev != nil {
-		ev.NewIno, ev.Parent, ev.Name = g.callerIno(e.Ino), g.callerIno(e.Parent), e.Name
+		ev.NewIno, ev.Parent, ev.Name = e.Ino, g.callerIno(e.Parent), e.Name
 	}
 	g.finish(s.seqs...)
 	for _, p := range s.places() {
 		g.took(s, p)
 	}
 	g.settled(s)
+	l := Landing{Result: Landed, Op: s.kind.String(), Ino: known, Now: e.Ino, Parent: g.callerIno(n.base.parent), Name: n.base.name}
+	if e.Diverted {
+		l.Result = Diverted
+	}
+	switch o := op.(type) {
+	case *metalog.Create:
+		if n.base.typ == metalog.TypeFile {
+			l.Ver, l.Content = o.Inode.Ver, o.Inode.Content
+		}
+	case *metalog.Write:
+		l.Ver, l.Content = o.Ver, o.Content
+	}
+	g.cfg.OnLanded(l)
 	return ev
+}
+
+// refused tells the caller that s is given up.
+func (g *Ingest) refused(s *step, err error) {
+	ino := g.callerIno(s.node.base.logIno)
+	g.cfg.OnLanded(Landing{Result: RefusedChange, Op: s.kind.String(), Ino: ino, Now: ino, Parent: g.callerIno(s.node.base.parent), Name: s.node.base.name, Err: err})
 }
 
 func isCreate(op metalog.Op) bool { _, ok := op.(*metalog.Create); return ok }
@@ -473,10 +547,11 @@ func (g *Ingest) saveDone() error {
 		if err == nil {
 			var loc wal.Location
 			if loc, err = g.append(recHeader(recNext, n.base.id, 0), b); err == nil {
-				n.staged = loc.Seq
+				n.staged, n.stagedFull = loc.Seq, n.base.hasContent
 			}
 		}
 		if err != nil {
+			g.stepped()
 			g.mu.Unlock()
 			return err
 		}
@@ -495,8 +570,8 @@ func (g *Ingest) saveDone() error {
 		gone[seq] = struct{}{}
 	}
 	d := doneRec{wal: g.cfg.WAL.ID(), credit: g.credit.state(), sent: g.sent}
-	for from, to := range g.moved {
-		d.moved = append(d.moved, movedIno{from, to})
+	for _, x := range g.inside {
+		d.moved = append(d.moved, x)
 	}
 	d.live = slices.DeleteFunc(slices.Clone(g.live), func(seq uint64) bool { _, ok := gone[seq]; return ok })
 	for _, seq := range slices.Sorted(maps.Keys(g.late)) {
@@ -506,16 +581,24 @@ func (g *Ingest) saveDone() error {
 	}
 	loc, err := g.append(wal.Header{Type: recDone}, d.encode())
 	if err != nil {
+		g.stepped()
 		g.mu.Unlock()
 		return err
 	}
 	g.live = append(d.live, loc.Seq)
 	g.lastDone = loc.Seq
+	for from, x := range g.inside {
+		if x.before == 0 {
+			x.before = loc.Seq
+			g.inside[from] = x
+		}
+	}
 	for n := range g.rebased {
-		n.intro, n.staged, n.full = n.staged, 0, n.base.hasContent
+		n.intro, n.staged, n.full = n.staged, 0, n.stagedFull
 	}
 	clear(g.rebased)
 	g.finished = finished
+	g.stepped()
 	g.mu.Unlock()
 
 	// The caller of a failed sync tries again with a new record, or never, if the

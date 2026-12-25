@@ -41,6 +41,7 @@ type step struct {
 	other *node // the inode a rename replaces; the step is in its chain too
 	seqs  []uint64
 	state stepState
+	tries uint8 // so many times it was sent and did not land
 	// deps are the changes that have to be in the log before this one, and some
 	// that are settled. next is the opposite: steps that may have this one in deps.
 	deps, next []*step
@@ -92,6 +93,24 @@ type dirUse struct {
 }
 
 // node is an inode with pending changes or open files.
+//
+// The rule for the records of its base. A node that has pending changes and was not
+// created here has a record that says what they build on:
+//
+//   - intro is the newest record that counts, the one a restart now would find. full
+//     is set if that very record has the content. Nothing is derived from base for
+//     either, as the content can become known later (openFile).
+//   - With a pending write, intro has the content.
+//     A folder that is found in the log by replayer.op has its creation there.
+//   - If base is newer than intro, n is in g.rebased. The next done record then puts a
+//     new record of type 11 in the place of intro. That record is written before the
+//     done record, and is staged until the done record is there. If base changes
+//     meanwhile, or intro, the staged one is dropped, and a new one is written.
+//   - A record of type 2 says that all writes before it have landed and are in it. If
+//     there are older ones that are not, n is in g.rebased, or its creation has no
+//     done record.
+//
+// checkBases in the tests looks at all this after every step.
 type node struct {
 	base info // with all settled changes
 	view info // with the pending ones on top; no content
@@ -104,6 +123,8 @@ type node struct {
 	intro uint64
 	// full says that the record has the content too.
 	full bool
+	// stagedFull says so of staged.
+	stagedFull bool
 	// staged is the seq of a record with a newer base. It takes the place of intro
 	// with the next done record.
 	staged uint64
@@ -112,6 +133,14 @@ type node struct {
 	solo bool
 	// spent is set once base.logIno was used to create n, see createIno.
 	spent bool
+	// unsure is set if the metadata log would have to look logIno up, see checkNumbers.
+	unsure bool
+	// foreign is set if logIno is of an earlier process and n is not in the log yet.
+	// Then somebody else can have the number, such as a copy of the WAL.
+	foreign bool
+	// hidden is set if the user sees a newer node of the same file, without the
+	// content that is pending here. So it must go beside the file.
+	hidden bool
 }
 
 func (n *node) last() *step {
@@ -286,7 +315,7 @@ func (g *Ingest) applyCreate(r *createRec, seq uint64) *node {
 	n := &node{}
 	n.base = info{
 		id: r.id, typ: r.typ, parent: r.parent, name: r.name, parentName: r.parentName,
-		mode: r.mode, mtime: r.mtime, logIno: g.logIno(r.id), hasContent: r.typ == metalog.TypeFile,
+		mode: r.mode, mtime: r.mtime, logIno: g.logIno(g.numberIn(r.id, seq)), hasContent: r.typ == metalog.TypeFile,
 	}
 	n.view = n.base
 	s := &step{kind: stepCreate, node: n, seqs: []uint64{seq}, parent: r.parent, name: r.name, parentName: r.parentName, target: r.target}
@@ -664,8 +693,8 @@ func (g *Ingest) remember(n *node) {
 }
 
 // setIno notes that the log has n under the number to. If same is set it is the
-// same inode for the caller, who goes on using the old number: it had to be
-// created again, or it is a folder that was merged with another. Otherwise it is a
+// same inode for the caller, who can use the old number until tellNumbers: it had to
+// be created again, or it is a folder that was merged with another. Otherwise it is a
 // conflict copy, and the old number belongs to the file of someone else.
 func (g *Ingest) setIno(n *node, to uint64, same bool) {
 	from := n.base.logIno
@@ -681,16 +710,14 @@ func (g *Ingest) setIno(n *node, to uint64, same bool) {
 	if !same {
 		return
 	}
-	if g.logIno(to) == from { // it has an old number back
-		for ino := to; ino != from; {
-			next := g.moved[ino]
-			delete(g.moved, ino)
-			delete(g.callers, next)
-			ino = next
-		}
-	} else {
-		g.moved[from], g.callers[to] = to, from
+	known := from
+	if k, ok := g.callers[from]; ok {
+		known = k
+		delete(g.callers, from)
 	}
+	g.untold[known], g.callers[to] = true, known
+	link(g.moved, from, to)
+	link(g.inside, from, to)
 	if names := g.names[from]; names != nil {
 		delete(g.names, from)
 		if g.names[to] == nil {
@@ -714,34 +741,167 @@ func (g *Ingest) setIno(n *node, to uint64, same bool) {
 	}
 }
 
+// link makes from lead to to, and all that led to from. If from has got a number back
+// that led to it before, that does not lead away any more.
+func link(m map[uint64]movedIno, from, to uint64) {
+	if old, ok := m[to]; ok && follow(m, to) == from {
+		delete(m, to)
+		for ino := old.to; ino != from; {
+			x := m[ino]
+			m[ino] = movedIno{ino, to, x.before}
+			ino = x.to
+		}
+	}
+	m[from] = movedIno{from: from, to: to}
+}
+
+func follow(m map[uint64]movedIno, ino uint64) uint64 {
+	for {
+		x, ok := m[ino]
+		if !ok {
+			return ino
+		}
+		ino = x.to
+	}
+}
+
 // logIno returns the number the log has for an inode of the caller.
-func (g *Ingest) logIno(ino uint64) uint64 {
+func (g *Ingest) logIno(ino uint64) uint64 { return follow(g.moved, ino) }
+
+// numberIn returns the number the log has for the one in record seq.
+func (g *Ingest) numberIn(ino, seq uint64) uint64 {
 	for {
-		to, ok := g.moved[ino]
-		if !ok {
+		x, ok := g.inside[ino]
+		if !ok || x.before != 0 && seq >= x.before {
 			return ino
 		}
-		ino = to
+		ino = x.to
 	}
 }
 
-// callerIno is the opposite: the number the caller got first.
+// isNewer reports whether what had the number id got the one it has now after record
+// seq, so that no transaction up to there can have it.
+func (g *Ingest) isNewer(id, seq uint64) bool {
+	var last movedIno
+	for x, ok := g.inside[id]; ok; x, ok = g.inside[x.to] {
+		last = x
+	}
+	return last.before > seq
+}
+
+// isStored reports whether a done record has all that leads on from ino.
+func (g *Ingest) isStored(ino uint64) bool {
+	for {
+		x, ok := g.inside[ino]
+		if !ok || x.before == 0 {
+			return !ok
+		}
+		ino = x.to
+	}
+}
+
+// callerIno is the opposite: the number the caller knows.
 func (g *Ingest) callerIno(ino uint64) uint64 {
-	for {
-		from, ok := g.callers[ino]
-		if !ok {
-			return ino
+	ino = g.logIno(ino)
+	if known, ok := g.callers[ino]; ok {
+		return known
+	}
+	return ino
+}
+
+// tellNumbers tells the caller which numbers have changed. An old one that belongs
+// to somebody else leads there from then on.
+func (g *Ingest) tellNumbers() {
+	g.telling.Lock()
+	defer g.telling.Unlock()
+	g.mu.Lock()
+	news := map[uint64]uint64{}
+	for old := range g.untold {
+		if g.isStored(old) {
+			news[old] = g.logIno(old)
 		}
-		ino = from
+	}
+	g.mu.Unlock()
+	if len(news) == 0 {
+		return
+	}
+	for old, now := range news {
+		if old != now {
+			g.cfg.OnNumber(old, now)
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for old, told := range news {
+		delete(g.untold, old)
+		now := g.logIno(old)
+		if g.callers[now] == old {
+			delete(g.callers, now)
+		}
+		if now != told { // meanwhile it has changed once more
+			g.untold[told], g.callers[now] = true, told
+		}
+	}
+	g.fixParents()
+	for old := range news {
+		if g.taken[old] {
+			delete(g.moved, old)
+			delete(g.taken, old)
+		}
 	}
 }
 
-// setIntro notes that the record seq holds the base of n now.
-func (g *Ingest) setIntro(n *node, seq uint64) {
-	if n.intro != 0 {
-		g.finish(n.intro)
+// fixParents gives all steps the numbers in the log for their parents, so that they do
+// not need g.moved.
+func (g *Ingest) fixParents() {
+	nodes := map[*node]struct{}{}
+	for _, s := range g.steps {
+		if s.state != stepSettled {
+			s.parent, s.from.Parent = g.logIno(s.parent), g.logIno(s.from.Parent)
+			nodes[s.node] = struct{}{}
+		}
 	}
-	n.intro, n.full = seq, n.base.hasContent
+	for _, n := range g.nodes {
+		nodes[n] = struct{}{}
+	}
+	for n := range nodes {
+		n.base.parent, n.view.parent = g.logIno(n.base.parent), g.logIno(n.view.parent)
+	}
+	for _, places := range g.left {
+		for i := range places {
+			places[i].Parent = g.logIno(places[i].Parent)
+		}
+	}
+}
+
+// recIno is the number of a folder for a record. As long as no done record has a new
+// one, a restart would not know it, or put the changes under the old and those under
+// the new one in the wrong order.
+func (g *Ingest) recIno(dir uint64) uint64 {
+	dir = g.logIno(dir)
+	for again := true; again; {
+		again = false
+		for from, x := range g.inside { // hardly ever has anything
+			if x.to == dir && x.before == 0 {
+				dir, again = from, true
+				break
+			}
+		}
+	}
+	return dir
+}
+
+// setIntro notes that the record seq, of type 2, holds the base of n now. A staged
+// one is older, and may be without the content. n stays in g.rebased if it is there:
+// there can be changes from before seq that are not in this base, and only a record
+// of type 11 says so.
+func (g *Ingest) setIntro(n *node, seq uint64) {
+	for _, old := range []uint64{n.intro, n.staged} {
+		if old != 0 {
+			g.finish(old)
+		}
+	}
+	n.intro, n.staged, n.full = seq, 0, n.base.hasContent
 }
 
 // changedBase notes that no record has the base of n as it is now.
@@ -798,14 +958,29 @@ func (g *Ingest) pendingDir(dir uint64) bool {
 	return u != nil && u.maker != nil
 }
 
+// named returns the node that a name has after these edits, nil if none.
+//
+// After a restart there may be two nodes of a new file that had landed: if it was
+// changed through a new handle before that was stored, it has two ids in the WAL.
+// The edit has the older one, and the newer one counts, see replayer.open.
+func (g *Ingest) named(edits []nameEdit) *node {
+	n := edits[len(edits)-1].node
+	if n == nil {
+		return nil
+	}
+	if x := g.nodes[n.base.logIno]; x != nil {
+		n = x
+	}
+	if n.gone {
+		return nil
+	}
+	return n
+}
+
 // child returns the node of an entry, nil if there is none.
 func (g *Ingest) child(v metalog.View, dir uint64, name string) (*node, error) {
 	if edits := g.names[g.logIno(dir)][name]; len(edits) > 0 {
-		n := edits[len(edits)-1].node
-		if n != nil && n.gone {
-			n = nil
-		}
-		return n, nil
+		return g.named(edits), nil
 	}
 	ino, err := g.childInLog(v, dir, name)
 	if err != nil || ino == 0 {
@@ -847,7 +1022,7 @@ func (g *Ingest) empty(v metalog.View, dir uint64) (bool, error) {
 		if old != 0 {
 			count--
 		}
-		if n := edits[len(edits)-1].node; n != nil && !n.gone {
+		if g.named(edits) != nil {
 			count++
 		}
 	}

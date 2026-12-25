@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,7 +13,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 
-	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/store/s3test"
 )
 
 // tlsS3 is a fakeS3 behind TLS that would also speak HTTP/2, like R2, and counts
@@ -33,10 +32,9 @@ const (
 
 func newTLSS3(t *testing.T) *tlsS3 {
 	t.Helper()
-	f := &tlsS3{fakeS3: &fakeS3{t: t, objects: map[string]fakeObject{}, pageSize: 1000}}
-	f.srv = httptest.NewUnstartedServer(f)
-	f.srv.EnableHTTP2 = true
-	f.srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+	f := &tlsS3{fakeS3: &fakeS3{Server: s3test.NewUnstarted(t, ""), t: t}}
+	f.HTTP.EnableHTTP2 = true
+	f.HTTP.Config.ConnState = func(_ net.Conn, st http.ConnState) {
 		switch st {
 		case http.StateNew:
 			f.opened.Add(1)
@@ -44,12 +42,11 @@ func newTLSS3(t *testing.T) *tlsS3 {
 			f.closed.Add(1)
 		}
 	}
-	f.srv.StartTLS()
-	t.Cleanup(f.srv.Close)
+	f.HTTP.StartTLS()
 
 	var mu sync.Mutex
 	arrived, all := 0, make(chan struct{})
-	f.hook = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
+	f.Before = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
 		if r.ProtoMajor != 1 {
 			f.http2.Add(1)
 		}
@@ -67,17 +64,14 @@ func newTLSS3(t *testing.T) *tlsS3 {
 		}
 		return false
 	}
-	f.store("obj", bytes.Repeat([]byte("x"), 64<<10))
+	f.Put("obj", bytes.Repeat([]byte("x"), 64<<10))
 	return f
 }
 
 func (f *tlsS3) open(tune func(*http.Transport)) *S3 {
 	f.t.Helper()
-	b, err := openS3(config.Storage{
-		Endpoint: f.srv.URL, Bucket: fakeBucket, Region: "us-east-1",
-		AccessKeyID: "test", SecretAccessKey: "test-secret",
-	}, func(tr *http.Transport) {
-		tr.TLSClientConfig.RootCAs = f.srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	b, err := openS3(f.Storage(""), func(tr *http.Transport) {
+		tr.TLSClientConfig.RootCAs = f.HTTP.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 		if tune != nil {
 			tune(tr)
 		}

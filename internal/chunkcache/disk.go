@@ -50,7 +50,7 @@ var (
 type diskTier struct {
 	dir     string
 	fs      fileSystem
-	lock    *os.File
+	lock    io.Closer
 	segSize int64
 	limit   int64 // most bytes that may ever be charged
 	maxCopy int64 // see maxSurvivors; tests lower it

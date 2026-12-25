@@ -165,8 +165,9 @@ type TxnID struct {
 func (t TxnID) String() string { return fmt.Sprintf("%s/%d", t.Stream, t.N) }
 
 // NewIno returns a random inode number. Machines need no coordination: with 1M
-// live files a new number collides with probability 1e-13, and validation
-// refuses the collision (ErrInodeExists) before it is published.
+// live files a new number collides with probability 1e-13. For a Create use
+// Log.NewIno. One with a number from here is as safe, but a partly loaded state has
+// to look the number up in the checkpoint.
 func NewIno() uint64 { return randomNumber(RootIno + 1) }
 
 // NewVersion returns a random content version. Versions are only ever compared

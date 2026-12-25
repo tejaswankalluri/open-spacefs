@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
@@ -441,7 +443,7 @@ func TestWhereIsCreate(t *testing.T) {
 		{"gone", nil, metalog.Effect{}},
 	} {
 		op := &metalog.Create{Inode: inode(ino, ver, 0, "f")}
-		e, shows, err := whereIs(inodeView{inodes: c.inodes}, op, false)
+		e, shows, err := whereIs(inodeView{inodes: c.inodes}, op, false, nil)
 		if e != c.want || shows != (c.inodes != nil) || err != nil {
 			t.Errorf("%s: %+v, %v, %v", c.name, e, shows, err)
 		}
@@ -765,4 +767,499 @@ func TestWrongRecord(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestWrittenAfterLanding: a new file has landed, and before that is stored, it is
+// changed through a new handle. That is another inode in the write log. After a
+// crash, and until the outcome of the first is known again, all ways to look at the
+// file must show what the user has written.
+func TestWrittenAfterLanding(t *testing.T) {
+	for _, stateLost := range []bool{false, true} {
+		for _, want := range []string{"abcdef", "a", "", "new"} {
+			t.Run(fmt.Sprintf("%q, state lost %v", want, stateLost), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.save(root, "f", []byte("abc"))
+					m.mem.noDone.Store(true)
+					time.Sleep(5 * time.Second)
+					f := m.open(root, "f")
+					ino := f.Ino()
+					switch want {
+					case "abcdef":
+						m.write(f, 3, []byte("def"))
+					case "new":
+						check(t, f.Truncate(bg, 0, 7))
+						m.write(f, 0, []byte("new"))
+					default:
+						check(t, f.Truncate(bg, int64(len(want)), 7))
+					}
+					check(t, f.Close())
+					mode := uint32(0o600)
+					check(t, m.in.SetAttr(bg, ino, &mode, nil))
+					check(t, m.in.Sync(bg))
+					m.crash()
+					ids := map[uint64]bool{}
+					for _, r := range m.mem.Live() {
+						if id, _ := parseIDs(r.Header); id != 0 {
+							ids[id] = true
+						}
+					}
+					if len(ids) != 2 {
+						t.Fatalf("%d inodes in the write log", len(ids))
+					}
+					m.mem.noDone.Store(false)
+					b.down.Store(true)
+					if stateLost {
+						m.st, m.behind = b.newState(t), true
+					}
+					check(t, m.start(&gate{}))
+					look := func(when string) {
+						t.Helper()
+						l, err := m.in.Lookup(bg, root, "f")
+						check(t, err)
+						s, err := m.in.Stat(bg, ino)
+						check(t, err)
+						if l != s || s.Size != int64(len(want)) || s.Mode != mode || s.Ino != ino {
+							t.Errorf("%s: Lookup %+v, Stat %+v", when, l, s)
+						}
+						// A folder is read as names with inodes, and Stat of each.
+						if x, ok := m.in.Overlay(root)["f"]; ok && x != ino {
+							t.Errorf("%s: the folder has inode %d", when, x)
+						}
+						f := m.open(root, "f")
+						if have := m.readFile(f); string(have) != want || f.Stat().Size != s.Size {
+							t.Errorf("%s: a read returns %q", when, have)
+						}
+						check(t, f.Close())
+					}
+					look("offline")
+					time.Sleep(time.Hour)
+					look("an hour later")
+					b.down.Store(false)
+					m.flush()
+					look("uploaded")
+					if have := contents(t, b); !slices.Equal(have, []string{want}) {
+						t.Errorf("the log has %q", have)
+					}
+					m.noEvents()
+				})
+			})
+		}
+	}
+}
+
+// TestChangedAfterLanding: the same, and then the file is removed, renamed or
+// replaced by its name. That is meant for what the user sees, the newer one.
+func TestChangedAfterLanding(t *testing.T) {
+	for _, stateLost := range []bool{false, true} {
+		for _, then := range []string{"remove", "rename", "replace", "rename over another", "rmdir"} {
+			t.Run(fmt.Sprintf("%s, state lost %v", then, stateLost), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					dir := m.mkdir(root, "dir")
+					m.save(root, "other", []byte("other"))
+					m.flush()
+					older := b.newState(t)
+					l, err := metalog.Open(bg, metalog.Config{Backend: b.Backend, Space: space, Host: "me", State: older})
+					check(t, err)
+					check(t, l.CatchUp(bg))
+					check(t, l.Close(bg))
+					m.save(dir, "f", []byte("abc"))
+					m.mem.noDone.Store(true)
+					time.Sleep(time.Minute)
+					f := m.open(dir, "f")
+					m.write(f, 3, []byte("def"))
+					check(t, f.Close())
+					check(t, m.in.Sync(bg))
+					m.crash()
+					m.mem.noDone.Store(false)
+					b.down.Store(true)
+					if stateLost {
+						m.st, m.behind = older, true
+					}
+					check(t, m.start(&gate{}))
+					var want []string
+					switch then {
+					case "remove":
+						check(t, m.in.Remove(bg, dir, "f", false))
+						want = []string{"other"}
+					case "rename":
+						check(t, m.in.Rename(bg, dir, "f", root, "g"))
+						want = []string{"abcdef", "other"}
+					case "replace":
+						m.save(dir, "tmp", []byte("edited"))
+						check(t, m.in.Rename(bg, dir, "tmp", dir, "f"))
+						want = []string{"edited", "other"}
+					case "rename over another":
+						check(t, m.in.Rename(bg, dir, "f", root, "other"))
+						want = []string{"abcdef"}
+					case "rmdir":
+						wantErr(t, m.in.Remove(bg, root, "dir", true), ErrNotEmpty)
+						check(t, m.in.Remove(bg, dir, "f", false))
+						if o := m.in.Overlay(dir); len(o) != 1 || o["f"] != 0 {
+							t.Errorf("the folder has %v", o)
+						}
+						check(t, m.in.Remove(bg, root, "dir", true))
+						want = []string{"other"}
+					}
+					seen := m.seen()
+					m.restart()
+					if s := diff(m.seen(), seen); s != "" {
+						t.Error("after another restart:", s)
+					}
+					b.down.Store(false)
+					m.flush()
+					synctest.Wait()
+					m.noEvents()
+					if have := slices.Sorted(slices.Values(contents(t, b))); !slices.Equal(have, want) {
+						t.Errorf("the log has %q, want %q", have, want)
+					}
+					if s := diff(logTree(t, b), seen); s != "" {
+						t.Error(s)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestLateBesideNewer: a text is set aside, and the user goes on with the file, which
+// does not show it. Later everything can be read. If the text landed in the file, it
+// could come between the moment an editor reads the file and the one when it
+// replaces it, and would be gone without a word.
+func TestLateBesideNewer(t *testing.T) {
+	for _, change := range []string{"write", "chmod"} {
+		for _, lands := range []string{"first", "before the rename", "after the rename", "before the rename, and is not stored"} {
+			t.Run(change+", lands "+lands, func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.save(root, "a", []byte("old "))
+					m.flush()
+					f := m.open(root, "a") // it is not sent as long as it is open
+					m.write(f, 4, []byte("late "))
+					m.save(root, "x", []byte("x"))
+					time.Sleep(2 * time.Second)
+					b.down.Store(true)
+					m.crash()
+					mend := spoil(t, m, ofType(recDone))
+					check(t, m.start(&gate{}))
+					synctest.Wait()
+					if e := m.takeEvents(); !slices.ContainsFunc(e, func(e Event) bool { return e.Kind == Parked && e.Parent == root && e.Name == "a" }) {
+						t.Errorf("nothing tells about a: %+v", e)
+					}
+					want := "old "
+					if change == "write" {
+						want = "old new "
+						f = m.open(root, "a")
+						m.write(f, 4, []byte("new "))
+						check(t, f.Close())
+					} else {
+						mode := uint32(0o600)
+						check(t, m.in.SetAttr(bg, m.lookup(root, "a").Ino, &mode, nil))
+					}
+					m.crash()
+					mend()
+					check(t, m.start(&gate{}))
+					look := func() {
+						t.Helper()
+						if have := string(m.readFile(m.open(root, "a"))); have != want {
+							t.Errorf("a is %q, want %q", have, want)
+						}
+					}
+					if lands != "first" {
+						look()
+					}
+					switch lands {
+					case "after the rename":
+					case "before the rename, and is not stored":
+						m.mem.noDone.Store(true)
+						b.down.Store(false)
+						time.Sleep(time.Minute)
+						look()
+						m.crash()
+						m.mem.noDone.Store(false)
+						check(t, m.start(&gate{}))
+						m.flush()
+					default:
+						b.down.Store(false)
+						m.flush()
+					}
+					look()
+					m.save(root, "tmp", []byte("saved"))
+					check(t, m.in.Rename(bg, root, "tmp", root, "a"))
+					b.down.Store(false)
+					m.flush()
+					if have := slices.Sorted(slices.Values(contents(t, b))); !slices.Equal(have, []string{"old late ", "saved", "x"}) {
+						t.Errorf("the log has %q", have)
+					}
+					if e := m.takeEvents(); !slices.ContainsFunc(e, func(e Event) bool { return e.Kind == Conflict && strings.HasPrefix(e.Name, "a (conflict") }) {
+						t.Errorf("nothing tells about the copy: %+v", e)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestStagedBase: a rename has landed while a change of the mode is pending. The new
+// base is written, without content, but the done record that puts it in its place is
+// not. Meanwhile the user appends to the file, which writes a base with the content.
+// It must be the one that counts, also after a restart.
+func TestStagedBase(t *testing.T) {
+	for _, when := range []string{"after the write", "after the open", "never"} {
+		for i := range 4 {
+			theirs, opened := i%2 == 1, i > 1
+			t.Run(fmt.Sprintf("done record %s, changed by another %v, opened again %v", when, theirs, opened), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.save(root, "f", []byte("old\n"))
+					m.flush()
+					m.restart() // so that no content is known here
+					b.latency = 2 * time.Second
+					check(t, m.in.Rename(bg, root, "f", root, "g"))
+					until := func(cond func() bool) {
+						for ok := false; !ok; time.Sleep(10 * time.Millisecond) {
+							m.in.mu.Lock()
+							ok = cond()
+							m.in.mu.Unlock()
+						}
+					}
+					until(func() bool { return len(m.in.open) > 0 })
+					m.mem.noDone.Store(true)
+					mode := uint32(0o600)
+					check(t, m.in.SetAttr(bg, m.lookup(root, "g").Ino, &mode, nil))
+					until(func() bool { return m.in.steps[len(m.in.steps)-1].node.staged != 0 })
+					b.down.Store(true)
+					f := m.open(root, "g")
+					if when == "after the open" {
+						m.mem.noDone.Store(false)
+						time.Sleep(5 * time.Second)
+					}
+					m.write(f, 4, []byte("new\n")) // it stays open, so the upload waits
+					if when == "after the write" {
+						m.mem.noDone.Store(false)
+						time.Sleep(5 * time.Second)
+					}
+					check(t, m.in.Sync(bg))
+					m.crash()
+					m.mem.noDone.Store(false)
+					want := []string{"old\nnew\n"}
+					if theirs {
+						b.down.Store(false)
+						o := newOther(t, b)
+						o.edit(o.at("g"), "theirs\n")
+						check(t, o.log.Close(bg))
+						want = append(want, "theirs\n")
+					}
+					check(t, m.start(&gate{}))
+					if opened {
+						f := m.open(root, "g")
+						if have := string(m.readFile(f)); have != "old\nnew\n" {
+							t.Errorf("the file has %q", have)
+						}
+						check(t, f.Close())
+					}
+					b.down.Store(false)
+					time.Sleep(time.Hour)
+					have := contents(t, b)
+					slices.Sort(have)
+					if st := m.in.Stats(); !slices.Equal(have, want) || st.Pending != 0 || st.Parked != 0 {
+						t.Errorf("the log has %q, want %q, %+v", have, want, st)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestLateThenSent: a new file with a change of the mode is set aside for a while,
+// then sent. It lands, but not its content, as a pack is not in use any more. The
+// next commit has the content and the mode, and the process dies. By now the inode is
+// in the log. The commit must be sent again as it is, although the mode is late.
+func TestLateThenSent(t *testing.T) {
+	bubble(t, func(c *Config) { c.InlineBytes = 1 }, func(t *testing.T, b *netStore, m *machine) {
+		data := noise(1, 100<<10)
+		m.save(root, "first", data)
+		m.flush()
+		b.down.Store(true)
+		ino := m.save(root, "f", data) // the chunks are there
+		mode := uint32(0o600)
+		check(t, m.in.SetAttr(bg, ino, &mode, nil))
+		m.crash()
+		undo := spoil(t, m, ofType(recCreate))
+		check(t, m.start(&gate{}))
+		m.crash()
+		undo()
+		m.takeEvents() // that it is set aside
+		b.down.Store(false)
+		o := newOther(t, b)
+		ids := map[pack.ID]bool{}
+		for _, refs := range m.st.chunks {
+			for _, ref := range refs {
+				ids[ref.Pack] = true
+			}
+		}
+		for id := range ids {
+			o.do(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring})
+		}
+		check(t, o.log.Close(bg))
+		m.behind = true
+		check(t, m.start(&gate{}))
+		b.latency = time.Second
+		for sent, start := false, time.Now(); !sent; time.Sleep(time.Millisecond) {
+			if time.Since(start) > time.Hour {
+				t.Fatal("no such commit")
+			}
+			m.in.mu.Lock()
+			for _, x := range m.in.open {
+				sent = sent || len(x.steps) == 2 && x.steps[0].kind == stepWrite && !x.steps[0].node.created()
+			}
+			m.in.mu.Unlock()
+		}
+		m.crash()
+		m.behind = false
+		check(t, m.start(&gate{}))
+		m.flush()
+		m.noEvents()
+		if have := logTree(t, b)["f"]; have != describe(metalog.TypeFile, mode, data, "") {
+			t.Errorf("the log has %s", have)
+		}
+	})
+}
+
+// TestLateName: something new under the name c is set aside. The user, who does not
+// see it, does something about the name, and that is pending when all can be read
+// again. If the late one landed under c, it could come between the moment an editor
+// looks at the name and the one when it renames a file to it.
+func TestLateName(t *testing.T) {
+	for _, late := range []string{"file", "save over the old one", "folder", "link", "text of a file"} {
+		for _, then := range []string{"move", "remove", "remove, make anew"} {
+			for _, how := range []string{"on its way", "landed", "landed, and dies again"} {
+				landed := how != "on its way"
+				t.Run(fmt.Sprintf("%s, %s, %s", late, then, how), func(t *testing.T) {
+					bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+						b.latency = 300 * time.Millisecond
+						m.save(root, "keep", nil)
+						if late != "file" && late != "folder" && late != "link" {
+							m.save(root, "c", []byte("old"))
+						}
+						m.flush()
+						b.down.Store(true)
+						pick := ofType(recCreate)
+						switch late {
+						case "file":
+							m.save(root, "c", []byte("LATE"))
+						case "save over the old one":
+							m.save(root, "tmp", []byte("LATE"))
+							check(t, m.in.Rename(bg, root, "tmp", root, "c"))
+						case "folder":
+							m.save(m.mkdir(root, "c"), "in", []byte("LATE"))
+						case "link":
+							_, err := m.in.Symlink(bg, root, "c", "LATE", 1)
+							check(t, err)
+						default:
+							f := m.open(root, "c")
+							m.write(f, 0, []byte("LATE"))
+							check(t, f.Close())
+							pick = ofType(recBase)
+						}
+						m.crash()
+						undo := spoil(t, m, pick)
+						check(t, m.start(&gate{}))
+						if _, err := m.in.Lookup(bg, root, "c"); errors.Is(err, ErrNotExist) {
+							m.save(root, "c", []byte("old"))
+							b.down.Store(false)
+							time.Sleep(time.Minute)
+							b.down.Store(true)
+						}
+						if then == "move" {
+							check(t, m.in.Rename(bg, root, "c", root, "d"))
+						} else {
+							check(t, m.in.Remove(bg, root, "c", false))
+						}
+						if then == "remove, make anew" {
+							m.save(root, "c", []byte("new"))
+						}
+						m.mem.noDone.Store(true)
+						if b.down.Store(!landed); landed {
+							time.Sleep(time.Minute)
+						}
+						m.crash()
+						m.mem.noDone.Store(false)
+						undo()
+						m.takeEvents()
+						b.down.Store(false)
+						check(t, m.start(&gate{}))
+						if how == "landed, and dies again" {
+							for n := 0; n < 1; time.Sleep(time.Millisecond) { // until the late one is sent
+								m.in.mu.Lock()
+								for _, x := range m.in.open {
+									for _, s := range x.steps {
+										if s.kind == stepCreate && s.name != "c" || s.kind == stepWrite && s.node.hidden {
+											n++
+										}
+									}
+								}
+								m.in.mu.Unlock()
+							}
+							m.crash()
+							check(t, m.start(&gate{}))
+						}
+						for range 50 {
+							time.Sleep(50 * time.Millisecond)
+							s, err := m.in.Lookup(bg, root, "c")
+							if then != "remove, make anew" {
+								wantErr(t, err, ErrNotExist)
+							} else if check(t, err); string(m.readFile(m.open(root, "c"))) != "new" {
+								t.Fatalf("c is %+v", s)
+							}
+						}
+						m.save(root, "tmp", []byte("edited"))
+						check(t, m.in.Rename(bg, root, "tmp", root, "c"))
+						m.flush()
+						tree := logTree(t, b)
+						at := ""
+						for path, x := range tree {
+							if strings.HasSuffix(x, fmt.Sprintf("%x", pack.Sum([]byte("LATE")))) || x == "link LATE" || strings.HasSuffix(path, "/in") {
+								at, _, _ = strings.Cut(path, "/")
+							}
+						}
+						if !strings.HasPrefix(at, "c (conflict") && !(then == "move" && strings.HasPrefix(at, "d (conflict")) {
+							t.Errorf("the late one is at %q: %v", at, tree)
+						}
+						if e := m.takeEvents(); !slices.ContainsFunc(e, func(e Event) bool { return e.Kind == Conflict && e.Name == at }) {
+							t.Errorf("nothing tells about %q: %+v", at, e)
+						}
+						if s := diff(m.seen(), tree); s != "" {
+							t.Error(s)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestLateNameTaken: the log has a file under the conflict name that a late new file
+// would get. It must not hide that one.
+func TestLateNameTaken(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, besideName("c.txt", metalog.TypeFile, 1), []byte("taken"))
+		m.flush()
+		b.down.Store(true)
+		m.save(root, "c.txt", []byte("LATE"))
+		m.crash()
+		undo := spoil(t, m, ofType(recCreate))
+		check(t, m.start(&gate{}))
+		m.save(root, "c.txt", []byte("newer"))
+		m.crash()
+		undo()
+		check(t, m.start(&gate{}))
+		want := []string{"LATE", "newer", "taken"}
+		if n := len(m.seen()); n != len(want) {
+			t.Errorf("%d files are shown: %v", n, m.seen())
+		}
+		b.down.Store(false)
+		m.flush()
+		have := contents(t, b)
+		if slices.Sort(have); !slices.Equal(have, want) || logTree(t, b)[besideName("c.txt", metalog.TypeFile, 2)] == "" {
+			t.Errorf("the log has %q", logTree(t, b))
+		}
+	})
 }

@@ -93,17 +93,26 @@
 // transaction that had landed returns Result.Duplicate. One that is below the
 // mark returns ErrTxnSettled, which does not say whether it landed.
 //
-// A stream must not be used by two processes. Copying a disk is safe, because
-// both copies resubmit the same requests and then start new streams. The slower
-// copy may get ErrTxnSettled and finds the result in the state.
+// A stream must not be used by two processes. The write log of a process can be
+// copied all the same, with the whole disk or by a backup. Then both resubmit the
+// same requests, and the slower one may get ErrTxnSettled and finds the result in the
+// state. A new process starts a new stream and settles those that it finds. If the
+// original still runs, that ends the stream which it is using: whoever gets
+// ErrTxnSettled in its own current stream has to look up the result and go on in a
+// new stream. The copy does not know that one.
 //
 // The inode numbers of a transaction's Creates belong to its TxnID for good. They
 // must never be submitted under a second TxnID, also not after ErrTxnSettled or
 // after the first was given up: that one may have landed. To create the file
-// again, take a new number from NewIno. The Log cannot always find such a mistake:
-// a partly loaded state does not know every inode, and looks a new number up
-// only if Resubmit is set. If it then publishes a number twice, every state that
-// knows the first inode refuses the segment and stops there for good.
+// again, take a new number from Log.NewIno. If a segment created an inode that
+// exists, every complete state would refuse it and stop there for good. So the Log
+// refuses such a Create (ErrInodeExists), and to be sure of that it judges every
+// number: if the state does not know whether it is in use, it has to find out. That
+// also covers a state folder that was copied or restored from a backup, whose
+// waiting creations may long be in the log under other TxnIDs.
+//
+// The number of an inode that was removed is free again for all states alike, so
+// using it does no such harm.
 //
 // A transaction can build on earlier ones of its stream, such as an edit on an
 // edit. If one of them ends without an outcome, everything after it in the
@@ -296,9 +305,11 @@
 // A writer decides on nothing it has not loaded. If the resolver meets a
 // NotLoadedError, the Log builds no segment, has State.(Loader) load what the
 // waiting transactions lack, and starts again. All that was loaded has to stay
-// until the next Apply. The one exception is that a new inode or alias number is
-// not looked up if it is not known: it is random. For a transaction with Resubmit
-// it is looked up, as an earlier attempt may have used it.
+// until the next Apply. The one exception is a number that this open Log has handed
+// out itself (Log.NewIno). It was free then, because it is random, and if a segment
+// had used it since, the State would know. The Log forgets such a number once a
+// segment uses it, so this holds although a State may unload the inode later. If the
+// State jumps to a checkpoint while the Log is open, the Log forgets all of them.
 //
 // To load a folder from a checkpoint of segment C, not newer than the State's
 // position, a State (T6-11)
@@ -313,8 +324,8 @@
 // A folder that was made after C has only entries that are known or patched. To
 // load an inode by its number, the checkpoint needs a way to find it. That is
 // common for directories, whose parents are followed. For files it is rare,
-// except after a restart, when it is asked for every file whose creation is
-// submitted again; most of these do not exist.
+// except after a restart, when it is asked for every file whose creation was still
+// waiting; most of these do not exist.
 //
 // When the State goes over to a newer checkpoint C, it can drop what it knows to
 // be gone and the patches whose last change is not after C. All others stay,

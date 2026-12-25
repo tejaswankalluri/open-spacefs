@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,8 +132,8 @@ func newerRootImporter(t *testing.T) {
 			for n := 1; n <= total+1; n++ {
 				b := start()
 				var was map[string]string
-				off := time.Duration(0)
-				b.SetClock(func() time.Time { return time.Now().Add(off) })
+				var off atomic.Int64 // the store asks for the time in several goroutines
+				b.SetClock(func() time.Time { return time.Now().Add(time.Duration(off.Load())) })
 				raise := func() bool {
 					rc, err := b.Get(ctx, metalog.RootKey(space), 0, 0)
 					if store.IsNotFound(err) {
@@ -146,7 +147,7 @@ func newerRootImporter(t *testing.T) {
 					}
 					put(b, metalog.RootKey(space), []byte(stone))
 					was = objects(b)
-					off += metalog.RootMaxAge
+					off.Add(int64(metalog.RootMaxAge))
 					return true
 				}
 				c := &counting{Backend: b, hook: func(i int) {
@@ -168,7 +169,7 @@ func newerRootImporter(t *testing.T) {
 				if err == nil || !errors.Is(err, metalog.ErrUnsupported) && !errors.Is(err, metalog.ErrOutcomeUnknown) {
 					t.Errorf(name+", write %d of %d: finished %v, %v", n, total, finished, err)
 				}
-				off += metalog.RootMaxAge
+				off.Add(int64(metalog.RootMaxAge))
 				for range 2 {
 					left := objects(b)
 					for key, tag := range was {
@@ -177,7 +178,7 @@ func newerRootImporter(t *testing.T) {
 						}
 					}
 					// Again, and later: nothing at all.
-					off += 72 * time.Hour
+					off.Add(int64(72 * time.Hour))
 					if _, err := importer.Import(ctx, options(b)); !errors.Is(err, metalog.ErrUnsupported) {
 						t.Errorf(name+", write %d: import: %v", n, err)
 					}

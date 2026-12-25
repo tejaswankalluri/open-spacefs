@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -182,8 +183,13 @@ func (r plainReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // TestSequentialRequests reads a file cold, 1 GiB in a full run. That is 69 packs
-// of 15 MiB. The window moves on in steps of up to 8 MiB, which the ends of packs
-// cut further, so 2 or 3 GETs per pack are expected.
+// of 15 MiB. The size of the GETs depends on the speed of the reader, so the clock is
+// not the real one: a computer under load would be a slow reader.
+//
+// For a fast one the window moves on in steps of up to 8 MiB, which the ends of packs
+// cut further, so 2 or 3 GETs per pack are expected. A slower one has a window for
+// half a second, which moves on when half of it is used. That makes 6 MiB and steps
+// of 3 or 4 at 12 MB/s, a common speed for an internet connection.
 func TestSequentialRequests(t *testing.T) {
 	n := 256
 	if fullRun {
@@ -194,20 +200,41 @@ func TestSequentialRequests(t *testing.T) {
 	}
 	g := newBigFile(1, n)
 	c := g.content()
-	s := newSetup(t, func(o *Options) {
-		o.Backend = scaletest.Wrap(g)
-		o.Cache = smallCache(t)
-	})
-	b := s.o.Backend.(*scaletest.Instrumented)
-	b.SetLatency(scaletest.OpGet, time.Millisecond)
-	f := s.open(c)
-	scan(t, g, plainReader{f}, 128*kib)
-	f.Close()
-	s.wantEmpty()
-	snap := b.Snapshot()
-	packs := int64((n + g.perPack - 1) / g.perPack)
-	t.Logf("%d MiB in %d packs: %s", n, packs, snap)
-	scaletest.AssertBudget(t, "sequential", snap, scaletest.Budget{Requests: 3*packs + 5, BytesDown: int64(n) * mib})
+	const piece = 128 * kib
+	for _, k := range []struct {
+		name    string
+		each    time.Duration // that the reader takes for a piece
+		perPack int64
+	}{{"fast", 0, 3}, {"12 MB/s", piece * time.Second / 12e6, 6}} {
+		var now atomic.Int64
+		s := newSetup(t, func(o *Options) {
+			o.Backend = scaletest.Wrap(g)
+			o.Cache = smallCache(t)
+			o.now = func() time.Time { return time.Unix(0, now.Load()) }
+		})
+		b := s.o.Backend.(*scaletest.Instrumented)
+		b.SetLatency(scaletest.OpGet, time.Millisecond)
+		f := s.open(c)
+		scan(t, g, tickingReader{plainReader{f}, &now, k.each}, piece)
+		f.Close()
+		s.wantEmpty()
+		snap := b.Snapshot()
+		packs := int64((n + g.perPack - 1) / g.perPack)
+		t.Logf("%s, %d MiB in %d packs: %s", k.name, n, packs, snap)
+		scaletest.AssertBudget(t, k.name, snap, scaletest.Budget{Requests: k.perPack*packs + 5, BytesDown: int64(n) * mib})
+	}
+}
+
+// tickingReader lets each read take the same time on a clock of the test.
+type tickingReader struct {
+	r    io.ReaderAt
+	now  *atomic.Int64
+	each time.Duration
+}
+
+func (r tickingReader) ReadAt(p []byte, off int64) (int, error) {
+	r.now.Add(int64(r.each))
+	return r.r.ReadAt(p, off)
 }
 
 // TestWarmReread expects no request at all for what was read before.

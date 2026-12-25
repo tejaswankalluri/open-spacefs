@@ -1,0 +1,286 @@
+package messages
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/importer"
+	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
+)
+
+// This file has the texts for what is no error of a package.
+
+// DaemonDied is for a daemon that has ended while it was starting. The last line of
+// its log may say why.
+func DaemonDied(drive, last string) *Error {
+	m := Message{
+		Code: "daemon-died",
+		Text: fmt.Sprintf("%q could not be mounted: ospacefsd has stopped while it was starting.", drive),
+		Next: "Look for the reason in: ospacefs logs " + drive, Detail: last,
+	}
+	if last != "" {
+		m.Text += " Its last message: " + last
+	}
+	return &Error{m}
+}
+
+// StillRunning is for a daemon that was told to stop and did not. If it was never ready,
+// nobody can have saved anything with it, so there is a way out.
+func StillRunning(drive string, pid int, wasReady bool) *Error {
+	m := Message{
+		Code: "still-running",
+		Text: fmt.Sprintf("The ospacefsd of %q was told to stop, but it is still running (process %d). It was not killed, as it may be saving changes.", drive, pid),
+		Next: "Wait a few minutes. Then look at: ospacefs logs " + drive,
+	}
+	if !wasReady {
+		m.Text = fmt.Sprintf("The ospacefsd of %q was told to stop, but it is still running (process %d).", drive, pid)
+		m.Next = wayOut(drive, pid)
+	}
+	return &Error{m}
+}
+
+func wayOut(drive string, pid int) string {
+	return fmt.Sprintf("Look whether anything new comes into its log: ospacefs logs %s. If there is nothing for some minutes, end it: kill -9 %d", drive, pid)
+}
+
+// NotReady is for a drive with a daemon that is running but has not mounted it yet.
+func NotReady(drive string, pid int) *Error {
+	return &Error{Message{
+		Code: "not-ready",
+		Text: fmt.Sprintf("An ospacefsd is already running for %q (process %d), but it has not mounted the drive yet.", drive, pid),
+		Next: fmt.Sprintf("If it has just been started, wait. Otherwise stop it: ospacefs unmount %s", drive),
+	}}
+}
+
+// StartTimeout is for a daemon that did not get ready in time. It was told to stop, and
+// did.
+func StartTimeout(drive string) *Error {
+	return &Error{Message{
+		Code: "start-timeout",
+		Text: fmt.Sprintf("%q could not be mounted: ospacefsd did not get ready in time. It was stopped.", drive),
+		Next: "Look for the reason in: ospacefs logs " + drive,
+	}}
+}
+
+// StartNotStopped is for a mount that failed or was given up, and whose daemon was told
+// to stop and did not.
+func StartNotStopped(drive string, pid int, reason error) *Error {
+	return &Error{Message{
+		Code: "start-not-stopped",
+		Text: fmt.Sprintf("%q was not mounted. Its ospacefsd was told to stop, but it is still running (process %d).", drive, pid),
+		Next: wayOut(drive, pid), Detail: reason.Error(),
+	}}
+}
+
+// OtherVersion is the answer to a request that this daemon does not understand.
+func OtherVersion(drive string) *Error {
+	return &Error{Message{
+		Code: "other-version",
+		Text: fmt.Sprintf("%q was mounted by another version of ospacefs, which does not know this command. It did nothing.", drive),
+		Next: fmt.Sprintf("Unmount it: ospacefs unmount %s. Then mount it again and repeat the command.", drive),
+	}}
+}
+
+// ForKind says why a drive cannot be mounted, or made if create is set. It returns nil
+// if there is no reason.
+//
+// For create that also holds for a new drive that nobody has used yet: its creation was
+// interrupted at the very end, or somebody repeats it.
+func ForKind(info spaces.Info, create bool) *Error {
+	about := About{Drive: info.Name, NeverUsed: info.UsedHere == maybe.No}
+	readable := "Do not delete anything. Copy the files that can be read: ospacefs copy-out {drive} FOLDER"
+	var m Message
+	switch info.Kind {
+	case spaces.None, spaces.Begun:
+		if create || info.Kind == spaces.None {
+			return nil
+		}
+		m = Message{Code: "not-created", Text: `"{drive}" was begun, but it is not finished.`, Next: "Go on with: ospacefs create {drive}"}
+	case spaces.Old:
+		if !create {
+			return nil
+		}
+		m = Message{Code: "exists-old", Text: `There is a drive of the old format with the name "{drive}" already.`, Next: "Choose another name, or read how to move it: ospacefs move guide {drive}"}
+	case spaces.OldLocked:
+		m = Message{Code: "locked", Text: `"{drive}" has files of the old version and is locked for the move to the new format.`, Next: "Go on with the move: {import}. To unlock it instead: {go-back}"}
+		if info.CleanUp == maybe.Yes {
+			m = Message{Code: "locked", Text: `Going back to the old version of "{drive}" is not finished.`, Next: "Finish it with: {go-back}"}
+		}
+	case spaces.V3:
+		switch {
+		case !create:
+			return nil
+		case info.Untouched != maybe.Yes || info.HasOldFiles == maybe.Unknown:
+			m = Message{Code: "exists", Text: `There is a drive with the name "{drive}" already.`, Next: "Use it with: ospacefs mount {drive}"}
+		case info.HasOldFiles == maybe.No:
+			return nil
+		default: // a move that has just begun looks like this
+			m = Message{Code: "not-moved", Text: `"{drive}" has files of the old version, and a move of them may have begun.`, Next: "Go on with the move: {import}"}
+		}
+	case spaces.GoingBack:
+		return &Error{Explain(importer.ErrGoingBack, about)}
+	case spaces.Newer:
+		return &Error{Explain(errors.Join(metalog.ErrUnsupported, info.Why), about)}
+	case spaces.Gone:
+		about.NeverUsed = false // there is something on this computer
+		return &Error{Explain(errors.Join(metalog.ErrNoLog, info.Why), about)}
+	case spaces.Damaged:
+		m = Message{Code: "drive-damaged", Text: `Parts of "{drive}" are missing or damaged in the bucket.`, Next: readable}
+		if info.HasOldFiles == maybe.Yes && about.NeverUsed {
+			m.Text = `The bucket has files of the old version of "{drive}", and parts of a new one that does not work.`
+			m.Next = "See whether the parts can be removed: {go-back}"
+		}
+	default:
+		m = Message{Code: "unknown-drive", Text: `ospacefs cannot tell what "{drive}" is, so it does nothing with it.`, Next: "Check the connection and the settings: ospacefs config verify"}
+	}
+	if info.Why != nil {
+		m.Detail = info.Why.Error()
+	}
+	m.Text, m.Next = fill(m.Text, info.Name), fill(m.Next, info.Name)
+	return &Error{m}
+}
+
+// DamagedEntry is for a file of the registry of daemons that cannot be read. Then nobody
+// knows whether the drive is mounted.
+func DamagedEntry(drive, path string, reason error) *Error {
+	return &Error{Message{
+		Code:   "damaged-entry",
+		Text:   fmt.Sprintf("ospacefs cannot tell whether %q is mounted: the file %s cannot be read.", drive, path),
+		Next:   "Look whether an ospacefsd is running for it: pgrep -af ospacefsd. If there is one, wait until its files are uploaded and stop it: kill, with its number. When there is none, delete the file.",
+		Detail: reason.Error(),
+	}}
+}
+
+// Busy is for a drive whose registry entry another ospacefs has locked for long.
+func Busy(drive string) *Error {
+	return &Error{Message{
+		Code: "busy",
+		Text: fmt.Sprintf("Another ospacefs command is working on %q.", drive),
+		Next: "Try again in a moment.",
+	}}
+}
+
+// NoLocks is for a registry on a file system that cannot lock files.
+func NoLocks(path string, reason error) *Error {
+	return &Error{Message{
+		Code:   "no-locks",
+		Text:   fmt.Sprintf("ospacefs cannot lock the file %s. It needs that so that two commands do not disturb each other.", path),
+		Next:   "Some network file systems cannot do it. Set XDG_STATE_HOME to a folder on a disk of this computer, and keep it that way.",
+		Detail: reason.Error(),
+	}}
+}
+
+// FolderInUse is for a folder at which a drive cannot be mounted, because something else
+// is mounted there or because it has files.
+func FolderInUse(dir string, mounted bool) *Error {
+	m := Message{Code: "folder-in-use", Text: "There are files in the folder " + dir + ".", Next: "Mount the drive at another folder, with --at FOLDER."}
+	if mounted {
+		m.Text = "Something else is mounted at " + dir + "."
+	}
+	return &Error{m}
+}
+
+// NoMac is for all that needs a drive of the new format on a Mac.
+func NoMac(drive string) *Error {
+	return &Error{Message{
+		Code: "no-mac",
+		Text: "ospacefs cannot use drives of the new storage format on a Mac yet.",
+		Next: fmt.Sprintf("Use %q on a computer with Linux.", drive),
+	}}
+}
+
+// BadName is for the name of a new drive.
+func BadName(name string) *Error {
+	return &Error{Message{
+		Code: "bad-name",
+		Text: fmt.Sprintf("%q cannot be the name of a drive.", name),
+		Next: "Use up to 63 characters: a to z, 0 to 9, and - between them.",
+	}}
+}
+
+// NotYet is for a command of which this build has only a part.
+func NotYet(command string) *Error {
+	return &Error{Message{Code: "not-yet", Text: "This version of ospacefs cannot do this yet: " + command + "."}}
+}
+
+// OnlyNew is for a command that a drive of the old format does not have.
+func OnlyNew(command, drive string) *Error {
+	return &Error{Message{
+		Code: "old-format",
+		Text: fmt.Sprintf("%q is a drive of the old format, and %s works only with the new one.", drive, command),
+	}}
+}
+
+// MountedOld is for a new drive whose name is in use here.
+func MountedOld(drive string) *Error {
+	return &Error{Message{
+		Code: "mounted-old",
+		Text: fmt.Sprintf("%q is mounted on this computer in the old format.", drive),
+		Next: "Choose another name. Or wait until its files are uploaded, then unmount it: ospacefs unmount " + drive,
+	}}
+}
+
+// NoAnswer is for a daemon that broke off a call. Nobody knows what it has done.
+func NoAnswer(drive string, reason error) *Error {
+	return &Error{Message{
+		Code:   "no-answer",
+		Text:   fmt.Sprintf("The ospacefsd of %q does not answer. It may be saving changes, so it was left alone.", drive),
+		Next:   "Wait a few minutes, then run the same command again. If that does not help, look at: ospacefs logs " + drive,
+		Detail: reason.Error(),
+	}}
+}
+
+// Waiting says what is not uploaded. It returns "" if there is nothing.
+func Waiting(pending maybe.Int) string {
+	switch n, known := pending.Known(); {
+	case !known:
+		return "There may be changes on this computer that are not uploaded yet."
+	case n == 0:
+		return ""
+	case n == 1:
+		return "1 change is saved on this computer and not uploaded yet."
+	default:
+		return fmt.Sprintf("%d changes are saved on this computer and not uploaded yet.", n)
+	}
+}
+
+// NotUploaded is for a sync that did not end in time.
+func NotUploaded(drive string, pending maybe.Int, online bool) *Error {
+	m := Message{Code: "not-uploaded", Text: Waiting(pending), Next: "Leave the drive mounted, and run the same command again: ospacefs sync " + drive}
+	if !online {
+		m.Text = "The bucket cannot be reached. " + m.Text
+	}
+	return &Error{m}
+}
+
+// Unsent is for a drive that cannot be forgotten.
+func Unsent(drive string, pending maybe.Int) *Error {
+	if pending.None() { // the count is old, or there is something else
+		pending = maybe.Int{}
+	}
+	return &Error{Message{
+		Code: "unsent",
+		Text: Waiting(pending) + " So nothing was removed.",
+		Next: fmt.Sprintf("To upload them, mount the drive: ospacefs mount %s. Then run: ospacefs sync %s. If they can never be uploaded, put them aside: ospacefs forget %s --keep-copy", drive, drive, drive),
+	}}
+}
+
+// Created is what to say after a drive was made.
+func Created(drive string) string {
+	return fill(`"{drive}" is ready. It uses the new storage format.
+This format is new. Keep a copy of your files elsewhere. Macs cannot open it yet.
+
+`+databases+`
+
+Mount it with: ospacefs mount {drive}`, drive)
+}
+
+// Databases is what everybody has to know who uses a drive on two computers.
+func Databases(drive string) string { return fill(databases, drive) }
+
+const databases = `Programs with a database (mail programs, photo catalogues, accounting, password files,
+browser profiles, virtual machines): never open them on two computers at once. Close the
+program, run "ospacefs sync {drive}", wait for "Everything is uploaded", and only then open
+it on the other computer. Two open copies can damage the data of the program.`

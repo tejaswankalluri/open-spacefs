@@ -7,8 +7,8 @@ import (
 
 // credit limits the requests that a slow trickle of changes makes. Object storage
 // charges for each, and all machines of the owner share one allowance. A commit,
-// or a pack that is not full, takes one. A few saves in a row go out at once, and
-// after that one for each refill.
+// or a pack that is not full, takes one, and so does each further segment of a
+// commit. A few saves in a row go out at once, and after that one for each refill.
 //
 // Its state is the time at which it will be full again, which is all that has to
 // be stored for a process that starts over and over to not get a full one each
@@ -19,6 +19,7 @@ type credit struct {
 
 	mu   sync.Mutex
 	full time.Time
+	owed time.Duration // for further segments: debt that comes on top of the usual one
 }
 
 // wait returns how long it takes until there is credit for one request.
@@ -46,8 +47,27 @@ func (c *credit) take(now time.Time) {
 	c.set(c.full.Add(c.every), now)
 }
 
+// takeMore uses credit for n further segments of a commit that has landed. They are
+// known only then, so it is always possible, and all of them are paid back.
+func (c *credit) takeMore(n int, now time.Time) {
+	if c.every < 0 || n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.set(c.full, now)
+	if c.full.Before(now) {
+		c.full = now
+	}
+	more := time.Duration(n) * c.every
+	c.owed += more
+	c.set(c.full.Add(more), now)
+}
+
 func (c *credit) set(full, now time.Time) {
-	if most := now.Add(time.Duration(c.size+1) * c.every); full.After(most) {
+	most := now.Add(time.Duration(c.size+1) * c.every)
+	c.owed = min(c.owed, max(0, full.Sub(most)))
+	if most = most.Add(c.owed); full.After(most) {
 		full = most
 	}
 	c.full = full

@@ -85,7 +85,8 @@ func TestCredit(t *testing.T) {
 	t.Run("trickle with packs", trickle(100<<10, 75, 84))
 	t.Run("single save", func(t *testing.T) {
 		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
-			for i := range 60 { // more than the credit
+			b.latency = 100 * time.Millisecond // without, the log makes many segments of a commit
+			for i := range 60 {                // more than the credit
 				m.save(root, fmt.Sprint(i), []byte("x"))
 				time.Sleep(time.Second)
 			}
@@ -157,6 +158,34 @@ func TestCredit(t *testing.T) {
 			t.Errorf("wait %v", d)
 		}
 		c.take(now)
+		if d := c.wait(now); d != 20*time.Second {
+			t.Errorf("wait %v", d)
+		}
+	})
+	t.Run("segments", func(t *testing.T) {
+		// Commits as soon as there is credit, each with a pack and in several
+		// segments. In the long run all of that is paid for.
+		now := time.Unix(1e9, 0)
+		start := now
+		c := credit{size: 20, every: 10 * time.Second}
+		used := 0
+		for i := range 1000 {
+			now = now.Add(c.wait(now))
+			c.take(now)
+			c.take(now)
+			c.takeMore(i%7, now)
+			used += 2 + i%7
+		}
+		now = now.Add(c.wait(now))
+		if most := 20 + int(now.Sub(start)/c.every); used > most {
+			t.Errorf("%d requests, want at most %d", used, most)
+		}
+		// What does not wait for credit owes no more than before.
+		now = now.Add(time.Hour)
+		c.takeMore(3, now)
+		for range 100 {
+			c.take(now)
+		}
 		if d := c.wait(now); d != 20*time.Second {
 			t.Errorf("wait %v", d)
 		}
@@ -344,7 +373,7 @@ func TestFullVariants(t *testing.T) {
 				heavy(t)
 				b := newStore(t)
 				o := wal.Options{SegmentSize: 128 << 10, MaxBytes: 1 << 20}
-				m := diskMachine(t, b, t.TempDir(), o, &gate{}, func(c *Config) { c.FullWait = -1 })
+				m := diskMachine(t, b, t.TempDir(), o, &gate{}, func(c *Config) { c.FullWait = time.Second })
 				defer m.stop()
 				w := &world{m: m}
 				m.mkdir(root, "dir")

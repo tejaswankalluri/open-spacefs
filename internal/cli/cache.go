@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/admin"
@@ -22,11 +25,22 @@ type CacheStatsCmd struct {
 
 func (c *CacheStatsCmd) Run(ctx *Context) error {
 	_ = daemonctl.ScrubStale()
-	ents, err := daemonctl.ListEntries()
+	ents, damaged, err := daemonctl.ListEntries()
 	if err != nil {
 		return err
 	}
+	if err := damaged[c.Space]; err != nil {
+		return err
+	}
 	var out []map[string]any
+	for _, space := range slices.Sorted(maps.Keys(damaged)) {
+		if c.Space == "" {
+			out = append(out, map[string]any{"space": space, "error": damaged[space].Error()})
+			if !ctx.JSON {
+				ctx.println("%v", damaged[space])
+			}
+		}
+	}
 	for _, e := range ents {
 		if c.Space != "" && e.Space != c.Space {
 			continue
@@ -63,20 +77,26 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	if err := sanitizeSpace(c.Space); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}
-	if e, _ := daemonctl.LoadEntry(c.Space); e != nil && e.Running() {
-		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
-	}
 	cfg, err := loadEffective(ctx)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Join(cfg.Cache.Dir, "spaces", c.Space)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("clear cache %s: %w", dir, err)
+	mounted, err := daemonctl.WhileUnmounted(context.Background(), c.Space, func() error {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("clear cache %s: %w", dir, err)
+		}
+		// Staging spill for the space.
+		staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
+		_ = os.RemoveAll(staging)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	// Staging spill for the space.
-	staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
-	_ = os.RemoveAll(staging)
+	if mounted {
+		return exitf(ExitAlreadyMounted, "unmount %s before clearing its cache", c.Space)
+	}
 
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{"cleared": c.Space, "dir": dir})

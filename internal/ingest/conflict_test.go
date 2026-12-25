@@ -220,6 +220,7 @@ func TestModelConflicts(t *testing.T) {
 			}
 		}
 		for _, m := range ms {
+			m.checkLanded()
 			check(t, m.log.CatchUp(bg))
 			if s := diff(m.seen(), logTree(t, b)); s != "" {
 				fail("%s sees\n%s", m.host, s)

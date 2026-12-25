@@ -96,7 +96,7 @@ func (f *File) advance(off, end int64, last aheadChunk) (*run, []aheadChunk) {
 	if f.closed {
 		return nil, nil
 	}
-	now := time.Now()
+	now := f.r.o.now()
 	rn := f.run
 	if rn != nil && off < rn.head-reorder && off >= rn.head-maxStray && rn.strays < maxStrays {
 		rn.strays++
@@ -307,7 +307,7 @@ func (r *Fetcher) makeRoom(rn *run, n int64) bool {
 				idle = other
 			}
 		}
-		if idle == nil || time.Since(idle.used) < r.o.idleAfter {
+		if idle == nil || r.o.now().Sub(idle.used) < r.o.idleAfter {
 			return false
 		}
 		r.empty(idle)

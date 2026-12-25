@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -67,6 +68,9 @@ func (x *unreadModel) run(seed uint64) {
 	defer func() { x.m.stop() }()
 	onlyOneTxn(x.t, x.m.mem, func(s string) { x.log.add("  %s", s) })
 	for i := range 150 {
+		if r.IntN(6) == 0 {
+			x.m.mem.flaky.Store(r.Int32N(2) * r.Int32N(80))
+		}
 		x.step(i)
 		if r.IntN(12) == 0 {
 			x.reboot(r.IntN(4) > 0)
@@ -76,6 +80,10 @@ func (x *unreadModel) run(seed uint64) {
 	x.b.down.Store(false)
 	for i := range 3 { // the log learns with a commit that a stream is over, and says so with the next
 		x.m.save(root, fmt.Sprint("last", i), nil)
+		time.Sleep(time.Minute)
+	}
+	// With poor luck there are a dozen commits that wait for each other and for credit.
+	for i := 0; i < 5 && x.m.in.Stats().Pending > x.m.in.Stats().Parked; i++ {
 		time.Sleep(time.Minute)
 	}
 	x.check()
@@ -247,8 +255,22 @@ func (x *unreadModel) reboot(some bool) {
 		id, other := parseIDs(rec.Header)
 		x.log.add("    has %d type %d id %d %d", rec.Seq, rec.Type, id, other)
 	}
-	check(x.t, m.start(&gate{}))
-	x.log.add("restart, power loss %v", power)
+	m.mem.flaky.Store(r.Int32N(2) * r.Int32N(60))
+	for {
+		err := m.start(&gate{})
+		x.log.add("restart, power loss %v: %v", power, err)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errDisk) && !errors.Is(err, context.DeadlineExceeded) {
+			x.fail("start: %v", err)
+		}
+		m.crash()
+		m.mem.flaky.Store(r.Int32N(2) * r.Int32N(60))
+	}
+	if !some || r.IntN(3) > 0 {
+		m.mem.flaky.Store(0)
+	}
 }
 
 var recordTypes = [][]uint16{nil, nil, nil, {recDone}, {recIntent}, {recDone, recIntent}, {recBase, recNext, recCreate}, {recRename, recRemove, recAttr}, {recData, recTruncate}, {recStream}}
@@ -343,12 +365,16 @@ func (x *unreadModel) check() {
 			x.fail("lost: %.10q", l)
 		}
 	}
-	modes := map[uint64]uint32{}
+	// A mode that comes again is of a commit that was sent as a new one, see rule 3 in
+	// the package doc.
+	modes, had := map[uint64]uint32{}, map[string]bool{}
 	for _, s := range segments(x.t, x.b) {
 		for _, txn := range s.Txns {
 			for _, rec := range txn.Records {
 				if a, ok := rec.(*metalog.AttrRecord); ok && a.Mode != nil {
-					if *a.Mode < modes[a.Ino] {
+					id := fmt.Sprint(a.Ino, " ", *a.Mode)
+					again := had[id]
+					if had[id] = true; *a.Mode < modes[a.Ino] && !again {
 						x.fail("inode %d got mode %o after %o", a.Ino, *a.Mode, modes[a.Ino])
 					}
 					modes[a.Ino] = *a.Mode

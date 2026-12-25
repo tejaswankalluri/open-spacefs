@@ -52,7 +52,7 @@ func samples(t testing.TB) []sample {
 		&metalog.Remove{Ino: 300, Seen: 9},
 		&metalog.AddPack{Pack: p, Size: 1000, Kind: pack.KindData},
 	}}
-	done := doneRec{wal: 0xA1B2C3D4E5F60718, credit: 1234567890123, sent: 400, live: []uint64{1, 2, 500}, late: []uint64{2}, moved: []movedIno{{300, 301}}}
+	done := doneRec{wal: 0xA1B2C3D4E5F60718, credit: 1234567890123, sent: 400, live: []uint64{1, 2, 500}, late: []uint64{2}, moved: []movedIno{{300, 301, 0}, {301, 302, 77}}}
 	enc := func(b []byte, err error) []byte { check(t, err); return b }
 	return []sample{
 		{"stream", wal.Header{Type: recStream}, encodeStream(id), id, dec(decodeStream)},

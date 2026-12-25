@@ -6,11 +6,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
+	"unsafe"
+
+	"modernc.org/libc"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -106,6 +112,226 @@ func TestPageSums(t *testing.T) {
 		if check(t, c.close()); !errors.Is(err, ErrDamaged) {
 			t.Errorf("%s: %v", what, err)
 		}
+	}
+
+	// With a WAL, SQLite does not compare the size of the file with the header.
+	d, m = newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+	setWAL(d, 1, 1)
+	check(t, d.Apply(ctx, m.segmentOf(1, 1)))
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.setChecked(ctx, time.Now()))
+	size := must[os.FileInfo](t)(os.Stat(d.path())).Size()
+	check(t, os.Truncate(d.path(), size-pageSize))
+	c := must[*conn](t)(openConn(d.path()))
+	_, err := c.texts(ctx, `SELECT total(length(data)) FROM sqlite_dbpage`)
+	wantErr(t, err, ErrDamaged)
+	check(t, c.close())
+}
+
+// afterRead is called by slowRead with each whole page 1 that SQLite read.
+var (
+	afterRead func()
+	fastRead  uintptr
+)
+
+func slowRead(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
+	rc := goFunc[ioFunc](fastRead)(tls, file, buf, n, off)
+	if off == 0 && n == pageSize {
+		afterRead()
+	}
+	return rc
+}
+
+// TestEmptyWAL: after a clean Open the WAL is empty until the first commit. A new
+// connection must take part in it all the same. Or else a checkpoint can replace the
+// first page while that is read, and a healthy database looks damaged.
+func TestEmptyWAL(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+	check(t, d.Close())
+	d = openDB(t, d.dir)
+	if walSize(t, d) != 0 {
+		t.Fatal("the WAL is not empty")
+	}
+	setWAL(d, 1, 1)
+	d.stop() // it reads as well
+	<-d.watched
+
+	// Hold up the reads of this database between SQLite's own functions and ours.
+	system := libc.Xcalloc(nil, 1, libc.Tsize_t(unsafe.Sizeof(sqlite3.Tsqlite3_io_methods{})))
+	sums.mu.Lock()
+	for key, p := range sums.tables {
+		if key.list == sums.numbers[d.path()] {
+			m := at[ioMethods](p)
+			*at[sqlite3.Tsqlite3_io_methods](system) = *at[sqlite3.Tsqlite3_io_methods](m.system)
+			fastRead, m.system = at[sqlite3.Tsqlite3_io_methods](system).FxRead, system
+		}
+	}
+	sums.mu.Unlock()
+	at[sqlite3.Tsqlite3_io_methods](system).FxRead = cFunc(slowRead)
+	held := 0
+	afterRead = func() {
+		if held++; held == 1 {
+			before := must[[]byte](t)(os.ReadFile(d.path()))[:pageSize]
+			check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+			if !bytes.Equal(before, must[[]byte](t)(os.ReadFile(d.path()))[:pageSize]) {
+				t.Error("a checkpoint replaced a page that is being read")
+			}
+		}
+	}
+	c := must[*conn](t)(openConn(d.path(), readerPragmas...))
+	_, err := (&view{conn: c}).Position()
+	check(t, err)
+	check(t, c.close())
+	if held == 0 {
+		t.Error("nobody read the first page")
+	}
+	check(t, d.Check(ctx))
+	check(t, d.Close())
+}
+
+// TestFailedWrite: if a page could not be written, nobody knows what the file has there.
+// The list must not go on to expect what was there before.
+func TestFailedWrite(t *testing.T) {
+	tls := libc.NewTLS()
+	defer tls.Close()
+	l := &pageList{}
+	followPages(t.Name(), l)
+	defer followPages(t.Name(), nil)
+
+	size := libc.Tsize_t(unsafe.Sizeof(ioMethods{}))
+	system, methods := libc.Xcalloc(tls, 1, size), libc.Xcalloc(tls, 1, size)
+	file, buf := libc.Xcalloc(tls, 1, 64), libc.Xcalloc(tls, 1, pageSize)
+	for _, p := range []uintptr{system, methods, file, buf} {
+		defer libc.Xfree(tls, p)
+	}
+	disk := at[sqlite3.Tsqlite3_io_methods](system)
+	works := func(*libc.TLS, uintptr, uintptr, int32, int64) int32 { return sqlite3.SQLITE_OK }
+	fails := func(*libc.TLS, uintptr, uintptr, int32, int64) int32 { return sqlite3.SQLITE_IOERR_WRITE }
+	at[ioMethods](methods).system, at[ioMethods](methods).list = system, listNumber(t.Name())
+	at[sqliteFile](file).FpMethods = methods
+
+	const page = 3
+	disk.FxWrite = cFunc(works)
+	if rc := pageWrite(tls, file, buf, pageSize, page*pageSize); rc != sqlite3.SQLITE_OK || l.fits(page, 1) {
+		t.Fatalf("a page that was written: %d, and any other fits", rc)
+	}
+	disk.FxWrite = cFunc(fails)
+	if rc := pageWrite(tls, file, buf, pageSize, page*pageSize); rc != sqlite3.SQLITE_IOERR_WRITE || !l.fits(page, 1) {
+		t.Errorf("after a write that failed: %d, or what is there does not fit", rc)
+	}
+}
+
+// TestOldPages puts back pages as they were before the last segments, as a disk does
+// that lost a write. The list of pages tells after Close, and while the database is in
+// use. If the list is lost, a Check is due, and nothing is damaged.
+func TestOldPages(t *testing.T) {
+	delay := checkDelay
+	defer func() { checkDelay = delay }()
+	checkDelay = time.Hour
+	d, m := newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(200, 100)))
+	check(t, d.Close())
+	old := must[[]byte](t)(os.ReadFile(d.path()))
+	d = openDB(t, d.dir)
+	check(t, d.Apply(ctx, m.segmentOf(50, 20)))
+	want := digest(t, d)
+	check(t, d.Close())
+	files := map[string][]byte{}
+	for _, name := range []string{dbFile, markFile, pagesFile} {
+		files[name] = must[[]byte](t)(os.ReadFile(filepath.Join(d.live(), name)))
+	}
+	open := func(change func(files map[string][]byte)) *DB {
+		dir, files := t.TempDir(), maps.Clone(files)
+		change(files)
+		check(t, os.Mkdir(filepath.Join(dir, "live"), 0o700))
+		for name, b := range files {
+			check(t, os.WriteFile(filepath.Join(dir, "live", name), b, 0o600))
+		}
+		return openDB(t, dir)
+	}
+	putOld := func(b []byte, page int) { copy(b[page*pageSize:(page+1)*pageSize], old[page*pageSize:]) }
+	tried := 0
+	for page := range len(old) / pageSize {
+		at := page * pageSize
+		if bytes.Equal(old[at:at+pageSize], files[dbFile][at:at+pageSize]) {
+			continue
+		}
+		tried++
+		d := open(func(files map[string][]byte) {
+			files[dbFile] = slices.Clone(files[dbFile])
+			putOld(files[dbFile], page)
+		})
+		if d.MovedAside() == nil {
+			wantErr(t, d.Check(ctx), ErrDamaged)
+		}
+		check(t, d.Close())
+	}
+	if tried < 10 {
+		t.Errorf("only %d pages", tried)
+	}
+
+	for what, change := range map[string]func(files map[string][]byte){
+		"no list":        func(files map[string][]byte) { delete(files, pagesFile) },
+		"an older list":  func(files map[string][]byte) { files[pagesFile] = make([]byte, len(files[pagesFile])) },
+		"half of a list": func(files map[string][]byte) { files[pagesFile] = files[pagesFile][:len(files[pagesFile])/2] },
+	} {
+		d := open(change)
+		if d.MovedAside() != nil || !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || digest(t, d) != want {
+			t.Errorf("%s: moved aside %v, or no Check is due, or another state", what, d.MovedAside())
+		}
+		check(t, d.Check(ctx))
+		check(t, d.Close())
+		d = openDB(t, d.dir)
+		if must[time.Time](t)(d.LastCheck(ctx)).IsZero() {
+			t.Errorf("%s: a Check is still due", what)
+		}
+		check(t, d.Check(ctx))
+	}
+
+	// Close cannot store the list.
+	d = open(func(files map[string][]byte) { delete(files, pagesFile) })
+	check(t, d.Check(ctx))
+	check(t, os.Mkdir(filepath.Join(d.live(), pagesFile), 0o700))
+	check(t, d.Close())
+	d = openDB(t, d.dir)
+	if d.MovedAside() != nil || !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || digest(t, d) != want {
+		t.Errorf("without a place for the list: moved aside %v, or no Check is due, or another state", d.MovedAside())
+	}
+
+	// While it is in use, and after a kill, when there is no list at first.
+	for _, killed := range []bool{false, true} {
+		d := open(func(files map[string][]byte) {})
+		if killed {
+			setWAL(d, 1<<40, 1<<40)
+			check(t, d.setChecked(ctx, time.Now())) // so that there is a WAL
+			dir := t.TempDir()
+			check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+			d = openDB(t, dir)
+			known := 0
+			for _, sum := range d.pages.sums {
+				if sum != 0 {
+					known++
+				}
+			}
+			if !must[time.Time](t)(d.LastCheck(ctx)).IsZero() || known > len(old)/pageSize/2 {
+				t.Errorf("%d pages are known, or no Check is due", known)
+			}
+			check(t, d.Check(ctx))
+		}
+		page := treePages(t, d, "aliases")[0] - 1
+		f := must[*os.File](t)(os.OpenFile(d.path(), os.O_RDWR, 0))
+		t.Cleanup(func() { f.Close() }) // earlier would drop the locks of SQLite
+		b := make([]byte, pageSize)
+		must[int](t)(f.ReadAt(b, int64(page)*pageSize))
+		b[pageSize-reserved-1] ^= 1 // valid, but another one
+		sealPage(b, int64(page)*pageSize)
+		must[int](t)(f.WriteAt(b, int64(page)*pageSize))
+		c := must[*conn](t)(openConn(d.path()))
+		_, err := c.row(sAlias, 2, int64(1))
+		wantErr(t, err, ErrDamaged)
+		check(t, c.close())
 	}
 }
 
@@ -307,6 +533,44 @@ func TestTornPages(t *testing.T) {
 	check(t, d.Check(ctx))
 	check(t, d.Close())
 	check(t, openDB(t, dir).Check(ctx))
+}
+
+// TestReadOnlyWAL: as TestTornPages with the first page, but then this process may not
+// write to the WAL. Open and Close can fail, but the page must not count as damaged, and
+// all must be there once the WAL can be written again.
+func TestReadOnlyWAL(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.Apply(ctx, m.segmentOf(50, 10)))
+	want := digest(t, d)
+	check(t, d.mark((walSize(t, d)-walHeaderSize)/walFrameSize))
+	dir := t.TempDir()
+	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+	check(t, d.Close())
+	path := filepath.Join(dir, "live", dbFile)
+	f := must[*os.File](t)(os.OpenFile(path, os.O_RDWR, 0))
+	must[int](t)(f.WriteAt(must[[]byte](t)(os.ReadFile(d.path()))[:512], 0))
+	check(t, f.Close())
+	for _, mode := range []os.FileMode{0o400, 0o600} {
+		check(t, os.Chmod(path+"-wal", mode))
+		d, err := Open(dir)
+		if err != nil && mode == 0o400 {
+			t.Log(err)
+			continue
+		}
+		check(t, err)
+		if d.MovedAside() != nil {
+			t.Fatalf("%o: %v", mode, d.MovedAside().Reason)
+		}
+		if digest(t, d) != want {
+			t.Errorf("%o: another state", mode)
+		}
+		if err := d.Close(); mode == 0o600 {
+			check(t, err)
+		} else {
+			t.Log("Close:", err)
+		}
+	}
 }
 
 // TestLargeTransaction changes more pages than fit into the cache, several times. They

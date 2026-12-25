@@ -46,9 +46,6 @@ type Ingest struct {
 	dirs        map[uint64]*dirUse
 	lastDirMove *step
 	left        map[*step][]metalog.Place // where files were before they were sent
-	// moved has the numbers of the caller that others do not know, callers is the
-	// opposite. Rare, so they are kept as long as the process lives.
-	moved, callers map[uint64]uint64
 	// creates has the transactions in the WAL that create an inode. It is what
 	// keeps two from publishing the same number, see intend.
 	creates map[uint64]createTxn
@@ -68,11 +65,30 @@ type Ingest struct {
 	asideSize demand
 	asideErr  error
 
-	stream  metalog.ID // zero until its first use
-	nextN   uint64
-	old     []oldStream
-	open    []*txn // submitted, or about to be, without an outcome
-	flushTo uint64 // upload everything up to this record now
+	// moved leads from numbers that something here had once to those in the log.
+	// untold are those that the caller still uses, as it was not told yet, callers
+	// leads back to them, and taken are those that belong to others. See tellNumbers.
+	moved         map[uint64]movedIno
+	callers       map[uint64]uint64
+	untold, taken map[uint64]bool
+	telling       sync.Mutex // held while the caller is told; comes before mu
+	// inside is moved for the numbers in records, and is stored in the done records.
+	// before is 0 until one has it. An entry is needed as long as there may be a
+	// record from before it, so Open drops them all once nothing is pending. There are
+	// hardly ever any: only a number that is taken or spent, or a merged folder, makes
+	// one.
+	inside map[uint64]movedIno
+	// repeat are those of processes before. Open tells the caller of them.
+	repeat []movedIno
+	// repeated says that a change was sent several times and did not land.
+	repeated error
+
+	stream    metalog.ID // zero until its first use
+	streamSeq uint64     // of its record
+	nextN     uint64
+	old       []oldStream
+	open      []*txn // submitted, or about to be, without an outcome
+	flushTo   uint64 // upload everything up to this record now
 	// flushing counts the calls of Flush that wait.
 	flushing int
 	notices  []notice
@@ -121,7 +137,7 @@ func Open(cfg Config) (*Ingest, error) {
 		cfg: cfg, chunker: mustChunker(),
 		credit: credit{size: cfg.Credit, every: cfg.CreditEvery},
 		plan:   make(chan struct{}, 1), commit: make(chan struct{}, 1), resume: make(chan struct{}, 1), room: make(chan struct{}),
-		moved: map[uint64]uint64{}, callers: map[uint64]uint64{}, late: map[uint64]struct{}{}, nextN: 1,
+		inside: map[uint64]movedIno{}, late: map[uint64]struct{}{}, nextN: 1,
 	}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	g.data = newPacker(g, pack.KindData, cfg.Uploads+1)
@@ -130,12 +146,18 @@ func Open(cfg Config) (*Ingest, error) {
 		g.cancel()
 		return nil, err
 	}
+	g.stepped()
+	for _, x := range g.repeat {
+		cfg.OnNumber(x.from, x.to)
+	}
+	g.repeat = nil
 	if g.unsaved {
 		// If there is no room now, commitLoop goes on trying, and changes wait.
 		if err := g.saveDone(); err != nil {
 			g.failed("store what was set aside", err)
 		}
 	}
+	g.tellNumbers()
 	if !g.hasRoom(0) {
 		cfg.Logger.Warn("ingest: the write log holds more than it may, so everything is uploaded now and new changes wait", "bytes", st.UsedBytes, "limit", g.most(st))
 	}
@@ -167,6 +189,8 @@ func (g *Ingest) reset() {
 	g.nodes, g.steps, g.pending = map[uint64]*node{}, nil, 0
 	g.names, g.dirs, g.lastDirMove, g.left = map[uint64]map[string][]nameEdit{}, map[uint64]*dirUse{}, nil, map[*step][]metalog.Place{}
 	g.creates, g.rebased = map[uint64]createTxn{}, map[*node]struct{}{}
+	g.moved, g.callers = map[uint64]movedIno{}, map[uint64]uint64{}
+	g.untold, g.taken = map[uint64]bool{}, map[uint64]bool{}
 }
 
 // Close stops the upload at once and waits until it has ended. What is pending
@@ -340,6 +364,16 @@ func (g *Ingest) append(h wal.Header, payload ...[]byte) (wal.Location, error) {
 	return loc, err
 }
 
+// afterStep is called with g.mu held whenever something has changed the pending
+// state. It is nil but in tests, see checkBases.
+var afterStep func(*Ingest)
+
+func (g *Ingest) stepped() {
+	if afterStep != nil {
+		afterStep(g)
+	}
+}
+
 // change runs fn, which appends about n bytes, once the WAL has room for them.
 // fn is called with g.mu held and may be called again after errNoRoom.
 func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
@@ -357,6 +391,7 @@ func (g *Ingest) change(ctx context.Context, n int64, fn func() error) error {
 			err = g.walErr
 		case !g.unsaved && g.hasRoom(n):
 			err = fn()
+			g.stepped()
 		}
 		if !errors.Is(err, errNoRoom) {
 			if err == nil {
