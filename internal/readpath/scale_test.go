@@ -181,11 +181,14 @@ func (r plainReader) ReadAt(p []byte, off int64) (int, error) {
 	return r.f.ReadAt(context.Background(), p, off)
 }
 
-// TestSequentialRequests reads 1 GiB cold. It lies in 69 packs of 15 MiB. The
-// window moves on in steps of up to 8 MiB, which the ends of packs cut further, so
-// 2 or 3 GETs per pack are expected.
+// TestSequentialRequests reads a file cold, 1 GiB in a full run. That is 69 packs
+// of 15 MiB. The window moves on in steps of up to 8 MiB, which the ends of packs
+// cut further, so 2 or 3 GETs per pack are expected.
 func TestSequentialRequests(t *testing.T) {
-	n := 1024
+	n := 256
+	if fullRun {
+		n = 1024
+	}
 	if raceEnabled {
 		n = 128
 	}
@@ -225,9 +228,9 @@ func TestWarmReread(t *testing.T) {
 
 // TestRandomRequests expects one GET for each distinct chunk and no readahead.
 func TestRandomRequests(t *testing.T) {
-	size := 256
+	size, reads := 64, 300
 	if fullRun {
-		size = 1024
+		size, reads = 1024, 1000
 	}
 	g := newBigFile(1, size)
 	c := g.content()
@@ -241,10 +244,6 @@ func TestRandomRequests(t *testing.T) {
 	b := s.o.Backend.(*scaletest.Instrumented)
 	f := s.open(c)
 	rng := newRand(5)
-	reads := 1000
-	if raceEnabled {
-		reads = 200
-	}
 	chunks := map[int64]bool{}
 	p, want := make([]byte, 4*kib), make([]byte, 4*kib)
 	for range reads {
@@ -525,7 +524,7 @@ func TestManyOpenFiles(t *testing.T) {
 	var last *File
 	for i := range n {
 		f := s.open(metalog.NewContent(c.Chunks[i%512 : i%512+512]...))
-		for j := range 4 {
+		for j := range 10 {
 			must[int](t)(f.ReadAt(t.Context(), p, int64(j*len(p))))
 		}
 		if ahead := s.Stats().AheadBytes; ahead > budget {

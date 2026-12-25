@@ -560,7 +560,7 @@ func (s *stream) attempt(resumed bool) error {
 	// hold up the read, and one of the few GETs, for very long.
 	timer := time.AfterFunc(r.o.stallTimeout, cancel)
 	defer timer.Stop()
-	silent := func() bool { return ctx.Err() != nil && f.ctx.Err() == nil }
+	silent := func() bool { return ctx.Err() != nil } // or nobody listens any more
 	start := time.Now()
 	body, info, err := r.o.Backend.GetWithInfo(ctx, key, pos, end-pos)
 	if errors.Is(err, store.ErrOutOfRange) {

@@ -326,10 +326,69 @@ func (f *File) pageAt(off int64) int {
 	return sort.Search(len(f.c.Pages), func(i int) bool { return f.starts[i+1] > off })
 }
 
+// pageLoad is a page on its way, shared by all who wait for it: a full one takes
+// 6 MiB and 10 ms to fetch and decode.
+type pageLoad struct {
+	cancel  context.CancelFunc
+	done    chan struct{}
+	pg      *page // pg and err are set before done is closed
+	err     error
+	waiters int // guarded by Fetcher.mu
+}
+
 func (r *Fetcher) loadPage(ctx context.Context, p metalog.Page) (*page, error) {
 	if pg := r.pages.get(p); pg != nil {
 		return pg, nil
 	}
+	r.mu.Lock()
+	l := r.loads[p]
+	if l == nil {
+		if pg := r.pages.get(p); pg != nil { // it came in the meantime
+			r.mu.Unlock()
+			return pg, nil
+		}
+		if r.closed {
+			r.mu.Unlock()
+			return nil, ErrClosed
+		}
+		var lctx context.Context
+		l = &pageLoad{done: make(chan struct{})}
+		lctx, l.cancel = context.WithCancel(r.ctx)
+		r.loads[p] = l
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			l.pg, l.err = r.fetchPage(lctx, p)
+			if l.err != nil && r.ctx.Err() != nil {
+				l.err = ErrClosed
+			}
+			close(l.done)
+		}()
+	}
+	l.waiters++
+	r.mu.Unlock()
+
+	var err error
+	select {
+	case <-l.done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if l.waiters--; l.waiters == 0 {
+		l.cancel()
+		if r.loads[p] == l { // it is done or given up, so nobody may join it
+			delete(r.loads, p)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return l.pg, l.err
+}
+
+func (r *Fetcher) fetchPage(ctx context.Context, p metalog.Page) (*page, error) {
 	if err := p.Ref.Validate(); err != nil {
 		return nil, fmt.Errorf("chunk list: %w", chunkError(p.Ref, err))
 	}

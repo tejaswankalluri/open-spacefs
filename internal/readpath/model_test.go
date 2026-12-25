@@ -127,7 +127,6 @@ func model(t *testing.T, seed uint64, fatal bool) {
 	go func() {
 		defer gc.Done()
 		rng := newRand(seed + 200)
-		moves := make([]int, len(packs))
 		for {
 			select {
 			case <-stop:
@@ -135,11 +134,6 @@ func model(t *testing.T, seed uint64, fatal bool) {
 			case <-time.After(20 * time.Millisecond):
 			}
 			i := rng.IntN(len(packs))
-			// On a busy machine a fetch may meet each move of its pack. It must
-			// survive maxMoves of them.
-			if moves[i]++; moves[i] > maxMoves {
-				continue
-			}
 			to, err := log.move(s.mem, packs[i])
 			if err != nil {
 				t.Error(err)

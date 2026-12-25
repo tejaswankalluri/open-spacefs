@@ -247,6 +247,19 @@ func TestSilentConnection(t *testing.T) {
 			silentConnection(t, after)
 		})
 	}
+	t.Run("silent each time", func(t *testing.T) {
+		t.Parallel()
+		s := newSetup(t, func(o *Options) { o.stallTimeout = 50 * time.Millisecond },
+			bodies(func(ctx context.Context, _ int64, r io.Reader) io.Reader {
+				return silent{ctx, io.LimitReader(r, 10)}
+			}))
+		_, c := packedFile(t, s.b, 1, 4, 1000, 4)
+		_, err := s.open(c).ReadAt(t.Context(), make([]byte, 10), 0)
+		wantErr(t, err, errSilent)
+		if got := s.gets(); got != maxStalls {
+			t.Errorf("%d GETs, want %d", got, maxStalls)
+		}
+	})
 	t.Run("no answer", func(t *testing.T) {
 		t.Parallel()
 		var gets atomic.Int64
@@ -593,9 +606,16 @@ func TestCloseFailsWaitingReads(t *testing.T) {
 			errs <- err
 		}()
 	}
-	eventually(t, "the queue", func() bool { return s.Stats().Queued == 6 })
+	long := paged(t, s.mem, c, 1) // and some that wait for their chunk list
+	for i := range 8 {
+		go func() {
+			_, err := s.open(long).ReadAt(context.Background(), make([]byte, 10), int64(i*1000))
+			errs <- err
+		}()
+	}
+	eventually(t, "the queue", func() bool { return s.Stats().Queued == 14 })
 	check(t, s.Close())
-	for range 8 {
+	for range 16 {
 		wantErr(t, <-errs, ErrClosed)
 	}
 	f := s.open(c)

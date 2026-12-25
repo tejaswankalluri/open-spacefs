@@ -17,13 +17,13 @@ const (
 	maxStrays = 3
 	// minRun is what must be read in sequence before anything is read ahead.
 	minRun = 128 << 10
-	// oneRead is the largest read of a program that arrives in pieces. A run that
-	// did not begin at the start of the file has to get further, or random reads
-	// would cause readahead that the next one throws away.
+	// oneRead is the largest read of a program that arrives in pieces. A run has to
+	// get further, or random reads would cause readahead that the next one throws
+	// away. Only the start of a file up to wholeFile is exempt.
 	oneRead = 1 << 20
 	// Who goes on after a first read of a file of a few MiB, like a photo, mostly
-	// wants all of it. This much then comes at once. Larger files are
-	// left out: many programs read only their first MiB.
+	// wants all of it. This much then comes at once. Larger files are left out:
+	// many programs read only their first MiB.
 	wholeStep = 8 << 20
 	wholeFile = 2 * wholeStep
 	minWindow = 4 << 20
@@ -38,19 +38,19 @@ const (
 // run is a sequential pass over a file and its readahead window.
 //
 // The window is at most four times what was read in sequence (more for a small
-// file, see wholeFile), and a fair share of the memory for all files. At first that is all, so it grows fast. As soon as the
-// reader gets less than a quarter of what such a window could bring, the link or the
-// reader itself is the limit. From then on the window holds what the reader uses
-// during four GETs, or half a second if that is longer. So a slow link is not
-// filled with data nobody needs soon. The speed is measured over that same time:
-// ranges that share a link arrive together, so over less it goes up and down.
+// file, see wholeFile), and a fair share of the memory for all files. At first
+// that is all, so it grows fast. As soon as the reader gets less than a quarter of
+// what such a window could bring, the link or the reader itself is the limit. From
+// then on the window holds what the reader uses during four GETs, or half a second
+// if that is longer. So a slow link is not filled with data nobody needs soon. The
+// speed is measured over that same time: ranges that share a link arrive together,
+// so over less it goes up and down.
 //
 // Chunks in the window, and the one being read, are held in memory until the
-// reader has passed them.
-// Nothing can evict them, however small the cache is.
+// reader has passed them. Nothing can evict them, however small the cache is.
 type run struct {
 	// Guarded by File.mu.
-	start, head int64 // first and last offset read
+	start, head int64 // first and last offset read, start moved along by jumps
 	read        int64 // bytes read, repeated ones included
 	ahead       int64 // everything before it was read, held or found in the cache
 	kept        int64 // every chunk before it was held if it had to be
@@ -104,6 +104,10 @@ func (f *File) advance(off, end int64, last aheadChunk) (*run, []aheadChunk) {
 		rn = &run{start: off, head: off, probing: true, markPos: off, markAt: now, askedPage: -1, redoAt: none}
 		f.run = rn
 	}
+	if off > rn.head+reorder { // what was skipped is not part of the run
+		rn.start += off - rn.head
+		rn.markPos += off - rn.head
+	}
 	rn.strays = 0
 	rn.read += end - off
 	rn.head = max(rn.head, end)
@@ -127,7 +131,7 @@ func (f *File) advance(off, end int64, last aheadChunk) (*run, []aheadChunk) {
 		out = append(out, last)
 		rn.kept = last.end
 	}
-	if rn.start != 0 && rn.head-rn.start <= max(end-off, oneRead) {
+	if (rn.start != 0 || f.c.Size > wholeFile) && rn.head-rn.start <= max(end-off, oneRead) {
 		return rn, out
 	}
 	if rn.head-rn.start > 2*rn.read { // it skips most of the file

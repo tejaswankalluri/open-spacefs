@@ -96,8 +96,9 @@ const (
 	maxResumes = 20
 	maxStalls  = 3
 	progress   = 256 << 10
-	// maxMoves is how often one fetch follows a chunk to another pack.
-	maxMoves = 4
+	// maxMoves is how often one fetch follows a chunk to another pack. It only ends
+	// what would go on for ever: a chunk that keeps moving does exist.
+	maxMoves = 64
 
 	keptPages   = 128 << 20 // bytes of decoded chunk list pages, up to 4 MiB each
 	keptSplit   = 1 << 12   // large legacy chunks whose pieces are known
@@ -168,6 +169,8 @@ type Fetcher struct {
 	catchError error     // of the last one that failed
 	catchAgain time.Time // before that nobody tries again
 
+	loads map[metalog.Page]*pageLoad // see loadPage
+
 	// Scheduler, see fetch.go.
 	urgent, background  list.List // of *fetch
 	running, runningBG  int
@@ -230,6 +233,7 @@ func New(o Options) (*Fetcher, error) {
 		o:           o,
 		warm:        make(chan struct{}, 1),
 		table:       map[pack.Ref]*chunk{},
+		loads:       map[metalog.Page]*pageLoad{},
 		runs:        map[*run]struct{}{},
 		wake:        make(chan struct{}, 1),
 		room:        make(chan struct{}),
@@ -278,8 +282,9 @@ type Locator interface {
 	// Resolve replaces every ref by the present place of the same chunk, as far
 	// as the local state knows. It does no network access.
 	Resolve(ctx context.Context, refs []pack.Ref) error
-	// CatchUp brings the local state to the end of the log. Its ctx ends after
-	// catchUpLimit, or when no reader waits for it any more.
+	// CatchUp brings the local state to the end of the log. It must return soon
+	// after ctx ends, which happens after catchUpLimit or when no reader waits any
+	// more. Otherwise it goes on beside the next one, and Close waits for it.
 	CatchUp(ctx context.Context) error
 }
 

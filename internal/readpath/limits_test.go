@@ -574,6 +574,92 @@ func TestCatchUpHangs(t *testing.T) {
 	}
 }
 
+// TestChunkMovesOften moves a chunk each time just before its GET. The data exists
+// all the time, so the read must not fail.
+func TestChunkMovesOften(t *testing.T) {
+	log := newFakeLog()
+	var at []pack.Ref
+	moves := 0
+	s := newSetup(t, func(o *Options) {
+		b := o.Backend
+		o.Locator = log
+		o.Backend = &hooked{b, func(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
+			if moves < 50 {
+				moves++
+				at = must[[]pack.Ref](t)(log.move(b, at))
+			}
+			return b.GetWithInfo(ctx, key, off, n)
+		}}
+	})
+	data, c := packedFile(t, s.mem, 1, 1, 1000, 1)
+	at = refsOf(c)
+	wantRead(t, s.open(c), data, 0, 1000)
+}
+
+// TestPageIsLoadedOnce lets many readers wait for one page, some of which leave.
+func TestPageIsLoadedOnce(t *testing.T) {
+	var open chan struct{}
+	s := newSetup(t, func(o *Options) { o.Backend, open = blocked(o.Backend) })
+	data, plain := packedFile(t, s.mem, 1, 20, 1000, 20)
+	c := paged(t, s.mem, plain, 20)
+	waiting := func(n int) {
+		t.Helper()
+		eventually(t, "the readers", func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			l := s.loads[c.Pages[0]]
+			return n == 0 && l == nil || l != nil && l.waiters == n
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	left := make(chan error, 8)
+	for range 8 {
+		go func() { _, err := s.open(c).ReadAt(ctx, make([]byte, 10), 0); left <- err }()
+	}
+	waiting(8)
+	s.mu.Lock()
+	first := s.loads[c.Pages[0]]
+	s.mu.Unlock()
+	var wg sync.WaitGroup
+	stay := func() {
+		for i := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				p := make([]byte, 1000)
+				if _, err := s.open(c).ReadAt(context.Background(), p, int64(i*1000)); err != nil || !bytes.Equal(p, data[i*1000:(i+1)*1000]) {
+					t.Errorf("reader %d: %v", i, err)
+				}
+			}()
+		}
+	}
+	stay()
+	waiting(16)
+	cancel()
+	for range 8 {
+		wantErr(t, <-left, context.Canceled)
+	}
+	waiting(8) // the load goes on for the others
+	s.mu.Lock()
+	if s.loads[c.Pages[0]] != first {
+		t.Error("the page is loaded a second time")
+	}
+	s.mu.Unlock()
+
+	// When all have left, the load ends.
+	ctx, cancel = context.WithCancel(t.Context())
+	other := paged(t, s.mem, plain, 10)
+	go func() { _, err := s.open(other).ReadAt(ctx, make([]byte, 10), 0); left <- err }()
+	eventually(t, "the other page", func() bool { return s.Stats().Fetching == 2 })
+	cancel()
+	wantErr(t, <-left, context.Canceled)
+	eventually(t, "its fetch to end", func() bool { return s.Stats().Fetching == 1 })
+
+	close(open)
+	wg.Wait()
+	s.wantEmpty()
+}
+
 // TestCatchUpAlwaysHangs checks that a reader does not try for ever.
 func TestCatchUpAlwaysHangs(t *testing.T) {
 	log := newFakeLog()

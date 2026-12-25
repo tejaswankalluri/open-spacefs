@@ -68,16 +68,16 @@ func TestFailedReadahead(t *testing.T) {
 	b := scaletest.Wrap(newBigFile(1, 20))
 	s := newSetup(t, func(o *Options) { o.Backend = b })
 	f := s.open(newBigFile(1, 20).content())
-	readPieces(t, f, 0, 256*kib)
+	at := 2 * mib
+	readPieces(t, f, 0, at)
 	s.settle()
 	fault := b.Inject(&scaletest.Fault{Op: scaletest.OpGet})
-	readPieces(t, f, 256*kib, mib)
-	s.settle()
-	if fault.Fired() == 0 {
-		t.Fatal("nothing was read ahead")
+	for ; fault.Fired() == 0; at += 128 * kib { // the window has what is read here
+		readPieces(t, f, at, at+128*kib)
+		s.settle()
 	}
 	b.ClearFaults()
-	readPieces(t, f, mib, 20*mib)
+	readPieces(t, f, at, 20*mib)
 }
 
 // TestReorderedReads sends pieces the way the kernel does: several at once.
@@ -210,7 +210,7 @@ func TestSeekAndCloseCancelReadahead(t *testing.T) {
 // TestSmallReadsPassReadahead checks that a reader neither queues behind the
 // readahead of others, nor behind the rest of the queue for a chunk in it.
 func TestSmallReadsPassReadahead(t *testing.T) {
-	g := newBigFile(1, 1000)
+	g := newBigFile(1, 200)
 	b := scaletest.Wrap(g)
 	gate := &gateAfter{Backend: b}
 	s := newSetup(t, func(o *Options) { o.Backend = gate; o.Fetches = 8; o.InsertQueue = 512 * mib; o.Cache = smallCache(t) })
@@ -218,7 +218,7 @@ func TestSmallReadsPassReadahead(t *testing.T) {
 	gate.close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	go s.WarmUp(ctx, sliceOf(c, 0, 900)) // each a file of one chunk, in many packs
+	go s.WarmUp(ctx, sliceOf(c, 0, 190)) // each a file of one chunk, in many packs
 	eventually(t, "background fetches", func() bool { return s.Stats().Queued > 0 })
 	busy := s.Stats().Fetching
 	if busy != 6 {
@@ -234,7 +234,7 @@ func TestSmallReadsPassReadahead(t *testing.T) {
 			at = int64(i) * mib
 		}
 	}
-	for _, off := range []int64{950 * mib, at} {
+	for _, off := range []int64{195 * mib, at} {
 		f := s.open(c)
 		go f.ReadAt(ctx, make([]byte, 10), off)
 		busy++
@@ -245,10 +245,9 @@ func TestSmallReadsPassReadahead(t *testing.T) {
 // TestWindowFitsTheLink reads over a slow link. The window has to stay near the
 // 4 * 1 MiB that arrive during one GET, not grow to the maximum.
 func TestWindowFitsTheLink(t *testing.T) {
-	if raceEnabled {
-		t.Skip("a time measurement")
+	if !fullRun || raceEnabled {
+		t.Skip("a time measurement, see also TestResize")
 	}
-	t.Parallel() // it mostly waits
 	for _, c := range []struct {
 		perSecond int64
 		ok        func(window int64) bool
@@ -302,8 +301,7 @@ func TestInterleavedStreams(t *testing.T) {
 				must[int](t)(f.ReadAt(t.Context(), make([]byte, piece), int64(off)))
 			}
 		}
-		// The stream at offset 0 may read a little ahead at its first read.
-		wantDown(t, b, 4*8, 4*8+4)
+		wantDown(t, b, 4*8, 4*8)
 	}
 }
 
@@ -353,7 +351,7 @@ func TestWholeSmallFiles(t *testing.T) {
 	s, f, b = aheadCase(t, 200)
 	readPieces(t, f, 0, mib)
 	s.settle()
-	wantDown(t, b, 5, 6)
+	wantDown(t, b, 1, 1)
 }
 
 // TestTightBudget has too little memory for the window. Nothing may be fetched
@@ -393,14 +391,72 @@ func TestWindowTakenAway(t *testing.T) {
 	wantDown(t, b, 20, 98) // the rest of the file
 }
 
+// TestJumpInsideWindow skips more than was read, like in a video. That costs
+// neither the window nor the readahead after it.
 func TestJumpInsideWindow(t *testing.T) {
-	_, f, _ := aheadCase(t, 200)
-	readPieces(t, f, 0, 30*mib)
-	rn := f.run
-	readPieces(t, f, 40*mib, 40*mib+128*kib)
-	if f.run != rn {
+	s, f, b := aheadCase(t, 300)
+	readPieces(t, f, 0, 24*mib)
+	s.settle()
+	rn := *f.run
+	if rn.ahead < 75*mib {
+		t.Fatalf("the window ends at %d MiB", rn.ahead/mib)
+	}
+	b.Reset()
+	now := f.run
+	readPieces(t, f, 74*mib, 74*mib+128*kib)
+	if f.run != now {
 		t.Error("a jump inside the window cost the window")
 	}
+	if used := now.head - now.markPos; used > rn.head-rn.markPos+128*kib {
+		t.Errorf("the speed of the reader includes the jump: %d MiB", used/mib)
+	}
+	readPieces(t, f, 74*mib+128*kib, 94*mib) // less than was skipped
+	s.settle()
+	if now.ahead < 102*mib || s.Stats().AheadBytes < 8*mib {
+		t.Errorf("little is read ahead after the jump: up to %d MiB", now.ahead/mib)
+	}
+	wantDown(t, b, 20, 300)
+}
+
+// TestMostlyRead skips a quarter of the file, which is no reason not to read ahead.
+func TestMostlyRead(t *testing.T) {
+	_, f, b := aheadCase(t, 100)
+	for off := 0; off < 100*mib; off += 4 * mib {
+		readPieces(t, f, off, off+2*mib+512*kib)
+	}
+	wantDown(t, b, 40, 100)
+}
+
+// metaBeside serves made up data and real chunk lists.
+type metaBeside struct {
+	*bigFile
+	meta store.Backend
+}
+
+func (m *metaBeside) GetWithInfo(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
+	if rc, info, err := m.meta.GetWithInfo(ctx, key, off, n); err == nil {
+		return rc, info, nil
+	}
+	return m.bigFile.GetWithInfo(ctx, key, off, n)
+}
+
+// TestPageIsReadAhead checks that a window goes on in the next page of the chunk
+// list before the reader is there.
+func TestPageIsReadAhead(t *testing.T) {
+	g := newBigFile(1, 100)
+	c := paged(t, g.Backend, g.content(), 50)
+	b := scaletest.Wrap(&metaBeside{g, g.Backend})
+	s := newSetup(t, func(o *Options) { o.Backend = b })
+	f := s.open(c)
+	for off := 0; off < 40*mib; off += mib {
+		readPieces(t, f, off, off+mib)
+		s.settle()
+	}
+	if s.pages.get(c.Pages[1]) == nil || f.run.ahead <= 50*mib {
+		t.Errorf("the window ends at %d MiB, with the page", f.run.ahead/mib)
+	}
+	readPieces(t, f, 40*mib, 100*mib)
+	wantDown(t, b, 25, 101)
 }
 
 // TestShares checks what two files get, and that memory is only taken from files
