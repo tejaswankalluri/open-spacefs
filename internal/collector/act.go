@@ -331,8 +331,8 @@ func (c *Collector) named(ctx context.Context, root *metalog.StoredRoot) (map[pa
 	if err != nil {
 		return nil, err
 	}
-	for _, id := range l.Own {
-		ids[id] = true
+	for _, x := range l.Own {
+		ids[x.ID] = true
 	}
 	for _, x := range l.Dropped {
 		ids[x.ID] = true

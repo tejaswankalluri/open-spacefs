@@ -105,6 +105,9 @@ func TestHiddenPayload(t *testing.T) {
 	_, stats, err := Write(ctx, Store{w.b, testSpace}, o)
 	check(t, err)
 	r := checkCheckpoint(t, w)
+	if n := len(r.tables[tContents].runs[runChanges]); n > 0 {
+		t.Errorf("%d pages of markers are left", n)
+	}
 	if lists := must[*Lists](t)(r.Lists(ctx)); stats.Bytes > 200<<10 || len(lists.Dropped) != 1 || lists.Dropped[0].ID != first.Checkpoint.Root.Pack {
 		t.Errorf("%d bytes written, dropped %+v", stats.Bytes, lists.Dropped)
 	}

@@ -261,8 +261,8 @@ func (c *cleaner) own() map[pack.ID]bool {
 	lists, err := r.Lists(bg)
 	ok(c.t, err)
 	ids := map[pack.ID]bool{}
-	for _, id := range lists.Own {
-		ids[id] = true
+	for _, x := range lists.Own {
+		ids[x.ID] = true
 	}
 	return ids
 }

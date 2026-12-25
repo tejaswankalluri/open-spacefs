@@ -16,12 +16,22 @@ import (
 type Lists struct {
 	// Own are the packs that the pages of the checkpoint are in. The log does not
 	// know them.
-	Own []pack.ID
+	Own []OwnPack
 	// Dropped are packs of earlier checkpoints, oldest first.
 	Dropped []Dropped
 	// Packs are those that the log knows, and Remaps where chunks of them went.
 	Packs  map[pack.ID]metalog.PackInfo
 	Remaps map[pack.ID][]pack.Ref
+}
+
+// OwnPack is a pack that the checkpoint has pages in.
+type OwnPack struct {
+	ID   pack.ID
+	Size int64 // of the object
+	// Live are the bytes of the pages in use. The rest goes when a later checkpoint has
+	// moved them to another pack, which happens once enough of all packs is unused. A page
+	// is in use as a whole, also if a newer one hides part of it.
+	Live int64
 }
 
 // Dropped is a pack that an earlier checkpoint had pages in.
@@ -54,12 +64,12 @@ func (r *Reader) lists(g *globals) *Lists {
 	return l
 }
 
-func (r *Reader) own() []pack.ID {
-	ids := []pack.ID{r.at.Root.Pack}
+func (r *Reader) own() []OwnPack {
+	own := []OwnPack{{r.at.Root.Pack, r.packSize, r.packSize}} // it was made for this checkpoint
 	for _, p := range r.top.packs {
-		ids = append(ids, p.ID)
+		own = append(own, OwnPack(p))
 	}
-	return ids
+	return own
 }
 
 // Pages reads chunks of meta packs, such as the chunk lists of long files, and

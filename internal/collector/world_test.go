@@ -599,7 +599,11 @@ func (w *world) seeRoot() {
 	if n := len(w.owned); n > 0 {
 		w.owned[n-1].until = w.now()
 	}
-	w.owned, w.root = append(w.owned, owned{packs: lists.Own}), root.Checkpoint.Seq
+	var own []pack.ID
+	for _, x := range lists.Own {
+		own = append(own, x.ID)
+	}
+	w.owned, w.root = append(w.owned, owned{packs: own}), root.Checkpoint.Seq
 }
 
 // reader is all that a sweep gets: it cannot write. It may say that something does

@@ -62,8 +62,14 @@ func TestWalk(t *testing.T) {
 		return nil
 	}))
 	own := packsOf(r)
-	for i, id := range lists.Own {
-		if !slices.Contains(own, pack.Key(testSpace, id)) || slices.Contains(lists.Own[:i], id) {
+	live := map[pack.ID]int64{}
+	eachRef(r.top, r.tables, func(p pack.Ref) { live[p.Pack] += p.StoredLen })
+	for i, x := range lists.Own {
+		id := x.ID
+		if n := must[store.ObjectInfo](t)(w.b.Stat(ctx, pack.Key(testSpace, id))).Size; x.Size != n || x.Live > n || i > 0 && x.Live != live[id] || i == 0 && x.Live != n {
+			t.Errorf("%+v, but the object has %d bytes and %d are in use", x, n, live[id])
+		}
+		if !slices.Contains(own, pack.Key(testSpace, id)) || slices.ContainsFunc(lists.Own[:i], func(y OwnPack) bool { return y.ID == id }) {
 			t.Errorf("own pack %s", id)
 		}
 	}
