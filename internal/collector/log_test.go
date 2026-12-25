@@ -134,6 +134,22 @@ func TestFloorLandedLate(t *testing.T) {
 	}
 }
 
+// TestSleepsWhileTruncating: the machine sleeps before any request of a run. Its clock is
+// right after that, so no error may say something else.
+func TestSleepsWhileTruncating(t *testing.T) {
+	slept := false
+	for at := 0; at == 0 || slept; at++ {
+		w, _, o := raised(t, 117)
+		slept = false
+		b := &actor{reader: &reader{w: w, at: at, do: func() { slept = true; w.ahead += 3 * day }}}
+		o.Store.Backend = b
+		if _, err := open(t, o).Run(ctx, Order{Act: true}); errors.Is(err, metalog.ErrClock) {
+			t.Errorf("at %d: %v", at, err)
+		}
+		w.wellRead()
+	}
+}
+
 // ready to delete segments: the floor was raised two days ago.
 func raised(t *testing.T, seed uint64) (w *world, m *machine, o Options) {
 	w, m, _ = daily(t, seed, 16)
@@ -142,6 +158,7 @@ func raised(t *testing.T, seed uint64) (w *world, m *machine, o Options) {
 	if w.storedRoot().LogFloor < 6 {
 		t.Fatalf("the floor is %d", w.storedRoot().LogFloor)
 	}
+	w.floors[w.storedRoot().LogFloor] = w.now()
 	w.ahead += 2*day + time.Minute
 	return w, m, o
 }
