@@ -406,6 +406,10 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   `mount`, with status, sync and forget. Before the import of the real drive: `move`,
   `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
   are. The first mount of an imported drive ends the way back, so it must be asked for.
+  **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
+  daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
+  `cache clear` no longer deletes waiting files if the entry of a drive is damaged.
+  Open: the commands (create, mount, unmount, status, sync, forget), then the daemon itself.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
@@ -515,6 +519,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   deletes the files that wait for upload. Show how much is left, wait for it, and say so
   if something was not uploaded. Never delete staged files of a stop that was not clean.
   v3 does not have this. Found in the review of T6-D18.
+  Also in this task, found 2026-12-25 while building it: a save during the background upload
+  of the same file can be replaced by the older state; a change in the middle of a file whose
+  stored version cannot be read right then stores zeros around it. Both without an error.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold
