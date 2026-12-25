@@ -97,6 +97,14 @@
 // both copies resubmit the same requests and then start new streams. The slower
 // copy may get ErrTxnSettled and finds the result in the state.
 //
+// The inode numbers of a transaction's Creates belong to its TxnID for good. They
+// must never be submitted under a second TxnID, also not after ErrTxnSettled or
+// after the first was given up: that one may have landed. To create the file
+// again, take a new number from NewIno. The Log cannot always find such a mistake:
+// a partly loaded state does not know every inode, and looks a new number up
+// only if Resubmit is set. If it then publishes a number twice, every state that
+// knows the first inode refuses the segment and stops there for good.
+//
 // A transaction can build on earlier ones of its stream, such as an edit on an
 // edit. If one of them ends without an outcome, everything after it in the
 // stream fails as well, and new ones are held back (ErrOutOfOrder) until it was
@@ -182,7 +190,10 @@
 // remaps. The records cannot be checked for whether a file still refers to the
 // pack: the collector must have relocated every file that did, before it moved
 // the pack to PackDeleted. Queued changes that still name the pack are refused
-// (ErrPackNotLive) as while it was retiring.
+// (ErrPackNotLive) as while it was retiring. For a file with its chunk list in
+// pages, Relocate compares only the total size, because the Log does not read
+// pages. There the collector must check itself that the new pages list the same
+// chunks in the same order.
 //
 // DropAlias removes the alias of a directory. What comes for it later is not
 // lost, but goes to a new folder in the top directory, as for any deleted one.
@@ -218,8 +229,10 @@
 //
 // A writer decides on nothing it has not loaded. If the resolver meets a
 // NotLoadedError, the Log builds no segment, has State.(Loader) load what the
-// waiting transactions lack, and starts again. The one exception is that a new
-// inode or alias number is not looked up if it is not known: it is random.
+// waiting transactions lack, and starts again. All that was loaded has to stay
+// until the next Apply. The one exception is that a new inode or alias number is
+// not looked up if it is not known: it is random. For a transaction with Resubmit
+// it is looked up, as an earlier attempt may have used it.
 //
 // To load a folder from a checkpoint of segment C, not newer than the State's
 // position, a State (T6-11)
@@ -233,11 +246,25 @@
 //
 // A folder that was made after C has only entries that are known or patched. To
 // load an inode by its number, the checkpoint needs a way to find it. That is
-// common for directories, whose parents are followed, and rare for files. When
-// the State goes over to a newer checkpoint C, it can drop what it knows to be
-// gone and the patches whose last change is not after C. All others stay as they
-// are, because a Patch holds only absolute values. A checkpoint older than the
-// one the patches began with cannot be used.
+// common for directories, whose parents are followed. For files it is rare,
+// except after a restart, when it is asked for every file whose creation is
+// submitted again; most of these do not exist.
+//
+// When the State goes over to a newer checkpoint C, it can drop what it knows to
+// be gone and the patches whose last change is not after C. All others stay,
+// because a Patch holds only absolute values, but can lose the Moves up to C.
+// They get longer with every rename until then, so a State that never takes a
+// newer checkpoint grows. A checkpoint older than the one the patches began with
+// cannot be used.
+//
+// A State may unload a folder again, except between a Load and the next Apply.
+// It marks the folder as not loaded, and then drops the inodes in it that have
+// not changed since checkpoint C, with their contents and names. An inode that
+// was made or changed in any way after C has to stay, because there is no Patch
+// for it any more; so do the inodes known to be gone, the patches, and the index
+// of conflict copies. To know this, the State needs the segment of the last
+// change with each inode. The changed ones can go once a newer checkpoint has
+// them.
 //
 // # Segment frame, the same in every version
 //
@@ -294,6 +321,7 @@
 //	 11 forget pack pack id
 //	 12 drop alias  u64 inode
 //	 13 drop stream stream id
+//	 14 reserved for voiding a transaction (ADR-023), ErrUnsupported in this build
 //
 //	place    dir | str name: where the inode is before the change; nothing for inode 1
 //	dir      flag: 0 = the directory written last (at first inode 1), 1 = another, u64

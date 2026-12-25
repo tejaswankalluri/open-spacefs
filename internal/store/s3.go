@@ -26,9 +26,19 @@ import (
 // callers should not wrap them in loops of their own, which would multiply it.
 const maxAttempts = 10
 
+// maxIdleConns is how many unused connections are kept for the next requests.
+// minio-go's transport speaks HTTP/1.1 only, so every request in flight needs a
+// connection of its own, and one that finds no room here when it is done costs
+// the next request a TCP and a TLS handshake. minio-go keeps 16; the read path
+// alone runs 32 GETs at once, reading the log another 32, and flush_concurrency
+// allows up to 64 uploads. The limit opens no connections by itself, and those
+// kept are closed after a minute without use.
+const maxIdleConns = 32 + 32 + 64
+
 // S3 is a Backend over any S3-compatible API (R2, AWS, Wasabi, MinIO).
 type S3 struct {
-	client *minio.Client
+	client    *minio.Client
+	transport *http.Transport // of both clients
 	// once shares client's connections but sends every request a single time.
 	// minio-go otherwise retries, repeating a PUT whose response was lost or
 	// was a 5xx. The repeat of a conditional PUT that did
@@ -57,6 +67,9 @@ func openS3(cfg config.Storage, tune func(*http.Transport)) (*S3, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: s3 transport: %w", err)
 	}
+	// All connections go to one host, so the limit in total must not be lower.
+	transport.MaxIdleConnsPerHost = maxIdleConns
+	transport.MaxIdleConns = max(transport.MaxIdleConns, maxIdleConns)
 	if tune != nil {
 		tune(transport)
 	}
@@ -77,7 +90,7 @@ func openS3(cfg config.Storage, tune func(*http.Transport)) (*S3, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: s3 client: %w", err)
 	}
-	return &S3{client: client, once: once, bucket: cfg.Bucket, prefix: cfg.Prefix}, nil
+	return &S3{client: client, transport: transport, once: once, bucket: cfg.Bucket, prefix: cfg.Prefix}, nil
 }
 
 // Key joins the configured prefix with key. Empty path elements are dropped.
@@ -380,7 +393,12 @@ func (s *S3) ListAfter(ctx context.Context, prefix, after string, limit int) ([]
 	return out, nil
 }
 
-func (s *S3) Close() error { return nil }
+// Close closes the connections that are not in use. Those of requests still
+// running are closed when the requests end.
+func (s *S3) Close() error {
+	s.transport.CloseIdleConnections()
+	return nil
+}
 
 func mapErr(err error, what string) error {
 	if err == nil {
