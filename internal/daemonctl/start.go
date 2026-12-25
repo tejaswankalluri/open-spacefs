@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -90,11 +89,13 @@ func start(opts MountOpts) (*starting, error) {
 	if err != nil {
 		return nil, err
 	}
-	state, err := EnsureDirs()
+	if _, err := EnsureDirs(); err != nil {
+		return nil, err
+	}
+	logPath, err := LogPath(opts.Space)
 	if err != nil {
 		return nil, err
 	}
-	logPath := filepath.Join(logsDir(state), opts.Space+".log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err

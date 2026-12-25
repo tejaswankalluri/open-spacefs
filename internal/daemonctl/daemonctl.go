@@ -50,6 +50,12 @@ func entryPath(state, space string) string {
 	return filepath.Join(mountsDir(state), space+".json")
 }
 
+// LogPath returns where the daemon of a space writes its log.
+func LogPath(space string) (string, error) {
+	state, err := StateDir()
+	return filepath.Join(logsDir(state), space+".log"), err
+}
+
 // DefaultMountPoint returns ~/OpenSpaceFS/<space>.
 func DefaultMountPoint(space string) (string, error) {
 	home, err := os.UserHomeDir()

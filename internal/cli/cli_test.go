@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/config"
+	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 )
 
 func TestVersionAndHelp(t *testing.T) {
@@ -81,8 +82,34 @@ func TestConfigPathGetSet(t *testing.T) {
 }
 
 func TestExitErrorCodes(t *testing.T) {
-	ee := exitf(ExitNotMounted, "missing")
-	if ee.(*ExitError).Code != ExitNotMounted {
-		t.Fatal(ee)
+	t.Chdir(t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var out, errb bytes.Buffer
+	if code := Run([]string{"unmount", "photos"}, &out, &errb); code != ExitNotMounted {
+		t.Errorf("unmount: code %d: %s", code, errb.String())
+	}
+	if got := errb.String(); got != "ospacefs: not mounted: photos\n" {
+		t.Errorf("message %q", got)
+	}
+}
+
+func TestLogsOfDaemonThatHasEnded(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var out, errb bytes.Buffer
+	if code := Run([]string{"logs", "photos"}, &out, &errb); code != ExitNotMounted {
+		t.Errorf("no log: code %d: %s", code, errb.String())
+	}
+	if _, err := daemonctl.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	path, err := daemonctl.LogPath("photos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("why\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := Run([]string{"logs", "photos"}, &out, &errb); code != ExitOK || out.String() != "why\n" {
+		t.Errorf("code %d, %q", code, out.String())
 	}
 }

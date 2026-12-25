@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -120,14 +121,24 @@ func (c *LogsCmd) Run(ctx *Context) error {
 		}
 		space = live[0].Space
 	}
+	if err := sanitizeSpace(space); err != nil {
+		return exitf(ExitUsage, "%v", err)
+	}
 	e, err := daemonctl.LoadEntry(space)
 	if err != nil {
 		return err
 	}
-	if e == nil {
-		return exitf(ExitNotMounted, "not mounted: %s", space)
+	path, err := daemonctl.LogPath(space)
+	if err != nil {
+		return err
 	}
-	f, err := os.Open(e.LogPath)
+	if e != nil {
+		path = e.LogPath
+	}
+	f, err := os.Open(path) // also of a daemon that has ended, which is when people need it
+	if e == nil && errors.Is(err, os.ErrNotExist) {
+		return exitf(ExitNotMounted, "not mounted, and there is no log: %s", space)
+	}
 	if err != nil {
 		return err
 	}
