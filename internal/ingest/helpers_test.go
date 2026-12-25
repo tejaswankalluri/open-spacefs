@@ -737,17 +737,19 @@ func (r *chunkReader) ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, e
 
 // machine is one computer.
 type machine struct {
-	t      testing.TB
-	b      *netStore
-	wal    WAL
-	mem    *memWAL // wal, if it is one
-	st     *testState
-	gate   *gate
-	log    *metalog.Log
-	in     *Ingest
-	reader *chunkReader
-	tune   func(*Config)
-	host   string
+	t    testing.TB
+	b    *netStore
+	wal  WAL
+	mem  *memWAL // wal, if it is one
+	st   *testState
+	gate *gate
+	log  *metalog.Log
+	in   *Ingest
+	// running is for OnEvent, which may be called before start has set in.
+	running atomic.Bool
+	reader  *chunkReader
+	tune    func(*Config)
+	host    string
 	// onSubmit may change what the log gets, or let time pass.
 	onSubmit func(*metalog.Request)
 
@@ -811,12 +813,14 @@ func (m *machine) start(g *gate) error {
 		m.tune(&cfg)
 	}
 	m.in, err = Open(cfg)
+	m.running.Store(err == nil)
 	return err
 }
 
 // stop ends the process, in whatever state it is.
 func (m *machine) stop() {
 	if m.in != nil {
+		m.running.Store(false)
 		_ = m.in.Close()
 		m.in = nil
 	}

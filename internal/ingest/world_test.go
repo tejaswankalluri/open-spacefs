@@ -55,7 +55,7 @@ func TestWorld(t *testing.T) {
 				old := c.OnEvent
 				c.OnEvent = func(e Event) {
 					old(e)
-					if self != nil && hook != nil && self.in != nil && !self.gate.isDead() {
+					if self != nil && hook != nil && self.running.Load() && !self.gate.isDead() {
 						hook(self, e)
 					}
 				}

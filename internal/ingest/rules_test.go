@@ -409,7 +409,7 @@ func TestFullOfSmall(t *testing.T) {
 			m := diskMachine(t, b, t.TempDir(), wal.Options{SegmentSize: 256 << 10, MaxBytes: 1 << 20}, &gate{})
 			defer m.stop()
 			m.in.mu.Lock()
-			m.in.cfg.FullWait = -1
+			m.in.cfg.FullWait = time.Second // the disk may be slow
 			m.in.mu.Unlock()
 			run(t, b, m, fill)
 		})

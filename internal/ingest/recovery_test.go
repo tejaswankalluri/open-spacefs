@@ -444,3 +444,49 @@ func TestWhereIsCreate(t *testing.T) {
 		m.gate.kill()
 	})
 }
+
+// TestRemoveDecidedTwice: a removal is refused, so the user has the file again and
+// writes more. The process dies before the outcome is stored. By then another
+// machine has deleted the file, so the log decides in another way when it gets the
+// removal again. That must not take the new text with it.
+func TestRemoveDecidedTwice(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		ino := m.save(root, "doc", []byte("v1"))
+		m.flush()
+		m.stop()
+		m.tune = func(c *Config) {
+			c.OnEvent = func(e Event) {
+				if e.Kind != Conflict && e.Kind != Refused {
+					t.Errorf("%+v", e)
+				}
+				f, err := m.in.Open(bg, ino)
+				check(t, err)
+				m.write(f, 2, []byte(", v3"))
+				m.gate.kill()
+			}
+		}
+		check(t, m.start(&gate{}))
+		f := m.open(root, "doc")
+		m.write(f, 0, []byte("v2"))
+		check(t, f.Close())
+		check(t, m.in.Remove(bg, root, "doc", false))
+		o := newOther(t, b)
+		defer o.log.Close(bg)
+		o.edit(o.at("doc"), "theirs")
+		for !m.gate.isDead() {
+			time.Sleep(time.Second)
+		}
+		m.crash()
+		n := o.at("doc")
+		o.do(&metalog.Remove{Ino: n.Ino, Seen: n.Ver})
+		m.tune = nil
+		check(t, m.start(&gate{}))
+		m.flush()
+		if all := contents(t, b); !slices.Contains(all, "v2, v3") {
+			t.Errorf("the log has %q", all)
+		}
+		if s := diff(m.seen(), logTree(t, b)); s != "" {
+			t.Error(s)
+		}
+	})
+}
