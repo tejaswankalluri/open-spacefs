@@ -761,3 +761,67 @@ A new version number. Readers of v1 refuse it cleanly as unsupported.
   the local state before blaming the log and check it before writing a checkpoint
   (T6-11), and a repair command (T6-D7)
 − Log deletion needs the server's time from the store API first (T6-D8)
+
+## ADR-024: Checkpoint format v1 and its rules for deletion
+
+**Date:** 2026-12-25 · **Status:** accepted
+**Extends:** ADR-020 (checkpoints), ADR-021 (chunk reference), ADR-023 §3-§5.
+
+### Decision
+
+1. **Frozen** as specified in the `internal/checkpoint` package doc and pinned by a fixture
+   from an independent encoder. ROOT names a top page, that names map pages, and those name
+   leaf pages, each by pack, place, length and SHA-256.
+2. **Pages** start with 16 bytes: magic `OSFSPAGE`, u16 version 1, kind (1 top, 2 map,
+   3 leaf), table, run, three reserved zero bytes. A reader refuses as unsupported any other
+   version, a reserved bit, an unknown flag or another number of tables. A new table
+   therefore needs no new page version: the top page counts 11 instead of 10, and old builds
+   refuse the checkpoint. Any other change that an old build must not miss gets a new version.
+3. **Encoding:** integers are little-endian, those inside keys big-endian so that they sort.
+   Uvarints have their shortest form. Keys ascend strictly as bytes; each is stored as the
+   length of the longest prefix it shares with the one before, and the rest. The first key
+   of a list shares nothing. The flags of a file row are bit values: 1 has an origin, 2 has
+   a long content.
+4. **Limits:** page 4 MiB (`MaxPage`), key 512 bytes, all keys of a page written out 4 MiB,
+   content inside an entry 512 bytes. Longer contents are in table 2, in parts of 1 MiB.
+5. **Two runs** per table. A row in the second hides the one with the same key in the first;
+   an empty value there means removed. The first run has no empty values.
+6. **Digest** of a table: the sum of the SHA-256 of its rows, as 256-bit little-endian
+   numbers modulo 2^256. A row's hash covers u8 table, u32 little-endian key length, key and
+   value. For table 2 the digest is zero, because each entry has the hash of its content.
+7. **References** to pages have a codec and a cipher byte, both 0 in v1. A build that does
+   not know a value reports the page as unsupported. It never skips it or shows an empty
+   folder.
+8. **`created`** in the top page comes from the writer's clock and is only a hint for when to
+   write the next checkpoint. Nothing is deleted because of it.
+9. **Old packs:** the top page lists the packs that are no longer used. One may be deleted
+   48 hours, by the server's clock, after ROOT is known to have had a checkpoint without it;
+   the age of the pack does not count. An entry leaves the list once its pack does not
+   exist, or when the list is cut. A meta pack that nobody names may only go if two sweeps
+   at least 48 hours apart both found it unnamed. Before that deletion ROOT is changed and
+   all lists are read again.
+10. **Reused space names:** a new space has a new log id. It is in ROOT, in the top page and
+    in the first segment, so an old checkpoint is never taken for one of the new space.
+    Whoever deletes segments compares it at least once a minute. A single request that is
+    still on its way can hit the new space, so a deleted space's name must not be used
+    again right away, and better never.
+11. **The writer's choice**, not part of the format: leaf size (32 KiB), where maps end, when
+    runs are merged, when packs are emptied and how many there may be, the order of pages in
+    a pack, the size of the hot part (1 MiB), the length of the dropped list (20,000) and
+    when a checkpoint is made.
+
+### Consequences
+
++ Any machine can write a checkpoint, whatever it has loaded, from the last one and the log
++ A mount of 1M files took 2.2 s at 450 ms per request, in 49 requests (simulated)
+− Scattered changes cost far more than their size: 1,000 changes at 1M files wrote 0.66 MiB
+  and read 51 MB
+− An old build cannot open a checkpoint with a new table, codec or cipher at all
+− A log with an inode number used twice blocks all checkpoints until it is repaired
+  (T6-D7). Mounts go on meanwhile
+
+### Reversibility
+
+A new page version or table count, which v1 readers refuse cleanly. The log below the
+checkpoint is deleted 48 hours or more later, so after that the checkpoint is the only copy
+of the old state.
