@@ -168,6 +168,10 @@
 // before the first checkpoint of a process and then once a day, and State.Examine
 // before a database is given up; nsdb does so itself after an unclean stop.
 //
+// If a segment itself is at fault, Write says ErrBadLog, and names both places if a
+// number is used twice. The local database has no part in that, so it is kept. The
+// mount goes on without checkpoints until the log is repaired (T6-D7).
+//
 // Policy says when. Several machines may well start at the same time, so it makes
 // all but the one that wrote last wait for a while; but nothing depends on it.
 //
@@ -187,7 +191,7 @@
 //   - Segments that it read cannot be others of the same number. That could only be
 //     after the floor passed them, for which ROOT has to name a newer checkpoint.
 //   - A writer that slept until others had deleted what it was reading gets
-//     ErrSuperseded.
+//     ErrSuperseded. So does one whose space was deleted and made again.
 //
 // # Sleep during a mount
 //
@@ -241,11 +245,16 @@
 // The next writers drop an entry from the list once its pack does not exist, and not
 // before, however old it is. They look at the oldest 8, and further if all of these
 // are gone. The list is cut at 20,000. What falls out, and packs of writers that
-// crashed, are found by a listing: meta packs that nobody names and that are older
-// than 48 hours. Write gives up after 6 hours, but a machine may sleep between its
-// last look at the clock and the swap. So before such packs are deleted, ROOT has to
-// be changed, by renewing the lease for example, and after that the lists read once
-// more. Any swap based on an older ROOT fails then.
+// crashed, are found by a listing: meta packs that nobody names. Such a pack may
+// only go if two sweeps at least 48 hours apart, by the server's clock, have both
+// found it unnamed. Its own age is not enough: it may be old and have been in use
+// until a moment ago, if it fell out of the list, or if a store said by mistake that
+// it does not exist. A sweep that did not see all lists does not count.
+//
+// Write gives up after 6 hours, but a machine may sleep between its last look at the
+// clock and the swap. So before such packs are deleted, ROOT has to be changed, by
+// renewing the lease for example, and after that the lists read once more. Any swap
+// based on an older ROOT fails then.
 //
 // If a pack is gone all the same, reads say ErrGone. State then looks for a newer
 // checkpoint and loads from that.
@@ -260,4 +269,16 @@
 // every Log reads ROOT again within one. See StoredRoot.MayTruncate. If the server
 // does not send its time, or the local clock is more than 15 minutes off, nothing is
 // deleted.
+//
+// # A space that is deleted and made again
+//
+// The new one has another log id, but the same keys for its segments and ROOT. The
+// log id is in ROOT, in the top page, and in the first segment in the place of the
+// nonce before it. So nobody takes the one for the other: State and Write notice it,
+// and Truncator compares it at least once a minute while it deletes. What nothing
+// here can stop is a single request that was sent for the old space and arrives in
+// the new one: a DELETE of a segment, or a PUT of one in a place that is still free.
+// If a DELETE does that while its machine sleeps, or if the space is made again
+// within that minute, segments of the new space can be lost. So whoever deletes a space
+// should not let its name be used again right away, or rather never.
 package checkpoint

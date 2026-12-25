@@ -60,6 +60,11 @@ var DefaultPolicy = Policy{
 // Due reports whether it is time for a checkpoint, and how long this machine
 // should wait before it calls State.Advance, asks again without waiting, and then
 // calls State.Checkpoint. mine says that the last segment is its own.
+//
+// A failed checkpoint changes nothing in s, so Due stays true. The caller has to
+// pause: say for a minute after the first failure, and twice as long after each
+// further one, up to an hour. ErrSuperseded and ErrNothingNew are no failures. If
+// Recovery says NoCheckpoints, it must not try again until the next mount.
 func (p Policy) Due(s Status, now time.Time, mine bool) (due bool, wait time.Duration) {
 	if s.Position <= s.Checkpoint {
 		return false, 0

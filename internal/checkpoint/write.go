@@ -27,9 +27,15 @@ var (
 	// local database is the first suspect: condemn it, rebuild it and try again. If
 	// the error stays, the log or the last checkpoint is at fault. Then stop.
 	ErrMismatch = errors.New("checkpoint: states do not agree")
+	// ErrBadLog means that the log has a segment that is missing, damaged or does not
+	// fit what is before it, say because it uses the number of an inode again. Write
+	// reads only the bucket, so the local database has nothing to do with it, and to
+	// rebuild that would not help. A mount that has taken the segment can go on, but
+	// nobody can make a checkpoint until the log is repaired (T6-D7). Tell the user.
+	ErrBadLog = errors.New("checkpoint: no checkpoint can be made until the log is repaired")
 	// ErrSuperseded means that another machine published a checkpoint in the
-	// meantime. That is as good.
-	ErrSuperseded = errors.New("checkpoint: another machine was faster")
+	// meantime, or that the space was deleted and made again. Nothing is lost.
+	ErrSuperseded = errors.New("checkpoint: the one it is based on was replaced")
 	// ErrNothingNew means that there is no segment after the last checkpoint.
 	ErrNothingNew = errors.New("checkpoint: nothing new since the last one")
 )
@@ -61,7 +67,6 @@ const (
 	// agreeAttempts is how often a writer tries to catch up with the DB before it
 	// does the rest in a View, which then may take viewTime.
 	agreeAttempts = 8
-	viewTime      = 5 * time.Minute
 
 	// goneAtOnce is how many of the oldest dropped packs are looked for at once.
 	goneAtOnce = 8
@@ -79,6 +84,8 @@ var (
 	// maxLeaves how many pages it keeps decoded.
 	maxNodes  = 60_000
 	maxLeaves = 2048
+	// viewTime is how long a writer may keep a View of the DB open.
+	viewTime = 5 * time.Minute
 )
 
 // Store says where the space is.
@@ -148,7 +155,8 @@ func Write(ctx context.Context, st Store, o WriteOptions) (*metalog.StoredRoot, 
 }
 
 // overtaken reports whether err comes from the deletion of what Write was reading.
-// This happens if the machine sleeps for days meanwhile.
+// This happens if the machine sleeps for days meanwhile, or if the space is deleted
+// and made again.
 func (w *writer) overtaken(ctx context.Context, err error) bool {
 	if w.root == nil || !errors.Is(err, ErrGone) && !errors.Is(err, metalog.ErrGap) && !errors.Is(err, metalog.ErrDiverged) && !errors.Is(err, metalog.ErrForked) {
 		return false
@@ -278,8 +286,22 @@ func (c *client) segments(ctx context.Context, after, end uint64, fn func([]*met
 	return nil
 }
 
+// badLog marks an error that a segment has caused as ErrBadLog. Those about pages
+// are other ones, see valueErr.
+func badLog(err error) error {
+	if errors.Is(err, ErrBadLog) {
+		return err
+	}
+	for _, e := range []error{metalog.ErrDiverged, metalog.ErrForked, metalog.ErrGap, metalog.ErrCorrupt, metalog.ErrUnsupported} {
+		if errors.Is(err, e) {
+			return fmt.Errorf("%w: %w", ErrBadLog, err)
+		}
+	}
+	return err
+}
+
 func (w *writer) apply(ctx context.Context, end uint64) error {
-	return w.c.segments(ctx, w.f.pos.Seq, end, func(segs []*metalog.Segment) error {
+	return badLog(w.c.segments(ctx, w.f.pos.Seq, end, func(segs []*metalog.Segment) error {
 		w.stats.Segments += len(segs)
 		for len(segs) > 0 {
 			n, records := 0, 0
@@ -300,7 +322,7 @@ func (w *writer) apply(ctx context.Context, end uint64) error {
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // agree brings the fold to the position of the DB and compares them. While a View
@@ -892,7 +914,8 @@ func (w *writer) publish(ctx context.Context, at *metalog.Checkpoint) (*metalog.
 			return root, err
 		}
 		// Perhaps only the lease or the floor. While the checkpoint is the same, so
-		// are the packs that must not be deleted.
+		// are the packs that must not be deleted. That goes for one log: a new one may
+		// have no checkpoint either.
 		if w.root, err = metalog.LoadRoot(ctx, w.c.b, w.c.space); err != nil {
 			return nil, err
 		}

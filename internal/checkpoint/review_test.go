@@ -39,7 +39,8 @@ func TestDuplicateInode(t *testing.T) {
 	st := Store{b, testSpace}
 	_, _, err := Write(ctx, st, WriteOptions{})
 	check(t, err)
-	part := openState(t, b, t.TempDir())
+	dir := t.TempDir()
+	part := openState(t, b, dir)
 	x := m.files[500]
 	x.Name, x.Parent = "second-file", metalog.RootIno
 	x.Ver, x.Content = m.version()
@@ -57,6 +58,77 @@ func TestDuplicateInode(t *testing.T) {
 	}
 	if rootBytes(t, b) != old {
 		t.Error("ROOT was changed")
+	}
+
+	// The local database is not at fault. It stays, and the drive stays in use.
+	_, err = part.Checkpoint(ctx, nil)
+	a, err := part.Examine(ctx, err)
+	wantErr(t, err, ErrBadLog)
+	if a != NoCheckpoints {
+		t.Errorf("action %v", a)
+	}
+	first := m.files[500]
+	for _, place := range []string{
+		fmt.Sprintf("%q in folder %d", first.Name, first.Parent), fmt.Sprintf("%q in folder %d", x.Name, x.Parent),
+	} {
+		if !strings.Contains(err.Error(), place) {
+			t.Errorf("%v: does not name %s", err, place)
+		}
+	}
+	must[nsdb.Entry](t)(part.Lookup(ctx, x.Parent, x.Name))
+	check(t, part.Close())
+	part = openState(t, b, dir)
+	if part.MovedAside() != nil {
+		t.Error("the database was given up")
+	}
+}
+
+// TestBothPlaces: the same if the first inode is named before the second one is
+// created, or if both are new.
+func TestBothPlaces(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		b := store.NewMemory()
+		m := newMaker(t, b, 20)
+		m.file()
+		m.commit()
+		_, _, err := Write(ctx, Store{b, testSpace}, WriteOptions{})
+		check(t, err)
+		first := metalog.Place{Parent: 1, Name: "first"}
+		x := metalog.Inode{Ino: metalog.NewIno(), Parent: 1, Name: "first", Type: metalog.TypeDir}
+		if both {
+			m.add(&metalog.CreateRecord{Inode: x})
+		} else {
+			f := m.files[0]
+			x.Ino = f.Ino
+			m.add(&metalog.RenameRecord{Ino: f.Ino, At: metalog.Place{Parent: f.Parent, Name: f.Name}, Parent: first.Parent, Name: first.Name})
+			m.commit()
+		}
+		x.Name = "second"
+		m.add(&metalog.CreateRecord{Inode: x})
+		m.commit()
+		_, _, err = Write(ctx, Store{b, testSpace}, WriteOptions{})
+		wantErr(t, err, ErrBadLog)
+		if !strings.Contains(err.Error(), `"first" in folder 1 `) || !strings.Contains(err.Error(), `"second" in folder 1`) {
+			t.Errorf("both new %v: %v", both, err)
+		}
+	}
+
+	// A number that comes back is not the one to blame for another record.
+	b := store.NewMemory()
+	m := newMaker(t, b, 20)
+	d := m.mkdir(1, "d")
+	m.commit()
+	_, _, err := Write(ctx, Store{b, testSpace}, WriteOptions{})
+	check(t, err)
+	at := metalog.Place{Parent: 1, Name: "d"}
+	m.add(&metalog.RemoveRecord{Ino: d, At: at},
+		&metalog.CreateRecord{Inode: metalog.Inode{Ino: d, Parent: 1, Name: "d", Type: metalog.TypeDir}},
+		&metalog.RemoveRecord{Ino: metalog.NewIno(), At: metalog.Place{Parent: 1, Name: "none"}})
+	m.commit()
+	_, _, err = Write(ctx, Store{b, testSpace}, WriteOptions{})
+	wantErr(t, err, ErrBadLog)
+	if strings.Contains(err.Error(), "created again") {
+		t.Error(err)
 	}
 }
 
@@ -302,6 +374,67 @@ func TestSleepDuringWrite(t *testing.T) {
 	}
 }
 
+// TestFloorOnly: the machine sleeps while Open brings a state that is a bit older
+// than the checkpoint up to it, and only the floor of ROOT changes.
+func TestFloorOnly(t *testing.T) {
+	w := newWorld(t, 1, metalog.NewMemState())
+	w.run(20)
+	early := copyStore(t, w.b)
+	w.run(10)
+	writeCheckpoint(t, w)
+	awake := copyStore(t, w.b)
+	truncate(t, w.b)
+	for n := int64(1); ; n += int64(size(2, 5)) {
+		b := copyStore(t, awake)
+		dir := t.TempDir()
+		s := openState(t, early, dir)
+		catchUp(t, s, early)
+		check(t, s.Close())
+		sl := &sleeper{at: n, fn: func() {
+			b.SetClock(func() time.Time { return time.Now().Add(10 * 24 * time.Hour) })
+			become(t, b, w.b)
+		}}
+		sl.Backend = b
+		sl.install()
+		s, err := Open(ctx, Config{Store: Store{sl, testSpace}, Dir: dir})
+		if err != nil {
+			t.Fatalf("asleep at request %d: %v", n, err)
+		}
+		check(t, s.Close())
+		if !sl.slept {
+			if n < 4 {
+				t.Error("too few requests")
+			}
+			return
+		}
+	}
+}
+
+// TestNewSpaceWhileWriting: the space is deleted and made again before the first
+// checkpoint is published. Neither has one then, but the logs differ.
+func TestNewSpaceWhileWriting(t *testing.T) {
+	w := newWorld(t, 5, metalog.NewMemState())
+	w.run(20)
+	other := newWorld(t, 6, metalog.NewMemState())
+	other.run(5)
+	s := openState(t, w.b, t.TempDir())
+	catchUp(t, s, w.b)
+	s.st.Backend = &flaky{Backend: w.b, before: func(_ int64, op, _ string) error {
+		if op == "cas" && loadRoot(t, w.b).LogID != loadRoot(t, other.b).LogID {
+			become(t, w.b, other.b)
+		}
+		return nil
+	}}
+	_, err := s.Checkpoint(ctx, nil)
+	wantErr(t, err, ErrSuperseded)
+	if loadRoot(t, w.b).Checkpoint != nil {
+		t.Error("the new space has a checkpoint of the old one")
+	}
+	if Recovery(err) != Rebuild { // for the new log
+		t.Errorf("action %v: %v", Recovery(err), err)
+	}
+}
+
 // flipSegments damages the first times reads of each segment.
 type flipSegments struct {
 	store.Backend
@@ -349,7 +482,7 @@ func TestBadSegmentRead(t *testing.T) {
 		}
 		wantErr(t, err, metalog.ErrCorrupt)
 		wantErr(t, werr, metalog.ErrCorrupt)
-		if Recovery(err) != Stop || Recovery(werr) != Stop {
+		if Recovery(err) != Stop || Recovery(werr) != NoCheckpoints {
 			t.Error("the log is damaged")
 		}
 	}
@@ -852,6 +985,42 @@ func TestNoViewOnTheNetwork(t *testing.T) {
 			t.Errorf("checkpoint %d", at)
 		}
 		checkCheckpoint(t, w)
+	}
+}
+
+// viewBlock answers no request while a View is open.
+type viewBlock struct {
+	store.Backend
+	db *nsdb.DB
+}
+
+func (v *viewBlock) GetWithInfo(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
+	if v.db.Stats().LongestRead > 0 {
+		<-ctx.Done()
+		return nil, store.ObjectInfo{}, ctx.Err()
+	}
+	return v.Backend.GetWithInfo(ctx, key, off, n)
+}
+
+// TestViewTime: if the network hangs while a View is open, Write gives up.
+func TestViewTime(t *testing.T) {
+	defer func(d time.Duration) { viewTime = d }(viewTime)
+	viewTime = 50 * time.Millisecond
+	w := memWorld(t, 9)
+	s := openState(t, w.b, t.TempDir())
+	catchUp(t, s, w.b)
+	w.run(40)
+	long, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	_, _, err := Write(long, Store{&viewBlock{w.b, s.DB}, testSpace}, WriteOptions{DB: s.DB, step: func(at string) error {
+		if at == "compare" { // it is never fast enough
+			check(t, s.Apply(ctx, readSegment(t, w.b, must[metalog.Position](t)(s.Position(ctx)).Seq+1)))
+		}
+		return nil
+	}})
+	wantErr(t, err, context.DeadlineExceeded)
+	if long.Err() != nil || Recovery(err) != Retry {
+		t.Errorf("%v, action %v", long.Err(), Recovery(err))
 	}
 }
 

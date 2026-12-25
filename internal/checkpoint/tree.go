@@ -241,9 +241,9 @@ func (c *client) lookup(ctx context.Context, t *table, keys []string) (map[strin
 	return found, nil
 }
 
-// first returns the first of the keys, which are sorted, that exists, or "". It
-// keeps no more than about window leaves in memory.
-func (c *client) first(ctx context.Context, t *table, keys []string) (string, error) {
+// first returns the row of the first of the keys, which are sorted, that exists. If
+// there is none its key is "". It keeps no more than about window leaves in memory.
+func (c *client) first(ctx context.Context, t *table, keys []string) (row, error) {
 	for len(keys) > 0 {
 		n, leaves := 0, 0
 		at := [2]int{-1, -1}
@@ -257,16 +257,16 @@ func (c *client) first(ctx context.Context, t *table, keys []string) (string, er
 		}
 		rows, err := c.lookup(ctx, t, keys[:n])
 		if err != nil {
-			return "", err
+			return row{}, err
 		}
 		for _, k := range keys[:n] {
 			if rows[k] != nil {
-				return k, nil
+				return row{k, rows[k]}, nil
 			}
 		}
 		keys = keys[n:]
 	}
-	return "", nil
+	return row{}, nil
 }
 
 func search(rows []row, key string) ([]byte, bool) {

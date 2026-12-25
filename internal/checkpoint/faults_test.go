@@ -65,6 +65,10 @@ func (f *flaky) PutIfMatch(ctx context.Context, key string, body []byte, etag st
 	return tag, err
 }
 
+func (f *flaky) Delete(ctx context.Context, key string) error {
+	return f.do("delete", key, func() error { return f.Backend.Delete(ctx, key) })
+}
+
 func (f *flaky) GetWithInfo(ctx context.Context, key string, off, n int64) (rc io.ReadCloser, info store.ObjectInfo, err error) {
 	err = f.do("get", key, func() error {
 		rc, info, err = f.Backend.GetWithInfo(ctx, key, off, n)

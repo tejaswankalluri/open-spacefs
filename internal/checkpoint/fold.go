@@ -3,7 +3,6 @@ package checkpoint
 import (
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -43,7 +42,7 @@ type fold struct {
 	// are created. They are taken for new. unproved are those that were created, until
 	// prove has looked at the index.
 	made     map[uint64]bool
-	unproved []uint64
+	unproved []newInode
 
 	// Of one attempt:
 	missing map[*leaf]bool
@@ -176,7 +175,7 @@ func (f *fold) batch(ctx context.Context, segs []*metalog.Segment) error {
 			}
 			f.undo = f.undo[:0]
 			if len(f.missing) == 0 {
-				return err
+				return f.explain(s, err)
 			}
 			// The error may come from what was missing.
 			if err := f.loadMissing(ctx); err != nil {
@@ -276,19 +275,70 @@ func (f *fold) note(r metalog.Record, named map[uint64]bool) {
 // going to be flushed together.
 func (f *fold) prove(ctx context.Context) error {
 	keys := make([]string, len(f.unproved))
-	for i, ino := range f.unproved {
-		keys[i] = inoKey(ino)
+	for i, n := range f.unproved {
+		keys[i] = inoKey(n.ino)
 	}
 	slices.Sort(keys)
 	found, err := f.c.first(ctx, f.tables[tInos], keys)
 	if err != nil {
 		return err
 	}
-	if found != "" {
-		return fmt.Errorf("%w: create: inode %d exists", metalog.ErrDiverged, binary.BigEndian.Uint64([]byte(found)))
+	if found.key == "" {
+		f.unproved = nil
+		return nil
 	}
-	f.unproved = nil
-	return nil
+	ino, at, err := decodePlace(found)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(f.unproved, func(n newInode) bool { return n.ino == ino })
+	return badLog(usedTwice(metalog.ErrDiverged, ino, at, f.unproved[i].at))
+}
+
+// newInode is a number that was taken for new, and where it was created.
+type newInode struct {
+	ino uint64
+	at  metalog.Place
+}
+
+// usedTwice names both places, for the user: one of the two will need a new number.
+func usedTwice(err error, ino uint64, first, second metalog.Place) error {
+	return fmt.Errorf("%w: inode %d exists as %q in folder %d and is created again as %q in folder %d",
+		err, ino, first.Name, first.Parent, second.Name, second.Parent)
+}
+
+// explain adds to err, with which s was refused, where both inodes of a number are.
+func (f *fold) explain(s *metalog.Segment, err error) error {
+	if !errors.Is(err, metalog.ErrDiverged) {
+		return err
+	}
+	defer clear(f.missing)
+	at, gone := map[uint64]metalog.Place{}, map[uint64]bool{} // by this segment
+	for i := range s.Txns {
+		for _, r := range s.Txns[i].Records {
+			switch r := r.(type) {
+			case *metalog.RemoveRecord:
+				delete(at, r.Ino)
+				gone[r.Ino] = true
+			case *metalog.RenameRecord:
+				delete(at, r.Replaced)
+				gone[r.Replaced] = true
+			case *metalog.CreateRecord:
+				ino, second := r.Inode.Ino, metalog.Place{Parent: r.Inode.Parent, Name: r.Inode.Name}
+				first, twice := at[ino]
+				if !twice && !gone[ino] {
+					if n, _ := f.Inode(ino); n != nil {
+						first, twice = metalog.Place{Parent: n.Parent, Name: n.Name}, true
+					}
+				}
+				if twice {
+					return usedTwice(err, ino, first, second)
+				}
+				at[ino] = second
+			}
+		}
+	}
+	return err
 }
 
 // lookAhead can be switched off by tests, so that all is found out by missing it.
@@ -530,7 +580,7 @@ func (f *fold) PutInode(n *metalog.Inode) error {
 	if old == nil { // so Inode has answered from made
 		had := len(f.unproved)
 		f.undo = append(f.undo, func() { f.unproved = f.unproved[:had] })
-		f.unproved = append(f.unproved, n.Ino)
+		f.unproved = append(f.unproved, newInode{n.Ino, metalog.Place{Parent: n.Parent, Name: n.Name}})
 	}
 	e := &entry{Inode: *n}
 	e.Content = metalog.Content{Size: n.Content.Size}

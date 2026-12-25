@@ -8,13 +8,20 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
 
 // ErrDeletionOff means that Truncator.Run was called without Truncator.Delete.
 var ErrDeletionOff = errors.New("checkpoint: deletion of log segments is switched off")
 
-// deleteBatch is how many segments are deleted before ROOT is read again.
-const deleteBatch = 200
+const (
+	// deleteBatch is how many segments are deleted before ROOT is read again, and
+	// rootTrust how long that may take.
+	deleteBatch = 200
+	rootTrust   = time.Minute
+	// fruitless is how often ROOT may be too old already when it arrives.
+	fruitless = 3
+)
 
 // TruncatePlan says what may be done about the log at one moment, by the rules of
 // ADR-023 §4. At most one of RaiseTo and DeleteBelow is set.
@@ -144,7 +151,7 @@ func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor u
 	if err != nil {
 		return err
 	}
-	if now.LogID != root.LogID || now.LogFloor != root.LogFloor || !sameCheckpoint(now, root) {
+	if now.LogFloor != root.LogFloor || !sameCheckpoint(now, root) {
 		return fmt.Errorf("%w while the checkpoint was read", metalog.ErrRootChanged)
 	}
 	at, err := now.ServerTime(t.now())
@@ -161,9 +168,18 @@ func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor u
 	return err
 }
 
+// deleteBelow deletes the segments below floor in the log of root. If the space is
+// deleted and made again meanwhile, those keys are segments of the new log, which
+// must stay. So no DELETE is sent with a ROOT that is older than rootTrust by one of
+// the local clocks. These may stand still while the machine sleeps, or it may sleep
+// while a DELETE is on its way; the server's time in the answer shows that. Then
+// this one may have hit the new log, but no other does.
 func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, floor uint64) error {
 	b, prefix, end := t.Store.Backend, metalog.LogPrefix(t.Store.Space), metalog.SegmentKey(t.Store.Space, floor)
-	for {
+	for tries := 0; ; tries++ {
+		if tries == fruitless {
+			return fmt.Errorf("checkpoint: nothing deleted, as reading root takes longer than %v", rootTrust)
+		}
 		// Always from the start, where a machine that slept may have left one.
 		objs, err := b.ListAfter(ctx, prefix, "", deleteBatch)
 		if err != nil {
@@ -174,6 +190,7 @@ func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, f
 		}
 		// If the space was deleted and made again, these may be segments of the new one.
 		// So this comes after the listing.
+		start := t.now()
 		now, err := metalog.LoadRoot(ctx, b, t.Store.Space)
 		if err != nil {
 			return err
@@ -185,8 +202,16 @@ func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, f
 			if x.Key >= end {
 				return nil
 			}
-			if err := b.Delete(ctx, x.Key); err != nil {
+			if passed(start, t.now(), rootTrust) {
+				break
+			}
+			var at store.ServerTime
+			if err := b.Delete(store.WithServerTime(ctx, &at), x.Key); err != nil {
 				return fmt.Errorf("checkpoint: delete %s: %w", x.Key, err)
+			}
+			tries = -1
+			if at.Time().IsZero() || at.Time().Sub(now.At).Abs() > rootTrust {
+				break
 			}
 		}
 	}

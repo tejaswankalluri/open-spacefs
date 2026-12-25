@@ -66,9 +66,11 @@ func again(ctx context.Context, st Store, fn func(*metalog.StoredRoot) error) er
 	}
 }
 
+// sameCheckpoint reports whether both are of one log and name one checkpoint, or
+// none. A space that was deleted and made again has another log.
 func sameCheckpoint(a, b *metalog.StoredRoot) bool {
 	x, y := a.Checkpoint, b.Checkpoint
-	return x == y || x != nil && y != nil && *x == *y
+	return a.LogID == b.LogID && (x == y || x != nil && y != nil && *x == *y)
 }
 
 func mount(ctx context.Context, cfg Config, root *metalog.StoredRoot) (*State, *metalog.Log, error) {
@@ -218,8 +220,9 @@ func (w *warm) ListAfter(ctx context.Context, prefix, after string, limit int) (
 // longerThan reports whether more than d has passed since start by any of the two
 // clocks. The monotonic one may stand still while the machine sleeps, the other one
 // may be set. If it goes back, nobody knows.
-func longerThan(start time.Time, d time.Duration) bool {
-	now := time.Now()
+func longerThan(start time.Time, d time.Duration) bool { return passed(start, time.Now(), d) }
+
+func passed(start, now time.Time, d time.Duration) bool {
 	return tooLong(now.Sub(start), now.Round(0).Sub(start.Round(0)), d)
 }
 

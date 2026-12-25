@@ -322,17 +322,17 @@ func (s *State) Advance(ctx context.Context) (bool, error) {
 }
 
 func (s *State) advance(ctx context.Context, root *metalog.StoredRoot) (bool, error) {
-	ck, src := root.Checkpoint, s.source()
-	// This ROOT may be a little older than the one that another call has read.
-	if ck == nil || src != nil && src.at.Seq >= ck.Seq {
-		return true, nil
-	}
 	pos, err := s.DB.Position(ctx)
 	if err != nil {
 		return false, err
 	}
-	if pos.LogID != root.LogID {
+	if pos.LogID != root.LogID && !pos.LogID.IsZero() {
 		return false, fmt.Errorf("%w: the space now has log %s", metalog.ErrForked, root.LogID)
+	}
+	ck, src := root.Checkpoint, s.source()
+	// This ROOT may be a little older than the one that another call has read.
+	if ck == nil || src != nil && src.at.Seq >= ck.Seq {
+		return true, nil
 	}
 	if pos.Seq < ck.Seq {
 		return false, nil
@@ -661,11 +661,16 @@ const (
 	// Stop means that the log or the checkpoint is at fault. Nothing that is done
 	// locally helps, and nothing may be skipped. Tell the user.
 	Stop
+	// NoCheckpoints means: keep the mount, but make no more checkpoints, and tell the
+	// user. The log has to be repaired. If it is unusable for the mount as well, the
+	// Log says so itself.
+	NoCheckpoints
 )
 
 // Examine is Recovery for an error that this State, its Log or its Checkpoint
-// returned, and prepares what it says. ErrMismatch and ErrDiverged are a suspicion
-// against the local database. So before it is given up, Examine runs the full
+// returned, and prepares what it says. ErrMismatch, and ErrDiverged from the Log,
+// are a suspicion against the local database. (From Checkpoint, ErrDiverged comes
+// with ErrBadLog and is none.) So before it is given up, Examine runs the full
 // Check, which tells whether it is damaged; the result is part of the error, for
 // the user and the log file. Then it is condemned, so that the next Open rebuilds
 // it, even if the Check has found nothing: it still does not agree with the log. If
@@ -691,6 +696,8 @@ func (s *State) Examine(ctx context.Context, err error) (Action, error) {
 // back after a rebuild, stop.
 func Recovery(err error) Action {
 	switch {
+	case errors.Is(err, ErrBadLog): // first, as it has the cause in it
+		return NoCheckpoints
 	case errors.Is(err, metalog.ErrNeedCheckpoint):
 		return Reload
 	case errors.Is(err, nsdb.ErrBadSegment):

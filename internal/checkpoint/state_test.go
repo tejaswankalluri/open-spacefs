@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand/v2"
 	"path/filepath"
@@ -619,6 +620,102 @@ func TestTruncateNewSpace(t *testing.T) {
 	if got := loadEnd(t, w.b); got != n {
 		t.Errorf("%d of %d segments of the new space are left", got, n)
 	}
+}
+
+// TestNewSpaceBetweenDeletes: the same after the first DELETE of a batch. If the
+// machine sleeps between two of them its own clocks show it, if they go on. If they
+// do not, or it sleeps while one is on its way, the server's time in the answer does,
+// and that one is the last.
+func TestNewSpaceBetweenDeletes(t *testing.T) {
+	other := newWorld(t, 31, metalog.NewMemState())
+	other.run(20)
+	n := loadEnd(t, other.b)
+	for _, onItsWay := range []bool{false, true} {
+		w := memWorld(t, 30)
+		f := &flaky{Backend: w.b}
+		tr := &Truncator{Store: Store{f, testSpace}, Delete: true, clock: serverClock(t, w.b)}
+		must[TruncatePlan](t)(tr.Run(ctx))
+		pass(t, w.b, metalog.TruncateGrace+time.Minute)
+		renew := func() {
+			pass(t, w.b, 24*time.Hour)
+			become(t, w.b, other.b)
+		}
+		deletes, want := 0, n
+		if onItsWay {
+			still := loadRoot(t, w.b).At
+			tr.clock = func() time.Time { return still }
+			want--
+		}
+		f.before = func(_ int64, op, _ string) error {
+			if op == "delete" {
+				if deletes++; onItsWay && deletes == 2 {
+					renew()
+				}
+			}
+			return nil
+		}
+		slept := false
+		f.after = func(_ int64, op, _ string) error {
+			if op == "delete" && !onItsWay && !slept {
+				slept = true
+				// The answer arrives, and then the machine sleeps.
+				clock := tr.clock
+				tr.clock = func() time.Time {
+					if tr.clock = clock; true {
+						renew()
+					}
+					return clock()
+				}
+			}
+			return nil
+		}
+		_, err := tr.Run(ctx)
+		wantErr(t, err, metalog.ErrForked)
+		if got := loadEnd(t, w.b); got != want {
+			t.Errorf("on its way %v: %d of %d segments of the new space are left", onItsWay, got, n)
+		}
+	}
+}
+
+// TestDeleteWithOldRoot: if ROOT is always too old when it arrives, Run does not go
+// on for ever. If the server stops telling its time, ROOT is read for each DELETE.
+func TestDeleteWithOldRoot(t *testing.T) {
+	w := memWorld(t, 30)
+	tr := &Truncator{Store: Store{w.b, testSpace}, Delete: true, clock: serverClock(t, w.b)}
+	must[TruncatePlan](t)(tr.Run(ctx))
+	root, before := loadRoot(t, w.b), loadEnd(t, w.b)
+	now := time.Now()
+	tr.clock = func() time.Time { now = now.Add(2 * time.Minute); return now }
+	if err := tr.deleteBelow(ctx, root, root.LogFloor); err == nil || loadEnd(t, w.b) != before {
+		t.Errorf("%v, %d of %d segments left", err, loadEnd(t, w.b), before)
+	}
+	roots, deletes := 0, 0
+	tr.clock = nil
+	tr.Store.Backend = &noTime{&flaky{Backend: w.b, before: func(_ int64, op, key string) error {
+		if op == "delete" {
+			deletes++
+		} else if key == metalog.RootKey(testSpace) {
+			roots++
+		}
+		return nil
+	}}}
+	check(t, tr.deleteBelow(ctx, root, root.LogFloor))
+	if deletes != int(root.LogFloor-1) || roots < deletes {
+		t.Errorf("%d DELETEs, ROOT read %d times", deletes, roots)
+	}
+}
+
+// noTime takes the server's time out of the answers to GET and DELETE.
+type noTime struct{ store.Backend }
+
+func (n *noTime) GetWithInfo(ctx context.Context, key string, off, size int64) (io.ReadCloser, store.ObjectInfo, error) {
+	var at store.ServerTime
+	return n.Backend.GetWithInfo(store.WithServerTime(ctx, &at), key, off, size)
+}
+
+func (n *noTime) Delete(ctx context.Context, key string) error {
+	var at store.ServerTime
+	return n.Backend.Delete(store.WithServerTime(ctx, &at), key)
 }
 
 // TestMovedIntoFolder: files that were moved while a machine had neither them nor

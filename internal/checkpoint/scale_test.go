@@ -269,7 +269,7 @@ func TestScale(t *testing.T) {
 		c := newClient(b, testSpace, 0)
 		b.Reset()
 		start = time.Now()
-		if k := must[string](t)(c.first(ctx, r.tables[tInos], keys)); k != "" {
+		if k := must[row](t)(c.first(ctx, r.tables[tInos], keys)).key; k != "" {
 			t.Errorf("%x is there", k)
 		}
 		t.Logf("looking up %d new numbers: %.2fs; %s", n, time.Since(start).Seconds(), b.Snapshot())
