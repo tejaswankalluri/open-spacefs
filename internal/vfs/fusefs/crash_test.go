@@ -154,6 +154,10 @@ func (s *diskStore) ListAfter(_ context.Context, prefix, after string, limit int
 const childEnv = "FUSEFS_TEST_CHILD"
 
 func TestMain(m *testing.M) {
+	if os.Getenv(mapperEnv) != "" {
+		runMapper()
+		return
+	}
 	if s := os.Getenv(childEnv); s != "" {
 		child(strings.Split(s, "|"))
 	}

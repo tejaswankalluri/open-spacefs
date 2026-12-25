@@ -54,9 +54,22 @@
 //	extended attributes, ACLs                 EOPNOTSUPP
 //	chown to anybody but the owner            EPERM
 //	fallocate                                 EOPNOTSUPP; posix_fallocate writes zeros
-//	RENAME_NOREPLACE, RENAME_EXCHANGE         EINVAL
+//	RENAME_NOREPLACE, RENAME_EXCHANGE         EINVAL, or EEXIST if the new name is known
 //	setting atime, ctime                      ignored; both are mtime
 //
 // Locks (flock, fcntl) work between programs of this machine, not between machines.
 // The number of free bytes is made up.
+//
+// # Programs that use their own mount
+//
+// The process that serves a mount should not use files there. A garbage collection
+// waits for each thread of which the Go runtime does not know that it is waiting. If
+// such a thread waits for the kernel, and the kernel for us, that is for ever:
+//
+//   - a page fault in a mapped file;
+//   - starting a program while a file of the mount is open: the new process closes its
+//     copies of the files, and asks us about that, before our thread goes on;
+//   - the first open of a file after mounting, which refusePoll takes care of.
+//
+// Other processes are not concerned, whatever they do.
 package fusefs
