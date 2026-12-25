@@ -88,6 +88,10 @@ type Entry struct {
 	lastWrite  atomic.Int64 // unix nano of last mutation
 	dirtySince atomic.Int64 // unix nano staging began; 0 = clean
 
+	// committing is held by a commit. Two at a time would both write the next
+	// version, and the older bytes could win.
+	committing chan struct{}
+
 	// subMu guards submitted: the sweeper marks flushed generations while a
 	// concurrent Sync-path commit may reset the map, so a bare sync.Map
 	// swap-by-assignment would race those per-entry accesses.
@@ -211,10 +215,11 @@ func (w *Registry) getOrAdd(p string, sess *pipeline.Session) *Entry {
 		return ent
 	}
 	ent := &Entry{
-		path:      p,
-		sess:      sess,
-		cr:        w.readerFor(p),
-		submitted: map[int64]uint32{},
+		path:       p,
+		sess:       sess,
+		cr:         w.readerFor(p),
+		submitted:  map[int64]uint32{},
+		committing: make(chan struct{}, 1),
 	}
 	if ent.cr != nil {
 		cr := ent.cr
@@ -693,6 +698,12 @@ func (w *Registry) Flush(ctx context.Context, ent *Entry) error {
 // commitEntry publishes the session's frozen state and refreshes local
 // indexes so readers on this mount see the new version.
 func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.CommitResult, error) {
+	select {
+	case ent.committing <- struct{}{}:
+		defer func() { <-ent.committing }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	if ent.removed.Load() {
 		// The entry was unlinked before this commit started (possibly via a
 		// stale snapshot pointer); committing would resurrect the file.
