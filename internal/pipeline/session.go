@@ -85,6 +85,9 @@ type Session struct {
 	spill  *os.File
 	closed bool
 	seq    uint64 // counts changes of the bytes, the size and the path
+	// stored says that the bucket has everything. The spill file has another name
+	// then, so that it is not kept if the daemon ends without cleaning up.
+	stored bool
 }
 
 // SetBackfill installs the committed-data seeding hook (NFS layer). Must be
@@ -123,6 +126,35 @@ func (s *Session) Seq() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.seq
+}
+
+// changed must be called before every change of the bytes or the size, under mu.
+func (s *Session) changed() error {
+	if s.stored && s.spill != nil {
+		old := s.spillPath()
+		s.stored = false
+		if err := os.Rename(old, s.spillPath()); err != nil {
+			s.stored = true
+			return fmt.Errorf("pipeline: staging: %w", err)
+		}
+	}
+	s.stored = false
+	s.seq++
+	return nil
+}
+
+// MarkStored says that the bucket has everything up to seq.
+func (s *Session) MarkStored(seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seq != seq || s.stored || s.closed {
+		return
+	}
+	old := s.spillPath()
+	s.stored = true
+	if s.spill != nil && os.Rename(old, s.spillPath()) != nil {
+		s.stored = false // it is kept without need then
+	}
 }
 
 // BlockSize returns the fixed block size staging was opened with.
@@ -248,8 +280,14 @@ func (s *Session) backfillLen(idx int64) int64 {
 
 // spillPath is where this session's spilled blocks live (ADR-014).
 func (s *Session) spillPath() string {
-	return filepath.Join(s.st.opts.Dir, "spaces", s.space, s.uuid+".staging")
+	name := s.uuid + ".staging"
+	if s.stored {
+		name += storedSuffix
+	}
+	return filepath.Join(s.st.opts.Dir, "spaces", s.space, name)
 }
+
+const storedSuffix = ".stored"
 
 func (s *Session) spillOpen() (*os.File, error) {
 	if s.spill != nil {
@@ -379,7 +417,9 @@ func (s *Session) WriteAt(p []byte, off int64) (int64, error) {
 	if s.closed {
 		return 0, ErrClosed
 	}
-	s.seq++
+	if err := s.changed(); err != nil {
+		return 0, err
+	}
 	total := 0
 	for total < len(p) {
 		cur := off + int64(total)
@@ -550,7 +590,9 @@ func (s *Session) Truncate(n int64) error {
 	if s.closed {
 		return ErrClosed
 	}
-	s.seq++
+	if err := s.changed(); err != nil {
+		return err
+	}
 	for {
 		lw := s.lowWater.Load()
 		if n >= lw || s.lowWater.CompareAndSwap(lw, n) {

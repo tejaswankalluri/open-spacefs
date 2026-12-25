@@ -351,6 +351,7 @@ func (w *Registry) TruncateNow(ctx context.Context, p string, size int64) (*Entr
 	}
 	if node, nerr := w.host.Tree().Resolve(w.host.Clean(p)); nerr == nil && node.File != nil {
 		ent.sess.Reset(node.File.Size)
+		ent.sess.MarkStored(ent.sess.Seq())
 		ent.dirtySince.Store(0)
 	}
 	return ent, err
@@ -883,6 +884,7 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 	ent.subMu.Lock()
 	if ent.sess.Seq() == seq { // what came in the meantime needs another commit
 		ent.dirtySince.Store(0)
+		ent.sess.MarkStored(seq)
 	} else {
 		ent.dirtySince.Store(started)
 	}

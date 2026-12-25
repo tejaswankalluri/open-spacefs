@@ -321,7 +321,7 @@ func (c *Committer) cutUploadSpan(ctx context.Context, s *Session, fv *FrozenVie
 	tmpName := f.Name()
 	defer func() {
 		f.Close()
-		os.Remove(tmpName) // crash debris shares this fate via the mount-time staging wipe
+		os.Remove(tmpName) // after a crash, the next mount moves it to the unsaved files
 	}()
 	if err := c.assembleSpan(ctx, s, fv, remote, remoteSize, staged, j.start, j.end, f); err != nil {
 		return nil, err

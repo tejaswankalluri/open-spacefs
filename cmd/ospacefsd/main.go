@@ -175,7 +175,9 @@ func runMount(ctx context.Context, cancel context.CancelFunc, cfg *config.Config
 
 	stagingDir := filepath.Join(cfg.Cache.Dir, "staging")
 	if _, rerr := pipeline.Recover(ctx, backend, db, opts.Space, stagingDir,
-		pipeline.RecoverOpts{Log: logger}); rerr != nil {
+		pipeline.RecoverOpts{Log: logger}); errors.Is(rerr, pipeline.ErrStaged) {
+		return rerr
+	} else if rerr != nil {
 		logger.Warn("recovery sweep incomplete; continuing",
 			"space", opts.Space, "err", rerr)
 	}
