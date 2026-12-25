@@ -13,6 +13,7 @@
 //	dir/live/ns.db       the database, with -wal and -shm beside it
 //	dir/live/ns.db-mark  how much of the WAL the database cannot do without
 //	dir/live/ns.db-pages the checksums of all pages, written by Close
+//	dir/live/generation  a name for this database, see Generation
 //	dir/live/CONDEMNED   the reason, if damage was found while it was in use
 //	dir/new/             a database that is being created
 //	dir/aside-*/         former live directories, the newest two
