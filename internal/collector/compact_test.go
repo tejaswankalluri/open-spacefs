@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/nsdb"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -740,5 +746,77 @@ func TestMovedOften(t *testing.T) {
 			}
 			return nil
 		}))
+	}
+}
+
+var moved = flag.Int("moved", 0, "how many chunks TestRemapCost moves")
+
+// TestRemapCost measures what remaps cost that nobody removes. Run it with -moved 100000.
+func TestRemapCost(t *testing.T) {
+	if *moved == 0 {
+		t.Skip("needs -moved")
+	}
+	heap := func() int64 {
+		var s runtime.MemStats
+		for range 3 { // pools need more than one
+			runtime.GC()
+		}
+		runtime.ReadMemStats(&s)
+		return int64(s.HeapAlloc)
+	}
+	const perPack = 130 // of the usual size
+	for _, n := range []int{0, *moved} {
+		w := newWorld(t, 73, 0)
+		dir := memDir(t)
+		db := must[*nsdb.DB](t)(nsdb.Open(dir))
+		l := must[*metalog.Log](t)(metalog.Open(ctx, metalog.Config{Backend: w.b, Space: testSpace, Host: "m", State: db}))
+		stream := metalog.NewID()
+		var ops []metalog.Op
+		txn := uint64(0)
+		for i := range *moved / perPack {
+			from, to := pack.NewID(), pack.NewID()
+			ops = append(ops, &metalog.AddPack{Pack: from, Size: 1 << 24, Kind: pack.KindData}, &metalog.AddPack{Pack: to, Size: 1 << 24, Kind: pack.KindData},
+				&metalog.SetPackState{Pack: from, State: metalog.PackRetiring})
+			for j := range min(perPack, n) {
+				ops = append(ops, &metalog.RemapChunk{From: from, To: pack.Ref{Hash: pack.Sum(fmt.Append(nil, i, j)), Pack: to, Off: int64(16 + j<<17), Len: 1 << 17, StoredLen: 1 << 17}})
+			}
+			if len(ops) > 10_000 || i == *moved/perPack-1 {
+				txn++
+				must[metalog.Result](t)(l.Commit(ctx, metalog.Request{ID: metalog.TxnID{Stream: stream, N: txn}, Ops: ops}))
+				ops = nil
+			}
+		}
+		check(t, l.Close(ctx))
+		check(t, db.Close())
+		size := int64(0)
+		check(t, filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
+			if err == nil && !e.IsDir() {
+				size += must[fs.FileInfo](t)(e.Info()).Size()
+			}
+			return err
+		}))
+		before := map[string]bool{}
+		for _, o := range must[[]store.ObjectInfo](t)(w.b.List(ctx, "")) {
+			before[o.Key] = true
+		}
+		start := time.Now()
+		w.write()
+		wrote := time.Since(start)
+		stored := int64(0)
+		for _, o := range must[[]store.ObjectInfo](t)(w.b.List(ctx, "")) {
+			if !before[o.Key] {
+				stored += o.Size
+			}
+		}
+		h := heap()
+		start = time.Now()
+		root := must[*metalog.StoredRoot](t)(metalog.LoadRoot(ctx, w.b, testSpace))
+		r := must[*checkpoint.Reader](t)(checkpoint.OpenReader(ctx, w.store(), root, 1))
+		lists := must[*checkpoint.Lists](t)(r.Lists(ctx))
+		took := time.Since(start)
+		t.Logf("%d chunks moved: local index %d kB, checkpoint %d kB, written in %v, read in %v, with %d kB of memory",
+			n, size>>10, stored>>10, wrote.Round(time.Millisecond), took.Round(time.Millisecond), (heap()-h)>>10)
+		runtime.KeepAlive(lists)
+		runtime.KeepAlive(w)
 	}
 }
