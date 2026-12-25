@@ -69,17 +69,20 @@ func TestInsertion(t *testing.T) {
 	}
 	inPlace := func(p []byte) func() { return func() { ok(t, os.WriteFile(m.path("f"), p, 0o644)) } }
 	orig, first, middle := all(-1), all(0), all(size/2)
-	const few = 3 * 16 << 20 / 2 // the chunk of the change and the next, which are 16 MiB at most, and seldom that
+	// The chunk of the change and the next, which are 16 MiB at most, and seldom that.
+	// Besides, the end of a file that is still being written goes up with each commit
+	// that comes in between, here every 20 ms: see TestPieces in internal/drive.
+	const few = 3 * 16 << 20 / 2
 	check("first save", "f", orig, 2*size, inPlace(orig))
 	check("10 bytes at the start, by rename", "f", first, few, replace(first))
-	check("back again, by rename", "f", orig, 1<<20, replace(orig))
+	check("back again, by rename", "f", orig, few, replace(orig))
 	check("10 bytes in the middle, by rename", "f", middle, few, replace(middle))
-	check("back again, in place", "f", orig, 1<<20, inPlace(orig))
+	check("back again, in place", "f", orig, few, inPlace(orig))
 	fresh := append([]byte("other bytes"), orig...)
 	check("11 bytes at the start, in place", "f", fresh, few, inPlace(fresh))
 	mid := append(append(append([]byte(nil), orig[:size/3]...), "new"...), orig[size/3:]...)
 	check("3 bytes at a third, in place", "f", mid, few, inPlace(mid))
-	check("a copy", "copy", mid, 1<<20, func() {
+	check("a copy", "copy", mid, few, func() {
 		out, err := exec.Command("cp", m.path("f"), m.path("copy")).CombinedOutput()
 		if err != nil {
 			t.Fatalf("cp: %s", out)
