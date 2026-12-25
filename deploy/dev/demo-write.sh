@@ -55,7 +55,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[ -f .env ] || die ".env missing — cp deploy/dev/env.example .env and fill R2 creds"
+export SPACEFS_ENV_FILE="${SPACEFS_ENV_FILE:-$REPO/.env}"
+[ -f "$SPACEFS_ENV_FILE" ] || die "$SPACEFS_ENV_FILE missing — cp deploy/dev/env.example .env and fill R2 creds"
 
 log "build"
 make build >/dev/null

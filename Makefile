@@ -2,6 +2,10 @@ GO      ?= go
 BIN     := bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
+# The bucket for development: .env in this folder, if SPACEFS_ENV_FILE does not name another
+# file. The programs themselves read only a file that is named.
+ENV_FILE := $(or $(SPACEFS_ENV_FILE),$(if $(wildcard .env),$(CURDIR)/.env))
+
 .PHONY: help build release test test-integration lint check-storage clean tidy
 
 help: ## Show available targets
@@ -19,7 +23,7 @@ test: ## Run unit tests (no credentials needed)
 	$(GO) test ./...
 
 test-integration: ## Run storage integration tests against real R2 (.env required)
-	$(GO) test -tags=integration ./internal/store/... -v
+	SPACEFS_ENV_FILE="$(ENV_FILE)" $(GO) test -tags=integration ./internal/store/... -v
 
 lint: ## gofmt + go vet + staticcheck
 	@unformatted=$$($(GO) run mvdan.cc/gofumpt@latest -l . 2>/dev/null || gofmt -l .); \
@@ -28,7 +32,7 @@ lint: ## gofmt + go vet + staticcheck
 	$(GO) run honnef.co/go/tools/cmd/staticcheck@latest ./...
 
 check-storage: build ## Probe object-storage connectivity using .env / config
-	$(BIN)/ospacefs config verify
+	SPACEFS_ENV_FILE="$(ENV_FILE)" $(BIN)/ospacefs config verify
 
 clean: ## Remove build artifacts
 	rm -rf $(BIN)

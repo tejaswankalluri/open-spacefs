@@ -18,11 +18,11 @@ func TestMain(m *testing.M) {
 	os.Exit(Run(m))
 }
 
-// In a folder with a .env, with variables and with a configuration, nothing of them is seen.
+// With a file of variables, variables and a configuration, nothing of them is seen.
 func TestNothingIsSeen(t *testing.T) {
 	if os.Getenv(childEnv) != "" {
-		if n, err := config.LoadDotEnv(".env"); n != 0 || err != nil {
-			t.Errorf("%d variables, %v", n, err)
+		if err := config.LoadEnvFile(); err != nil {
+			t.Error(err)
 		}
 		cfg, err := config.LoadEffective("")
 		if err != nil || cfg.Storage != (config.Storage{}) {
@@ -35,7 +35,7 @@ func TestNothingIsSeen(t *testing.T) {
 	}
 	home := t.TempDir()
 	const setting = "SPACEFS_BUCKET=real\n"
-	if err := os.WriteFile(home+"/.env", []byte(setting), 0o600); err != nil {
+	if err := os.WriteFile(home+"/env", []byte(setting), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := config.Save(home+"/open-spacefs/config.yaml", &config.Config{
@@ -49,7 +49,7 @@ func TestNothingIsSeen(t *testing.T) {
 	}
 	cmd := exec.Command(exe, "-test.run=^TestNothingIsSeen$")
 	cmd.Dir = home
-	cmd.Env = append(os.Environ(), childEnv+"=1", "HOME="+home, "REAL_HOME="+home, "XDG_CONFIG_HOME="+home, "XDG_CACHE_HOME="+home, "SPACEFS_ENDPOINT=https://real.example")
+	cmd.Env = append(os.Environ(), childEnv+"=1", "HOME="+home, "REAL_HOME="+home, "XDG_CONFIG_HOME="+home, "XDG_CACHE_HOME="+home, "SPACEFS_ENDPOINT=https://real.example", "SPACEFS_ENV_FILE="+home+"/env")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("%v\n%s", err, out)
 	}

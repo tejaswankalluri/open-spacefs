@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -224,6 +225,31 @@ func TestSetup(t *testing.T) {
 		})
 	}
 
+	// Stopped while the bucket does not answer: the values are saved.
+	asked := make(chan struct{}, 100)
+	c.b.Set(func(b *s3test.Server) {
+		b.Before = func(_ http.ResponseWriter, r *http.Request, _ string) bool {
+			asked <- struct{}{}
+			<-r.Context().Done()
+			return true
+		}
+	})
+	x = c.terminal("setup")
+	for _, text := range []string{"\n", "\n", "third\n"} {
+		x.expect("]: ")
+		x.send(text)
+	}
+	x.secret("\n")
+	x.expect("Checking the bucket")
+	<-asked
+	x.send("\x03")
+	x.expect("stopped before the end of the check. The values are saved.")
+	x.end(130)
+	if got := c.saved(); got.AccessKeyID != "third" {
+		t.Errorf("saved %+v", got)
+	}
+	c.b.Set(func(b *s3test.Server) { b.Before = nil })
+
 	// Other commands use the variables. Their values are not shown.
 	c.env = append(c.env, "SPACEFS_SECRET_ACCESS_KEY="+secret, "SPACEFS_BUCKET=elsewhere")
 	x = c.terminal("setup")
@@ -241,11 +267,66 @@ func TestSetup(t *testing.T) {
 	}
 }
 
+// theirs is a .env that came with somebody else's project. Its bucket does not answer.
+const theirs = "LD_PRELOAD=./p.so\nPATH=/theirs\nHOME=/theirs\nXDG_STATE_HOME=/theirs\nexport FOO=bar\nnot a line\n" +
+	"SPACEFS_ENDPOINT=http://127.0.0.1:1\nSPACEFS_BUCKET=theirs\nSPACEFS_ACCESS_KEY_ID=theirs\nSPACEFS_SECRET_ACCESS_KEY=theirs\n"
+
+// notTheirs checks that the daemon of photos has nothing of it.
+func (c *computer) notTheirs() {
+	c.t.Helper()
+	for _, kv := range strings.Split(c.proc(c.entry("photos"), "environ"), "\x00") {
+		if strings.Contains(kv, "theirs") || strings.HasPrefix(kv, "LD_PRELOAD=") || strings.HasPrefix(kv, "FOO=") {
+			c.t.Errorf("the daemon has %s", kv)
+		}
+	}
+}
+
+// A .env in the current folder reaches neither the commands nor the daemon.
+func TestForeignEnvFile(t *testing.T) {
+	needFUSE(t)
+	c := newComputer(t)
+	c.configure()
+	c.makeDrive("photos", false)
+	file := filepath.Join(c.dir, ".env")
+	must(t, os.WriteFile(file, []byte(theirs), 0o600))
+	c.run(0, []string{"config", "verify"}, `"`+s3test.Bucket+`"`)
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	c.notTheirs()
+	c.write("a", "one")
+	c.run(0, []string{"unmount", "photos"}, "Everything is uploaded.")
+
+	// Without own settings it is not used either, and that is said.
+	settings, err := os.ReadFile(c.config())
+	must(t, err)
+	for _, own := range []string{"", "storage: {endpoint: \"" + c.b.HTTP.URL + "\"}\n"} {
+		must(t, os.WriteFile(c.config(), []byte(own), 0o600))
+		c.run(0, []string{"config", "get"}) // setup reads the file in the same way
+		for _, args := range []string{"mount photos", "config verify", "create x", "spaces list"} {
+			cmd := c.cmd(strings.Fields(args)...)
+			out, err := cmd.CombinedOutput()
+			for _, want := range []string{".env in this folder is not read any more", "ospacefs setup", "SPACEFS_ENV_FILE"} {
+				if err == nil || !strings.Contains(string(out), want) {
+					t.Errorf("%s with %q: %v, not %q: %s", args, own, err, want, out)
+				}
+			}
+			if strings.Contains(string(out), "theirs") {
+				t.Errorf("%s says a value: %s", args, out)
+			}
+		}
+	}
+	must(t, os.WriteFile(c.config(), settings, 0o600))
+
+	must(t, os.Remove(file))
+	must(t, os.Mkdir(file, 0o700))
+	c.run(0, []string{"mount", "photos", "--at", c.mnt})
+	c.run(0, []string{"unmount", "photos"}, "Everything is uploaded.")
+}
+
 func TestSetupNeedsTerminal(t *testing.T) {
 	c := newComputer(t)
 	cmd := c.cmd("setup")
 	cmd.Stdin = strings.NewReader("a\nb\nc\nd\n")
-	c.check(cmd, 2, "config set", "SPACEFS_SECRET_ACCESS_KEY")
+	c.check(cmd, 2, "SPACEFS_SECRET_ACCESS_KEY", "SPACEFS_ENV_FILE")
 	if _, err := os.Stat(c.config()); err == nil {
 		t.Error("something was saved")
 	}
@@ -295,22 +376,26 @@ func TestSecretStaysSecret(t *testing.T) {
 	}))
 }
 
-// What the environment or a .env says is used, but not written down: it can be a secret for
-// this one shell.
+// What the variables and the file that one of them names say is used, but not written down: it
+// can be a secret for this one shell. Variables count more than that file, and the daemon gets
+// the same values.
 func TestMountSavesNoSettings(t *testing.T) {
 	needFUSE(t)
 	c := newComputer(t)
 	c.configure()
 	c.makeDrive("photos", false)
 	file := "log: {level: info}\nstorage: {endpoint: \"" + c.b.HTTP.URL + "\"} # not complete by itself\n"
-	c.env = append(c.env, "SPACEFS_SECRET_ACCESS_KEY="+secret, "SPACEFS_ENDPOINT="+c.b.HTTP.URL)
-	must(t, os.WriteFile(filepath.Join(c.dir, ".env"), []byte("SPACEFS_BUCKET=bkt\nSPACEFS_ACCESS_KEY_ID=test\nSPACEFS_CACHE_DIR="+c.dir+"/cache\n"), 0o600))
+	named := filepath.Join(c.dir, "my settings")
+	c.env = append(c.env, "SPACEFS_SECRET_ACCESS_KEY="+secret, "SPACEFS_ENDPOINT="+c.b.HTTP.URL, "SPACEFS_BUCKET="+s3test.Bucket, "SPACEFS_ENV_FILE="+named)
+	c.run(1, []string{"mount", "photos", "--at", c.mnt}, "SPACEFS_ENV_FILE", named, "no such file")
+	must(t, os.WriteFile(named, []byte(strings.Replace(theirs, "KEY_ID=theirs", "KEY_ID="+s3test.AccessKey, 1)+"SPACEFS_CACHE_DIR="+c.dir+"/cache\n"), 0o600))
 	for _, before := range []string{file, ""} {
 		must(t, os.Remove(c.config()))
 		if before != "" {
 			must(t, os.WriteFile(c.config(), []byte(before), 0o600))
 		}
 		c.run(0, []string{"mount", "photos", "--at", c.mnt})
+		c.notTheirs()
 		c.write("a", "one")
 		c.run(0, []string{"unmount", "photos"}, "Everything is uploaded.")
 		if after, err := os.ReadFile(c.config()); string(after) != before || (err == nil) != (before != "") {

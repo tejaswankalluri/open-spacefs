@@ -96,6 +96,19 @@ func UserConfigPath() (string, error) {
 // Load reads a YAML config file over the defaults and validates the result.
 // An empty path skips file loading entirely.
 func Load(path string) (*Config, error) {
+	cfg, err := Read(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	return cfg, nil
+}
+
+// Read is Load for those who change the settings: they can be incomplete, as variables can
+// have the rest.
+func Read(path string) (*Config, error) {
 	cfg := Defaults()
 	if path != "" {
 		data, err := os.ReadFile(path)
@@ -105,9 +118,6 @@ func Load(path string) (*Config, error) {
 		if err := yaml.Unmarshal(data, &cfg); err != nil {
 			return nil, fmt.Errorf("config: parse %s: %w", path, err)
 		}
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
 	}
 	return &cfg, nil
 }
@@ -136,6 +146,9 @@ func LoadEffective(path string) (*Config, error) {
 	cfg.Storage.ApplyEnv(os.LookupEnv)
 	cfg.ApplyEnv(os.LookupEnv)
 	if err := cfg.Validate(); err != nil {
+		if StrayEnvFile() {
+			return nil, fmt.Errorf("config: %w. The file .env in this folder is not read any more. To enter the values, run ospacefs setup. Or, if that file is yours, name it in the variable %s", err, envFile)
+		}
 		return nil, fmt.Errorf("config: %w", err)
 	}
 	return &cfg, nil

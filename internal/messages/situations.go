@@ -93,12 +93,18 @@ func NoDrive(drive, bucket string) *Error {
 }
 
 // NotConfigured is for all that needs the bucket when the settings do not name it, or no key.
-func NotConfigured() *Error {
-	return &Error{Message{
+// strayEnvFile says that a .env in the current folder has some that are not used.
+func NotConfigured(strayEnvFile bool) *Error {
+	m := Message{
 		Code: "not-configured",
 		Text: "ospacefs does not know your bucket and its access key yet.",
 		Next: "Enter them with: ospacefs setup",
-	}}
+	}
+	if strayEnvFile {
+		m.Text += " The file .env in this folder is not read any more."
+		m.Next += "\nOr, if that file is yours, name it in a variable: export SPACEFS_ENV_FILE=\"$PWD/.env\""
+	}
+	return &Error{m}
 }
 
 // NoFUSE is for a computer that cannot mount any drive. missing is what was not found.

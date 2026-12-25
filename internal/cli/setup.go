@@ -29,8 +29,11 @@ func (c *SetupCmd) Run(ctx *Context) error {
 		return &ExitError{ExitUsage, &messages.Error{Message: messages.Message{
 			Code: "no-terminal",
 			Text: "ospacefs setup asks questions, so it needs a terminal.",
-			Next: "Without one, set the variables SPACEFS_ENDPOINT, SPACEFS_BUCKET, SPACEFS_ACCESS_KEY_ID and SPACEFS_SECRET_ACCESS_KEY. Or save the values: ospacefs config set storage.bucket NAME, and in the same way storage.access_key_id, storage.secret_access_key and then storage.endpoint.",
+			Next: "Without one, set the variables SPACEFS_ENDPOINT, SPACEFS_BUCKET, SPACEFS_ACCESS_KEY_ID and SPACEFS_SECRET_ACCESS_KEY. They can also be in a file, one NAME=VALUE per line, whose path is in SPACEFS_ENV_FILE.",
 		}}}
+	}
+	if err := config.LoadEnvFile(); err != nil { // for the notes at the end
+		return err
 	}
 	cfg, path, err := loadConfigForEdit(ctx)
 	if err != nil {
@@ -48,14 +51,17 @@ func (c *SetupCmd) Run(ctx *Context) error {
 	}
 	fmt.Fprintf(ctx.Stderr, "\nSaved in %s\n", path)
 	for _, name := range []string{"ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "PREFIX", "REGION"} {
-		if name = "SPACEFS_" + name; os.Getenv(name) != "" { // also from .env
-			fmt.Fprintf(ctx.Stderr, "Note: the variable %s is set, here or in the file .env of this folder. The other commands use it instead of what is saved.\n", name)
+		if name = "SPACEFS_" + name; os.Getenv(name) != "" {
+			fmt.Fprintf(ctx.Stderr, "Note: the variable %s is set, here or in the file that SPACEFS_ENV_FILE names. The other commands use it instead of what is saved.\n", name)
 		}
 	}
 	fmt.Fprintln(ctx.Stderr, "Checking the bucket ...")
 	run, stop := interruptible()
 	defer stop()
 	if err := verify(run, cfg.Storage); err != nil {
+		if run.Err() != nil {
+			return exitf(exitInterrupted, "stopped before the end of the check. The values are saved. To check them: ospacefs config verify")
+		}
 		return fmt.Errorf("the values are saved, but the check has failed. %s\nTo correct them, run ospacefs setup again. Enter keeps a value.\nThe error: %w", whatIsWrong(err), err)
 	}
 	if ctx.JSON {

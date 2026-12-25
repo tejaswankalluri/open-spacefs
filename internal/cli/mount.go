@@ -42,8 +42,8 @@ func (c *MountCmd) Run(ctx *Context) error {
 			return err
 		}
 	}
-	// The daemon reads the same file. What the environment and a .env say it gets from this
-	// process, so nothing of that is ever written down.
+	// The daemon reads the same file. What the variables say it gets from this process, so
+	// nothing of that is ever written down.
 	cfgPath, err := configPath(ctx)
 	if err != nil {
 		return err

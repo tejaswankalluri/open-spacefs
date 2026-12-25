@@ -68,7 +68,7 @@ func run() error {
 		return nil
 	}
 
-	if _, err := config.LoadDotEnv(".env"); err != nil {
+	if err := config.LoadEnvFile(); err != nil {
 		return err
 	}
 	cfg, err := loadConfig(*configPath)
@@ -174,11 +174,8 @@ const handOverTime = 5 * time.Second
 func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan struct{}, cfg *config.Config, logger *slog.Logger,
 	opts vfs.Options, transport string, nfsSoft bool, adminAddr string,
 ) error {
-	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
-		return messages.NotConfigured()
-	}
-	if cfg.Storage.AccessKeyID == "" {
-		return messages.NotConfigured()
+	if s := cfg.Storage; s.Endpoint == "" || s.Bucket == "" || s.AccessKeyID == "" {
+		return messages.NotConfigured(config.StrayEnvFile())
 	}
 	if err := os.MkdirAll(opts.MountPoint, 0o755); err != nil {
 		return fmt.Errorf("create mountpoint %s: %w", opts.MountPoint, err)

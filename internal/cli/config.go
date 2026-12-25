@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -152,42 +153,30 @@ func configPath(ctx *Context) (string, error) {
 	return config.UserConfigPath()
 }
 
+// loadConfigForEdit returns what is in the file, without the environment.
 func loadConfigForEdit(ctx *Context) (*config.Config, string, error) {
-	if _, err := config.LoadDotEnv(".env"); err != nil {
-		return nil, "", err
-	}
 	path, err := configPath(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	cfg := config.Defaults()
-	_, err = os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, "", err
-		}
-	} else {
-		loaded, err := config.Load(path)
-		if err != nil {
-			return nil, "", err
-		}
-		cfg = *loaded
+	cfg, err := config.Read(path)
+	if errors.Is(err, os.ErrNotExist) {
+		cfg, err = config.Read("")
 	}
-	return &cfg, path, nil
+	return cfg, path, err
 }
 
 func loadEffective(ctx *Context) (*config.Config, error) {
-	if _, err := config.LoadDotEnv(".env"); err != nil {
+	if err := config.LoadEnvFile(); err != nil {
 		return nil, err
 	}
-	path := ctx.ConfigFile
-	return config.LoadEffective(path)
+	return config.LoadEffective(ctx.ConfigFile)
 }
 
 // requireStorage ensures endpoint/bucket/creds exist.
 func requireStorage(cfg *config.Config) error {
 	if s := cfg.Storage; s.Endpoint == "" || s.Bucket == "" || s.AccessKeyID == "" {
-		return &ExitError{ExitNotConfigured, messages.NotConfigured()}
+		return &ExitError{ExitNotConfigured, messages.NotConfigured(config.StrayEnvFile())}
 	}
 	return nil
 }

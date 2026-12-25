@@ -8,13 +8,17 @@ Open-SpaceFS shows a bucket of Cloudflare R2, AWS S3 or a similar service as a f
 
 You need Linux on an amd64 or arm64 computer, the package `fuse3` (`sudo apt install fuse3` on Debian and Ubuntu), and a bucket with an access key that may read and write objects. Then choose one way. Each gives you one program, `ospacefs`.
 
-**With Go** (1.21 or newer):
+**With Go** (1.21 or newer; it downloads the newer version of itself that it needs, unless you have set `GOTOOLCHAIN=local`):
 
 ```bash
 go install github.com/tejaswankalluri/open-spacefs/cmd/ospacefs@latest
 ```
 
-It is in `~/go/bin` then. That folder must be in your PATH.
+It is in `~/go/bin` then. If the program is not found by its name, that folder is not in your PATH. For bash, run this and open a new terminal:
+
+```bash
+echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.bashrc
+```
 
 **As a download**, into `~/.local/bin`, without root:
 
@@ -146,31 +150,23 @@ Open-SpaceFS is one program, `ospacefs`. For each mounted drive it starts itself
 
 ## Configuration
 
-Configuration is persistent and managed via the CLI, saving to `~/.config/open-spacefs/config.yaml` (mode 0600). Environment variables prefixed with `SPACEFS_*` can also be used to override settings (ideal for CI/CD or temporary overrides).
-
 ### 1. In the file
 
-`ospacefs setup` asks for the values and checks them. In a script, set them one by one, in this order:
-
-```bash
-ospacefs config set storage.bucket open-spacefs
-ospacefs config set storage.access_key_id your_access_key
-ospacefs config set storage.secret_access_key your_secret_key
-ospacefs config set storage.endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com
-ospacefs config verify
-```
+`ospacefs setup` asks for the values, checks them and saves them in `~/.config/open-spacefs/config.yaml`, which only you can read. `ospacefs config set` changes a single one, for example `ospacefs config set storage.prefix work/`. Don't use that for the secret: it would stay in the history of your shell.
 
 ### 2. In variables
 
-They count more than the file, and are never written into it. A file `.env` in the current folder is read too:
+They count more than the file, and are never written into it. This is the way for scripts, where nobody can answer questions:
 
 ```bash
-export SPACEFS_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
-export SPACEFS_ACCESS_KEY_ID="your_access_key"
-export SPACEFS_SECRET_ACCESS_KEY="your_secret_key"
-export SPACEFS_BUCKET="open-spacefs"
-export SPACEFS_PREFIX=""
+SPACEFS_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+SPACEFS_ACCESS_KEY_ID=your_access_key
+SPACEFS_SECRET_ACCESS_KEY=your_secret_key
+SPACEFS_BUCKET=open-spacefs
+SPACEFS_PREFIX=
 ```
+
+They can be in a file with such lines, if you name it: `export SPACEFS_ENV_FILE=/path/to/file`. Only names with `SPACEFS_` are taken from it, and variables that are set count more. A file `.env` in the current folder is not read by itself any more, as versions before 0.1.0 did: it can belong to a project of somebody else, and your files would go to their bucket.
 
 ## Development & Architecture
 

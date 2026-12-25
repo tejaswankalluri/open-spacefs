@@ -11,7 +11,7 @@ import (
 
 // Run is m.Run for packages whose tests run commands of ospacefs, in this process or in
 // another one. HOME and the XDG folders are empty ones, no variable has settings, and the
-// working folder is empty too, as ospacefs loads a .env that is there.
+// working folder is empty too.
 func Run(m *testing.M) (code int) {
 	dir, err := os.MkdirTemp("", "ospx-") // short, for sockets
 	if err != nil {

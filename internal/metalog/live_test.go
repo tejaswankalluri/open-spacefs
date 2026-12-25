@@ -3,7 +3,7 @@
 package metalog
 
 // Live test of the log against a real S3-compatible endpoint. Skipped unless
-// SPACEFS_ENDPOINT and SPACEFS_BUCKET are set. It takes one to two minutes.
+// SPACEFS_ENDPOINT and SPACEFS_BUCKET are set, or in the file that SPACEFS_ENV_FILE names. It takes one to two minutes.
 //
 // Everything is stored under a random itest/ prefix, which is set in the store
 // adapter itself, so no request can reach a key outside it.
@@ -29,10 +29,8 @@ import (
 
 func TestLiveLog(t *testing.T) {
 	cfg := config.Defaults().Storage
-	for _, p := range []string{".env", "../../.env"} {
-		if _, err := config.LoadDotEnv(p); err != nil {
-			t.Fatalf("load %s: %v", p, err)
-		}
+	if err := config.LoadEnvFile(); err != nil {
+		t.Fatal(err)
 	}
 	cfg.ApplyEnv(os.LookupEnv)
 	if cfg.Endpoint == "" || cfg.Bucket == "" {
