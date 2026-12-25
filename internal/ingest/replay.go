@@ -553,7 +553,12 @@ func (r *replayer) report() {
 	told := map[uint64]bool{}
 	for _, e := range r.recs {
 		err := r.aside[e.id]
-		if e.id == 0 || err == nil || told[e.id] {
+		if e.id == 0 || err == nil {
+			continue
+		}
+		g.asideSize.bytes += e.Length
+		g.asideSize.recs++
+		if told[e.id] {
 			continue
 		}
 		told[e.id] = true

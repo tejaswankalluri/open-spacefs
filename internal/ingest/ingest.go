@@ -64,8 +64,9 @@ type Ingest struct {
 	late    map[uint64]struct{}
 	unsaved bool
 	// aside counts the inodes that were set aside by Open. asideErr says why.
-	aside    int
-	asideErr error
+	aside     int
+	asideSize demand
+	asideErr  error
 
 	stream  metalog.ID // zero until its first use
 	nextN   uint64
@@ -226,7 +227,7 @@ func (g *Ingest) Flush(ctx context.Context) error {
 				left++
 			}
 		}
-		if err == nil && left > 0 && g.parked > 0 && left <= g.blocked() {
+		if err == nil && left > 0 && g.parked > 0 && left <= len(g.blocked(func(*step) bool { return false })) {
 			err = fmt.Errorf("ingest: %d changes are parked: %w", g.parked, g.lastErr)
 		}
 		if g.closed {
@@ -249,23 +250,27 @@ func (g *Ingest) Flush(ctx context.Context) error {
 	}
 }
 
-// blocked counts the changes that are parked or wait for one that is.
-func (g *Ingest) blocked() int {
-	bad := map[*step]bool{}
+// blocked returns the changes that are parked, or for which bad is true, and all
+// that wait for one of these. g.mu is held.
+func (g *Ingest) blocked(bad func(*step) bool) map[*step]struct{} {
+	all := map[*step]struct{}{}
+	in := func(s *step) bool { _, ok := all[s]; return ok }
+	stuck := func(s *step) bool { return s.state == stepParked || bad(s) }
 	for _, s := range g.steps {
-		if s.kind == stepCreate && len(s.node.steps) > 1 && s.node.steps[1].kind == stepWrite && s.node.steps[1].state == stepParked {
-			bad[s] = true // goes with its content
+		if s.state == stepSettled {
+			continue
 		}
-		if s.state == stepParked || s.state != stepSettled && !s.before(func(d *step) bool { return !bad[d] }) {
-			bad[s] = true
+		first := s.kind == stepCreate && len(s.node.steps) > 1 && s.node.steps[1].kind == stepWrite && stuck(s.node.steps[1]) // goes with its content
+		if first || stuck(s) || !s.before(func(d *step) bool { return !in(d) }) {
+			all[s] = struct{}{}
 		}
 	}
 	for _, s := range g.steps {
-		if s.held != nil && bad[s.held] {
-			bad[s] = true
+		if s.held != nil && in(s.held) {
+			all[s] = struct{}{}
 		}
 	}
-	return len(bad)
+	return all
 }
 
 // Resume tries again at once after the upload has stopped or while it waits after

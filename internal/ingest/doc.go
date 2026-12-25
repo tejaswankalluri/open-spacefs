@@ -196,8 +196,11 @@
 // credit, a change goes out after Linger, at most one commit per Interval. Without
 // it the next one waits, and takes along all that was saved meanwhile: a file saved
 // every second for ten minutes takes 80 commits. Full packs do not wait, and
-// neither does anything while Flush is called or the WAL is over three quarters
-// full. Every intent and done record has the state of the credit, so a process that
+// neither does what a Flush waits for, or anything if the WAL is over three
+// quarters full. But changes that cannot go, such as parked ones, never let others
+// pass: not if a Flush waits for them, and not if they are what fills the WAL.
+//
+// Every intent and done record has the state of the credit, so a process that
 // crashes again and again does not get a new one each time. Only packs that were
 // uploaded without a later intent are forgotten.
 //

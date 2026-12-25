@@ -275,7 +275,7 @@ func (g *Ingest) commitLoop() {
 		}
 		now := time.Now()
 		g.mu.Lock()
-		urgent := g.urgent()
+		urgent := g.urgent(now)
 		if urgent {
 			g.hurry(now)
 		}
@@ -327,11 +327,15 @@ func (g *Ingest) linger(d time.Duration) bool {
 		case <-t.C:
 			return true
 		case <-g.commit:
+			now := time.Now()
 			g.mu.Lock()
-			urgent := g.urgent()
+			urgent := g.urgent(now)
 			g.mu.Unlock()
 			if urgent {
 				return true
+			}
+			if !g.pause(10 * time.Since(now)) { // see commitLoop
+				return false
 			}
 		case <-g.ctx.Done():
 			return false
@@ -340,8 +344,41 @@ func (g *Ingest) linger(d time.Duration) bool {
 }
 
 // urgent reports whether the upload must not wait for more credit. g.mu is held.
-func (g *Ingest) urgent() bool {
-	return g.pressure || g.flushing > 0 || g.nearlyFull()
+//
+// It must not stay urgent because of changes that cannot go, or each save would
+// be a commit of its own for as long as that lasts. So a Flush counts only if
+// something that it waits for can go now, and a WAL that is full of such changes
+// does not count: then others wait for credit too, which with the defaults is less
+// than Config.FullWait.
+func (g *Ingest) urgent(now time.Time) bool {
+	return g.flushing > 0 && slices.ContainsFunc(g.steps, func(s *step) bool { return s.state == stepPending && s.seqs[0] <= g.flushTo && g.canGo(s, now) }) ||
+		(g.pressure || g.nearlyFull()) && !g.stuck()
+}
+
+// canGo reports whether a commit, or the upload of a pack that is not full, is all
+// that s needs. g.mu is held.
+func (g *Ingest) canGo(s *step, now time.Time) bool {
+	if g.ready(s, now) || s.isRaw() || g.buildable(s, now) && g.isSmall(s) {
+		return true
+	}
+	return s.w != nil && s.state == stepPending && s.held == nil && s.w.prep != nil &&
+		(g.data.isCurrent(s.w.prep.packs) || g.meta.isCurrent(s.w.prep.meta))
+}
+
+// stuck reports whether more than half of the room is taken by changes that do not
+// go on: parked, set aside, delayed for minutes, or waiting for one of these. g.mu
+// is held.
+func (g *Ingest) stuck() bool {
+	st := g.cfg.WAL.Stats()
+	bytes, recs, steps := g.asideSize.bytes, g.asideSize.recs, 0
+	for s := range g.blocked(func(s *step) bool { return s.w != nil && s.w.fails >= delayedAfter }) {
+		steps++
+		recs += len(s.seqs)
+		if s.w != nil {
+			bytes += s.w.bytes
+		}
+	}
+	return bytes > g.most(st)/2 || recs > st.MaxRecords/2 || steps > g.cfg.MaxPending/2
 }
 
 // hurry uploads the packs that are not full, if that is urgent and no other file

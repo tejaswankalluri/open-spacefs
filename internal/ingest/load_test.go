@@ -148,6 +148,86 @@ func TestCredit(t *testing.T) {
 		if d := c.wait(now); d > 20*time.Second {
 			t.Errorf("a clock that was wrong costs %v", d)
 		}
+
+		// It is set back while the process runs.
+		for range 30 {
+			c.take(now.Add(time.Hour))
+		}
+		if d := c.wait(now); d != 20*time.Second {
+			t.Errorf("wait %v", d)
+		}
+		c.take(now)
+		if d := c.wait(now); d != 20*time.Second {
+			t.Errorf("wait %v", d)
+		}
+	})
+}
+
+// TestCreditStuck: something never gets to the log. Everything else must not use
+// more requests than usual because of that.
+func TestCreditStuck(t *testing.T) {
+	// trickle saves a small file every second, for 10 minutes.
+	trickle := func(t *testing.T, b *netStore, m *machine) {
+		t.Helper()
+		before := b.commits.Load() + b.packs.Load()
+		for i := range 600 {
+			m.save(root, fmt.Sprint(i), []byte("x"))
+			time.Sleep(time.Second)
+		}
+		if n := b.commits.Load() + b.packs.Load() - before; n < 50 || n > 82 {
+			t.Errorf("%d requests in 10 minutes", n)
+		}
+		for _, e := range m.takeEvents() {
+			if e.Kind != Parked && e.Kind != Delayed {
+				t.Errorf("%+v", e)
+			}
+		}
+	}
+	block := func(m *machine, size int) {
+		m.save(root, "bad", noise(1, 300<<10))
+		m.flush()
+		m.reader.fail.Store(true)
+		f := m.open(root, "bad")
+		m.write(f, 100, []byte("x")) // needs the old content
+		m.write(f, 400<<10, noise(2, size))
+		check(m.t, f.Close())
+	}
+	t.Run("flush", func(t *testing.T) {
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			block(m, 1)
+			done := make(chan error, 1)
+			go func() { done <- m.in.Flush(bg) }()
+			trickle(t, b, m)
+			m.reader.fail.Store(false)
+			check(t, <-done)
+		})
+	})
+	t.Run("nearly full", func(t *testing.T) {
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			m.mem.set(func() { m.mem.maxPayload, m.mem.maxBytes = 1<<20, 16<<20 })
+			m.restart()
+			block(m, 11<<20)
+			if st := m.in.Stats().WAL; st.LiveBytes < 14<<20/4*3 {
+				t.Fatalf("%+v", st)
+			}
+			time.Sleep(10 * time.Minute) // until it is reported
+			trickle(t, b, m)
+			m.reader.fail.Store(false)
+			m.flush()
+		})
+	})
+	t.Run("set aside", func(t *testing.T) {
+		bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+			m.mem.set(func() { m.mem.maxPayload, m.mem.maxBytes = 1<<20, 16<<20 })
+			m.restart()
+			b.down.Store(true)
+			m.save(root, "bad", noise(1, 11<<20))
+			m.crash()
+			b.down.Store(false)
+			spoil(t, m, func(r *memRec) bool { return r.Type == recCreate })
+			check(t, m.start(&gate{}))
+			trickle(t, b, m)
+		})
 	})
 }
 

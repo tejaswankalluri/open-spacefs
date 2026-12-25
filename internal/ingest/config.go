@@ -110,9 +110,9 @@ type Config struct {
 	Interval time.Duration
 	// Credit is how many commits and packs that are not full can go out one after
 	// the other. After that there is one for each CreditEvery. It bounds the
-	// requests of a slow trickle of changes, which object storage charges for. Flush
-	// and a nearly full WAL do not wait for it, and neither do full packs. 20, and
-	// 10 s. A negative CreditEvery means no limit.
+	// requests of a slow trickle of changes, which object storage charges for. What
+	// Flush waits for does not wait for it, and neither do full packs, and nothing
+	// does if the WAL is nearly full. 20, and 10 s. A negative CreditEvery means no limit.
 	Credit      int
 	CreditEvery time.Duration
 	// Linger is how long a commit waits for changes that belong together, such as
