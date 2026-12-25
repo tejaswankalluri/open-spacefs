@@ -792,8 +792,8 @@ func TestFreezeWithoutServerTime(t *testing.T) {
 // and a repair that begins at any moment.
 func TestFreezeRandom(t *testing.T) {
 	var done, open, strays, lost atomic.Int64
-	for seed := range uint64(*modelRounds * 25) {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+	world := func(seed uint64) func(*testing.T) {
+		return func(t *testing.T) {
 			t.Parallel()
 			r := rand.New(rand.NewPCG(seed, 7))
 			x := newFreezeWorld(t)
@@ -918,10 +918,17 @@ func TestFreezeRandom(t *testing.T) {
 				}
 			}
 			x.end(math.MaxInt, !hurt)
+		}
+	}
+	// In portions, as each world that waits for its turn takes memory.
+	const portion = 500
+	for from := 0; from < *modelRounds*25; from += portion {
+		t.Run("from "+fmt.Sprint(from), func(t *testing.T) {
+			for seed := from; seed < min(from+portion, *modelRounds*25); seed++ {
+				t.Run(fmt.Sprint(seed), world(uint64(seed)))
+			}
 		})
 	}
-	t.Cleanup(func() {
-		t.Logf("%d commits done, %d of them lost by the store, %d still open, %d segments after the listing",
-			done.Load(), lost.Load(), open.Load(), strays.Load())
-	})
+	t.Logf("%d commits done, %d of them lost by the store, %d still open, %d segments after the listing",
+		done.Load(), lost.Load(), open.Load(), strays.Load())
 }
