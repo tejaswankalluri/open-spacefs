@@ -98,6 +98,8 @@ func noDaemon(space string) error {
 		return nil
 	case !e.wasReady():
 		return messages.NotReady(space, e.PID)
+	case e.Finishing():
+		return messages.Finishing(space)
 	}
 	return fmt.Errorf("already mounted: space %q (pid %d at %s)", space, e.PID, e.MountPoint)
 }

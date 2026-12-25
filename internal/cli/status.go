@@ -30,6 +30,9 @@ type statusRow struct {
 	Format string          `json:"format,omitempty"`
 	Status *control.Status `json:"status,omitempty"` // only of the new format
 
+	// Finishing: it is unmounted, but the daemon still uploads what is left.
+	Finishing bool `json:"finishing,omitempty"`
+
 	folder string // of the entry
 }
 
@@ -65,6 +68,7 @@ func (c *StatusCmd) Run(ctx *Context) error {
 		}
 		if alive && e.Socket != "" {
 			row.ask(&e)
+			row.Finishing = e.Finishing()
 		} else if alive && e.AdminAddr != "" {
 			var snap admin.Snapshot
 			if err := daemonctl.FetchStatus(e.AdminAddr, &snap); err != nil {

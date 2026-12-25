@@ -46,6 +46,12 @@ func UnmountUnknown(e *Entry) error {
 	return e.CleanUp()
 }
 
+// Finishing reports whether the daemon of a drive of the new format still runs while the
+// drive is not mounted any more: it uploads what is left.
+func (e *Entry) Finishing() bool {
+	return e.Format == FormatNew && e.wasReady() && e.Running() && !IsMountPoint(e.MountPoint)
+}
+
 // CleanUp removes what a daemon that has ended leaves: its entry, and its mount if that
 // is still there. It is for drives of the new format, and for daemons that nobody knows.
 func (e *Entry) CleanUp() error {
@@ -108,11 +114,31 @@ func clearDead(dir string) error {
 	return err
 }
 
-// mountedAt looks for the last mount at dir, which is the one that can be seen.
+// mountedAt says whether something is mounted at dir, and whether it is from ospacefs.
 func mountedAt(dir string) (ours, mounted bool, err error) {
+	at, from, err := topMount(dir)
+	if err != nil || at == nil {
+		return false, false, err
+	}
+	return from[0] == "fuse.ospacefs" || from[0] == "fuse" && from[1] == "ospacefs", true, nil
+}
+
+// MountID names what is mounted at dir now. Another mount there has another name, as
+// long as this one exists. It is "" if nothing is mounted there.
+func MountID(dir string) (string, error) {
+	at, _, err := topMount(dir)
+	if err != nil || at == nil {
+		return "", err
+	}
+	return at[0] + " " + at[2], nil // the number of the mount and that of its device
+}
+
+// topMount looks for the last mount at dir, which is the one that can be seen. It returns
+// the two parts of its line, or nil.
+func topMount(dir string) (at, from []string, err error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return false, false, err
+		return nil, nil, err
 	}
 	// The folder itself may not answer any more, but the one above it does.
 	if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
@@ -120,18 +146,16 @@ func mountedAt(dir string) (ours, mounted bool, err error) {
 	}
 	data, err := os.ReadFile(mountInfo)
 	if err != nil {
-		return false, false, fmt.Errorf("cannot tell what is mounted at %s: %w", dir, err)
+		return nil, nil, fmt.Errorf("cannot tell what is mounted at %s: %w", dir, err)
 	}
 	for line := range strings.Lines(string(data)) {
 		place, source, ok := strings.Cut(line, " - ")
-		at, from := strings.Fields(place), strings.Fields(source)
-		if !ok || len(at) < 5 || len(from) < 2 || unescape(at[4]) != abs {
-			continue
+		a, f := strings.Fields(place), strings.Fields(source)
+		if ok && len(a) >= 5 && len(f) >= 2 && unescape(a[4]) == abs {
+			at, from = a, f
 		}
-		mounted = true
-		ours = from[0] == "fuse.ospacefs" || from[0] == "fuse" && from[1] == "ospacefs"
 	}
-	return ours, mounted, nil
+	return at, from, nil
 }
 
 // unescape undoes what the kernel does to spaces and the like: \040.

@@ -21,10 +21,90 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 )
 
+// socket is where ospacefs reaches the daemon. If its file goes away, it is made again:
+// systemd removes the folder for the runtime files of a user after the last logout, while
+// the daemon can go on.
+type socket struct {
+	d     *daemon
+	path  string
+	conns sync.WaitGroup // accept, and what is being answered
+
+	mu     sync.Mutex
+	l      *net.UnixListener // nil if there is none now
+	closed bool
+}
+
+// socketCheck is how often the socket looks for its file.
+const socketCheck = 5 * time.Second
+
+func (d *daemon) openSocket(path string) (*socket, error) {
+	s := &socket{d: d, path: path}
+	return s, s.open()
+}
+
+func (s *socket) open() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	if s.l != nil { // its file is gone, so nobody finds it
+		s.l.SetUnlinkOnClose(false)
+		s.l.Close()
+		s.l = nil
+	}
+	l, err := listen(s.path)
+	if err != nil {
+		return err
+	}
+	s.l = l
+	s.conns.Go(func() { s.accept(l) })
+	return nil
+}
+
+// watch returns when stop is closed.
+func (s *socket) watch(stop <-chan struct{}) {
+	t := time.NewTicker(socketCheck)
+	defer t.Stop()
+	for failed := false; ; {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		if _, err := os.Lstat(s.path); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		err := s.open()
+		if err == nil {
+			s.d.Log.Warn("the socket was gone, and was made again", "path", s.path)
+		} else if !failed { // until the user logs in again, perhaps
+			s.d.Log.Warn("the socket is gone, and cannot be made again yet", "err", err)
+		}
+		failed = err != nil
+	}
+}
+
+// close removes the socket, and waits for the last answers, but not for long.
+func (s *socket) close() {
+	s.mu.Lock()
+	s.closed = true
+	if s.l != nil {
+		s.l.Close() // it also removes the file
+	}
+	s.mu.Unlock()
+	answered := make(chan struct{})
+	go func() { s.conns.Wait(); close(answered) }()
+	select {
+	case <-answered:
+	case <-time.After(3 * time.Second):
+	}
+}
+
 // listen opens the socket. Only this user can reach it: by the mode of its folder, and
-// accept asks the kernel as well. The folder of the drive is locked, so whatever is
-// there is left from a daemon that has ended.
-func listen(path string) (net.Listener, error) {
+// accept asks the kernel as well. The folder of the drive is locked, and no other one has
+// a socket of this name. So whatever is there is left from a daemon that has ended.
+func listen(path string) (*net.UnixListener, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -42,7 +122,7 @@ func listen(path string) (net.Listener, error) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	l, err := net.Listen("unix", path)
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return nil, err
 	}
@@ -53,31 +133,27 @@ func listen(path string) (net.Listener, error) {
 	return l, nil
 }
 
-// accept answers requests until l is closed. The returned group has the connections.
-func (d *daemon) accept(l net.Listener) *sync.WaitGroup {
-	var conns sync.WaitGroup
-	conns.Go(func() {
-		for {
-			c, err := l.Accept()
-			if errors.Is(err, net.ErrClosed) {
+// accept answers requests until l is closed.
+func (s *socket) accept(l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil { // too many open files, perhaps
+			s.d.Log.Warn("socket", "err", err)
+			time.Sleep(time.Second)
+			continue
+		}
+		s.conns.Go(func() {
+			defer c.Close()
+			if uid, err := peer(c); err != nil || uid != os.Getuid() {
+				s.d.Log.Warn("a request of another user was refused", "uid", uid, "err", err)
 				return
 			}
-			if err != nil { // too many open files, perhaps
-				d.Log.Warn("socket", "err", err)
-				time.Sleep(time.Second)
-				continue
-			}
-			conns.Go(func() {
-				defer c.Close()
-				if uid, err := peer(c); err != nil || uid != os.Getuid() {
-					d.Log.Warn("a request of another user was refused", "uid", uid, "err", err)
-					return
-				}
-				d.answer(c)
-			})
-		}
-	})
-	return &conns
+			s.d.answer(c)
+		})
+	}
 }
 
 func (d *daemon) answer(c net.Conn) {
@@ -149,7 +225,13 @@ func (d *daemon) sync(ctx context.Context, r *replies, wait time.Duration) {
 	ctx, cancel := context.WithTimeout(ctx, min(wait, maxWait))
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- d.drive.Flush(ctx) }()
+	go func() {
+		if err := d.handOver(ctx); err != nil {
+			done <- err
+			return
+		}
+		done <- d.drive.Flush(ctx)
+	}()
 	t := time.NewTicker(500 * time.Millisecond)
 	defer t.Stop()
 	var total int64

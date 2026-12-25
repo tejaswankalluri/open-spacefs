@@ -46,6 +46,9 @@ func (c *ForgetCmd) Run(ctx *Context) error {
 	})
 	switch {
 	case mounted:
+		if e, err := daemonctl.LoadEntry(c.Drive); err == nil && e != nil && e.Finishing() {
+			return messages.Finishing(c.Drive)
+		}
 		return exitf(ExitAlreadyMounted, "%s is mounted. Unmount it first: ospacefs unmount %s", c.Drive, c.Drive)
 	case errors.Is(err, localstate.ErrNewer):
 		return explained(err, messages.About{Drive: c.Drive})

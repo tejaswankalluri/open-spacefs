@@ -219,6 +219,15 @@ func NoAnswer(drive string, reason error) *Error {
 	}}
 }
 
+// Finishing is for a drive that is unmounted, while its daemon still uploads what is left.
+func Finishing(drive string) *Error {
+	return &Error{Message{
+		Code: "finishing",
+		Text: fmt.Sprintf("%q is unmounted, but its ospacefsd still uploads what is left.", drive),
+		Next: "Try again when that has ended. To wait for it: ospacefs unmount " + drive,
+	}}
+}
+
 // Waiting says what is not uploaded. It returns "" if there is nothing.
 func Waiting(pending maybe.Int) string {
 	switch n, known := pending.Known(); {

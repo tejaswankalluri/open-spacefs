@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -192,11 +193,6 @@ func TestV3Killed(t *testing.T) {
 // After a crash all commands say the same, and what they advise works. The kernel knows the
 // whole tree here, so it could answer without the daemon.
 func TestV3AdviceAfterCrash(t *testing.T) {
-	mounted := func(c *computer) bool {
-		data, err := os.ReadFile("/proc/self/mountinfo")
-		must(t, err)
-		return strings.Contains(string(data), " "+c.mnt+" ")
-	}
 	for _, how := range []string{"mount again", "unmount FOLDER", "unmount NAME"} {
 		t.Run(how, func(t *testing.T) {
 			_, c := newMounted(t)
@@ -213,7 +209,7 @@ func TestV3AdviceAfterCrash(t *testing.T) {
 			}
 			must(t, syscall.Kill(c.entry().PID, syscall.SIGKILL))
 			c.wantEnd(5 * time.Second)
-			if !mounted(c) {
+			if !c.isMounted() {
 				t.Fatal("no dead mount, so this tests nothing")
 			}
 			if text := c.run(0, []string{"status"}, "has ended", "ospacefs mount "+testSpace); strings.Contains(text, "not mounted.") {
@@ -225,7 +221,7 @@ func TestV3AdviceAfterCrash(t *testing.T) {
 			case "unmount NAME":
 				c.run(0, []string{"unmount", testSpace}, "unmounted")
 			}
-			if how != "mount again" && mounted(c) {
+			if how != "mount again" && c.isMounted() {
 				t.Error("it says unmounted, and the dead mount is still there")
 			}
 			c.mount()
@@ -323,6 +319,178 @@ func TestV3Twice(t *testing.T) {
 	must(t, write(c.path("a"), []byte("a"), false))
 	_ = exec.Command("fusermount3", "-u", c.mnt).Run()
 	eventually(t, "the end", 20*time.Second, func() bool { return !c.has("unsent") })
+}
+
+// mapped maps the first bytes of a file, as programs with a database do.
+func mapped(t *testing.T, path string, n int) (m []byte, end func()) {
+	t.Helper()
+	f := open(t, path, os.O_RDWR)
+	m, err := syscall.Mmap(int(f.Fd()), 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	must(t, err)
+	return m, sync.OnceFunc(func() { _ = syscall.Munmap(m); f.Close() })
+}
+
+// isMounted looks whether something is mounted, without asking it.
+func (c *computer) isMounted() bool {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	must(c.t, err)
+	return strings.Contains(string(data), " "+c.mnt+" ")
+}
+
+// The kernel keeps what was written through a memory map, and only gives it if asked.
+func TestV3MemoryMap(t *testing.T) {
+	setUp := func(t *testing.T) (b *s3test.Server, c *computer, m []byte, end func()) {
+		b, c = newMounted(t)
+		must(t, write(c.path("a"), []byte("before"), false))
+		c.run(0, []string{"sync", testSpace})
+		m, end = mapped(t, c.path("a"), 6)
+		t.Cleanup(end)
+		copy(m, "second")
+		return b, c, m, end
+	}
+	again := func(t *testing.T, c *computer, want string) {
+		if c.has("unsent") || c.lastPending() != "0" {
+			t.Errorf("the mark is there, or %s changes", c.lastPending())
+		}
+		c.mount()
+		c.want("a", []byte(want))
+		c.unmount()
+	}
+	t.Run("sync", func(t *testing.T) {
+		b, c, _, end := setUp(t)
+		c.run(0, []string{"sync", testSpace}, "Everything is uploaded.")
+		other := newComputer(t, b)
+		other.mount()
+		other.want("a", []byte("second"))
+		end()
+		c.unmount()
+	})
+	t.Run("unmount", func(t *testing.T) {
+		_, c, _, end := setUp(t)
+		end()
+		c.unmount()
+		again(t, c, "second")
+	})
+	t.Run("signal", func(t *testing.T) {
+		_, c, _, end := setUp(t)
+		must(t, syscall.Kill(c.entry().PID, syscall.SIGTERM))
+		c.wantEnd(20 * time.Second)
+		end()
+		again(t, c, "second")
+	})
+	// The program goes on while the daemon uploads.
+	t.Run("later", func(t *testing.T) {
+		b, c, m, end := setUp(t)
+		b.SetDown(true)
+		must(t, syscall.Kill(c.entry().PID, syscall.SIGTERM))
+		eventually(t, "the unmount", 10*time.Second, func() bool { return !c.isMounted() })
+		copy(m, "THIRD!")
+		time.Sleep(time.Second)
+		b.SetDown(false)
+		c.wantEnd(25 * time.Second)
+		end()
+		again(t, c, "THIRD!")
+	})
+}
+
+// While the daemon uploads after the unmount, no command says that the drive is mounted.
+func TestV3Finishing(t *testing.T) {
+	b, c := newMounted(t)
+	b.SetDown(true)
+	must(t, write(c.path("a"), []byte("a"), false))
+	must(t, syscall.Kill(c.entry().PID, syscall.SIGTERM))
+	eventually(t, "the unmount", 10*time.Second, func() bool { return !c.isMounted() })
+	c.run(1, []string{"forget", testSpace}, "still uploads what is left")
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "still uploads what is left")
+	c.run(0, []string{"status"}, "Unmounted.", "Uploading: ")
+	b.SetDown(false)
+	c.run(0, []string{"unmount", testSpace}, "Everything is uploaded.")
+	c.run(0, []string{"forget", testSpace}, "still in the bucket")
+}
+
+// The folder of the user in /run goes away at the last logout, and comes back later.
+func TestV3SocketGone(t *testing.T) {
+	_, c := newMounted(t)
+	must(t, write(c.path("a"), []byte("a"), false))
+	run := filepath.Join(c.dir, "run")
+	must(t, os.RemoveAll(run))
+	must(t, os.WriteFile(run, nil, 0o600)) // the daemon cannot make a folder here
+	time.Sleep(6 * time.Second)
+	must(t, os.Remove(run))
+	must(t, os.Mkdir(run, 0o700))
+	eventually(t, "the socket", 15*time.Second, func() bool { _, err := os.Stat(c.entry().Socket); return err == nil })
+	c.run(0, []string{"status"}, "Everything is uploaded")
+	c.run(0, []string{"sync", testSpace}, "Everything is uploaded.")
+	c.unmount()
+}
+
+// Two folders for the state are two computers, also with one folder for the sockets.
+func TestV3TwoStates(t *testing.T) {
+	b, c := newMounted(t)
+	two := newComputer(t, b)
+	for i, kv := range two.env {
+		if strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") {
+			two.env[i] = "XDG_RUNTIME_DIR=" + c.dir + "/run"
+		}
+	}
+	two.mount()
+	c.unmount()
+	if c.isMounted() || !two.isMounted() || !two.entry().Running() {
+		t.Error("the wrong drive was unmounted")
+	}
+	two.unmount()
+}
+
+// The own mount has left its folder, but a program still uses it. What is mounted there
+// now is not to be touched.
+func TestV3OtherMountAtFolder(t *testing.T) {
+	b, c := newMounted(t)
+	must(t, write(c.path("a"), []byte("a"), false))
+	f := open(t, c.path("a"), os.O_RDWR)
+	defer f.Close()
+	if out, err := exec.Command("fusermount3", "-u", "-z", c.mnt).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	two := newComputer(t, b)
+	two.mnt = c.mnt
+	two.mount()
+	_, err := f.WriteAt([]byte("b"), 0)
+	must(t, err)
+	must(t, syscall.Kill(c.entry().PID, syscall.SIGTERM))
+	c.wantEnd(40 * time.Second)
+	if !two.isMounted() {
+		t.Fatal("the daemon has unmounted what somebody else has mounted")
+	}
+	eventually(t, "what the first has saved", 20*time.Second, func() bool {
+		data, _ := os.ReadFile(two.path("a"))
+		return string(data) == "b"
+	})
+	two.unmount()
+}
+
+// If the mount fails, and there are changes of earlier although the mark is missing, it is
+// there afterwards.
+func TestV3MountFails(t *testing.T) {
+	b, c := newMounted(t)
+	b.SetDown(true)
+	must(t, write(c.path("a"), []byte("a"), false))
+	c.run(0, []string{"unmount", testSpace, "--wait", "1s"}, "not uploaded yet")
+	must(t, os.Remove(filepath.Join(c.folder(), "unsent")))
+	env := c.env
+	for i, kv := range c.env {
+		if strings.HasPrefix(kv, "PATH=") {
+			c.env = append(append(append([]string{}, env[:i]...), "PATH="+c.dir), env[i+1:]...)
+		}
+	}
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "ospacefs logs "+testSpace)
+	c.env = env
+	if !c.has("unsent") {
+		t.Error("the mark is gone, and there are changes")
+	}
+	b.SetDown(false)
+	c.mount()
+	c.want("a", []byte("a"))
+	c.unmount()
 }
 
 func TestV3Socket(t *testing.T) {

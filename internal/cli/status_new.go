@@ -108,6 +108,9 @@ func (c *StatusCmd) printNew(ctx *Context, r statusRow, left *waitingRow) {
 		ctx.println("  Its ospacefsd does not answer: %s", r.Error)
 		return
 	}
+	if r.Finishing {
+		ctx.println("  Unmounted. Its ospacefsd ends when everything is uploaded, or when the time for that is over")
+	}
 	if !st.Online {
 		ctx.println("  The bucket cannot be reached")
 	}

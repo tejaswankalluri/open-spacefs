@@ -19,6 +19,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -67,6 +68,9 @@ const (
 	maxWait = 24 * time.Hour
 )
 
+// Tune can change the settings of the drive. Only tests set it.
+var Tune func(*drive.Config)
+
 type daemon struct {
 	Options
 	about messages.About
@@ -74,7 +78,12 @@ type daemon struct {
 	held  *localstate.Held
 	drive *drive.Drive
 	mount *fusefs.Mounted
-	gone  chan struct{} // closed when the mount has ended
+	gone  chan struct{} // closed when the mount has ended, and the kernel has handed over all
+	id    string        // of the mount, see daemonctl.MountID
+	// writeBack is fusefs.FS.WriteBack.
+	writeBack func(ctx context.Context) error
+
+	unclean bool // it is not known that all changes are uploaded
 
 	term, now chan struct{} // closed at the first and at the second signal
 	stops     chan stopCall
@@ -156,7 +165,7 @@ func (d *daemon) run(ctx context.Context) (err error) {
 		if lastErr == nil {
 			_ = localstate.Write(d.held.Dir, localstate.StatusFile, last)
 		}
-		if !before {
+		if !before && !d.unclean {
 			_ = d.held.AllSent()
 		}
 		return err
@@ -187,7 +196,8 @@ func (d *daemon) open(ctx context.Context) error {
 	}
 	host, _ := os.Hostname()
 	kernel := fusefs.New(fusefs.Options{Logger: d.Log})
-	d.drive, err = drive.Open(ctx, drive.Config{
+	d.writeBack = kernel.WriteBack
+	cfg := drive.Config{
 		Backend: d.Backend, Space: d.Space, Host: host, Logger: d.Log,
 		Dir:      d.held.Dir,
 		CacheDir: filepath.Join(d.Config.Cache.Dir, "v3", d.where.Name()),
@@ -196,12 +206,16 @@ func (d *daemon) open(ctx context.Context) error {
 		OnChange: kernel.Changed, OnEvent: d.event,
 		FlushLimit: maxWait, // each call has its own limit
 		Ingest:     func(c *ingest.Config) { c.MaxBytes = c.WAL.Stats().UsedBytes + max(free/4, 64<<20) },
-	})
+	}
+	if Tune != nil {
+		Tune(&cfg)
+	}
+	d.drive, err = drive.Open(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	d.Start.phase(control.PhaseMount)
-	if err := os.MkdirAll(d.MountPoint, 0o755); err == nil {
+	if err = os.MkdirAll(d.MountPoint, 0o755); err == nil {
 		d.mount, err = kernel.Mount(d.MountPoint, d.drive)
 	}
 	if err != nil {
@@ -209,6 +223,7 @@ func (d *daemon) open(ctx context.Context) error {
 		defer cancel()
 		if cerr := d.drive.Close(cctx); cerr != nil {
 			d.Log.Warn("close", "err", cerr)
+			d.unclean = true // there are changes of earlier, although the mark was not there
 		}
 		return fmt.Errorf("mount at %s: %w", d.MountPoint, err)
 	}
@@ -216,6 +231,9 @@ func (d *daemon) open(ctx context.Context) error {
 		_ = d.mount.Wait(context.Background())
 		close(d.gone)
 	}()
+	if d.id, err = daemonctl.MountID(d.MountPoint); err != nil || d.id == "" {
+		d.Log.Error("cannot tell which mount is the own one, so it can only be unmounted from outside", "err", err)
+	}
 	return nil
 }
 
@@ -237,7 +255,7 @@ func (d *daemon) wait() {
 		select {
 		case <-d.gone:
 			d.Log.Info("unmounted by somebody else")
-			d.finish(signalWait)
+			d.finish(control.DefaultWait) // nothing is in a hurry, and a signal shortens it
 			return
 		case <-d.term:
 			d.Log.Info("told to end by a signal")
@@ -259,7 +277,7 @@ func (d *daemon) wait() {
 func (d *daemon) unmount() *messages.Error {
 	// A program of the desktop may be looking at it for a moment.
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		err := d.mount.Unmount()
+		err := d.ifOurs(d.mount.Unmount)
 		select {
 		case <-d.gone: // also if somebody else was faster
 			return nil
@@ -282,22 +300,77 @@ func (d *daemon) unmount() *messages.Error {
 	}
 }
 
-// detach unmounts also if programs use the drive. They get errors from then on.
+// ifOurs calls unmount, which has only the name of the folder, if the own mount is what
+// can be seen there.
+func (d *daemon) ifOurs(unmount func() error) error {
+	id, err := daemonctl.MountID(d.MountPoint)
+	if err != nil {
+		return err
+	}
+	if id == "" || id != d.id {
+		return fmt.Errorf("something else is mounted at %s now", d.MountPoint)
+	}
+	return unmount()
+}
+
+// detach unmounts also if programs use the drive. They get errors as soon as the daemon has
+// ended. Each step has its own limit, so a slow one does not keep the next from being done.
 func (d *daemon) detach() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := d.ifOurs(d.mount.Unmount)
+	select {
+	case <-d.gone: // perhaps before, and something else is mounted there
+		return
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err == nil {
+		return // finish waits for the kernel
+	}
+	d.Log.Warn("still in use, it is unmounted all the same", "err", err, "programs", programsAt(d.MountPoint))
+	if err := d.ifOurs(func() error { return unmountLazily(d.MountPoint) }); err != nil {
+		d.Log.Error("unmount", "err", err)
+	}
+	ctx, cancel := d.hurry(5 * time.Second)
 	defer cancel()
 	if err := d.drive.Sync(ctx); err != nil {
 		d.Log.Error("save everything on the disk", "err", err)
 	}
-	if err := d.mount.Unmount(); err != nil {
-		d.Log.Warn("still in use, it is unmounted all the same", "err", err, "programs", programsAt(d.MountPoint))
-		if out, err := exec.CommandContext(ctx, "fusermount3", "-u", "-z", d.MountPoint).CombinedOutput(); err != nil {
-			d.Log.Error("unmount", "err", err, "output", string(out))
+}
+
+// hurry returns a context that ends after limit, or at the second signal.
+func (d *daemon) hurry(limit time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	go func() {
+		select {
+		case <-d.now:
+			cancel()
+		case <-ctx.Done():
 		}
+	}()
+	return ctx, cancel
+}
+
+// unmountLazily is done also after a second signal, or a dead mount would be left.
+func unmountLazily(dir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	program := "fusermount3"
+	if _, err := exec.LookPath(program); err != nil {
+		program = "fusermount" // of FUSE 2
 	}
+	if out, err := exec.CommandContext(ctx, program, "-u", "-z", dir).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w: %s", program, err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// handOver makes sure that the drive has all that programs have written until now, also
+// through a memory map, see fusefs.FS.WriteBack.
+func (d *daemon) handOver(ctx context.Context) error {
 	select {
-	case <-d.gone:
-	case <-time.After(time.Second):
+	case <-d.gone: // the kernel has nothing any more
+		return nil
+	default:
+		return d.writeBack(ctx)
 	}
 }
 
@@ -321,12 +394,25 @@ func (d *daemon) finish(limit time.Duration) {
 		}
 	}()
 	stop := d.watchUploads()
+	all := true // whether the drive knows of all changes
+	get := func() {
+		ctx, cancel := d.hurry(10 * time.Second)
+		defer cancel()
+		if err := d.handOver(ctx); err != nil {
+			d.Log.Error("get what programs have written through a memory map", "err", err)
+			all = false
+		}
+	}
+	get()
 	err := d.drive.Flush(ctx)
+	get() // programs that still use the drive could go on until now
 	stop()
 	st := d.status()
 	d.closing.Store(true)
 	cerr := d.drive.Close(ctx)
 	switch {
+	case !all:
+		st.Pending = maybe.Int{}
 	case cerr == nil:
 		st.Pending = maybe.Exactly(0)
 	case st.Pending.None(): // there is something that the count did not have
@@ -339,14 +425,14 @@ func (d *daemon) finish(limit time.Duration) {
 	if err := localstate.Write(d.held.Dir, localstate.StatusFile, st); err != nil {
 		d.Log.Error("note what is not uploaded", "err", err)
 	}
-	if cerr == nil {
+	if cerr == nil && all {
 		if err := d.held.AllSent(); err != nil {
 			d.Log.Error("note that everything is uploaded", "err", err)
 		}
 	}
 	d.final = st
 	close(d.ended)
-	d.Log.Info("ended", "everything uploaded", cerr == nil)
+	d.Log.Info("ended", "everything uploaded", cerr == nil && all)
 }
 
 // watchUploads keeps d.uploads up to date until stop is called.
@@ -386,31 +472,27 @@ func (d *daemon) serve(ctx context.Context) (stop func(), err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	l, err := listen(localstate.Socket(d.State, d.where))
+	path := localstate.Socket(d.State, d.where)
+	s, err := d.openSocket(path)
 	if err != nil {
 		return nil, fmt.Errorf("open the socket: %w", err)
 	}
-	path := l.Addr().String()
 	web, err := d.serveWeb(path)
 	if err != nil {
-		l.Close()
+		s.close()
 		return nil, err
 	}
+	end := make(chan struct{})
+	go s.watch(end)
 	// So that a command finds it even if the ospacefs that has started this was killed.
 	if err := daemonctl.Announce(d.Space, path); err != nil {
 		d.Log.Warn("enter the socket into the registry", "err", err)
 	}
-	conns := d.accept(l)
 	d.Start.send(control.StartEvent{Ready: &control.Ready{MountPoint: d.MountPoint, Socket: path, AdminAddr: d.AdminAddr}})
 	d.Log.Info("mounted", "space", d.Space, "at", d.MountPoint, "format", daemonctl.FormatNew, "version", d.Version)
 	return func() {
-		l.Close() // it also removes the file
-		answered := make(chan struct{})
-		go func() { conns.Wait(); close(answered) }()
-		select {
-		case <-answered:
-		case <-time.After(3 * time.Second):
-		}
+		close(end)
+		s.close()
 		web()
 	}, nil
 }

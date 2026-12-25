@@ -163,6 +163,9 @@ func (e *Entry) update() error {
 	if now == nil || !now.sameDaemon(e) {
 		return errReplaced
 	}
+	if e.Socket == "" { // the daemon may have been faster, see Announce
+		e.Socket = now.Socket
+	}
 	return SaveEntry(e)
 }
 
