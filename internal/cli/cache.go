@@ -91,9 +91,12 @@ func (c *CacheClearCmd) Run(ctx *Context) error {
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("clear cache %s: %w", dir, err)
 	}
-	// Staging spill for the space.
+	// What may be the only copy of a file stays.
+	sayUnsaved(ctx, c.Space)
 	staging := filepath.Join(cfg.Cache.Dir, "staging", "spaces", c.Space)
-	_ = os.RemoveAll(staging)
+	if left, _ := os.ReadDir(staging); len(left) > 0 {
+		fmt.Fprintf(ctx.Stderr, "%s  changes of a daemon that did not end properly are kept: %s\n", c.Space, staging)
+	}
 
 	if ctx.JSON {
 		return ctx.printJSON(map[string]string{"cleared": c.Space, "dir": dir})

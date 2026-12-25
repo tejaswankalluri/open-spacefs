@@ -407,3 +407,223 @@ func TestTruncateOfOpenFile(t *testing.T) {
 	}
 	r.wantStored("a", data[:100])
 }
+
+// unsaved returns the files in the folder for them, without the name with the time.
+func (r *rig) unsaved() map[string][]byte {
+	r.t.Helper()
+	files := map[string][]byte{}
+	names, err := filepath.Glob(filepath.Join(r.cache, "unsaved", testSpace, "*", "*"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if os.IsNotExist(err) {
+			continue // just now
+		}
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		files[filepath.Base(name)] = data
+	}
+	return files
+}
+
+func (r *rig) wantRun(code int, args []string, parts ...string) string {
+	r.t.Helper()
+	out, got := r.run(args...)
+	if got != code {
+		r.t.Errorf("%v: code %d, want %d\n%s", args, got, code, out)
+	}
+	for _, p := range parts {
+		if !strings.Contains(out, p) {
+			r.t.Errorf("%v: %q is not in\n%s", args, p, out)
+		}
+	}
+	return out
+}
+
+func patience(t *testing.T, d time.Duration) {
+	was := daemonctl.Patience
+	daemonctl.Patience = d
+	t.Cleanup(func() { daemonctl.Patience = was })
+}
+
+// Without a network, unmount changes nothing. With --force the files are in a folder.
+func TestUnmountWithoutNetwork(t *testing.T) {
+	r := newRig(t)
+	patience(t, 500*time.Millisecond)
+	_, e := r.mount()
+	r.wantRun(0, []string{"status"}, "alive")
+	r.b.set(true, 0)
+	data := noise(3000)
+	if err := write(r.path("report"), data, false); err == nil {
+		t.Fatal("close reports success")
+	}
+	r.wantRun(0, []string{"status"}, "not uploaded: 1 file, 3.0 kB, the oldest for", ": report (last error: ")
+	r.wantRun(1, []string{"unmount", testSpace}, "1 file (3.0 kB) of photos not uploaded", "  report\n", "--force", "last error")
+	if !e.Running() || !daemonctl.IsMountPoint(r.mnt) {
+		t.Fatal("the drive is gone")
+	}
+	r.wantFile(r.path("report"), data)
+
+	r.wantRun(0, []string{"unmount", testSpace, "--force"}, "  report\n", "unmounted photos. 1 file did not get into the bucket: "+r.cache)
+	if e.Running() || daemonctl.IsMountPoint(r.mnt) {
+		t.Error("the drive is still there")
+	}
+	if got := r.unsaved(); len(got) != 1 || !bytes.Equal(got["report"], data) {
+		t.Errorf("kept: %d files, %d bytes\n%s", len(got), len(got["report"]), r.log())
+	}
+
+	// Nothing happens to it by itself.
+	r.b.set(false, 0)
+	where := "photos  1 file that did not get into the bucket: " + r.cache
+	r.wantRun(0, []string{"status"}, "no mounts", where)
+	if out, _ := r.mount(); !strings.Contains(out, where) {
+		t.Errorf("mount: %s", out)
+	}
+	r.wantRun(0, []string{"--json", "status"}, `"unsaved"`)
+	r.wantRun(0, []string{"unmount", testSpace}, "unmounted photos\n")
+	r.wantRun(0, []string{"cache", "clear", "--space", testSpace}, where)
+	if got := r.unsaved(); !bytes.Equal(got["report"], data) {
+		t.Error("the file is gone")
+	}
+	if _, ok := r.b.file(t, "report"); ok {
+		t.Error("it was uploaded")
+	}
+}
+
+// The network comes back while unmount waits.
+func TestUnmountWaits(t *testing.T) {
+	r := newRig(t)
+	r.mount()
+	r.b.set(true, 0)
+	data := noise(1 << 20)
+	if err := write(r.path("a"), data, false); err == nil {
+		t.Fatal("close reports success")
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		r.b.set(false, 300*time.Millisecond)
+	}()
+	r.wantRun(0, []string{"unmount", testSpace}, "uploading, 1 file (", "unmounted photos\n")
+	r.wantStored("a", data)
+	if got := r.unsaved(); len(got) != 0 {
+		t.Errorf("kept: %d", len(got))
+	}
+}
+
+func TestUnmountInUse(t *testing.T) {
+	r := newRig(t)
+	_, e := r.mount()
+	if err := write(r.path("a"), noise(10), false); err != nil {
+		t.Fatal(err)
+	}
+	// Another program has it open. In this process it would hang: to start a program, Go
+	// waits until its copy of the file is closed, and that waits for the bucket, which is
+	// in this process too.
+	prog := exec.Command("sh", "-c", `exec 3>>"$0"; echo open; read x; echo more >&3`, r.path("a"))
+	in, err := prog.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := prog.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prog.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer prog.Process.Kill()
+	if _, err := io.ReadFull(out, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"unmount", testSpace}, {"unmount", testSpace, "--force"}} {
+		r.wantRun(1, args, "still has a file or folder in "+r.mnt+" open")
+	}
+	if !e.Running() {
+		t.Fatal("the daemon is gone")
+	}
+	in.Close()
+	if err := prog.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	r.wantRun(0, []string{"unmount", testSpace}, "unmounted photos\n")
+	if got, _ := r.b.file(t, "a"); len(got) != 15 || string(got[10:]) != "more\n" {
+		t.Errorf("in the bucket: %q", got)
+	}
+}
+
+// The system ends the daemon, with SIGTERM or without a warning.
+func TestDaemonIsStopped(t *testing.T) {
+	r := newRig(t)
+	_, e := r.mount()
+	former := noise(3000)
+	if err := write(r.path("open"), former, false); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(r.path("open"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r.b.set(true, 0)
+	data := noise(3000)
+	if err := write(r.path("closed"), data, false); err == nil {
+		t.Fatal("close reports success")
+	}
+	if err := syscall.Kill(e.PID, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); !bytes.Equal(r.unsaved()["closed"], data); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Errorf("not kept without a network: %d files", len(r.unsaved()))
+			break
+		}
+	}
+	if _, err := f.Write(data[:100]); err == nil {
+		err = f.Close()
+		if err == nil {
+			t.Error("a program was told that its change is saved")
+		}
+	}
+	r.b.set(false, 0)
+	for end := time.Now().Add(20 * time.Second); e.Running() && time.Now().Before(end); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if e.Running() {
+		t.Fatalf("still running\n%s", r.log())
+	}
+	r.wantStored("closed", data)
+	r.wantStored("open", former)
+	if got := r.unsaved(); len(got) != 0 {
+		t.Errorf("kept although uploaded: %d", len(got))
+	}
+}
+
+// What a killed daemon has left is moved aside, and if that is not possible, there is no
+// mount that could get in its way.
+func TestMountAfterAKill(t *testing.T) {
+	r := newRig(t)
+	staged := filepath.Join(r.cache, "staging", "spaces", testSpace, "some-id.staging")
+	inTheWay := filepath.Join(r.cache, "unsaved")
+	for _, name := range []string{staged, inTheWay} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte("changes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.wantRun(cli.ExitDaemonFailed, []string{"mount", testSpace, "--at", r.mnt}, "could not be moved aside")
+	r.wantFile(staged, []byte("changes"))
+	if err := os.Remove(inTheWay); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := r.mount(); !strings.Contains(out, "1 file that did not get into the bucket") {
+		t.Errorf("mount: %s", out)
+	}
+	if got := r.unsaved(); string(got["some-id.incomplete"]) != "changes" {
+		t.Errorf("kept: %q", got)
+	}
+}

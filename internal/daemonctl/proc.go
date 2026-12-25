@@ -69,11 +69,12 @@ func (e *Entry) Running() bool {
 // wasReady reports whether the daemon has ever said that the drive is mounted.
 func (e *Entry) wasReady() bool { return e.Format == FormatOld || e.Socket != "" }
 
-// stopWait is how long a daemon may take to end. That of an old drive is killed then.
+// stopWait is how long a daemon may take to end. What comes then says afterStopWait.
 var stopWait = 15 * time.Second
 
-// stop ends the daemon of e if it is running, and no other process.
-func (e *Entry) stop() error {
+// stop ends the daemon of e if it is running, and no other process. It sends SIGTERM, and
+// before that what is in first.
+func (e *Entry) stop(first ...syscall.Signal) error {
 	if e.PID <= 0 {
 		return nil
 	}
@@ -89,10 +90,13 @@ func (e *Entry) stop() error {
 	} else if !ok {
 		return nil
 	}
-	err = p.Signal(syscall.SIGTERM)
-	if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("stop process %d: %w", e.PID, err)
+	for _, s := range append(first, syscall.SIGTERM) {
+		err = p.Signal(s)
+		if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("stop process %d: %w", e.PID, err)
+		}
 	}
+	told := time.Now()
 	for deadline := time.Now().Add(stopWait); ; time.Sleep(100 * time.Millisecond) {
 		ok, err := e.running()
 		if err == nil && !ok {
@@ -104,7 +108,11 @@ func (e *Entry) stop() error {
 		if err != nil { // a second signal could hit something else on a Mac
 			return err
 		}
-		if e.Format != FormatOld {
+		kill, wait := e.afterStopWait(told)
+		if wait {
+			continue
+		}
+		if !kill {
 			return messages.StillRunning(e.Space, e.PID, e.wasReady())
 		}
 		_ = p.Signal(syscall.SIGKILL)

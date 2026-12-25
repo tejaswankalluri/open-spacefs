@@ -173,3 +173,39 @@ func TestDamagedEntry(t *testing.T) {
 		}
 	}
 }
+
+// What was not uploaded may be the only copy, so clearing the cache leaves it alone.
+func TestCacheClearKeepsUnsaved(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	cfg := config.Defaults()
+	cfg.Cache.Dir = filepath.Join(dir, "cache")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := config.Save(cfgPath, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	stays := map[string]bool{"spaces/photos/x": false, "staging/spaces/photos/u.staging": true, "unsaved/photos/2026-01-02_03-04-05/a": true}
+	for at := range stays {
+		file := filepath.Join(cfg.Cache.Dir, at)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errb bytes.Buffer
+	if code := Run([]string{"--config", cfgPath, "cache", "clear", "--space", "photos"}, &out, &errb); code != ExitOK {
+		t.Fatalf("code %d, %s", code, errb.String())
+	}
+	for at, want := range stays {
+		if _, err := os.Stat(filepath.Join(cfg.Cache.Dir, at)); (err == nil) != want {
+			t.Errorf("%s: %v", at, err)
+		}
+	}
+	for _, where := range []string{"unsaved/photos", "staging/spaces/photos"} {
+		if !strings.Contains(errb.String(), filepath.Join(cfg.Cache.Dir, where)) {
+			t.Errorf("%s is not named: %s", where, errb.String())
+		}
+	}
+}

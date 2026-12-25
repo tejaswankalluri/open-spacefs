@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -30,7 +31,7 @@ type Entry struct {
 	LogPath    string    `json:"log_path"`
 	StartedAt  time.Time `json:"started_at"`
 	// Format is empty until the daemon has said what it is. Only one with FormatOld
-	// may be killed.
+	// may be killed, and only if it says that everything is uploaded.
 	Format string `json:"format,omitempty"`
 }
 
@@ -151,11 +152,17 @@ func FetchStatus(adminAddr string, dest any) error {
 
 // Unmount stops the daemon for an entry and cleans up. If it cannot tell whether
 // the process is the daemon, it does nothing.
-func Unmount(e *Entry) error {
+func Unmount(e *Entry) error { return e.unmount() }
+
+// UnmountNow is for an old drive. Its daemon uploads nothing more, and puts what is left
+// into a folder on this computer: two signals say so.
+func UnmountNow(e *Entry) error { return e.unmount(syscall.SIGINT) }
+
+func (e *Entry) unmount(first ...syscall.Signal) error {
 	if e == nil {
 		return fmt.Errorf("nil entry")
 	}
-	if err := e.stop(); err != nil {
+	if err := e.stop(first...); err != nil {
 		return err
 	}
 	// Somebody may have mounted the drive again since the daemon has ended.
