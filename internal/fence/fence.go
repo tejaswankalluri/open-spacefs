@@ -3,14 +3,17 @@
 // The fence is an object among the manifests of the old format that no old program can
 // read. One that starts on such a drive refuses to mount it, and its clean-up deletes
 // nothing, since it cannot tell which blocks are in use. The tests show it with the
-// real code of v1 and v2.
+// code of v1 and v2 in this tree. The review of T6-17 ran the same key and content
+// against the older commits 5d96ff5 (main) and 252853e (m5-fastcdc), with the same result.
 //
 // It does not stop a program that has mounted the space before the fence was written:
 // that one may go on saving files there. They do no harm to the v3 drive, which has
 // nothing below files/ and blocks/ but the fence, but it does not show them either.
 //
 // Whoever makes a drive writes the fence before ROOT, so that no old program ever takes
-// the space for an empty one. Nobody deletes it.
+// the space for an empty one. No code deletes it. If an old program saves a file at that
+// moment, there may be no v3 drive in the end, and only then the user may remove it by
+// hand: messages.ForKind says how.
 package fence
 
 import (

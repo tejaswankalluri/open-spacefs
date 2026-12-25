@@ -40,8 +40,9 @@ type Info struct {
 	Kind Kind
 	// Why explains Damaged and Newer, for the log.
 	Why error
-	// HasOldFiles says whether there are manifests of the old format. Beside V3 it is
-	// Unknown until somebody has looked.
+	// HasOldFiles says whether there is anything of the old format, also blocks without a
+	// manifest: an old program uploads them first. Beside V3 it is Unknown until
+	// somebody has looked.
 	HasOldFiles maybe.Bool
 	// UsedHere says whether this computer has used the drive in the new format.
 	UsedHere maybe.Bool

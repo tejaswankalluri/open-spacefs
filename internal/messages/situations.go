@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/fence"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
@@ -103,7 +104,9 @@ func ForKind(info spaces.Info, create bool) *Error {
 		m = Message{Code: "exists-old", Text: `There is a drive of the old format with the name "{drive}" already.`, Next: "Choose another name for the new drive. To bring files over, mount both drives and copy them."}
 	case spaces.OldLocked:
 		// While a drive was made here, an old version saved files under the same name.
-		m = Message{Code: "locked", Text: `"{drive}" has files of the old format, but old versions are locked out, because a new drive with this name was begun. The new one cannot be made beside these files.`, Next: "Do not delete anything. Choose another name for the new drive."}
+		m = Message{Code: "locked", Text: `"{drive}" has files of the old format, but old versions are locked out, because a new drive with this name was begun. The new one cannot be made beside these files. Beginning it has deleted nothing.`,
+			// The settings can put a prefix before the key.
+			Next: "Choose another name for the new drive. To use the old files again: only if no drive of the new format with this name exists, and nobody is making one, remove one object from the bucket by hand, and nothing else. Its name ends with: " + fence.Key(info.Name)}
 	case spaces.V3:
 		if !create || info.Untouched == maybe.Yes && info.HasOldFiles == maybe.No {
 			return nil
