@@ -651,12 +651,15 @@ func (f *File) change(ctx context.Context, size int64, fn func() error) error {
 		if err := g.introduce(f.n, true); err != nil {
 			return err
 		}
+		was := f.n.last()
 		if err := fn(); err != nil {
 			g.forget(f.n)
 			return err
 		}
-		// Writing goes on; only wake the upload if it has something to do.
-		wake = g.eligible(f.n.last(), time.Now())
+		// Writing goes on; only wake the upload if it has something to do, or has to look
+		// at this file again after MaxAge. It has no timer while nothing is pending.
+		s := f.n.last()
+		wake = s != was || g.eligible(s, time.Now())
 		return nil
 	})
 	if wake {

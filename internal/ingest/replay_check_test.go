@@ -498,7 +498,7 @@ func pendingOf(g *Ingest, replaced map[uint64]bool) *pendingState {
 			case stepRemove:
 				fmt.Fprintf(&b, " from %d/%q", g.logIno(s.from.Parent), s.from.Name)
 			case stepWrite:
-				if replaced[s.seqs[0]] {
+				if slices.ContainsFunc(seqs, func(seq uint64) bool { return replaced[seq] }) { // or a part of it
 					fmt.Fprintf(&b, " replaced")
 					break
 				}
