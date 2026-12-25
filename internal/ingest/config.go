@@ -69,6 +69,7 @@ type WAL interface {
 type Log interface {
 	Submit(metalog.Request) *metalog.Ticket
 	Settled(stream metalog.ID, n uint64)
+	CatchUp(ctx context.Context) error
 }
 
 // Index finds chunks that are stored already, as *nsdb.DB does.
@@ -78,7 +79,8 @@ type Index interface {
 }
 
 // Reader reads committed chunks. The read path provides it. It has to follow
-// remaps (metalog.ResolveRef) for a chunk whose pack was retired.
+// remaps (metalog.ResolveRef) for a chunk whose pack was retired. If the store says
+// that the pack does not exist, the error must be a store.ErrNotFound.
 type Reader interface {
 	ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, error)
 }

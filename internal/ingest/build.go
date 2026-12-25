@@ -11,6 +11,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
+	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
@@ -134,7 +135,7 @@ func (b *build) read(c metalog.Chunk) ([]byte, error) {
 	}
 	data, err := b.g.cfg.Reader.ReadChunk(b.ctx, c)
 	if err != nil {
-		if b.gone(c) {
+		if b.gone(c, err) {
 			err = fmt.Errorf("%w: a part of the old content of the file was deleted for good: %w", errDamaged, err)
 		}
 		return nil, err
@@ -146,19 +147,40 @@ func (b *build) read(c metalog.Chunk) ([]byte, error) {
 	return data, nil
 }
 
-// gone reports whether the log says that nobody can read c any more. That happens
-// to a content that is not the last one, some time after it was replaced.
-func (b *build) gone(c metalog.Chunk) (gone bool) {
+// gone reports whether nobody can read c any more, now that reading it has failed
+// with err. That happens to a content that is not the last one, some time after it
+// was replaced. If there is any doubt, the answer is no: the build is tried again.
+func (b *build) gone(c metalog.Chunk, err error) bool {
 	ref, ok := c.Ref()
-	return ok && b.g.cfg.State.View(b.ctx, func(v metalog.View) error {
-		ref, err := metalog.ResolveRef(v, ref)
-		if err != nil {
-			return err
+	if !ok {
+		return false
+	}
+	p, e := b.pack(ref)
+	if e == nil && p == nil && store.IsNotFound(err) {
+		// The log forgets a deleted pack after a while. But the State may also be
+		// behind, and not have heard of this one yet. After CatchUp it has heard of
+		// all that were there when the store gave its answer.
+		if e = b.g.cfg.Log.CatchUp(b.ctx); e == nil {
+			p, e = b.pack(ref)
 		}
-		p, err := v.Pack(ref.Pack)
-		gone = err == nil && (p == nil || p.State == metalog.PackDeleted)
+		if e == nil && p == nil {
+			return true
+		}
+	}
+	return e == nil && p != nil && p.State == metalog.PackDeleted
+}
+
+// pack returns what the State knows of the pack that has the chunk at ref now, nil
+// if nothing.
+func (b *build) pack(ref pack.Ref) (p *metalog.PackInfo, err error) {
+	err = b.g.cfg.State.View(b.ctx, func(v metalog.View) error {
+		to, err := metalog.ResolveRef(v, ref)
+		if err == nil {
+			p, err = v.Pack(to.Pack)
+		}
 		return err
-	}) == nil && gone
+	})
+	return p, err
 }
 
 // keeps reports whether the chunker would cut old chunk i again if it began at

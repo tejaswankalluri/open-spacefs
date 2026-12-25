@@ -711,11 +711,16 @@ type chunkReader struct {
 	st    *testState
 	bytes atomic.Int64
 	fail  atomic.Bool
+	lie   atomic.Int32 // so many times, say that there is no such object
 }
 
 func (r *chunkReader) ReadChunk(ctx context.Context, c metalog.Chunk) ([]byte, error) {
 	if r.fail.Load() {
 		return nil, errDown
+	}
+	if r.lie.Load() > 0 {
+		r.lie.Add(-1)
+		return nil, store.ErrNotFound
 	}
 	if c.Kind == metalog.ChunkInline {
 		return c.Data, nil
@@ -750,6 +755,7 @@ type machine struct {
 	reader  *chunkReader
 	tune    func(*Config)
 	host    string
+	behind  bool // start without CatchUp
 	// onSubmit may change what the log gets, or let time pass.
 	onSubmit func(*metalog.Request)
 
@@ -783,7 +789,9 @@ func (m *machine) start(g *gate) error {
 	l, err := metalog.Open(bg, metalog.Config{Backend: b, Space: space, Host: m.host, State: m.st})
 	if err == nil {
 		m.log = l
-		err = l.CatchUp(bg)
+		if !m.behind {
+			err = l.CatchUp(bg)
+		}
 	}
 	m.b.down.Store(down)
 	if err != nil {
