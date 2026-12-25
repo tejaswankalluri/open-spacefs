@@ -45,8 +45,8 @@ type world struct {
 	unnamed  map[pack.ID]time.Time // when the end of the log was lost that had its name
 	owned    []owned               // packs of checkpoints that were in ROOT
 	root     uint64                // checkpoint in ROOT
-	floors   map[uint64]time.Time  // when each log floor was first in ROOT
-	nested   bool                  // days pass while a machine is paused or sweeps
+	floors   map[uint64]raising
+	nested   bool // days pass while a machine is paused or sweeps
 	noFaults bool
 	late     []event
 
@@ -56,7 +56,7 @@ type world struct {
 		during, changed, behind, lost, ahead, history                                        int
 		gone, off, leased, lateDelete, latePut                                               int
 		segments, below                                                                      int
-		emptied, relocated, lostNames                                                        int
+		emptied, relocated, lostNames, lateFloors                                            int
 	}
 }
 
@@ -85,7 +85,7 @@ func newWorld(t testing.TB, seed uint64, machines int) *world {
 	t.Helper()
 	w := &world{
 		t: t, r: rand.New(rand.NewPCG(seed, 13)), b: store.NewMemory(), h: newHistory(), inos: []uint64{metalog.RootIno},
-		builder: map[pack.Kind]*pack.Builder{}, data: map[pack.Hash][]byte{}, stored: map[pack.ID]time.Time{}, unnamed: map[pack.ID]time.Time{}, floors: map[uint64]time.Time{},
+		builder: map[pack.Kind]*pack.Builder{}, data: map[pack.Hash][]byte{}, stored: map[pack.ID]time.Time{}, unnamed: map[pack.ID]time.Time{}, floors: map[uint64]raising{},
 	}
 	w.b.SetClock(w.now)
 	for _, k := range []pack.Kind{pack.KindData, pack.KindMeta} {
@@ -825,10 +825,20 @@ func (a *actor) PutIfMatch(ctx context.Context, key string, data []byte, tag str
 		return "", err
 	}
 	tag, err := a.w.b.PutIfMatch(ctx, key, data, tag)
-	if f := a.w.storedRoot().LogFloor; a.w.floors[f].IsZero() {
-		a.w.floors[f] = a.w.now()
-	}
+	a.w.seeFloor()
 	return tag, err
+}
+
+// raising is when a log floor was raised, as ROOT says, and when it was first in ROOT. If the
+// machine sleeps before it sends the update, that is later.
+type raising struct{ raised, seen time.Time }
+
+// seeFloor is called after each change of the floor.
+func (w *world) seeFloor() {
+	root := w.storedRoot()
+	if _, ok := w.floors[root.LogFloor]; !ok {
+		w.floors[root.LogFloor] = raising{time.UnixMilli(root.LogFloorAt), w.now()}
+	}
 }
 
 // Put is for the packs of a compaction.
@@ -1101,14 +1111,18 @@ func (w *world) deleteSegment(key string) {
 	if seq >= root.LogFloor || root.LogFloor > root.Checkpoint.Seq {
 		w.t.Fatalf("delete segment %d, but the floor is %d and the checkpoint %d", seq, root.LogFloor, root.Checkpoint.Seq)
 	}
-	below := time.Duration(0) // for how long it has been below a floor
+	// The 48 hours count from when it was raised. That can have come into ROOT later, but
+	// everybody has to know it, which takes two hours. See checkpoint.Truncator.
+	ok, late := false, true
 	for f, at := range w.floors {
-		if f > seq {
-			below = max(below, w.now().Sub(at))
-		}
+		ok = ok || f > seq && w.now().Sub(at.raised) >= 48*time.Hour-time.Minute && w.now().Sub(at.seen) >= 2*time.Hour-time.Minute
+		late = late && (f <= seq || w.now().Sub(at.seen) < 48*time.Hour-time.Minute)
 	}
-	if below < 48*time.Hour-time.Minute {
-		w.t.Fatalf("delete segment %d, which has been below the floor for %v", seq, below)
+	if !ok {
+		w.t.Fatalf("delete segment %d at %v, too early for the floors %v", seq, w.now(), w.floors)
+	}
+	if late {
+		w.n.lateFloors++
 	}
 	if info, err := w.b.Stat(ctx, key); err == nil && w.h.old[seq] == nil { // else it is a stray of a sleeper
 		rules := must[Rules](w.t)(w.rules.withDefaults())
@@ -1268,7 +1282,7 @@ func TestRandomWorlds(t *testing.T) {
 				&sum.lateWriter, w.n.lateWriter, &sum.crashed, w.n.crashed, &sum.moved, w.n.moved, &sum.paged, w.n.paged,
 				&sum.during, w.n.during, &sum.changed, w.n.changed, &sum.behind, w.n.behind, &sum.lost, w.n.lost, &sum.ahead, w.n.ahead, &sum.history, w.n.history,
 				&sum.gone, w.n.gone, &sum.off, w.n.off, &sum.leased, w.n.leased, &sum.lateDelete, w.n.lateDelete, &sum.latePut, w.n.latePut, &sum.segments, w.n.segments, &sum.below, w.n.below,
-				&sum.emptied, w.n.emptied, &sum.relocated, w.n.relocated, &sum.lostNames, w.n.lostNames)
+				&sum.emptied, w.n.emptied, &sum.relocated, w.n.relocated, &sum.lostNames, w.n.lostNames, &sum.lateFloors, w.n.lateFloors)
 		})
 		if !ok {
 			return

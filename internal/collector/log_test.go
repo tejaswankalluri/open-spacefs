@@ -163,7 +163,7 @@ func TestSleepsWhileOthersWork(t *testing.T) {
 		lost := w.lost(pack.KindData)
 		o := m.options(w.b)
 		run(t, open(t, o), Order{Act: true})
-		w.floors[w.storedRoot().LogFloor] = w.now()
+		w.seeFloor()
 		for range 7 {
 			w.ahead += 2*day + time.Minute
 			i, _ := m.file("removed", 1)
@@ -192,6 +192,37 @@ func TestSleepsWhileOthersWork(t *testing.T) {
 		}
 		w.wellRead()
 	}
+}
+
+// TestFloorLandsLate: the machine sleeps for three days right before it sends the new log
+// floor. The 48 hours are over then, but others have to hear of it first, for two hours.
+func TestFloorLandsLate(t *testing.T) {
+	w, m, _ := daily(t, 143, 16)
+	o := m.options(w.b)
+	o.Store.Backend = &hooked{Backend: w.b, before: func(key string) error {
+		if key == metalog.RootKey(testSpace) && w.storedRoot().GC != nil { // it has the lease
+			w.ahead += 3 * day
+		}
+		return nil
+	}}
+	run(t, open(t, o), Order{Act: true})
+	w.seeFloor()
+	root, first := w.storedRoot(), w.first()
+	if at := time.UnixMilli(root.LogFloorAt); root.LogFloor <= first || w.now().Sub(at) < 3*day {
+		t.Fatalf("this tests nothing: floor %d, raised at %v", root.LogFloor, at)
+	}
+	o.Store.Backend = &actor{reader: &reader{w: w}}
+	w.ahead += 110 * time.Minute
+	run(t, open(t, o), Order{Act: true})
+	if got := w.first(); got != first {
+		t.Errorf("segments are gone up to %d", got)
+	}
+	w.ahead += 12 * time.Minute
+	run(t, open(t, o), Order{Act: true})
+	if got := w.first(); got != root.LogFloor {
+		t.Errorf("the first segment is %d, not %d", got, root.LogFloor)
+	}
+	w.wellRead()
 }
 
 // TestManyRootsWhileAsleep: the machine sleeps before it changes ROOT, and others change it
@@ -231,7 +262,7 @@ func raised(t *testing.T, seed uint64) (w *world, m *machine, o Options) {
 	if w.storedRoot().LogFloor < 6 {
 		t.Fatalf("the floor is %d", w.storedRoot().LogFloor)
 	}
-	w.floors[w.storedRoot().LogFloor] = w.now()
+	w.seeFloor()
 	w.ahead += 2*day + time.Minute
 	return w, m, o
 }
