@@ -2,34 +2,44 @@ package importer
 
 // Checklist is what the owner of a drive has to do, for people who do not know how
 // ospacefs works. The command that imports a drive should show it before it starts.
+// It has to replace the names of commands in braces: {test-run}, {lock}, {import},
+// {verify} and {go-back}.
 const Checklist = `Moving a drive to the new storage format
 
-Before
- 1. On every computer that uses this drive, wait until all files are uploaded.
-    Then unmount the drive.
- 2. On every one of these computers, quit ospacefs completely and make sure that
-    it does not start again by itself. An old version that is still running can
-    delete data that the new drive needs. Nothing in the bucket can show that all
-    are stopped, so please check each computer.
- 3. Run the test run (dry run). It changes nothing. Read the whole report.
-    If it lists problems, decide about each of them. A file listed as a problem
-    will be missing in the new drive, or be there in an older version.
+While the old version still works
+ 1. Do a test run: {test-run}. It changes nothing. Read the whole report.
+ 2. Try to open every file that it lists as damaged or missing with the old
+    version. Copy those that open to a folder on your computer.
+ 3. Keep a separate copy, outside of this drive, of all files that you cannot
+    afford to lose.
+ 4. Empty folders, links and changed file dates do not come over. Note those that
+    matter to you.
+
+Stop the old version everywhere
+ 5. On every computer that uses the drive: wait until all files are uploaded.
+    Compare your most recent files with another computer or with your own copies.
+    Then unmount the drive and quit ospacefs completely. Make sure that it does
+    not start again by itself.
+ 6. Do the same on computers that are asleep or switched off: wake them up and
+    quit ospacefs there. An old version that is still running can delete data that
+    the new drive needs, and nobody can see that from outside.
+ 7. Lock out old versions: {lock}. Then do the test run again: {test-run}.
 
 Move
- 4. Start the import. If it is interrupted, start it again.
- 5. Run the check (verify), with a sample of files. Go on only if it says OK.
- 6. Install the new version on every computer before you mount the drive there.
-    Never use an old version with this drive again.
+ 8. On one computer only, start the import: {import}. If it is interrupted, start
+    it again on the same computer.
+ 9. Check the result: {verify}. If it does not say OK, do not mount the new
+    drive. Keep the report and go back (see below).
+10. Install the new version on every computer. Then mount the new drive.
 
-The way back
- 7. Until you mount the new drive for the first time, you can go back: remove the
-    marker file that keeps old versions out, and use the old version as before.
-    If you want to move again later, start over with a new import.
- 8. When you mount the new drive for the first time, the way back closes for good.
-    From then on an old version would delete data that the new drive needs, and it
-    does not know your new changes.
+Going back
+11. As long as no computer has mounted the new drive, you can go back to the old
+    version: {go-back}. Use only this command. You can move again later.
+12. Once any computer has mounted the new drive, never go back, not even with the
+    command. Old versions would delete data that the new drive needs, and you
+    would lose your new changes.
 
 Always
- 9. Never delete anything in the bucket by hand, even if it looks old. The new
-    drive still uses the data in the folders "files" and "blocks".
+13. Never delete anything in the bucket by hand, even if it looks old or unused.
+    Only the commands named here may remove anything.
 `
