@@ -43,8 +43,9 @@ func longFile(p pack.ID, ino uint64) metalog.Record {
 	return mkfile(ino, 1, "long", chunks...)
 }
 
-// TestPageSums damages every page of a database. SQLite itself must notice, whatever
-// it reads the page for: this fails if an update of the driver goes past sumVFS.
+// TestPageSums damages every page of a database. Whoever reads the page must notice,
+// also if it is a valid one from another place. This fails if an update of the driver
+// goes past sumVFS.
 func TestPageSums(t *testing.T) {
 	t.Parallel()
 	d, m := newMadeDB(t, t.TempDir())
@@ -84,7 +85,7 @@ func TestPageSums(t *testing.T) {
 			// Only what SQLite says counts here, and not the checksums of rows.
 			c, err := openConn(path)
 			if err == nil {
-				err = (&view{conn: c}).integrity("1")
+				_, err = c.texts(ctx, `SELECT total(length(data)) FROM sqlite_dbpage`)
 				c.close()
 			}
 			if !errors.Is(err, ErrDamaged) {
@@ -92,18 +93,32 @@ func TestPageSums(t *testing.T) {
 			}
 		}
 	}
-	// A size of pages that SQLite believes, until it reads one.
-	for _, size := range []byte{2, 32} {
-		bad := slices.Clone(good)
-		bad[16] = size
-		if openDB(t, putDB(t, bad)).MovedAside() == nil {
-			t.Errorf("pages of %d bytes", int(size)<<8)
+	// SQLite believes the size of the pages in the header until it reads one, and that
+	// a page past the end of the file is empty.
+	small := slices.Clone(good)
+	small[16] = 2
+	for what, bad := range map[string][]byte{"pages of 512 bytes": small, "short": good[:len(good)-pageSize]} {
+		path := filepath.Join(t.TempDir(), dbFile)
+		check(t, os.WriteFile(path, bad, 0o600))
+		c := must[*conn](t)(openConn(path))
+		_, err := c.texts(ctx, `SELECT total(length(data)) FROM sqlite_dbpage`)
+		if check(t, c.close()); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: %v", what, err)
 		}
 	}
-	bad := good[:len(good)-pageSize]
-	x := openDB(t, putDB(t, bad))
-	if x.MovedAside() == nil {
-		wantErr(t, x.Check(ctx), ErrDamaged)
+}
+
+// TestSumOfSums: rows end in a checksum. That of the page must change with them.
+func TestSumOfSums(t *testing.T) {
+	b := make([]byte, pageSize)
+	one := pageSum(b, 0)
+	for i := range 100 {
+		copy(b[500:], seal([]byte{byte(i + 1), 2, 3}, newSum(tagMeta).num(1).of([]byte{byte(i + 1), 2, 3})))
+		if two := pageSum(b, 0); two == one {
+			t.Fatal("another row, and the same checksum")
+		} else {
+			one = two
+		}
 	}
 }
 
@@ -184,6 +199,19 @@ func TestWALReads(t *testing.T) {
 			t.Error("another state")
 		}
 	}
+}
+
+// TestShortWAL: if the end of the WAL is gone while it is in use, that is damage, and
+// not an error that may go away.
+func TestShortWAL(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+	check(t, os.Truncate(d.path()+"-wal", walSize(t, d)-walFrameSize-100))
+	c := must[*conn](t)(openConn(d.path()))
+	_, err := c.texts(ctx, `SELECT total(length(data)) FROM sqlite_dbpage`)
+	wantErr(t, err, ErrDamaged)
+	check(t, c.close())
 }
 
 // TestTornPages: a power loss during a checkpoint leaves half a page, but the WAL still

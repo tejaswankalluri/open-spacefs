@@ -557,9 +557,19 @@ func TestCheckTime(t *testing.T) {
 	check(t, full.Apply(ctx, m.segment([][]metalog.Record{{mkdir(10, 1, "cold"), mkfile(20, 10, "a")}})))
 	d := newPartly(t, openDB(t, t.TempDir()), dump(t, full), noFolder)
 	check(t, d.loadDir(ctx, 1))
-	began := time.Now()
-	check(t, d.check(ctx, anew, func() { time.Sleep(1100 * time.Millisecond) }))
-	if at := must[time.Time](t)(d.LastCheck(ctx)); at.After(began) {
+	var files []metalog.Record
+	for i := range 100 {
+		files = append(files, mkfile(uint64(100+i), 1, fmt.Sprint(i)))
+	}
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{files})))
+	began, rested := time.Now(), false
+	check(t, d.check(ctx, anew, func() {
+		if !rested {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		rested = true
+	}))
+	if at := must[time.Time](t)(d.LastCheck(ctx)); at.After(began) || !rested {
 		t.Errorf("a Check that began at %v is of %v", began, at)
 	}
 

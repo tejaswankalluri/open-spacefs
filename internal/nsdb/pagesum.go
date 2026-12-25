@@ -130,10 +130,13 @@ func systemMethods(file uintptr) *sqlite3.Tsqlite3_io_methods {
 
 // pageSum also covers the number of the page, as it may be in the wrong place. A page
 // of zeros is not valid.
+//
+// It must not be the CRC that rows have: if a value and its CRC change together, a CRC
+// with the same polynomial over both stays as it was.
 func pageSum(b []byte, off int64) uint64 {
 	var no [8]byte
 	binary.LittleEndian.PutUint64(no[:], uint64(off/pageSize)+1)
-	return 1<<32 | uint64(crc32.Update(crc32.Checksum(no[:], castagnoli), castagnoli, b[:pageSize-reserved]))
+	return 1<<32 | uint64(crc32.Update(crc32.ChecksumIEEE(no[:]), crc32.IEEETable, b[:pageSize-reserved]))
 }
 
 func sealPage(b []byte, off int64) {
