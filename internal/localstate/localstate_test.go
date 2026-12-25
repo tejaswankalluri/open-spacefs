@@ -232,23 +232,30 @@ func TestList(t *testing.T) {
 func TestForget(t *testing.T) {
 	for _, c := range []struct {
 		name    string
-		file    string // beside those of every folder
+		file    string // beside those of every folder, or instead of one
+		data    string
 		deletes bool
 	}{
-		{"nothing waits", "", true},
-		{"mark", UnsentFile, false},
-		{"unreadable log", WALDir, false},
-		{"damaged log", OldWALPrefix + "1/x", false},
-		{"saved", SavedDir + "/x", false},
+		{"nothing waits", "", "", true},
+		{"nothing waited at the end", StatusFile, `{"pending":0}`, true},
+		{"mark", UnsentFile, "", false},
+		{"unreadable log", WALDir, "", false},
+		{"damaged log", OldWALPrefix + "1/x", "", false},
+		{"saved", SavedDir + "/x", "", false},
+		{"newer", DriveFile, `{"format":2,"bucket":"b","space":"photos"}`, false},
+		{"damaged drive file", DriveFile, "{}", false},
+		{"changes at the end", StatusFile, `{"pending":3}`, false},
+		{"nobody knew at the end", StatusFile, "{}", false},
+		{"damaged status", StatusFile, "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			state := t.TempDir()
 			dir := filepath.Join(Drives(state), "photos-1")
-			write(t, dir, DriveFile, "{}")
+			write(t, dir, DriveFile, `{"format":1,"bucket":"b","space":"photos"}`)
 			write(t, Forgotten(state), deleting+"earlier/x", "")
 			write(t, Forgotten(state), "kept/x", "")
 			if c.file != "" {
-				write(t, dir, c.file, "")
+				write(t, dir, c.file, c.data)
 			}
 			moved, err := Forget(state, dir, false)
 			_, gone := os.Stat(dir)
@@ -277,5 +284,22 @@ func TestForget(t *testing.T) {
 	write(t, state, "other/x", "")
 	if _, err := Forget(state, filepath.Join(state, "other"), false); err == nil {
 		t.Error("deleted a folder that is not that of a drive")
+	}
+}
+
+// Whoever moves a folder with changes must learn where it is, whatever happens.
+func TestForgetSaysWhere(t *testing.T) {
+	defer func(f func(string) error) { syncDir = f }(syncDir)
+	broken := errors.New("the disk is on fire")
+	syncDir = func(string) error { return broken }
+	state := t.TempDir()
+	dir := filepath.Join(Drives(state), "photos-1")
+	write(t, dir, UnsentFile, "")
+	moved, err := Forget(state, dir, true)
+	if _, there := os.Stat(filepath.Join(moved, UnsentFile)); !errors.Is(err, broken) || moved == "" || there != nil {
+		t.Errorf("moved to %q, %v; %v", moved, err, there)
+	}
+	if moved, err = Forget(state, dir, true); err == nil || moved != "" { // it is not there any more
+		t.Errorf("moved to %q, %v", moved, err)
 	}
 }

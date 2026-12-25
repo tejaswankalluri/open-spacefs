@@ -50,8 +50,12 @@ func (c *ForgetCmd) Run(ctx *Context) error {
 	switch {
 	case mounted:
 		return exitf(ExitAlreadyMounted, "%s is mounted. Unmount it first: ospacefs unmount %s", c.Drive, c.Drive)
+	case errors.Is(err, localstate.ErrNewer):
+		return explained(err, messages.About{Drive: c.Drive})
 	case errors.Is(err, localstate.ErrUnsent):
 		return messages.Unsent(c.Drive, last.Pending)
+	case err != nil && moved != "":
+		return fmt.Errorf("what this computer had of %s is in %s now, but a power cut could undo that: %w", c.Drive, moved, err)
 	case err != nil:
 		return explained(err, messages.About{Drive: c.Drive})
 	case ctx.JSON:

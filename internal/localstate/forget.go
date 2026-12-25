@@ -20,8 +20,8 @@ const deleting = ".deleting-"
 
 // Forget deletes the folder of a drive if it is certain that no change is only there.
 // Otherwise it returns ErrUnsent and leaves the folder as it is. With keep it never
-// deletes, but moves the folder and says where to. The caller holds the lock of the
-// folder.
+// deletes, but moves the folder and says where to, also with an error if only the sync
+// after it has failed. The caller holds the lock of the folder.
 func Forget(state, dir string, keep bool) (moved string, err error) {
 	if filepath.Dir(dir) != Drives(state) {
 		return "", fmt.Errorf("localstate: %s is not the folder of a drive", dir)
@@ -33,29 +33,43 @@ func Forget(state, dir string, keep bool) (moved string, err error) {
 	name := filepath.Base(dir) + "-" + time.Now().UTC().Format("20060102-150405.000000000")
 	if keep {
 		moved = filepath.Join(trash, name)
-		return moved, move(dir, moved)
+		if err := os.Rename(dir, moved); err != nil {
+			return "", err
+		}
+		return moved, syncMove(dir, moved)
 	}
-	// Neither is trusted alone. While the mark is there, the daemon did not end as it
-	// should; and the mark can be gone although the write log has changes.
+	// A newer version may keep its changes elsewhere.
+	if _, err := ReadDrive(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("%w: %w", ErrUnsent, err)
+	}
+	// None is trusted alone. While the mark is there, the daemon did not end as it should;
+	// and the mark can be gone although the write log or the last status has changes.
 	_, err = os.Lstat(filepath.Join(dir, UnsentFile))
 	if !errors.Is(err, fs.ErrNotExist) || Changes(dir) != maybe.No {
 		return "", ErrUnsent
 	}
+	var last struct { // of a control.Status
+		Pending maybe.Int `json:"pending"`
+	}
+	if err := Read(dir, StatusFile, &last); !errors.Is(err, fs.ErrNotExist) && (err != nil || !last.Pending.None()) {
+		return "", ErrUnsent
+	}
 	// After a crash there is never half a folder under the real name.
-	if err := move(dir, filepath.Join(trash, deleting+name)); err != nil {
+	gone := filepath.Join(trash, deleting+name)
+	if err := os.Rename(dir, gone); err != nil {
+		return "", err
+	}
+	if err := syncMove(dir, gone); err != nil {
 		return "", err
 	}
 	return "", sweep(trash)
 }
 
-func move(from, to string) error {
-	if err := os.Rename(from, to); err != nil {
-		return err
-	}
+func syncMove(from, to string) error {
 	return errors.Join(syncDir(filepath.Dir(to)), syncDir(filepath.Dir(from)))
 }
 
-func syncDir(dir string) error {
+var syncDir = func(dir string) error { // tests replace it
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
