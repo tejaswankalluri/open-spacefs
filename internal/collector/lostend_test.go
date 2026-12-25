@@ -60,6 +60,19 @@ func (x *lostEnd) again(between func()) {
 // TestPastTheLostEnd: the checkpoint is after the end that got lost, and the drive has
 // made its state again in the same folder. The waits must not go on.
 func TestPastTheLostEnd(t *testing.T) {
+	// The checkpoint is right after the end that got lost.
+	x := newLostEnd(t, 59)
+	run(t, open(t, x.o), Order{})
+	x.lose()
+	must[metalog.Result](t)(x.m.commit(&metalog.SetPackState{Pack: x.id, State: metalog.PackRetiring}))
+	dir := metalog.Inode{Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: "d", Type: metalog.TypeDir}
+	x.m.create(dir)
+	x.write()
+	run(t, open(t, x.o), Order{})
+	if len(x.told) != 1 {
+		t.Errorf("right after the end: told %v", x.told)
+	}
+
 	for _, lose := range []bool{false, true} {
 		x := newLostEnd(t, 60)
 		run(t, open(t, x.o), Order{})

@@ -35,6 +35,8 @@ type file struct {
 	// in a row it did not work.
 	Next  int64 `json:"next,omitempty"`
 	Fails int   `json:"fails,omitempty"`
+	// Extra says that Next is the one sweep after a normal one, see moreAfter.
+	Extra bool `json:"extra,omitempty"`
 
 	Last  Summary `json:"last"`
 	Lease Lease   `json:"lease"`

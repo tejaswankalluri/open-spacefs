@@ -107,7 +107,11 @@ func TestDeleteGivenUp(t *testing.T) {
 	if b.n != 3 || b.roots == 0 || b.roots > 6 {
 		t.Errorf("%d deletions, ROOT was read %d times", b.n, b.roots)
 	}
+	last := c.Status().Last
 	rep = run(t, open(t, o), Order{Act: true})
+	if now := rep.Plan.Summary(); now.Total != last.Total || now.Waiting != last.Waiting || now.Wait != 14*day {
+		t.Errorf("after the deletion %+v, but there is %+v", last, now)
+	}
 	if rep.Deleted != 0 || b.n != 3 || asked != 2 || open(t, o).Status().Freed == 0 {
 		t.Errorf("once more: %+v", rep)
 	}
@@ -166,8 +170,10 @@ func TestStopInTheMiddle(t *testing.T) {
 			w.ahead += permitFor + time.Second
 			return w.b.Put(ctx, metalog.RootKey(testSpace), bytes.NewReader(data), int64(len(data)))
 		}, func(err error) bool { return errors.Is(err, metalog.ErrRootChanged) }, 2},
-		"no answer": {func(*world, *Collector) error { return errWrite },
-			func(err error) bool { return errors.Is(err, errWrite) }, 2},
+		"one refuses": {func(*world, *Collector) error { return errWrite },
+			func(err error) bool { return errors.Is(err, errWrite) }, 5},
+		"it is gone": {func(*world, *Collector) error { return store.ErrNotFound },
+			func(err error) bool { return err == nil }, 5},
 		"all is well": {func(w *world, _ *Collector) error {
 			w.ahead += permitFor + time.Second
 			return nil
@@ -188,7 +194,7 @@ func TestStopInTheMiddle(t *testing.T) {
 			if !x.want(err) || b.n != x.n {
 				t.Fatalf("%v after %d deletions", err, b.n)
 			}
-			if gone := len(ids) - w.left(ids); rep.Deleted != gone || rep.Freed == 0 || c.Status().Freed != rep.Freed {
+			if gone := len(ids) - w.left(ids); rep.Deleted != gone && name != "it is gone" || rep.Freed == 0 || c.Status().Freed != rep.Freed {
 				t.Errorf("%d are gone, report %+v, status %+v", gone, rep, c.Status())
 			}
 			if len(c.known().Memory.Packs) == 0 {
@@ -206,6 +212,34 @@ func TestStopInTheMiddle(t *testing.T) {
 	}
 }
 
+// TestNothingCanBeDeleted: it stops after a few, and also before it changes the log.
+func TestNothingCanBeDeleted(t *testing.T) {
+	w, m, _ := givenUp(t, 54, 8)
+	i, more := m.file("b", 1)
+	m.remove(i)
+	w.write()
+	b := &deletes{Backend: w.b, do: func(int) error { return errWrite }}
+	o := m.options(b)
+	c := open(t, o)
+	for n := range 2 {
+		rep, err := c.Run(ctx, Order{Act: true})
+		if !errors.Is(err, errWrite) || b.n != (n+1)*maxFailed || rep.Retired != 0 {
+			t.Errorf("%+v, %v after %d deletions", rep, err, b.n)
+		}
+		w.ahead += day
+	}
+	b.do = func(n int) error { // each second one
+		if n%2 == 0 {
+			return errWrite
+		}
+		return nil
+	}
+	rep, err := c.Run(ctx, Order{Act: true})
+	if !errors.Is(err, errWrite) || rep.Deleted != 4 || rep.Retired != 1 || w.state(more[0]) != metalog.PackRetiring {
+		t.Errorf("%+v, %v", rep, err)
+	}
+}
+
 // setLease changes ROOT as another machine does.
 func (w *world) setLease(l metalog.Lease) {
 	w.t.Helper()
@@ -213,6 +247,23 @@ func (w *world) setLease(l metalog.Lease) {
 		r.GC = &l
 		return nil
 	}))
+}
+
+// TestSlowRoot: a permit counts from before ROOT was asked for, as the answer may be as
+// old as that.
+func TestSlowRoot(t *testing.T) {
+	w, m, _ := givenUp(t, 55, 1)
+	b := &afterRoot{Backend: w.b, n: 1 << 30}
+	c := open(t, m.options(b))
+	run(t, c, Order{Act: true})
+	b.n, b.do = 1, func() { w.ahead += 40 * time.Second }
+	p := &permit{c: c, log: w.storedRoot().LogID}
+	check(t, p.check(ctx))
+	w.ahead += 30 * time.Second
+	b.n = 5
+	if check(t, p.check(ctx)); b.n != 4 {
+		t.Error("ROOT was not read again")
+	}
 }
 
 // TestOver: a permit ends by any of the two clocks.

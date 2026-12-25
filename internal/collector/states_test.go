@@ -20,9 +20,9 @@ func (w *world) state(id pack.ID) metalog.PackState {
 }
 
 // TestDeletedFile is what a person sees: a file is deleted, nothing else happens on the
-// drive, and 19 days later its space is free: a day until there is a checkpoint, as the
-// drive has too few changes for one by itself, a day between the two looks, one until
-// the wait begins, 14 days, and one more until it is deleted.
+// drive, and 16 days later its space is free: a day until there is a checkpoint, as the
+// drive has too few changes for one by itself, a day between the two looks, 14 days, and
+// some hours.
 func TestDeletedFile(t *testing.T) {
 	w := newWorld(t, 70, 1)
 	m := w.machines[0]
@@ -34,6 +34,7 @@ func TestDeletedFile(t *testing.T) {
 	m.remove(i)
 	removed := w.now()
 	var retired time.Time
+	sweeps := 0
 	for hour := 0; ; hour++ {
 		w.ahead += time.Hour
 		c := open(t, o)
@@ -41,6 +42,7 @@ func TestDeletedFile(t *testing.T) {
 			continue
 		}
 		run(t, c, Order{Act: true})
+		sweeps++
 		if retired.IsZero() && w.state(ids[0]) == metalog.PackRetiring {
 			retired = w.now()
 		}
@@ -51,8 +53,8 @@ func TestDeletedFile(t *testing.T) {
 			t.Fatalf("still there, state %d", w.state(ids[0]))
 		}
 	}
-	if d := w.now().Sub(removed); retired.IsZero() || w.now().Sub(retired) < 14*day || d < 16*day || d > 19*day+time.Hour {
-		t.Errorf("gone after %v, %v after it was retired", d, w.now().Sub(retired))
+	if d := w.now().Sub(removed); retired.IsZero() || w.now().Sub(retired) < 14*day || d < 16*day || d > 16*day+6*time.Hour || sweeps > 24 {
+		t.Errorf("gone after %v and %d sweeps, %v after it was retired", d, sweeps, w.now().Sub(retired))
 	}
 	if !w.exists(keep[0]) || w.state(keep[0]) != metalog.PackLive {
 		t.Error("the other file is hurt")
@@ -226,6 +228,60 @@ func TestOneRound(t *testing.T) {
 	o.planned = func(*Plan) { sweeps++ }
 	if rep := run(t, open(t, o), Order{Act: true}); rep.GivenUp != 1 || rep.Deleted != 0 || sweeps != 1 || !w.exists(ids[0]) {
 		t.Errorf("%+v, %d sweeps", rep, sweeps)
+	}
+}
+
+// TestOneMore: after a run that got something done there is another one soon, but never
+// two of them, however much there is to do.
+func TestOneMore(t *testing.T) {
+	w := newWorld(t, 77, 1)
+	m := w.machines[0]
+	m.file("keep", 1)
+	w.write()
+	o := m.options(w.b)
+	var gaps []time.Duration
+	last := time.Time{}
+	for hour := range 24 * 40 {
+		if hour%12 == 0 { // something becomes garbage all the time
+			i, _ := m.file("a", 1)
+			m.remove(i)
+			w.write()
+		}
+		if c := open(t, o); c.Due() {
+			run(t, c, Order{Act: true})
+			if !last.IsZero() {
+				gaps = append(gaps, w.now().Sub(last).Round(time.Hour))
+			}
+			last = w.now()
+		}
+		w.ahead += time.Hour
+	}
+	short := 0
+	for n, g := range gaps {
+		switch {
+		case g == moreAfter && (n == 0 || gaps[n-1] != moreAfter):
+			short++
+		case g < sweepEvery || g > sweepEvery+time.Hour:
+			t.Errorf("sweep %d came %v after the one before", n, g)
+		}
+	}
+	if short < 10 {
+		t.Errorf("only %d of %d came soon", short, len(gaps))
+	}
+	c0 := open(t, o)
+	check(t, c0.finish(ctx, &Report{}, nil))
+	for n := range 5 { // each one has got something done
+		check(t, c0.finish(ctx, &Report{more: true}, nil))
+		if soon := time.UnixMilli(c0.known().Next).Sub(w.now()) < 2*time.Hour; soon != (n%2 == 0) {
+			t.Errorf("run %d: soon %v", n, soon)
+		}
+	}
+	// Who only looks gets nothing done.
+	m2 := w.join("looks")
+	c := open(t, m2.options(w.b))
+	run(t, c, Order{})
+	if w.ahead += 2 * time.Hour; c.Due() {
+		t.Error("again although it only looks")
 	}
 }
 

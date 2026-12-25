@@ -76,8 +76,9 @@ type Plan struct {
 	// Total is what the drive takes up: all packs and the v1/v2 blocks that files
 	// still use, but not log segments and unused blocks.
 	Total  int64
-	Limit  int64 // Rules.Full
-	Blocks int64 // these blocks
+	Limit  int64         // Rules.Full
+	Wait   time.Duration // Rules.Wait
+	Blocks int64         // these blocks
 	// HalfEmpty is what files do not use any more of the packs that they use. It is
 	// freed only by compaction.
 	HalfEmpty int64
@@ -113,7 +114,7 @@ func (p *Plan) Steps() ([]Step, error) {
 func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 	p := &Plan{
 		Space: f.space, LogID: f.root.LogID, Checkpoint: f.seq, End: f.end, Time: f.begin,
-		Foreign: f.foreign, Limit: rules.Full, Blocks: f.uses.oldBlocks(), Alarm: slices.Clone(old.Alarm),
+		Foreign: f.foreign, Limit: rules.Full, Wait: rules.Wait, Blocks: f.uses.oldBlocks(), Alarm: slices.Clone(old.Alarm),
 	}
 	m := &Memory{
 		Format: memoryFormat, Space: f.space, LogID: f.root.LogID, Time: f.now.UnixMilli(), End: f.end.Seq, EndNonce: f.end.Nonce,
@@ -266,6 +267,7 @@ type Summary struct {
 	Time      time.Time      `json:"time,omitzero"` // of the sweep, by the server's clock
 	Total     int64          `json:"total"`         // see Plan
 	Limit     int64          `json:"limit"`
+	Wait      time.Duration  `json:"wait"` // for which Next holds. It is shorter with Order.AtOnce.
 	HalfEmpty int64          `json:"half_empty"`
 	Blocks    int64          `json:"blocks"`
 	Sums      map[Reason]Sum `json:"sums,omitempty"`
@@ -280,9 +282,23 @@ type Summary struct {
 	AtOnce int64 `json:"at_once"`
 }
 
+// without returns p as it is after these packs were deleted.
+func (p *Plan) without(gone map[pack.ID]bool) *Plan {
+	q := *p
+	q.Packs = nil
+	for _, x := range p.Packs {
+		if gone[x.ID] {
+			q.Total -= x.Size
+		} else {
+			q.Packs = append(q.Packs, x)
+		}
+	}
+	return &q
+}
+
 // Summary returns the sums of a plan.
 func (p *Plan) Summary() Summary {
-	s := Summary{Time: p.Time, Total: p.Total, Limit: p.Limit, HalfEmpty: p.HalfEmpty, Blocks: p.Blocks, Sums: p.Sums()}
+	s := Summary{Time: p.Time, Total: p.Total, Limit: p.Limit, Wait: p.Wait, HalfEmpty: p.HalfEmpty, Blocks: p.Blocks, Sums: p.Sums()}
 	for _, x := range p.Packs {
 		if !x.Object || x.Reason == Used || x.Reason == Own || x.Reason == Stuck {
 			continue

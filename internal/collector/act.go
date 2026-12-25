@@ -15,6 +15,9 @@ import (
 // permitFor is how old the ROOT may be by which something is done.
 const permitFor = time.Minute
 
+// maxFailed is how many DELETEs in a row may fail before a run stops.
+const maxFailed = 3
+
 // opsAtOnce is how many packs change their state in one transaction.
 const opsAtOnce = 200
 
@@ -76,16 +79,16 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 	for _, x := range plan.Packs {
 		want = want || x.Reason == GivenUp && x.next == Keep && len(plan.Alarm) == 0
 	}
-	if err := c.delete(ctx, p, steps, rep); err != nil {
-		return err
+	derr := c.delete(ctx, p, plan, steps, rep)
+	if derr != nil && rep.Deleted == 0 {
+		return derr // most likely nothing works
 	}
 	if err := c.states(ctx, p, plan, steps, rep); err != nil {
-		return err
+		return errors.Join(derr, err)
 	}
-	if want || rep.GivenUp > 0 {
-		c.checkpoint(ctx)
-	}
-	return ctx.Err()
+	made := (want || rep.GivenUp > 0) && c.checkpoint(ctx)
+	rep.more = made || rep.Retired > 0
+	return errors.Join(derr, ctx.Err())
 }
 
 // delete deletes objects, one after the other. Those that are given up are deleted in
@@ -94,30 +97,35 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 // Those that a checkpoint has dropped are used by no checkpoint after it, as a new one
 // takes over pages only from the one that it replaces. Who still reads the old one has
 // had droppedWait to end.
-func (c *Collector) delete(ctx context.Context, p *permit, steps []Step, rep *Report) (err error) {
-	freed := int64(0)
+func (c *Collector) delete(ctx context.Context, p *permit, plan *Plan, steps []Step, rep *Report) (err error) {
+	freed, failed, gone := int64(0), 0, map[pack.ID]bool{}
 	defer func() {
 		if freed > 0 {
-			if serr := c.update(func(f *file) { f.Freed += freed }); err == nil {
-				err = serr
-			}
+			last := plan.without(gone).Summary()
+			err = errors.Join(err, c.update(func(f *file) { f.Freed, f.Last = f.Freed+freed, last }))
 		}
 	}()
 	for _, s := range steps {
 		if s.Do != Delete {
 			continue
 		}
-		if err := p.check(ctx); err != nil {
-			return err
+		if perr := p.check(ctx); perr != nil {
+			return errors.Join(err, perr)
 		}
-		if err := c.o.Store.Backend.Delete(ctx, pack.Key(c.o.Store.Space, s.ID)); err != nil && !store.IsNotFound(err) {
-			return fmt.Errorf("collector: delete pack %s: %w", s.ID, err)
+		if derr := c.o.Store.Backend.Delete(ctx, pack.Key(c.o.Store.Space, s.ID)); derr != nil && !store.IsNotFound(derr) {
+			// One that can't be deleted must not keep all others for ever.
+			err = errors.Join(err, fmt.Errorf("collector: delete pack %s: %w", s.ID, derr))
+			if failed++; failed == maxFailed {
+				return err
+			}
+			continue
 		}
+		failed, gone[s.ID] = 0, true
 		rep.Deleted++
 		rep.Freed += s.Size
 		freed += s.Size
 	}
-	return nil
+	return err
 }
 
 // states changes the states of dead packs in the log. A pack becomes retiring first, and
@@ -212,8 +220,10 @@ func (c *Collector) commit(ctx context.Context, p *permit, ops []metalog.Op) (in
 }
 
 // checkpoint asks for one. What waits for it can also wait for the next one.
-func (c *Collector) checkpoint(ctx context.Context) {
-	if err := c.o.Checkpoint(ctx); err != nil && ctx.Err() == nil {
+func (c *Collector) checkpoint(ctx context.Context) bool {
+	err := c.o.Checkpoint(ctx)
+	if err != nil && ctx.Err() == nil {
 		c.o.Logger.Warn("collector: no checkpoint", "err", err)
 	}
+	return err == nil
 }
