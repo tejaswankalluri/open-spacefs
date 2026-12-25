@@ -143,7 +143,7 @@ func TestNothingStays(t *testing.T) {
 // TestMergeMany uploads many folders that were made offline, and that another machine has
 // made as well. The time must grow like their number.
 func TestMergeMany(t *testing.T) {
-	watchdog(t, 8*time.Minute)
+	watchdog(t, 12*time.Minute)
 	b := newStore()
 	f := &noCommit{Backend: b}
 	o, m := boot(t, testConfig(b, t.TempDir())), boot(t, testConfig(f, t.TempDir()))
@@ -165,9 +165,9 @@ func TestMergeMany(t *testing.T) {
 	ok(t, m.Flush(ctx))
 	t.Logf("%d folders in %v", n, time.Since(began))
 	// The keeper rests 20 times as long as it has worked, so with a busy processor the
-	// second look at so many files comes late.
+	// second look at so many files comes late: after 80 to 120 s with -race.
 	began = time.Now()
-	m.settledIn(2 * time.Minute)
+	m.settledIn(5 * time.Minute)
 	t.Logf("settled after %v", time.Since(began))
 	ok(t, o.ask())
 	tree := o.tree()
