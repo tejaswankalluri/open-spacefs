@@ -611,6 +611,9 @@ func TestJustAbove(t *testing.T) {
 				return
 			}
 			sent++
+			if m.mem.maxBytes-live.LiveBytes < m.mem.maxPayload {
+				t.Error("there is no room for the largest intent")
+			}
 			time.Sleep(time.Hour)
 			if st := m.in.Stats(); st.Pending > 0 {
 				t.Errorf("after an hour: %+v", st)
@@ -620,7 +623,7 @@ func TestJustAbove(t *testing.T) {
 		})
 	}
 	for _, size := range []int{30_000, 1 << 19} {
-		for _, percent := range []int64{100, 103, 110, 120, 150} {
+		for _, percent := range []int64{100, 101, 110, 150} {
 			t.Run(fmt.Sprintf("files of %d, %d percent", size, percent), func(t *testing.T) {
 				try(t, 6<<20/size, size, func(w *memWAL, live wal.Stats) { w.maxBytes = live.LiveBytes * percent / 100 })
 			})
@@ -629,6 +632,38 @@ func TestJustAbove(t *testing.T) {
 	for _, more := range []int{0, 1, 3, 7, 8, 9, 12, 50} {
 		t.Run(fmt.Sprint(more, " more records"), func(t *testing.T) {
 			try(t, 100, 1, func(w *memWAL, live wal.Stats) { w.maxRecords = live.LiveRecords + more })
+		})
+	}
+	for _, percent := range []int64{101, 105, 110, 140} {
+		t.Run(fmt.Sprintf("on disk, %d percent", percent), func(t *testing.T) {
+			b := newStore(t)
+			dir, opts := t.TempDir(), wal.Options{SegmentSize: 1 << 20, MaxBytes: 64 << 20}
+			m := diskMachine(t, b, dir, opts, &gate{})
+			b.down.Store(true)
+			for i := range 20 {
+				m.save(root, fmt.Sprint(i), noise(uint64(i), 1<<19))
+			}
+			want, live := m.seen(), m.wal.Stats().LiveBytes
+			m.crash()
+			check(t, m.wal.(*wal.Log).Close())
+			opts.MaxBytes = live * percent / 100
+			w, err := wal.Open(dir, opts)
+			check(t, err)
+			defer w.Close()
+			m.wal = w
+			b.down.Store(false)
+			if err := m.start(&gate{}); err != nil {
+				wantErr(t, err, ErrSmallWAL)
+				return
+			}
+			defer m.stop()
+			ctx, cancel := context.WithTimeout(bg, 20*time.Second)
+			defer cancel()
+			if err := m.in.Flush(ctx); err != nil {
+				t.Errorf("%v: %+v", err, m.in.Stats())
+			} else if s := diff(logTree(t, b), want); s != "" {
+				t.Error(s)
+			}
 		})
 	}
 	if refused < 4 || sent < 4 {

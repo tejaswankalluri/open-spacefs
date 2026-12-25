@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -59,6 +60,7 @@ func TestIntentOfCreate(t *testing.T) {
 					time.Sleep(time.Millisecond)
 				}
 				if landed { // but the answer does not arrive
+					synctest.Wait()
 					m.gate.kill()
 					time.Sleep(10 * time.Second)
 				}
@@ -94,7 +96,7 @@ func TestIntentOfCreate(t *testing.T) {
 // not do to the new content what was meant for the old one.
 func TestSetAside(t *testing.T) {
 	for _, typ := range []uint16{recCreate, recData, recRename, recRemove} {
-		for _, then := range []string{"offline", "uploaded", "rename", "chmod"} {
+		for _, then := range []string{"offline", "uploaded", "rename", "chmod", "only rename"} {
 			t.Run(fmt.Sprintf("type %d, %s", typ, then), func(t *testing.T) {
 				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 					m.save(root, "doc", []byte("v1"))
@@ -127,12 +129,16 @@ func TestSetAside(t *testing.T) {
 					if s := m.readFile(f); string(s) != "v1" {
 						t.Fatalf("doc has %q", s)
 					}
-					m.write(f, 2, []byte(", hours of work"))
-					check(t, m.in.Sync(bg))
+					want1 := "v1"
+					if then != "only rename" {
+						want1 = "v1, hours of work"
+						m.write(f, 2, []byte(", hours of work"))
+						check(t, m.in.Sync(bg))
+					}
 					time.Sleep(time.Minute)
 					b.down.Store(true)
 					switch then {
-					case "rename":
+					case "rename", "only rename":
 						check(t, m.in.Rename(bg, root, "doc", root, "report"))
 					case "chmod":
 						mode := uint32(0o600)
@@ -147,11 +153,11 @@ func TestSetAside(t *testing.T) {
 					m.flush()
 					synctest.Wait()
 					have := contents(t, b)
-					if !slices.Contains(have, "v1, hours of work") || typ != recRemove && !slices.Contains(have, "v2") {
+					if !slices.Contains(have, want1) || typ != recRemove && !slices.Contains(have, "v2") {
 						t.Errorf("the log has %q", have)
 					}
 					ev := m.takeEvents()
-					if len(ev) == 0 && (then != "rename" || typ == recRemove) || slices.ContainsFunc(ev, func(e Event) bool { return e.Kind == Parked }) {
+					if len(ev) == 0 && (!strings.HasSuffix(then, "rename") || typ == recRemove) || slices.ContainsFunc(ev, func(e Event) bool { return e.Kind == Parked }) {
 						t.Errorf("events %+v", ev)
 					}
 					m.restart()
@@ -194,6 +200,10 @@ func TestSetAsideNew(t *testing.T) {
 				have := contents(t, b)
 				if !slices.Contains(have, "mine") || slices.Contains(have, "v2") != (typ != recRemove) {
 					t.Errorf("the log has %q", have)
+				}
+				// Nobody has seen it meanwhile, so all else that was done to it holds.
+				if _, files := logFiles(t, b); files["tmp"] != nil || typ == recRemove && len(files) != 1 {
+					t.Errorf("the log has %q", files)
 				}
 			})
 		})
@@ -310,6 +320,9 @@ func TestFolderTwice(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 		m.save(dir, "f", []byte("x"))
+		mode := uint32(0o700)
+		check(t, m.in.SetAttr(bg, dir, &mode, nil))
+		synctest.Wait() // until it is on its way
 		m.gate.kill()
 		time.Sleep(10 * time.Second)
 		m.crash()
@@ -317,6 +330,13 @@ func TestFolderTwice(t *testing.T) {
 		o.do(&metalog.Rename{Ino: dir, SeenInLog: true, Parent: root, Name: "theirs"})
 		check(t, o.log.Close(bg))
 		spoil(t, m, ofType(recIntent))
+		b.down.Store(true)
+		check(t, m.start(&gate{}))
+		m.crash()
+		if x, err := decodeBase(lastOf(t, m, recNext).data); err != nil || x.id != dir || x.name != "theirs" {
+			t.Errorf("%+v, %v: it is not stored that the folder has landed", x, err)
+		}
+		b.down.Store(false)
 		check(t, m.start(&gate{}))
 		m.flush()
 		want := logTree(t, b)
@@ -488,5 +508,141 @@ func TestRemoveDecidedTwice(t *testing.T) {
 		if s := diff(m.seen(), logTree(t, b)); s != "" {
 			t.Error(s)
 		}
+	})
+}
+
+// TestMisfits has records that can be read, but do not fit the others. The inode
+// they are about is set aside, or the transaction is not submitted again, and all
+// else goes on.
+func TestMisfits(t *testing.T) {
+	add := func(m *machine, typ uint16, id uint64, b []byte) {
+		_, err := m.mem.Append(bg, recHeader(typ, id, 0), b)
+		check(m.t, err)
+	}
+	for _, c := range []struct {
+		name  string
+		spoil func(m *machine, f, dir uint64)
+		op    string // of the event
+	}{
+		{"created twice", func(m *machine, f, dir uint64) {
+			x := createRec{id: f, typ: metalog.TypeFile, parent: root, name: "again"}
+			add(m, recCreate, f, x.encode())
+		}, "unreadable"},
+		{"content of a folder", func(m *machine, f, dir uint64) {
+			add(m, recTruncate, dir, []byte{recVersion})
+		}, "unreadable"},
+		{"intent of another log", func(m *machine, f, dir uint64) {
+			for _, r := range m.mem.Live() {
+				if x := m.mem.recs[r.Seq]; x.Type == recIntent {
+					i, err := decodeIntent(x.data)
+					check(m.t, err)
+					i.wal++
+					x.data, err = i.encode()
+					check(m.t, err)
+				}
+			}
+		}, "commit"},
+		{"intent of a change that is not there", func(m *machine, f, dir uint64) {
+			for _, r := range m.mem.Live() {
+				if x := m.mem.recs[r.Seq]; x.Type == recIntent {
+					i, err := decodeIntent(x.data)
+					check(m.t, err)
+					i.covers = append(i.covers, x.Seq+1000)
+					x.data, err = i.encode()
+					check(m.t, err)
+				}
+			}
+		}, "commit"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				b.down.Store(true)
+				f, dir := m.save(root, "f", []byte("text")), m.mkdir(root, "dir")
+				for !m.in.isOpen() {
+					time.Sleep(time.Millisecond)
+				}
+				m.save(root, "other", []byte("x"))
+				want := m.seen()
+				m.crash()
+				c.spoil(m, f, dir)
+				b.down.Store(false)
+				check(t, m.start(&gate{}))
+				synctest.Wait()
+				if e := m.takeEvents(); len(e) != 1 || e[0].Kind != Parked || e[0].Op != c.op {
+					t.Errorf("%+v", e)
+				}
+				if c.op == "commit" {
+					m.flush()
+					if s := diff(logTree(t, b), want); s != "" {
+						t.Error(s)
+					}
+					return
+				}
+				time.Sleep(time.Minute)
+				tree := logTree(t, b)
+				if _, ok := tree["other"]; !ok || len(tree) != 2 {
+					t.Errorf("the log has %q", tree)
+				}
+				if m.in.Stats().Parked != 1 {
+					t.Errorf("%+v", m.in.Stats())
+				}
+			})
+		})
+	}
+}
+
+// TestSetAsideStops: if something is set aside, no commit that was open is sent
+// again, and that is stored, whatever type of record it was.
+func TestSetAsideStops(t *testing.T) {
+	for _, typ := range []uint16{recCreate, recDone} {
+		t.Run(fmt.Sprint("type ", typ), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "old", []byte("x"))
+				m.flush()
+				synctest.Wait()
+				b.down.Store(true)
+				m.save(root, "sent", []byte("x"))
+				for !m.in.isOpen() {
+					time.Sleep(time.Millisecond)
+				}
+				id := m.save(root, "f", []byte("x"))
+				m.crash()
+				last := m.mem.last
+				spoil(t, m, func(r *memRec) bool {
+					i, _ := parseIDs(r.Header)
+					return r.Type == typ && (typ == recDone || i == id)
+				})
+				check(t, m.start(&gate{}))
+				if len(m.in.open) > 0 {
+					t.Error("a commit is sent again")
+				}
+				m.crash()
+				if d, err := decodeDone(lastOf(t, m, recDone).data); err != nil || d.sent != last {
+					t.Errorf("%+v, %v, want sent %d", d, err, last)
+				}
+			})
+		})
+	}
+}
+
+// TestTimeIsNoInode: the header of data has a time where others have an inode.
+func TestTimeIsNoInode(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		b.down.Store(true)
+		bad := m.save(root, "bad", []byte("x"))
+		f := m.create(root, "f")
+		_, err := f.WriteAt(bg, []byte("x"), 0, int64(bad))
+		check(t, err)
+		check(t, f.Close())
+		m.crash()
+		spoil(t, m, func(r *memRec) bool {
+			i, _ := parseIDs(r.Header)
+			return r.Type == recCreate && i == bad
+		})
+		check(t, m.start(&gate{}))
+		if st := m.in.Stats(); st.Parked != 1 {
+			t.Errorf("%+v", st)
+		}
+		m.lookup(root, "f")
 	})
 }
