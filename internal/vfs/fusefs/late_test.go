@@ -92,7 +92,13 @@ func TestLateAnswer(t *testing.T) {
 			func(name string) error { _, err := os.Lstat(m.path(name)); return err },
 		},
 		"attributes": {
-			func(op any) bool { _, ok := op.(*fuseops.GetInodeAttributesOp); return ok },
+			func(op any) bool {
+				switch op.(type) {
+				case *fuseops.GetInodeAttributesOp, *fuseops.LookUpInodeOp: // it can ask in either way
+					return true
+				}
+				return false
+			},
 			func(name string) error { _, err := os.Lstat(m.path(name)); return err },
 		},
 		"create": { // for a name of which the kernel believes that it is free
@@ -107,6 +113,9 @@ func TestLateAnswer(t *testing.T) {
 		},
 	}
 	n := 0
+	if !checksLateListings() {
+		delete(asks, "listing") // then listings have no attributes
+	}
 	for what, a := range asks {
 		for _, open := range []bool{true, false} {
 			for _, size := range []int{3, 8192} {
@@ -191,6 +200,9 @@ func direct(t *testing.T, p string) []byte {
 // TestLateListing moves and removes files while a listing with their old names is on
 // its way.
 func TestLateListing(t *testing.T) {
+	if !checksLateListings() {
+		t.Skip("listings have no attributes with this kernel")
+	}
 	h := &holder{}
 	m := start(t, newStore(), t.TempDir(), tune{fs: func(o *Options) { o.late = h.late }})
 	ok(t, os.Mkdir(m.path("d"), 0o755)) // see TestLateAnswer

@@ -52,8 +52,14 @@ func staleEnd(t *testing.T, h *holder, o, m *mount, name, more string) {
 	id := fuseops.InodeID(a.ID)
 	ok(t, m.fs.inval.kernel.InvalidateInode(id, -1, 0))
 	wait, release := h.next(t, func(op any) bool {
-		g, ok := op.(*fuseops.GetInodeAttributesOp)
-		return ok && g.Inode == id && g.Attributes.Size == uint64(a.Size)+uint64(len(more))
+		size := uint64(a.Size) + uint64(len(more))
+		switch op := op.(type) { // it can ask in either way
+		case *fuseops.GetInodeAttributesOp:
+			return op.Inode == id && op.Attributes.Size == size
+		case *fuseops.LookUpInodeOp:
+			return op.Entry.Child == id && op.Entry.Attributes.Size == size
+		}
+		return false
 	})
 	done := make(chan error, 1)
 	go func() { _, err := os.Lstat(m.path(name)); done <- err }()

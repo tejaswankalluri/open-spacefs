@@ -96,8 +96,9 @@
 //
 // What a program has written is in the write log, but only after fsync, or some
 // megabytes more, is it sure to survive a power loss. sync does that as well, for the
-// disk that the log is on. syncfs on the mount does nothing: the kernel does not pass it
-// on, and reports no error.
+// disk that the log is on. syncfs on the mount does not: the kernel does not pass it on,
+// and reports no error. It only begins to send the changed pages of mapped files, and may
+// return before they are here. An error of these comes with the next syncfs.
 //
 // # Who else looks
 //
@@ -115,6 +116,9 @@
 //   - starting a program while a file of the mount is open: the new process closes its
 //     copies of the files, and asks us about that, before our thread goes on;
 //   - the first open of a file after mounting, which refusePoll takes care of.
+//
+// Such a process can not be killed any more either. What ends it is writing 1 to abort in
+// /sys/fs/fuse/connections/<minor number of the device>.
 //
 // Other processes are not concerned, whatever they do.
 package fusefs
