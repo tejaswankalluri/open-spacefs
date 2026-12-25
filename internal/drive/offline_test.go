@@ -104,6 +104,24 @@ func noise(n int) string {
 	return string(b)
 }
 
+// TestSavedHereOffline reads files that were saved on this computer, and never read,
+// while the store cannot be reached. The files are in packs by then.
+func TestSavedHereOffline(t *testing.T) {
+	f := &flaky{Backend: newStore()}
+	c := testConfig(f, t.TempDir())
+	c.ReadTimeout = 2 * time.Second
+	m := boot(t, c)
+	big, small := noise(5<<20), noise(20<<10)
+	ok(t, m.put("big", big))
+	ok(t, m.put("small", small))
+	m.flush()
+	time.Sleep(200 * time.Millisecond) // the cache takes them in the background
+	f.down.Store(true)
+	eq(t, "big", m.mustGet("big"), big)
+	eq(t, "small", m.mustGet("small"), small)
+	f.down.Store(false)
+}
+
 func TestOffline(t *testing.T) {
 	for _, hang := range []bool{false, true} {
 		t.Run(fmt.Sprint("hang=", hang), func(t *testing.T) {

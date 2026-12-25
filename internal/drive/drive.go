@@ -283,6 +283,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 	}()
 	r := cfg.Read
 	r.Space, r.Backend, r.Cache, r.Locator = cfg.Space, cfg.Backend, d.cache, locator{d}
+	r.Outage = cfg.ReadTimeout
 	if d.fetch, err = readpath.New(r); err != nil {
 		return nil, err
 	}
@@ -430,7 +431,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 
 	c := ingest.Config{
 		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: gate{d.cfg.Backend, d, e}, Space: d.cfg.Space,
-		OnEvent: d.event, OnNumber: d.onNumber, OnLanded: d.onLanded,
+		OnEvent: d.event, OnNumber: d.onNumber, OnLanded: d.onLanded, OnStored: d.fetch.Keep,
 		Damaged: func(err error) bool { return errors.Is(err, checkpoint.ErrCorrupt) },
 		Fatal:   func(err error) bool { return Classify(err) > Retry }, Logger: d.cfg.Logger,
 	}
