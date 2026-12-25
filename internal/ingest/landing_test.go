@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 )
 
 const newCopy = "x (conflict me 2000-01-01)"
@@ -211,6 +213,9 @@ func landingEnds(t *testing.T, used bool) {
 			old := m.lookup(root, "x").Ino
 			m.tune = func(c *Config) { c.InUse = func(ino uint64) bool { return ino == old } }
 		}
+		// Often the log finds the outcome at once, without the network.
+		hold := make(chan struct{})
+		m.onSubmit = func(*metalog.Request) { <-hold }
 		m.restart()
 		f, err := m.in.Open(bg, ino)
 		if used {
@@ -229,6 +234,7 @@ func landingEnds(t *testing.T, used bool) {
 			t.Errorf("open again, %v", err)
 		}
 		b.down.Store(false)
+		close(hold)
 		check(t, landing.Wait(bg))
 		f, err = m.in.Open(bg, ino)
 		check(t, err)
