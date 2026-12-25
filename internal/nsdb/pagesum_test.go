@@ -535,6 +535,44 @@ func TestTornPages(t *testing.T) {
 	check(t, openDB(t, dir).Check(ctx))
 }
 
+// TestReadOnlyWAL: as TestTornPages with the first page, but then this process may not
+// write to the WAL. Open and Close can fail, but the page must not count as damaged, and
+// all must be there once the WAL can be written again.
+func TestReadOnlyWAL(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	setWAL(d, 1<<40, 1<<40)
+	check(t, d.Apply(ctx, m.segmentOf(50, 10)))
+	want := digest(t, d)
+	check(t, d.mark((walSize(t, d)-walHeaderSize)/walFrameSize))
+	dir := t.TempDir()
+	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+	check(t, d.Close())
+	path := filepath.Join(dir, "live", dbFile)
+	f := must[*os.File](t)(os.OpenFile(path, os.O_RDWR, 0))
+	must[int](t)(f.WriteAt(must[[]byte](t)(os.ReadFile(d.path()))[:512], 0))
+	check(t, f.Close())
+	for _, mode := range []os.FileMode{0o400, 0o600} {
+		check(t, os.Chmod(path+"-wal", mode))
+		d, err := Open(dir)
+		if err != nil && mode == 0o400 {
+			t.Log(err)
+			continue
+		}
+		check(t, err)
+		if d.MovedAside() != nil {
+			t.Fatalf("%o: %v", mode, d.MovedAside().Reason)
+		}
+		if digest(t, d) != want {
+			t.Errorf("%o: another state", mode)
+		}
+		if err := d.Close(); mode == 0o600 {
+			check(t, err)
+		} else {
+			t.Log("Close:", err)
+		}
+	}
+}
+
 // TestLargeTransaction changes more pages than fit into the cache, several times. They
 // must stay in memory until the end, see writerPragmas.
 func TestLargeTransaction(t *testing.T) {

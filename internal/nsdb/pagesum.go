@@ -148,10 +148,13 @@ func sumOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uintptr) int
 // keep a checkpoint from writing that page meanwhile. What was read could be of both
 // versions, or not fit the list of pages, though nothing is damaged.
 func sumAccess(tls *libc.TLS, _, name uintptr, flags int32, out uintptr) int32 {
-	if flags == sqlite3.SQLITE_ACCESS_EXISTS && strings.HasSuffix(libc.GoString(name), "-wal") {
-		flags = sqlite3.SQLITE_ACCESS_READWRITE // does not look at the size
+	access := goFunc[accessFunc](at[sqlite3.Tsqlite3_vfs](sums.system).FxAccess)
+	rc := access(tls, sums.system, name, flags, out)
+	if rc != sqlite3.SQLITE_OK || *at[int32](out) != 0 || flags != sqlite3.SQLITE_ACCESS_EXISTS || !strings.HasSuffix(libc.GoString(name), "-wal") {
+		return rc
 	}
-	return goFunc[accessFunc](at[sqlite3.Tsqlite3_vfs](sums.system).FxAccess)(tls, sums.system, name, flags, out)
+	// This does not look at the size. It comes second, as it says no if we may not write.
+	return access(tls, sums.system, name, sqlite3.SQLITE_ACCESS_READWRITE, out)
 }
 
 // followPages lets connections that are opened to path from now on use a list.
