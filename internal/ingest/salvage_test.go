@@ -243,3 +243,71 @@ func TestAdoptGaps(t *testing.T) {
 	_, err = Adopt(bg, w, Salvaged{ID: log})
 	wantErr(t, err, ErrInvalid)
 }
+
+// TestAdoptNumbers: what was created has another inode number since a commit could not
+// be read. Then that may have been sent with the new one, and the salvage loses the
+// intent. So it needs a third, and what is inside the folder has to follow.
+func TestAdoptNumbers(t *testing.T) {
+	for _, last := range []uint64{0, 1000} { // the new log starts after it
+		t.Run(fmt.Sprint(last), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				b.down.Store(true)
+				had := map[string][]uint64{}
+				number := func(when string) {
+					t.Helper()
+					for _, name := range []string{"dir", "f"} {
+						now := m.lookup(root, name).LogIno
+						if slices.Contains(had[name], now) {
+							t.Errorf("%s: %s has number %d again, after %v", when, name, now, had[name])
+						}
+						had[name] = append(had[name], now)
+					}
+				}
+				sent := func() {
+					for !m.in.isOpen() {
+						time.Sleep(time.Millisecond)
+					}
+				}
+				dir, err := m.in.Mkdir(bg, root, "dir", 0o755, 0)
+				check(t, err)
+				m.save(dir, "in", []byte("inside"))
+				m.save(root, "f", []byte("text"))
+				sent()
+				number("at first")
+				m.crash()
+				spoil(t, m, ofType(recIntent))
+				check(t, m.start(&gate{}))
+				number("intent not readable")
+				sent()
+				m.crash()
+
+				from, to := m.mem, newMemWAL()
+				to.last = last
+				to.maxBytes, to.maxRecords, to.maxPayload = from.maxBytes, from.maxRecords, from.maxPayload
+				s := Salvaged{ID: from.id, Seqs: map[uint64]uint64{}}
+				for _, rec := range from.Live() {
+					if rec.Type == recIntent {
+						s.Gone = append(s.Gone, rec)
+						continue
+					}
+					loc, err := to.Append(bg, rec.Header, from.recs[rec.Seq].data)
+					check(t, err)
+					s.Seqs[rec.Seq] = loc.Seq
+				}
+				_, err = Adopt(bg, to, s)
+				check(t, err)
+				m.wal, m.mem = to, to
+				check(t, m.start(&gate{}))
+				number("salvaged")
+				b.down.Store(false)
+				m.flush()
+				if have := slices.Sorted(slices.Values(contents(t, b))); !slices.Equal(have, []string{"inside", "text"}) {
+					t.Errorf("the log has %q", have)
+				}
+				if s := m.lookup(m.lookup(root, "dir").Ino, "in"); s.Size != 6 {
+					t.Errorf("the file inside is %+v", s)
+				}
+			})
+		})
+	}
+}

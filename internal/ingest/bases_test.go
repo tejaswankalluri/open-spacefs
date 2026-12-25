@@ -3,11 +3,15 @@ package ingest
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
 
 func init() { afterStep = checkBases }
@@ -17,8 +21,7 @@ var stepsMade atomic.Uint64
 // checkBases panics if the records of a base break the rule at node. It runs with
 // g.mu held after every step of every test.
 func checkBases(g *Ingest) {
-	gw, _ := g.cfg.WAL.(gatedWAL)
-	mem, _ := gw.WAL.(*memWAL)
+	mem := memOf(g.cfg.WAL)
 	if mem == nil {
 		return
 	}
@@ -41,7 +44,10 @@ func checkBases(g *Ingest) {
 					records += "\n" + s
 				}
 			})
-			panic(fmt.Sprintf("the base of %q, inode %d in the write log: %v; barrier or late %v, finished %v%s", n.view.name, n.base.id, err, g.late, g.finished, records))
+			// First, as the panic can hang: whoever cleans up waits for g.mu.
+			text := fmt.Sprintf("the base of %q, inode %d in the write log: %v; barrier or late %v, finished %v%s", n.view.name, n.base.id, err, g.late, g.finished, records)
+			fmt.Fprintln(os.Stderr, "checkBases:", text)
+			panic(text)
 		}
 	}
 }
@@ -83,6 +89,9 @@ func checkBase(g *Ingest, mem *memWAL, n *node) error {
 		}
 		return nil
 	}
+	if last, ok := baseAfterRestart(mem, n.base.id); ok && last != n.intro {
+		return fmt.Errorf("a restart would find record %d, not %d", last, n.intro)
+	}
 	if n.intro == 0 && !rebased {
 		return fmt.Errorf("there is no record")
 	}
@@ -112,4 +121,68 @@ func checkBase(g *Ingest, mem *memWAL, n *node) error {
 		}
 	}
 	return nil
+}
+
+// baseAfterRestart returns the record that the next process would take as the base of
+// inode id, by the rules of replayer.outcomes and not by what g has noted. ok is false
+// if that cannot be said, or is its creation.
+func baseAfterRestart(mem *memWAL, id uint64) (last uint64, ok bool) {
+	type done struct {
+		seq uint64
+		doneRec
+	}
+	var dones []done
+	alive := func(seq uint64) bool {
+		return !slices.ContainsFunc(dones, func(d done) bool { return seq < d.seq && !d.isLive(seq) })
+	}
+	seqs := slices.Sorted(maps.Keys(mem.recs))
+	for _, seq := range slices.Backward(seqs) {
+		if rec := mem.recs[seq]; rec.Type == recDone && alive(seq) {
+			d, err := decodeDone(rec.data)
+			if err != nil {
+				return 0, false
+			}
+			dones = append(dones, done{seq, d})
+		}
+	}
+	for _, seq := range seqs {
+		rec := mem.recs[seq]
+		if x, _ := parseIDs(rec.Header); x != id || !alive(seq) {
+			continue
+		}
+		switch {
+		case rec.Type == recCreate:
+			return 0, false
+		case rec.Type == recBase, rec.Type == recNext && len(dones) > 0 && seq < dones[0].seq:
+			last = seq
+		}
+	}
+	return last, true
+}
+
+// memOf returns the memWAL inside of w, or nil if it is a real one or its process has
+// been killed.
+func memOf(w WAL) *memWAL {
+	for {
+		switch x := w.(type) {
+		case *memWAL:
+			return x
+		case *wal.Log:
+			return nil
+		case gatedWAL:
+			if w = x.WAL; x.g.isDead() {
+				return nil
+			}
+			continue
+		}
+		f := reflect.Indirect(reflect.ValueOf(w))
+		if f.Kind() == reflect.Struct {
+			f = f.FieldByName("WAL")
+		}
+		inner, ok := f.Interface().(WAL)
+		if !ok {
+			panic(fmt.Sprintf("checkBases does not know the write log in a %T", w))
+		}
+		w = inner
+	}
 }

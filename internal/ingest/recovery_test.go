@@ -1235,3 +1235,31 @@ func TestLateName(t *testing.T) {
 		}
 	}
 }
+
+// TestLateNameTaken: the log has a file under the conflict name that a late new file
+// would get. It must not hide that one.
+func TestLateNameTaken(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, besideName("c.txt", metalog.TypeFile, 1), []byte("taken"))
+		m.flush()
+		b.down.Store(true)
+		m.save(root, "c.txt", []byte("LATE"))
+		m.crash()
+		undo := spoil(t, m, ofType(recCreate))
+		check(t, m.start(&gate{}))
+		m.save(root, "c.txt", []byte("newer"))
+		m.crash()
+		undo()
+		check(t, m.start(&gate{}))
+		want := []string{"LATE", "newer", "taken"}
+		if n := len(m.seen()); n != len(want) {
+			t.Errorf("%d files are shown: %v", n, m.seen())
+		}
+		b.down.Store(false)
+		m.flush()
+		have := contents(t, b)
+		if slices.Sort(have); !slices.Equal(have, want) || logTree(t, b)[besideName("c.txt", metalog.TypeFile, 2)] == "" {
+			t.Errorf("the log has %q", logTree(t, b))
+		}
+	})
+}

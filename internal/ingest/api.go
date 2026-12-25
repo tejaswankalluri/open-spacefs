@@ -25,6 +25,14 @@ type Stat struct {
 	Target string // of a symlink
 	// Pending is set while something about it is not in the log yet.
 	Pending bool
+	// Written is set while a write or a new size is not in the log yet.
+	Written bool
+	// Ver is the version that the content is based on, 0 if the log does not have
+	// the file.
+	Ver uint64
+	// LogIno is the number that the log has for the inode at the moment. It differs
+	// from Ino only until Config.OnNumber was called.
+	LogIno uint64
 }
 
 // view runs fn with the committed state while the pending state stands still.
@@ -38,7 +46,10 @@ func (g *Ingest) stat(v metalog.View, n *node) (Stat, error) {
 	i := &n.view
 	s := Stat{
 		Ino: g.callerIno(i.logIno), Parent: g.callerIno(i.parent), Name: i.name, Type: i.typ,
-		Mode: i.mode, Mtime: i.mtime, Size: i.size, Pending: len(n.steps) > 0,
+		Mode: i.mode, Mtime: i.mtime, Size: i.size, Pending: len(n.steps) > 0, Written: n.firstWrite() != nil, LogIno: i.logIno,
+	}
+	if i.inLog && !n.created() {
+		s.Ver = n.base.ver
 	}
 	if i.typ != metalog.TypeSymlink {
 		return s, nil
@@ -173,6 +184,7 @@ func (g *Ingest) create(ctx context.Context, r createRec, made func(*node)) (uin
 			if err != nil {
 				return err
 			}
+			rec.parent = d.base.logIno
 			n := g.applyCreate(&rec, loc.Seq)
 			if made != nil {
 				made(n)
@@ -319,6 +331,8 @@ func (g *Ingest) Rename(ctx context.Context, dir uint64, name string, newDir uin
 		err = g.record(n, func() error {
 			loc, err := g.append(recHeader(recRename, r.id, r.replaced), r.encode())
 			if err == nil {
+				r := r
+				r.from.Parent, r.parent = g.logIno(dir), to.base.logIno
 				g.applyRename(n, old, &r, loc.Seq)
 			}
 			return err
@@ -361,6 +375,7 @@ func (g *Ingest) Remove(ctx context.Context, dir uint64, name string, rmdir bool
 			r := removeRec{id: n.base.id, from: metalog.Place{Parent: g.recIno(d.base.logIno), Name: name}}
 			loc, err := g.append(recHeader(recRemove, r.id, 0), r.encode())
 			if err == nil {
+				r.from.Parent = d.base.logIno
 				g.applyRemove(n, r.from, loc.Seq)
 			}
 			return err
@@ -394,6 +409,10 @@ func (g *Ingest) Open(ctx context.Context, ino uint64) (*File, error) {
 // It does not matter whether the State has heard of ver: versions have no order,
 // and the log decides when the change arrives. If the file is gone, the result is
 // ErrNotExist, also if there is another one under its name.
+//
+// As long as the file is open, or has a pending change, the version and the content
+// that it is based on (Stat.Ver) change only when a change made here has landed.
+// Nothing that others do touches them.
 //
 // The old content may be deleted for good some time after it was replaced. If it is
 // needed then, because only a part of a chunk was written, the change is Parked.

@@ -1086,7 +1086,7 @@ func TestSpent(t *testing.T) {
 		s := m.in.nodes[ino].steps[0]
 		x := &txn{ops: m.in.open[0].ops, steps: []*step{s}, err: metalog.ErrTxnSettled, shows: []bool{false}, effects: make([]metalog.Effect, 1)}
 		m.in.outcome(x)
-		if to := m.in.moved[ino]; to == 0 || s.node.base.logIno != to || s.node.spent {
+		if to := m.in.logIno(ino); to == ino || s.node.base.logIno != to || s.node.spent {
 			t.Errorf("moved to %d, spent %v", to, s.node.spent)
 		}
 		m.in.mu.Unlock()

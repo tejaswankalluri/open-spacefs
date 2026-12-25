@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -261,6 +262,7 @@ func (g *Ingest) commitLoop() {
 			if !ok {
 				return
 			}
+			g.tellNumbers()
 		}
 		if halt != nil && !g.stop(halt) {
 			return
@@ -301,7 +303,7 @@ func (g *Ingest) commitLoop() {
 		if !g.linger(wait) {
 			return
 		}
-		if !g.prepareSmall() {
+		if !g.prepareSmall() || !g.checkNumbers() {
 			continue
 		}
 		start := time.Now()
@@ -644,11 +646,12 @@ func (g *Ingest) formGroup() {
 	if g.stream.IsZero() {
 		// It has to be stored before its first use; the group is synced as a whole.
 		id := metalog.NewID()
-		if _, err := g.append(wal.Header{Type: recStream}, encodeStream(id)); err != nil {
+		loc, err := g.append(wal.Header{Type: recStream}, encodeStream(id))
+		if err != nil {
 			g.noRoom(err)
 			return
 		}
-		g.stream = id
+		g.stream, g.streamSeq = id, loc.Seq
 	}
 
 	var group []*txn
@@ -672,14 +675,14 @@ func (g *Ingest) formGroup() {
 		if bytes >= maxGroupBytes || steps >= maxGroupSteps {
 			break
 		}
-		if in[s] != nil || !g.ready(s, now) {
+		if in[s] != nil || !g.ready(s, now) || s.kind == stepCreate && s.node.unsure {
 			continue
 		}
 		n := s.node
 		var join *txn
 		if k := len(n.steps); !n.solo && n.base.typ == metalog.TypeFile && (s.kind == stepAttr || s.kind == stepRename) && k > 0 {
 			if i := slices.Index(n.steps, s); i > 0 {
-				if t := in[n.steps[i-1]]; t != nil && !t.certain {
+				if t := in[n.steps[i-1]]; t != nil && !t.certain && !isCreate(t.ops[0]) {
 					join = t
 				}
 			}
@@ -711,6 +714,8 @@ func (g *Ingest) formGroup() {
 				}
 			}
 			vers[n] = seen{ver: i.Ver}
+			// If the number is taken, what follows would happen to the other one.
+			t.certain = !n.foreign
 			op = &metalog.Create{Inode: i, ParentName: s.parentName}
 		case stepWrite:
 			p := s.w.prep
@@ -800,7 +805,7 @@ type demand struct {
 // outcomeSize is about what the next done record and the bases with it take at
 // most, without what a group adds to it.
 func (g *Ingest) outcomeSize() demand {
-	n := demand{4<<10 + 4*int64(len(g.live)) + 24*int64(len(g.moved)), 2 + len(g.rebased)}
+	n := demand{4<<10 + 4*int64(len(g.live)) + 32*int64(len(g.inside)), 2 + len(g.rebased)}
 	for x := range g.rebased {
 		n.bytes += baseSize(&x.base)
 	}
@@ -830,7 +835,8 @@ func (g *Ingest) intend(t *txn, outcome *demand) error {
 	if err := g.checkCreates(t.id, t.ops); err != nil {
 		for _, s := range t.steps {
 			if s.kind == stepCreate {
-				s.node.spent = true // take a new number next time
+				g.renumber(s.node)
+				g.unsaved = true
 			}
 		}
 		return err
@@ -852,7 +858,7 @@ func (g *Ingest) intend(t *txn, outcome *demand) error {
 			need.recs++
 			need.bytes += baseSize(&s.other.base)
 		}
-		need.bytes += 24 + baseSize(&s.node.base) + int64(len(s.name)+len(s.parentName)) // 24 for a new inode number
+		need.bytes += 32 + baseSize(&s.node.base) + int64(len(s.name)+len(s.parentName)) // 32 for a new inode number
 		if s.w != nil && s.w.prep != nil {
 			need.bytes += contentSize(&s.w.prep.content)
 		}
@@ -926,9 +932,10 @@ func (g *Ingest) createIno(n *node) uint64 {
 }
 
 // renumber gives n a new number in the log. Its pending changes follow, because
-// they get the number from n.base when they are sent.
+// they get the number from n.base when they are sent. The caller is told before that,
+// see tellNumbers.
 func (g *Ingest) renumber(n *node) {
-	n.spent = false
+	n.spent, n.foreign = false, false
 	g.setIno(n, g.cfg.Log.NewIno(), true)
 }
 
@@ -972,6 +979,101 @@ func (g *Ingest) halt(err error) {
 	}
 }
 
+// checkNumbers looks up the numbers of new files and folders that are from an earlier
+// process, if the State holds only a part. The metadata log does so as well, but there
+// a damaged page would stop all of them. They were never sent, so they can have another
+// number. It returns false if that did not work or the process ends; it waited then.
+func (g *Ingest) checkNumbers() bool {
+	loader, _ := g.cfg.State.(metalog.Loader)
+	var nodes []*node
+	var need []*metalog.NotLoadedError
+	more := false
+	g.mu.Lock()
+	for _, s := range g.steps {
+		if s.kind != stepCreate || !s.node.unsure || s.state == stepSettled {
+			continue
+		}
+		if more = len(nodes) == maxGroupSteps; more {
+			break
+		}
+		nodes = append(nodes, s.node)
+		need = append(need, &metalog.NotLoadedError{Ino: s.node.base.logIno})
+	}
+	g.mu.Unlock()
+	if len(nodes) == 0 {
+		return true
+	}
+	if more {
+		defer kick(g.commit)
+	}
+
+	bad := map[uint64]bool{}
+	var look func(need []*metalog.NotLoadedError) error
+	look = func(need []*metalog.NotLoadedError) error {
+		err := loader.Load(g.ctx, need)
+		switch {
+		case err == nil || !g.isDamaged(err):
+			return err
+		case len(need) == 1:
+			g.cfg.Logger.Warn("ingest: cannot look up an inode number, so a new file gets another one", "err", err)
+			bad[need[0].Ino] = true
+			return nil
+		}
+		half := len(need) / 2
+		return errors.Join(look(need[:half]), look(need[half:]))
+	}
+	err := g.cfg.State.View(g.ctx, func(v metalog.View) error {
+		var err error
+		need = slices.DeleteFunc(need, func(m *metalog.NotLoadedError) bool {
+			_, e := v.Inode(m.Ino)
+			if !errors.Is(e, metalog.ErrNotLoaded) {
+				err = cmp.Or(err, e)
+				return true
+			}
+			return false
+		})
+		return err
+	})
+	if err == nil && len(need) > 0 {
+		err = look(need)
+	}
+	switch {
+	case g.ctx.Err() != nil:
+		return false
+	case err != nil && g.isFatal(err):
+		g.stop(err)
+		kick(g.commit)
+		return false
+	case err != nil:
+		g.failed("look up inode numbers", err)
+		g.pauseOrResume(10 * time.Second)
+		kick(g.commit)
+		return false
+	}
+	g.mu.Lock()
+	for _, n := range nodes {
+		n.unsure = false
+		if bad[n.base.logIno] {
+			g.taken[n.base.logIno] = true
+			g.renumber(n)
+			g.unsaved = true
+		}
+	}
+	g.mu.Unlock()
+	if len(bad) > 0 {
+		g.doneMu.Lock()
+		ok := g.store()
+		g.doneMu.Unlock()
+		if !ok {
+			return false
+		}
+		g.tellNumbers()
+	}
+	return true
+}
+
+func (g *Ingest) isDamaged(err error) bool { return g.cfg.Damaged != nil && g.cfg.Damaged(err) }
+
 func (g *Ingest) isFatal(err error) bool {
 	for _, e := range []error{
 		metalog.ErrNeedCheckpoint, metalog.ErrForked, metalog.ErrGap, metalog.ErrDiverged, metalog.ErrCorrupt,
@@ -1006,7 +1108,7 @@ func (g *Ingest) finishGroup() bool {
 		return false
 	}
 	g.mu.Lock()
-	g.lastErr = nil
+	g.lastErr = g.repeated
 	g.progress()
 	g.mu.Unlock()
 	g.kick()
@@ -1017,6 +1119,7 @@ func (g *Ingest) finishGroup() bool {
 // error that is not an outcome it waits for all tickets and submits what is left
 // in the old order. The metadata log keeps the rest from going ahead.
 func (g *Ingest) send() bool {
+	g.tellNumbers()
 	segments := map[uint64]struct{}{} // the log may write a commit as several
 	defer func() { g.credit.takeMore(len(segments)-1, time.Now()) }()
 	for wait := backoffMin; ; wait = min(2*wait, backoffMax) {

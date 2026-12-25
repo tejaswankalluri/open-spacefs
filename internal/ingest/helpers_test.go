@@ -363,6 +363,13 @@ type checkedLog struct {
 	made map[uint64]metalog.TxnID // contents without an outcome yet
 	// packs have been announced by this process.
 	packs map[pack.ID]bool
+	inos  map[uint64]bool // that this process has sent a Create for
+}
+
+func (l *checkedLog) created(ino uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inos[ino]
 }
 
 func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
@@ -377,11 +384,14 @@ func (l *checkedLog) Submit(r metalog.Request) *metalog.Ticket {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if isCreate(r.Ops[0]) && len(r.Ops) > 1 {
+		l.m.t.Errorf("%s does more than create a file, see txn.fits", r.ID)
+	}
 	for _, op := range r.Ops {
 		var seen uint64
 		switch o := op.(type) {
 		case *metalog.Create:
-			l.made[o.Inode.Ver] = r.ID
+			l.made[o.Inode.Ver], l.inos[o.Inode.Ino] = r.ID, true
 		case *metalog.Write:
 			l.made[o.Ver] = r.ID
 		case *metalog.SetAttr:
@@ -458,6 +468,7 @@ func (l *checkedLog) Settled(stream metalog.ID, n uint64) {
 type netStore struct {
 	store.Backend
 	latency time.Duration
+	copied  bool    // logTree lets a number come back after a removal
 	rate    float64 // bytes per second for all uploads together
 	lineMu  sync.Mutex
 	lineEnd time.Time
@@ -785,8 +796,9 @@ type machine struct {
 	// onSubmit may change what the log gets, or let time pass.
 	onSubmit func(*metalog.Request)
 
-	mu     sync.Mutex
-	events []Event
+	mu      sync.Mutex
+	events  []Event
+	numbers [][2]uint64 // what OnNumber was told
 }
 
 // set changes a field that the machine reads at the same time.
@@ -830,7 +842,7 @@ func (m *machine) start(g *gate) error {
 		return err
 	}
 	m.reader = &chunkReader{b: m.b.Backend, st: m.st}
-	checked := &checkedLog{Log: l, m: m, sent: map[metalog.TxnID]bool{}, made: map[uint64]metalog.TxnID{}, packs: map[pack.ID]bool{}}
+	checked := &checkedLog{Log: l, m: m, sent: map[metalog.TxnID]bool{}, made: map[uint64]metalog.TxnID{}, packs: map[pack.ID]bool{}, inos: map[uint64]bool{}}
 	for _, r := range m.wal.Live() {
 		if r.Type == recIntent { // whatever is known of them
 			b, err := m.wal.Read(r.Location)
@@ -848,6 +860,31 @@ func (m *machine) start(g *gate) error {
 			defer m.mu.Unlock()
 			m.events = append(m.events, e)
 		},
+	}
+	cfg.OnNumber = func(old, now uint64) {
+		m.mu.Lock()
+		again := slices.ContainsFunc(m.numbers, func(n [2]uint64) bool { return n[0] == now }) // it has its old one back
+		m.numbers = append(m.numbers, [2]uint64{old, now})
+		m.mu.Unlock()
+		// A folder can be merged with one that this machine made as well.
+		merged := false
+		_ = m.st.View(bg, func(v metalog.View) error {
+			n, _ := v.Inode(now)
+			merged = n != nil && n.Type == metalog.TypeDir
+			return nil
+		})
+		if !again && !merged && checked.created(now) {
+			m.t.Errorf("%d was sent as %d before the caller was told", old, now)
+		}
+		if m.running.Load() {
+			for _, ino := range []uint64{old, now} {
+				if s, err := m.in.Stat(bg, ino); errors.Is(err, ErrNotExist) {
+					// It was removed since.
+				} else if err != nil || s.LogIno != now && s.Type != metalog.TypeDir { // that can have been merged once more
+					m.t.Errorf("%d leads to %+v while the caller is told of %d: %v", ino, s, now, err)
+				}
+			}
+		}
 	}
 	if m.part != nil {
 		cfg.State = m.part
@@ -925,6 +962,16 @@ func (m *machine) stop() {
 
 func (m *machine) crash() { m.gate.kill(); m.stop() }
 
+// forgetIntents makes it look as if no commit had been formed. m must not run.
+func (m *machine) forgetIntents() {
+	for _, r := range m.mem.Live() {
+		if r.Type == recIntent {
+			check(m.t, m.mem.Release(r.Seq))
+		}
+	}
+	clear(m.mem.intents)
+}
+
 func (m *machine) restart() {
 	m.t.Helper()
 	m.crash()
@@ -946,6 +993,18 @@ func (m *machine) flush() {
 		m.in.mu.Unlock()
 		m.t.Fatalf("flush: %v; %+v", err, m.in.Stats())
 	}
+}
+
+// now is the number of what had the number ino once.
+func (m *machine) now(ino uint64) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, n := range m.numbers {
+		if n[0] == ino {
+			ino = n[1]
+		}
+	}
+	return ino
 }
 
 func (m *machine) takeEvents() []Event {
@@ -1134,7 +1193,7 @@ func logFiles(t testing.TB, b *netStore) (tree, map[string][]byte) {
 			landed[x.ID] = true
 			for _, r := range x.Records {
 				if c, ok := r.(*metalog.CreateRecord); ok {
-					if _, ok := created[c.Inode.Ino]; ok {
+					if _, ok := created[c.Inode.Ino]; ok && !b.copied {
 						t.Fatalf("inode %d was created twice", c.Inode.Ino)
 					}
 					created[c.Inode.Ino] = x.ID

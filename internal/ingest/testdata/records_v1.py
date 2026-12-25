@@ -86,6 +86,6 @@ record("intent", 9, bytes(16), 0,
        + b"\5" + uv(300) + uv(9)
        + b"\6" + PACK + uv(1000) + b"\1")
 record("done", 10, bytes(16), 0,
-       WAL + u64(CREDIT) + uv(400) + seqs(1, 2, 500) + seqs(2) + uv(1) + uv(300) + uv(301))
+       WAL + u64(CREDIT) + uv(400) + seqs(1, 2, 500) + seqs(2) + uv(2) + uv(300) + uv(301) + uv(0) + uv(301) + uv(302) + uv(77))
 record("next", 11, about(77), 0, info)
 record("lost", 12, about(77), 0, b"")

@@ -23,6 +23,7 @@ func copyOf(t *testing.T, b *netStore, m *machine) *machine {
 		w.recs[seq] = &memRec{r.Record, slices.Clone(r.data)}
 	}
 	m.mem.mu.Unlock()
+	b.copied = true // it can bring back what m has created and somebody has removed
 	return &machine{t: t, b: b, wal: w, mem: w, st: newState(), host: "copy", tune: m.tune, mounted: t.TempDir()}
 }
 
@@ -134,33 +135,47 @@ func TestCopiedFolder(t *testing.T) {
 // file replaces another one and gets a mode. All that must follow the file, and
 // nothing of it may happen to the one that has the number.
 func TestTakenThenMore(t *testing.T) {
-	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
-		m.save(root, "doc", []byte("v1"))
-		m.flush()
-		o := newOther(t, b)
-		defer o.log.Close(bg)
-		ino := m.save(root, "tmp", []byte("v2"))
-		o.do(&metalog.Create{Inode: metalog.Inode{Ino: ino, Parent: root, Name: "x", Type: metalog.TypeFile, Mode: 0o600, Ver: 5}})
-		check(t, m.in.Rename(bg, root, "tmp", root, "doc"))
-		mode := uint32(0o640)
-		check(t, m.in.SetAttr(bg, ino, &mode, nil))
-		want := m.seen()
-		m.flush()
-		want["x"] = describe(metalog.TypeFile, 0o600, nil, "")
-		if s := diff(logTree(t, b), want); s != "" {
-			t.Error(s)
-		}
-		for _, e := range m.takeEvents() {
-			if e.Kind != Conflict || e.Op != "create" {
-				t.Errorf("%+v", e)
-			}
-		}
-	})
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprint("after a restart ", restart), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "doc", []byte("v1"))
+				m.flush()
+				o := newOther(t, b)
+				defer o.log.Close(bg)
+				b.down.Store(restart)
+				ino := m.save(root, "tmp", []byte("v2"))
+				empty := m.save(root, "empty", nil)
+				more := m.save(root, "more", []byte("more"))
+				mode := uint32(0o640)
+				if restart {
+					check(t, m.in.SetAttr(bg, empty, &mode, nil))
+					check(t, m.in.SetAttr(bg, more, &mode, nil))
+					m.crash()
+					m.forgetIntents()
+					check(t, m.start(&gate{}))
+					b.down.Store(false)
+				}
+				o.do(&metalog.Create{Inode: metalog.Inode{Ino: ino, Parent: root, Name: "x", Type: metalog.TypeFile, Mode: 0o600, Ver: 5}})
+				check(t, m.in.Rename(bg, root, "tmp", root, "doc"))
+				check(t, m.in.SetAttr(bg, ino, &mode, nil))
+				want := m.seen()
+				m.flush()
+				want["x"] = describe(metalog.TypeFile, 0o600, nil, "")
+				if s := diff(logTree(t, b), want); s != "" {
+					t.Error(s)
+				}
+				for _, e := range m.takeEvents() {
+					if e.Kind != Conflict || e.Op != "create" {
+						t.Errorf("%+v", e)
+					}
+				}
+			})
+		})
+	}
 }
 
-// TestNumbersAfterRestart: what was never sent gets a number of the Log that is open
-// now. One of an earlier process has to be looked up, which takes requests, and stops
-// the upload if the checkpoint is damaged there.
+// TestNumbersAfterRestart: what was never sent keeps its number over a restart, as the
+// kernel and open files can have it.
 func TestNumbersAfterRestart(t *testing.T) {
 	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 		b.down.Store(true)
@@ -172,12 +187,7 @@ func TestNumbersAfterRestart(t *testing.T) {
 		_, err := m.in.Symlink(bg, sub, "link", "to", 1)
 		check(t, err)
 		m.crash()
-		clear(m.mem.intents)
-		for _, r := range m.mem.Live() {
-			if r.Type == recIntent { // as if the first commit had not been formed
-				check(t, m.mem.Release(r.Seq))
-			}
-		}
+		m.forgetIntents()
 		old := map[uint64]bool{}
 		for _, r := range m.mem.Live() {
 			if id, _ := parseIDs(r.Header); r.Type == recCreate {
@@ -185,7 +195,6 @@ func TestNumbersAfterRestart(t *testing.T) {
 			}
 		}
 		check(t, m.start(&gate{}))
-		dir = m.lookup(root, "dir").Ino
 		m.save(dir, "more", []byte("more"))
 		check(t, m.in.Rename(bg, dir, "sub", root, "moved"))
 		want := m.seen()
@@ -201,11 +210,14 @@ func TestNumbersAfterRestart(t *testing.T) {
 		for _, s := range segments(t, b) {
 			for _, x := range s.Txns {
 				for _, r := range x.Records {
-					if c, ok := r.(*metalog.CreateRecord); ok && old[c.Inode.Ino] {
-						t.Errorf("%q has the number of an earlier process", c.Inode.Name)
+					if c, ok := r.(*metalog.CreateRecord); ok {
+						delete(old, c.Inode.Ino)
 					}
 				}
 			}
+		}
+		if len(old) > 0 || len(m.numbers) > 0 {
+			t.Errorf("%d have another number; told %v", len(old), m.numbers)
 		}
 		m.noEvents()
 	})

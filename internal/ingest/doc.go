@@ -94,7 +94,8 @@
 //  3. If something is set aside, or a commit (type 9) cannot be used, no commit that
 //     is open is submitted again. All changes up to there are sent as new ones, new
 //     files with new inode numbers. What had landed is there twice, and the user is
-//     told only where the second one went.
+//     told only where the second one went. If a change of attributes comes a second
+//     time, the first file can have an older mode or time after it.
 //
 // Rules 2 and 3 are stored in a done record (late, sent) before anything is
 // changed or sent. If a done record itself cannot be read, nobody knows which older
@@ -142,30 +143,37 @@
 //
 // An inode number belongs to one TxnID for good. If two published it, every
 // machine that knows the first would stop at the second. The metadata log refuses
-// the second, but if the State holds only a part of the namespace it has to look up
+// the second. If the State holds only a part of the namespace it has to look up
 // each number that it has not handed out itself since it was opened (Log.NewIno).
-// Four things make that rare:
 //
 //   - Only createIno hands out the number for a Create. A number that was in a
 //     stored intent is spent. If that ends without landing, the next attempt has
-//     a fresh one.
-//   - The number of a creation that Open finds in the WAL is spent too, if no
-//     intent has it. The folder with the WAL can have been copied, or restored from
-//     a backup, and the file is in the log long since. Then there is a second copy.
-//     A creation that has an intent is sent again under its number and TxnID, and
-//     lands once, whoever sends it.
+//     a fresh one. So does a new file whose intent cannot be read.
 //   - The done record that finishes the first attempt has the new number too, so
 //     there is no moment at which a restart could use the old one again.
 //   - No intent is stored that creates an inode which another one in the WAL
 //     creates (Ingest.creates). Should Open find two all the same, it submits
 //     none of them, see "What cannot be read".
+//   - What was never sent keeps its number over a restart, and what has an intent is
+//     sent again under its number and TxnID, and lands once, whoever sends it.
 //
-// If a number is taken all the same, the file is created under another one, with an
-// event, and all that was to follow follows it.
+// The folder with the WAL can have been copied, or restored from a backup, so somebody
+// else may have used the number of an unsent file. If Open sees that, or the log
+// refuses it, the file is created under another number, with an event, and all that
+// was to follow follows it. Then there is a second copy, as nobody can say that it is
+// the same file. Until it has landed, nothing that depends on a number of an earlier
+// process goes into the same commit: it could happen to the file of the other. If the
+// copy was made while this process runs, it also ends the stream of this one, which
+// goes on in a new one.
 //
-// The caller keeps the number it got first. The pending changes of the file, and
-// those inside a folder, are resolved through Ingest.moved when they are sent.
-// The numbers in events and in Stat are the caller's.
+// If the part of the checkpoint that would say whether a number is free is damaged
+// (Config.Damaged), what was not sent gets another number as well.
+//
+// The caller is told of each change (Config.OnNumber) when it is stored, and before
+// anything is submitted under the new number. Until then the old number leads to the
+// inode (Ingest.moved). From then on it can be that of somebody else's file. Records
+// keep the old number of a folder until a done record has the new one, so that all
+// from before it have one number, and all after it the other.
 //
 // # Conflicts
 //
@@ -255,7 +263,12 @@
 // the file has at that moment. If a content that nobody here has seen arrived after
 // the editor had read the file, from another machine or as a late change of this
 // one, it is replaced too, and no event says so. A file system cannot know which
-// content a program has read before it makes another file.
+// content a program has read before it makes another file. The same happens if a save
+// spans the Open after which a late change can be read again, also one of a repair
+// while the drive runs: what the program writes last replaces the late change.
+//
+// If the user replaces the copy of a late new file, and the process ends before that
+// was sent, the late content comes back as one more copy, with an event.
 //
 // # Records
 //
@@ -297,7 +310,7 @@
 //	               6 add pack  16 bytes pack | size | u8 kind
 //	10 done      u64 ID of the WAL | time credit | sent | seqs of the older records
 //	             that are still needed | seqs of those of them that are late |
-//	             count of new inode numbers, each: old | new
+//	             count of new inode numbers, each: old | new | before
 //	11 next      info, that takes the place of the base from the next done record on
 //	12 lost      nothing. A change of this inode is missing. Every build has to
 //	             treat this as a record that it cannot read
@@ -306,6 +319,9 @@
 //	sent     no commit up to this Seq is submitted again, and any change up to it
 //	         may have landed
 //	late     see "What cannot be read"
+//	before   in records before this Seq old means new. In later ones it means what
+//	         others have under old. 0 stands for the done record itself, as it does
+//	         not know its Seq
 //
 //	info     id | u8 type | parent | str name | str name of the parent | mode | time |
 //	         size | inode | version | flag in log | flag [content]

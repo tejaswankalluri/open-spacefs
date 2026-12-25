@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -88,8 +89,22 @@ func Adopt(ctx context.Context, w WAL, s Salvaged) (lost int, err error) {
 		for _, m := range x.moved {
 			if !moved[m.from] { // or else a newer one knows better
 				moved[m.from] = true
+				if m.before == 0 {
+					m.before = seq
+				}
 				d.moved = append(d.moved, m)
 			}
+		}
+	}
+
+	// A commit with the new number of an inode may be lost, so each has to count as
+	// older than what may have been sent, see Ingest.isNewer.
+	d.sent++
+	for i, m := range d.moved {
+		// recs are in the same order as in the old log.
+		at, _ := slices.BinarySearchFunc(recs, m.before, func(rec wal.Record, seq uint64) int { return cmp.Compare(old[rec.Seq], seq) })
+		if d.moved[i].before = d.sent; at < len(recs) {
+			d.moved[i].before = recs[at].Seq
 		}
 	}
 

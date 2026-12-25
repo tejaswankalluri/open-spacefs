@@ -80,8 +80,8 @@ func bubble(t *testing.T, tune func(*Config), fn func(t *testing.T, b *netStore,
 }
 
 // TestCreateAgain has numbers that someone else took. The folder and the file are
-// created again under fresh ones, and all that was queued follows. The caller
-// goes on using the numbers it has.
+// created again under fresh ones, and all that was queued follows. The caller is
+// told of them, and then the old ones lead to those of the others.
 func TestCreateAgain(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprint(restart), func(t *testing.T) {
@@ -106,9 +106,7 @@ func TestCreateAgain(t *testing.T) {
 					// After the refusal is stored, before the second attempt has landed.
 					for moved := false; !moved; {
 						time.Sleep(time.Millisecond)
-						m.in.mu.Lock()
-						moved = m.in.logIno(d) != d
-						m.in.mu.Unlock()
+						moved = m.now(d) != d
 					}
 					time.Sleep(time.Millisecond)
 					m.restart()
@@ -121,8 +119,10 @@ func TestCreateAgain(t *testing.T) {
 				if o.at("dir").Ino == d || o.at("dir", "moved").Ino == f {
 					t.Error("the number was not replaced")
 				}
-				if !restart {
-					// The old numbers still work.
+				if s, err := m.in.Stat(bg, d); err != nil || s.Name != "x" {
+					t.Errorf("%d is that of the others, but leads to %+v, %v", d, s, err)
+				}
+				if d, f := m.now(d), m.now(f); !restart {
 					m.save(d, "later", []byte("three"))
 					if s, err := m.in.Stat(bg, f); err != nil || s.Parent != d || s.Ino != f || s.Name != "moved" {
 						t.Errorf("%+v, %v", s, err)
@@ -537,8 +537,8 @@ func TestRemoteDelete(t *testing.T) {
 	})
 }
 
-// TestMerge makes a folder that someone else has made as well. They become one,
-// and it is still found under the number the caller has.
+// TestMerge makes a folder that someone else has made as well. They become one, and
+// the caller is told its number.
 func TestMerge(t *testing.T) {
 	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 		o := newOther(t, b)
@@ -549,6 +549,9 @@ func TestMerge(t *testing.T) {
 		time.Sleep(3 * time.Second)
 		if e := m.takeEvents(); len(e) == 0 || e[0].Ino != d {
 			t.Errorf("%+v", e)
+		}
+		if d = m.now(d); d != o.at("d").Ino {
+			t.Errorf("the caller was not told, it has %d", d)
 		}
 		m.save(d, "g", []byte("2"))
 		if s := m.lookup(root, "d"); s.Ino != d {

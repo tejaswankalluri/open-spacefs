@@ -82,6 +82,10 @@ func (x *unreadModel) run(seed uint64) {
 		x.m.save(root, fmt.Sprint("last", i), nil)
 		time.Sleep(time.Minute)
 	}
+	// With poor luck there are a dozen commits that wait for each other and for credit.
+	for i := 0; i < 5 && x.m.in.Stats().Pending > x.m.in.Stats().Parked; i++ {
+		time.Sleep(time.Minute)
+	}
 	x.check()
 }
 
@@ -361,12 +365,16 @@ func (x *unreadModel) check() {
 			x.fail("lost: %.10q", l)
 		}
 	}
-	modes := map[uint64]uint32{}
+	// A mode that comes again is of a commit that was sent as a new one, see rule 3 in
+	// the package doc.
+	modes, had := map[uint64]uint32{}, map[string]bool{}
 	for _, s := range segments(x.t, x.b) {
 		for _, txn := range s.Txns {
 			for _, rec := range txn.Records {
 				if a, ok := rec.(*metalog.AttrRecord); ok && a.Mode != nil {
-					if *a.Mode < modes[a.Ino] {
+					id := fmt.Sprint(a.Ino, " ", *a.Mode)
+					again := had[id]
+					if had[id] = true; *a.Mode < modes[a.Ino] && !again {
 						x.fail("inode %d got mode %o after %o", a.Ino, *a.Mode, modes[a.Ino])
 					}
 					modes[a.Ino] = *a.Mode

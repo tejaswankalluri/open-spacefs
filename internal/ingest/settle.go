@@ -41,6 +41,7 @@ func (g *Ingest) settle() bool {
 	var events []Event
 	var refs []pack.Ref
 	g.mu.Lock()
+	g.repeated = nil
 	for _, o := range dead {
 		g.data.kill(o)
 	}
@@ -58,6 +59,14 @@ func (g *Ingest) settle() bool {
 		}
 		events = append(events, g.outcome(t)...)
 		g.finish(t.seq)
+	}
+	if slices.ContainsFunc(g.open, func(t *txn) bool { return t.id.Stream == g.stream && errors.Is(t.err, metalog.ErrTxnSettled) }) {
+		// The folder with the WAL was copied while this process ran, and the copy is in
+		// use: it has ended the stream, as it takes it for that of its own past. Go on
+		// in a new one, which the copy does not know.
+		g.cfg.Logger.Warn("ingest: a copy of this write log is in use elsewhere")
+		g.old = append(g.old, oldStream{id: g.stream, seq: g.streamSeq})
+		g.stream = metalog.ID{}
 	}
 	g.open = nil
 	for n := range touched {
@@ -77,6 +86,7 @@ func (g *Ingest) settle() bool {
 	if !g.store() {
 		return false
 	}
+	g.tellNumbers()
 
 	// Only now that all outcomes are stored may the log forget them.
 	for _, o := range g.oldStreams() {
@@ -143,9 +153,11 @@ func (g *Ingest) examine() (dead []*outPack, err error) {
 		if dead, err = g.examineIn(old, ended, &need); err != nil || len(need) == 0 || loader == nil {
 			break
 		}
-		if err := loader.Load(g.ctx, need); err != nil {
-			// Such as a damaged page. That must not stop everything: what is not found
-			// is sent again, at worst as a second copy.
+		if err := loader.Load(g.ctx, need); err != nil && !g.isDamaged(err) {
+			return nil, fmt.Errorf("look up what became of older changes: %w", err)
+		} else if err != nil {
+			// That must not stop everything: what is not found is sent again, at worst as
+			// a second copy.
 			g.cfg.Logger.Warn("ingest: cannot look up what became of older changes", "inodes", len(need), "err", err)
 			break
 		}
@@ -317,8 +329,11 @@ func whereIs(v metalog.View, op metalog.Op, renamed bool, need *[]*metalog.NotLo
 func (g *Ingest) outcome(t *txn) (events []Event) {
 	again := func(s *step) {
 		s.state = stepPending
-		if s.kind == stepCreate {
+		if s.kind == stepCreate && s.node.spent {
 			g.renumber(s.node)
+		}
+		if s.tries = min(s.tries+1, 100); s.tries >= 3 {
+			g.repeated = fmt.Errorf("ingest: %v of %q was sent %d times: %w", s.kind, s.node.view.name, s.tries, t.err)
 		}
 	}
 	if t.err == nil || errors.Is(t.err, metalog.ErrTxnSettled) {
@@ -351,9 +366,7 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 			g.rebuild(s)
 		}
 	case errors.Is(t.err, metalog.ErrInodeExists):
-		// Somebody else has used the number, such as a copy of this folder. Theirs can
-		// be elsewhere by now, so that nobody would hear of a second one.
-		events = append(events, g.event(Conflict, s, nil))
+		events = append(events, g.noteTaken(s))
 		for _, s := range t.steps {
 			again(s)
 		}
@@ -384,6 +397,17 @@ func (g *Ingest) outcome(t *txn) (events []Event) {
 		g.drop(s)
 	}
 	return events
+}
+
+// noteTaken gives what s creates another number, as somebody else has used the one it
+// has, such as a copy of this folder. Theirs can be elsewhere by now, so that nobody
+// would hear of a second one without the event.
+func (g *Ingest) noteTaken(s *step) Event {
+	e := g.event(Conflict, s, nil)
+	g.taken[s.node.base.logIno] = true
+	g.renumber(s.node)
+	e.NewIno = s.node.base.logIno
+	return e
 }
 
 // landed applies s to the base of its file and returns an event if it went
@@ -445,7 +469,7 @@ func (g *Ingest) landed(s *step, op metalog.Op, e metalog.Effect) (ev *Event) {
 		n.base.parent, n.base.name = e.Parent, e.Name
 	}
 	if ev != nil {
-		ev.NewIno, ev.Parent, ev.Name = g.callerIno(e.Ino), g.callerIno(e.Parent), e.Name
+		ev.NewIno, ev.Parent, ev.Name = e.Ino, g.callerIno(e.Parent), e.Name
 	}
 	g.finish(s.seqs...)
 	for _, p := range s.places() {
@@ -525,8 +549,8 @@ func (g *Ingest) saveDone() error {
 		gone[seq] = struct{}{}
 	}
 	d := doneRec{wal: g.cfg.WAL.ID(), credit: g.credit.state(), sent: g.sent}
-	for from, to := range g.moved {
-		d.moved = append(d.moved, movedIno{from, to})
+	for _, x := range g.inside {
+		d.moved = append(d.moved, x)
 	}
 	d.live = slices.DeleteFunc(slices.Clone(g.live), func(seq uint64) bool { _, ok := gone[seq]; return ok })
 	for _, seq := range slices.Sorted(maps.Keys(g.late)) {
@@ -542,6 +566,12 @@ func (g *Ingest) saveDone() error {
 	}
 	g.live = append(d.live, loc.Seq)
 	g.lastDone = loc.Seq
+	for from, x := range g.inside {
+		if x.before == 0 {
+			x.before = loc.Seq
+			g.inside[from] = x
+		}
+	}
 	for n := range g.rebased {
 		n.intro, n.staged, n.full = n.staged, 0, n.stagedFull
 	}

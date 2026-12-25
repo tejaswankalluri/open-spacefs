@@ -29,8 +29,8 @@ type replayer struct {
 	fresh bool            // g.late has something new
 	// void is set if an intent cannot be trusted, and why.
 	void error
-	// landed are the folders in the State whose creation is not known to have an
-	// outcome.
+	// landed are the inodes in the State under the numbers of those whose creation is
+	// not known to have an outcome.
 	landed map[uint64]*metalog.Inode
 
 	// Of the inodes that are not set aside:
@@ -80,10 +80,10 @@ func (g *Ingest) replay() error {
 
 	// What does not fit shows only when it is applied. Then all begins again
 	// without it.
-	finished, moved, callers := slices.Clone(g.finished), maps.Clone(g.moved), maps.Clone(g.callers)
+	finished, inside := slices.Clone(g.finished), maps.Clone(g.inside)
 	for {
 		g.reset()
-		g.finished, g.moved, g.callers = slices.Clone(finished), maps.Clone(moved), maps.Clone(callers)
+		g.finished, g.inside = slices.Clone(finished), maps.Clone(inside)
 		r.spread()
 		r.decide()
 		n, void := len(r.aside), r.void
@@ -94,9 +94,17 @@ func (g *Ingest) replay() error {
 	}
 	r.open()
 	r.report()
+	for old := range g.inside { // nobody knows whether the caller was told
+		now := old
+		for x := g.inside[old]; x.before != 0; x = g.inside[now] {
+			now = x.to
+		}
+		if now != old {
+			g.repeat = append(g.repeat, movedIno{from: old, to: now})
+		}
+	}
 	if g.pending == 0 && len(r.aside) == 0 && r.barrier == 0 {
-		clear(g.moved)
-		clear(g.callers)
+		clear(g.inside)
 	}
 	return nil
 }
@@ -147,8 +155,11 @@ func (r *replayer) outcomes() error {
 		}
 		g.credit.restore(d.credit, time.Now())
 		for _, m := range d.moved {
-			if _, ok := g.moved[m.from]; !ok { // or else a newer one knows better
-				g.moved[m.from], g.callers[m.to] = m.to, m.from
+			if m.before == 0 {
+				m.before = rec.Seq
+			}
+			if _, ok := g.inside[m.from]; !ok && follow(g.inside, m.to) != m.from { // or else a newer one knows better
+				g.inside[m.from] = m
 			}
 		}
 		if g.lastDone == 0 && rec.Seq > r.barrier {
@@ -245,14 +256,15 @@ func (r *replayer) read() error {
 	return nil
 }
 
-// look finds the new folders that are in the State. An inode number is used for one
-// transaction only, so they have landed.
+// look finds the new files and folders whose number is in the State. If they had an
+// intent they have landed, as a number is used for one transaction only. Or else it is
+// taken.
 func (r *replayer) look() error {
 	r.landed = map[uint64]*metalog.Inode{}
 	return r.g.cfg.State.View(r.g.ctx, func(v metalog.View) error {
 		for _, e := range r.recs {
-			if op, ok := e.op.(*createRec); ok && op.typ == metalog.TypeDir {
-				if i, err := r.g.follow(v, r.g.logIno(e.id)); err != nil && !errors.Is(err, metalog.ErrNotLoaded) {
+			if _, ok := e.op.(*createRec); ok {
+				if i, err := r.g.follow(v, r.g.numberIn(e.id, e.Seq)); err != nil && !errors.Is(err, metalog.ErrNotLoaded) {
 					return err
 				} else if i != nil {
 					r.landed[e.id] = i
@@ -288,6 +300,7 @@ func (r *replayer) decode(e *entry, b []byte) error {
 	case recCreate:
 		var x createRec
 		x, err = decodeCreate(b)
+		x.parent = g.numberIn(x.parent, e.Seq)
 		e.op, id = &x, x.id
 	case recAttr:
 		var x attrRec
@@ -296,10 +309,12 @@ func (r *replayer) decode(e *entry, b []byte) error {
 	case recRename:
 		var x renameRec
 		x, err = decodeRename(b)
+		x.from.Parent, x.parent = g.numberIn(x.from.Parent, e.Seq), g.numberIn(x.parent, e.Seq)
 		e.op, id = &x, x.id
 	case recRemove:
 		var x removeRec
 		x, err = decodeRemove(b)
+		x.from.Parent = g.numberIn(x.from.Parent, e.Seq)
 		e.op, id = &x, x.id
 	case recTruncate:
 		if err = dataVersion(b); err == nil && (len(b) != 1 || e.Header.Offset < 0 || e.Header.Offset > MaxFileSize) {
@@ -329,7 +344,7 @@ func (r *replayer) spread() {
 		folders := map[uint64]bool{} // by their numbers in the log
 		for _, e := range r.recs {
 			if e.Type == recCreate && r.aside[e.id] != nil {
-				folders[g.logIno(e.id)] = true
+				folders[g.numberIn(e.id, e.Seq)] = true
 			}
 		}
 		for _, e := range r.recs {
@@ -348,10 +363,10 @@ func (r *replayer) spread() {
 			if e.Type == recData || e.Type == recTruncate {
 				other = 0 // it is a time
 			}
-			if !bad && (other != 0 && r.aside[other] != nil || into != 0 && folders[g.logIno(into)]) {
+			if !bad && (other != 0 && r.aside[other] != nil || into != 0 && folders[into]) {
 				r.aside[e.id], bad, more = errTied, true, true
 				if e.Type == recCreate {
-					folders[g.logIno(e.id)] = true
+					folders[g.numberIn(e.id, e.Seq)] = true
 				}
 			}
 			if bad && other != 0 && r.aside[other] == nil && r.known[other] {
@@ -515,22 +530,20 @@ func (r *replayer) open() {
 		}
 	}
 	for _, s := range g.steps {
-		if s.kind == stepCreate && s.state != stepSettled && (s.intent == 0 || s.intent == voidIntent) {
-			// The number is of an earlier process, and somebody else can have used it,
-			// such as a copy of this folder. The log would have to look it up. So the
-			// creation gets another one when it is sent. The caller may still have the
-			// old one, if it has only opened this package again, and so have the
-			// records of what is inside a folder.
-			s.node.spent = true
+		if s.kind == stepCreate && s.state == stepPending && s.intent == 0 && r.landed[s.node.base.id] != nil {
+			g.tell(g.noteTaken(s))
+			g.unsaved = true
+		} else if s.kind == stepCreate && s.state == stepPending && s.intent == 0 {
+			_, partly := g.cfg.State.(metalog.Loader)
+			s.node.unsure, s.node.foreign = partly && g.cfg.Damaged != nil, true
 		}
 		if s.intent == voidIntent && s.state != stepSettled {
 			// It may have landed all the same. At worst there is a second copy.
 			s.state, s.intent = stepPending, 0
-			if s.kind == stepCreate && s.node.base.typ != metalog.TypeDir {
-				// The first copy, if there is one, is a file of its own, so the numbers
-				// must not be the same for the caller. Those of folders are.
-				s.node.spent = false
-				g.setIno(s.node, g.cfg.Log.NewIno(), false)
+			if s.kind == stepCreate && !g.isNewer(s.node.base.id, g.sent) {
+				g.taken[s.node.base.logIno] = true
+				g.renumber(s.node)
+				g.unsaved = true
 			}
 			if s.w != nil {
 				s.w.frozen = true
@@ -586,7 +599,7 @@ func (r *replayer) beside(n *node) {
 		}
 	}
 	for i := 1; ; i++ {
-		if name := besideName(n.view.name, n.base.typ, i); len(names[name]) == 0 {
+		if name := besideName(n.view.name, n.base.typ, i); len(names[name]) == 0 && !g.hasName(n.view.parent, name) {
 			g.putAt(s, name)
 			break
 		}
@@ -594,6 +607,17 @@ func (r *replayer) beside(n *node) {
 	e := g.event(Conflict, s, nil)
 	e.Parent, e.Name = g.callerIno(n.view.parent), n.view.name
 	g.tell(e)
+}
+
+// hasName reports whether the State has an entry with this name. If it does not know,
+// the metadata log finds out when the change is sent.
+func (g *Ingest) hasName(dir uint64, name string) bool {
+	ino := uint64(0)
+	_ = g.cfg.State.View(g.ctx, func(v metalog.View) (err error) {
+		ino, err = g.childInLog(v, dir, name)
+		return err
+	})
+	return ino != 0
 }
 
 // putAt changes the name that s, a creation or rename, gives to its file.
@@ -746,10 +770,10 @@ func (r *replayer) op(e entry) error {
 	n := r.ids[e.id]
 	switch op := e.op.(type) {
 	case *createRec:
-		if i := r.landed[e.id]; i != nil && g.replayIntent == voidIntent {
+		if i := r.landed[e.id]; i != nil && i.Type == metalog.TypeDir && op.typ == i.Type && g.replayIntent == voidIntent {
 			// A second one would hide this one, as both have the same number here.
 			n = &node{base: infoOf(i), intro: e.Seq}
-			n.base.id, n.base.logIno, n.base.parentName = e.id, g.logIno(e.id), op.parentName
+			n.base.id, n.base.logIno, n.base.parentName = e.id, g.numberIn(e.id, e.Seq), op.parentName
 			g.setIno(n, i.Ino, true)
 			n.refresh()
 			g.changedBase(n)

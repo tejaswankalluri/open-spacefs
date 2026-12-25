@@ -104,6 +104,25 @@ type Config struct {
 	// outcome is stored, so after a crash it may come again, but it is never left
 	// out.
 	OnEvent func(Event)
+	// OnNumber is told that something that was created here has another inode number
+	// now: the one it had was taken or is spent, or a new folder was merged with one
+	// of the same name. While it runs, both numbers lead to the inode. After that Stat
+	// and all others say the new one, and the old one can be somebody else's.
+	//
+	// The change is stored by then, and nothing was submitted under the new number,
+	// apart from the merged folder, whose number comes from the log. It is called
+	// without locks, from the upload or from Open, and must not wait for either, nor
+	// for Close. Conflict copies of a content are not told here, see Event.
+	//
+	// Open may tell something again, as it does not know whether an Ingest before it
+	// got to that. By then the old number may lead to another file. So ignore what
+	// this process was told before.
+	OnNumber func(old, new uint64)
+	// Damaged reports whether an error of State.Load means that what it had to read is
+	// damaged for certain, such as checkpoint.ErrCorrupt. Then what should be created
+	// under a number that cannot be looked up gets another one. Without it the upload
+	// stops there.
+	Damaged func(error) bool
 	// Fatal marks further errors that trying again cannot solve, such as
 	// nsdb.ErrDamaged.
 	Fatal  func(error) bool
@@ -195,6 +214,9 @@ func (c *Config) setDefaults() error {
 	}
 	if c.Builders <= 0 {
 		c.Builders = 4
+	}
+	if c.OnNumber == nil {
+		c.OnNumber = func(uint64, uint64) {}
 	}
 	if c.OnEvent == nil {
 		c.OnEvent = func(Event) {}
