@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
@@ -26,10 +25,6 @@ const (
 // it is off it does not even look. Its zero value is off.
 type cleaner struct {
 	switching sync.Mutex // held while on and the file for it change
-
-	// short: the last sweep was one with the short wait. When it expects something to go
-	// is not when the daily ones do it.
-	short atomic.Bool
 
 	mu    sync.Mutex
 	on    bool
@@ -146,9 +141,6 @@ func (d *daemon) collect(ctx context.Context, o collector.Order) (freed int64, e
 	err = d.clean.run(ctx, func(ctx context.Context) error {
 		rep, err := d.drive.Collect(ctx, o)
 		freed = rep.Freed
-		if rep.Plan != nil {
-			d.clean.short.Store(o.AtOnce)
-		}
 		return err
 	})
 	switch lease := (*collector.LeaseError)(nil); {
@@ -178,7 +170,7 @@ func (d *daemon) cleanup() (*control.Cleanup, []messages.Message) {
 		On: on, Running: running, Known: true, Last: s.Last.Time, Error: s.Err,
 		Waiting: s.Last.Waiting, AtOnce: s.Last.AtOnce, Next: s.Last.Next, NextBytes: s.Last.NextBytes, Freed: s.Freed,
 	}
-	if d.clean.short.Load() {
+	if s.Last.Wait < 7*24*time.Hour { // the daily sweeps wait longer than the one of --now
 		c.Next, c.NextBytes = time.Time{}, 0
 	}
 	if !s.Lease.Mine && s.Lease.Until.After(time.Now()) {

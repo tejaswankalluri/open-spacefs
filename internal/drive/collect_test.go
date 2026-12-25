@@ -119,3 +119,36 @@ func TestCollect(t *testing.T) {
 		t.Error("a status after Close")
 	}
 }
+
+// Without the memory of the collector nothing is cleaned up, and that is all.
+func TestCollectorCannotOpen(t *testing.T) {
+	t.Parallel()
+	b := newStore()
+	cfg := testConfig(b, t.TempDir())
+	file := filepath.Join(cfg.Dir, localstate.CollectorFile)
+	ok(t, os.MkdirAll(filepath.Join(file, "x"), 0o700)) // reading it fails, for root too
+	m := boot(t, cfg)
+	ok(t, m.put("a", strings.Repeat("a", 100_000)))
+	m.flush()
+	eq(t, "saved", len(m.mustGet("a")), 100_000)
+	if wait, err := m.Checkpoint(bg, 0); err != nil || wait > 0 {
+		t.Errorf("checkpoint: %v, %v", wait, err)
+	}
+	if _, due, err := m.CollectorStatus(); err == nil || errors.Is(err, ErrNoCollector) || due {
+		t.Errorf("status: due %v, %v", due, err)
+	}
+	if rep, err := m.Collect(bg, collector.Order{Act: true}); err == nil || rep == nil {
+		t.Errorf("collect: %v, %v", rep, err)
+	}
+	ok(t, m.Close(bg))
+	if _, err := os.Stat(filepath.Join(file, "x")); err != nil {
+		t.Error("it was replaced: ", err)
+	}
+
+	ok(t, os.RemoveAll(file)) // the next mount finds it in order
+	m = boot(t, cfg)
+	if _, _, err := m.CollectorStatus(); err != nil {
+		t.Error(err)
+	}
+	eq(t, "after that", len(m.mustGet("a")), 100_000)
+}

@@ -17,11 +17,18 @@ import (
 
 // The part of cleanup that changes something. The daemon does it, as only that deletes.
 
+// notFreed is what no step of the collector frees so far. README.md says the same.
+const notFreed = `Small files, and files that were uploaded together with others that you keep, stay
+for now: this version cannot free their space yet.
+`
+
 const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the drive is mounted.
 
-What you delete, and earlier versions of what you change, now leaves the bucket after about 3 weeks,
-if the drive is mounted here on most days, and later otherwise. If the drive takes more than 8 GB, the
-oldest goes earlier, after about 12 days.
+Large files that you delete, and earlier versions of large files that you change, now leave the bucket
+after about 16 days. ` + notFreed + `
+If the drive takes more than 8 GB, the oldest goes earlier, after about 9 days.
+It takes longer if the drive is not mounted here every day: about 19 days with every other day, and
+about 5 weeks with one day a week.
 There is no command to get such files back, also not before that.
 
 If a computer was offline for longer than that and has changed a part of a large file, and somebody
@@ -46,6 +53,14 @@ func (c *CleanupCmd) change(ctx *Context) error {
 	switch {
 	case c.Now:
 		req.Call = control.CallCleanupNow
+		// It deletes at once, so it must be the drive that cleanup without --now shows.
+		cfg, err := loadEffective(ctx)
+		if err != nil {
+			return err
+		}
+		if e.Folder != address(cfg, e.Space).ID() {
+			return exitf(ExitRuntime, "%s is mounted from another bucket than the one that is set now. Unmount it and mount it again. Nothing was deleted", c.Drive)
+		}
 		if err := c.sure(ctx, e); err != nil {
 			return err
 		}
@@ -115,7 +130,7 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 	case c.Now && now.FreedNow > 0:
 		ctx.println("Freed: %s", bytesText(now.FreedNow))
 	case c.Now:
-		ctx.println("Nothing was freed. What was deleted in the last week may not be able to go yet.\nTo see what is left over: ospacefs cleanup %s", c.Drive)
+		ctx.println("Nothing was freed. What was deleted in the last 4 days may not be able to go yet,\nand it takes longer if the drive is not mounted every day.\nTo see what is left over: ospacefs cleanup %s", c.Drive)
 	case c.Take:
 		ctx.println("This computer cleans up %s from now on. What is left over may have to wait again.", c.Drive)
 	case c.Seen != "":
@@ -127,9 +142,9 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 }
 
 const cleanupNow = `This deletes what has been left over in the bucket for some days, and does not wait for the rest of the
-3 weeks. It cannot be undone. What was deleted in the last week may not go yet: the drive has to be looked at
-on different days first, and then come another 48 hours.
-
+16 days. It cannot be undone. What was deleted in the last 4 days may not go yet: two looks at the drive
+come first, on different days, and then 48 hours. It takes longer if the drive is not mounted every day.
+` + notFreed + `
 If a computer was offline for longer than 48 hours and has changed a part of a large file, and
 somebody has replaced this file meanwhile, it may not be able to upload this change.
 
@@ -216,7 +231,7 @@ func cleanupText(c *control.Cleanup) string {
 		text += ", has not looked yet"
 	}
 	if !c.Last.IsZero() {
-		text += fmt.Sprintf(". On %s, %s were left over", c.Last.Local().Format("2 Jan 15:04"), bytesText(c.Waiting))
+		text += fmt.Sprintf(". On %s, %s could be deleted later", c.Last.Local().Format("2 Jan 15:04"), bytesText(c.Waiting))
 		if c.NextBytes > 0 {
 			text += fmt.Sprintf("; %s of it go from about %s on", bytesText(c.NextBytes), c.Next.Local().Format(day))
 		}

@@ -25,9 +25,9 @@ import (
 type CleanupCmd struct {
 	Drive string `arg:"" help:"Drive name"`
 
-	On         bool   `name:"on" xor:"do" help:"From now on, delete what is left over after about 3 weeks, while the drive is mounted here"`
+	On         bool   `name:"on" xor:"do" help:"From now on, free the space of large files about 16 days after you delete them, while the drive is mounted here"`
 	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each drive begins"`
-	Now        bool   `name:"now" xor:"do" help:"Once, delete now what has been left over for about a week or longer. The cleanup must be on"`
+	Now        bool   `name:"now" xor:"do" help:"Once, delete now what has been left over for about 4 days or longer. The cleanup must be on"`
 	Yes        bool   `name:"yes" short:"y" help:"With --now: do not ask"`
 	Take       bool   `name:"take" xor:"do" help:"Do it on this computer from now on, and not on another one"`
 	Seen       string `name:"seen" xor:"do" placeholder:"ID" help:"Do not show this message of the cleanup in status any more, and none before it"`
@@ -284,7 +284,7 @@ func (r *room) print(ctx *Context) {
 		used, half = used+half, 0
 	}
 	if r.Total == 0 {
-		ctx.println("%s is empty and takes no space in the bucket.", r.Drive)
+		ctx.println("%s is empty and takes no space in the bucket. What is not uploaded yet is not counted.", r.Drive)
 		return
 	}
 	ctx.println("%s takes %s in the bucket:\n", r.Drive, bytesText(r.Total))

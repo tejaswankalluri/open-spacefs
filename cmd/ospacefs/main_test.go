@@ -507,7 +507,7 @@ func TestCleanup(t *testing.T) {
 	c.run(0, []string{"mount", "photos", "--at", c.mnt})
 	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on, ")
 	c.run(0, []string{"cleanup", "photos", "--take"}, "This computer cleans up photos")
-	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on. On ", " were left over", "Storage: ")
+	c.run(0, []string{"status", "photos"}, "Cleanup of the bucket: on. On ", " could be deleted later", "Storage: ")
 	c.run(1, []string{"cleanup", "photos", "--clear-alarm", "x"}, "There is no such alarm")
 	c.run(0, []string{"cleanup", "photos", "--seen", "1"})
 	c.run(2, []string{"cleanup", "photos", "--now"}, "nobody can be asked here")

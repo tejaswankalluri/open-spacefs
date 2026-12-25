@@ -12,7 +12,8 @@ import (
 const generationFile = "generation"
 
 // Generation names the database. It stays the same until the database is moved aside and
-// started from empty. If it cannot be read, the database gets a new one: whoever asks must
+// started from empty. Replace keeps it, although that fills the database anew, and so does a
+// copy of the folder. If it cannot be read, the database gets a new one: whoever asks must
 // not take a new database for the one it knew.
 func (d *DB) Generation() (string, error) {
 	path := filepath.Join(d.live(), generationFile)
