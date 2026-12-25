@@ -17,7 +17,7 @@ import (
 
 var (
 	rounds = flag.Int("rounds", size(2, 1), "random histories for TestConformance")
-	seedOf = flag.Uint64("seed", 0, "to repeat a run of TestHostile, or the choices of TestPartialWriter")
+	seedOf = flag.Uint64("seed", 0, "to repeat a run of TestHostile, or the choices of TestPartialWriter or TestLostWAL")
 	steps  = flag.Int("steps", size(60, 40), "steps in each of them")
 )
 

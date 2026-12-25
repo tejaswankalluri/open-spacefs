@@ -122,13 +122,39 @@ func TestLongView(t *testing.T) {
 // TestLostWAL damages, cuts or removes the WAL, also in the middle of a
 // checkpoint. Open must notice if the database needs what is lost. It tries a sample
 // of all moments, or with -full most.
+//
+// Not every history has a moment where a database goes back to an earlier segment
+// and is still whole. So it takes more of them until that was seen as well.
 func TestLostWAL(t *testing.T) {
 	t.Parallel()
+	const most = 10
+	seed := newSeed()
+	given, whole, kept := 0, 0, map[int]bool{}
+	for n := 1; ; n++ {
+		t.Logf("history %d has seed %d", n, seed)
+		g, w := loseWAL(t, seed, kept)
+		given, whole = given+g, whole+w
+		if given > 0 && whole > 0 && len(kept) >= 2 {
+			break
+		}
+		if n == most {
+			t.Fatalf("%d histories: %d given up, %d without damage, went back by %v", n, given, whole, kept)
+		}
+		seed++
+	}
+	t.Logf("%d given up; went back by %v", given, kept)
+}
+
+// loseWAL is TestLostWAL for one history. It adds to kept by how many segments the
+// databases went back that were not given up. The seed decides all but the ids of
+// the inodes, packs and streams.
+func loseWAL(t *testing.T, seed uint64, kept map[int]bool) (given, whole int) {
+	r := rand.New(rand.NewPCG(seed, 9))
 	steps := size(30, 20)
 	if *full {
 		steps = 60
 	}
-	h := newSaved(t, steps)
+	h := newSavedOf(t, seed, steps)
 	dir := t.TempDir()
 	d := openDB(t, dir)
 	setWAL(d, 25, 200)
@@ -140,21 +166,20 @@ func TestLostWAL(t *testing.T) {
 		}
 		return b
 	}
-	given, kept, whole := 0, map[int]bool{}, 0
 	before := read(dbFile)
 	for i, s := range h.segs {
 		check(t, d.Apply(ctx, s))
 		main, wal, mark := read(dbFile), read(dbFile+"-wal"), read(markFile)
 		copied := !slices.Equal(before, main)
-		if skip := rand.IntN(3); !copied && i%10 != 0 || skip == 0 || skip == 1 && !*full && whole > 1 {
+		if skip := r.IntN(3); !copied && i%10 != 0 || skip == 0 || skip == 1 && !*full && whole > 1 {
 			before = main
 			continue
 		}
 		for _, damage := range []string{"none", "missing", "empty", "cut", "flip", "flip in the header", "zeros"} {
 			db, w := slices.Clone(main), slices.Clone(wal)
-			if copied && rand.IntN(2) == 0 { // only some of the pages have arrived
+			if copied && r.IntN(2) == 0 { // only some of the pages have arrived
 				for at := 0; at < len(before); at += pageSize {
-					if rand.IntN(2) == 0 {
+					if r.IntN(2) == 0 {
 						copy(db[at:at+pageSize], before[at:])
 					}
 				}
@@ -163,13 +188,13 @@ func TestLostWAL(t *testing.T) {
 			case "empty":
 				w = nil
 			case "cut":
-				w = w[:rand.IntN(len(w))]
+				w = w[:r.IntN(len(w))]
 			case "flip":
-				w[rand.IntN(len(w))] ^= 1 << rand.IntN(8)
+				w[r.IntN(len(w))] ^= 1 << r.IntN(8)
 			case "flip in the header":
-				w[rand.IntN(walHeaderSize)] ^= 1 << rand.IntN(8)
+				w[r.IntN(walHeaderSize)] ^= 1 << r.IntN(8)
 			case "zeros":
-				at := rand.IntN(len(w)/512) * 512
+				at := r.IntN(len(w)/512) * 512
 				clear(w[at:min(len(w), at+4096)])
 			}
 			hurt := putDB(t, db)
@@ -198,11 +223,8 @@ func TestLostWAL(t *testing.T) {
 		}
 		before = main
 	}
-	if given == 0 || whole == 0 || *full && len(kept) < 2 {
-		t.Errorf("%d given up, went back by %v", given, kept)
-	}
-	t.Logf("%d given up; went back by %v", given, kept)
 	h.finish(t, d)
+	return given, whole
 }
 
 // TestMark follows the mark through the life of a database.
