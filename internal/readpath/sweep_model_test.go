@@ -329,3 +329,60 @@ func TestEndsOfPhotos(t *testing.T) {
 		t.Errorf("downloaded %d MB, want at most 80", got.BytesDown/mib)
 	}
 }
+
+// TestBufferInUse checks that a buffer is not used again while a reader copies from it.
+func TestBufferInUse(t *testing.T) {
+	for _, reading := range []int{0, 1} {
+		var allowed, given atomic.Int64
+		allowed.Store(10)
+		s := newSetup(t, slowSweeps(&allowed), func(o *Options) { o.reuse = func([]byte) { given.Add(1) } })
+		fs := putFiles(t, s.mem, 10, 10*kib, 10)
+		s.read(fs, 0)
+		done := make(chan struct{})
+		go func() { defer close(done); s.read(fs, 1) }()
+		eventually(t, "the sweep", func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			for _, w := range s.sweeps.running {
+				w.readers = reading // one that has just found the sweep, in swept
+				return true
+			}
+			return false
+		})
+		allowed.Store(1 << 40)
+		<-done
+		s.settle()
+		if int(given.Load()) != 1-reading {
+			t.Errorf("%d readers, and the buffer was given back %d times", reading, given.Load())
+		}
+	}
+}
+
+// TestFailedSweepLetsGo checks that nothing is left of the chunks that waited for a
+// sweep which failed.
+func TestFailedSweepLetsGo(t *testing.T) {
+	var allowed atomic.Int64
+	allowed.Store(10)
+	s := newSetup(t, slowSweeps(&allowed), func(o *Options) { o.stallTimeout = 100 * time.Millisecond })
+	fs := putFiles(t, s.mem, 10, 10*kib, 10)
+	s.read(fs, 0)
+	cs := must[[]*chunk](t)(s.acquire(fs.refs[1:3], true, false, nil, nil))
+	var waited *fetch
+	eventually(t, "chunks that wait", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, w := range s.sweeps.running {
+			if len(w.waiting) == 2 {
+				waited = cs[0].f
+			}
+		}
+		return waited != nil
+	})
+	s.wantChunk(cs[0], fs.data[1])
+	s.wantChunk(cs[1], fs.data[2])
+	if waited.ctx.Err() == nil {
+		t.Error("the fetch that waited for the sweep has not ended")
+	}
+	s.releaseAll(cs)
+	s.wantEmpty()
+}

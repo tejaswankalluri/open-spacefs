@@ -178,6 +178,34 @@ func TestAheadGoesFirst(t *testing.T) {
 	}
 }
 
+// TestLittleAheadGoesFirst is the same for less than the share of unread chunks.
+func TestLittleAheadGoesFirst(t *testing.T) {
+	c := mustOpen(t, Options{Dir: t.TempDir(), DiskBytes: 128 << 20, RAMBytes: -1})
+	defer c.Close()
+	d := c.disk
+	for i := uint64(0); int64(i)<<20 < 3*d.segSize; i++ {
+		if err := c.PutBatch([]Chunk{chunkOf(i, 1<<20)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := uint64(100); len(d.sealed[kindAhead]) == 0; i++ {
+		if err := c.PutAhead([]Chunk{chunkOf(i, 1<<20)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d.held(kindAhead) >= unreadLimit(d.limit) {
+		t.Fatal("too much")
+	}
+	ahead := d.sealed[kindAhead][0]
+	if d.overShare(kindAhead) == kindAhead {
+		t.Error("unread chunks push out their own kind below their share")
+	}
+	d.evictOne(keepAll)
+	if !ahead.dead {
+		t.Error("a normal chunk went before one that nobody has asked for")
+	}
+}
+
 // TestManyStarts puts a little of each kind into the cache in each run.
 func TestManyStarts(t *testing.T) {
 	o := Options{Dir: t.TempDir(), DiskBytes: 256 << 20, RAMBytes: -1}
