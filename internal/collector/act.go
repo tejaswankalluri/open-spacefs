@@ -86,9 +86,8 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rep *Report) error {
 	if err := c.states(ctx, p, plan, steps, rep); err != nil {
 		return errors.Join(derr, err)
 	}
-	if want || rep.GivenUp > 0 {
-		c.checkpoint(ctx)
-	}
+	made := (want || rep.GivenUp > 0) && c.checkpoint(ctx)
+	rep.more = made || rep.Retired > 0
 	return errors.Join(derr, ctx.Err())
 }
 
@@ -221,8 +220,10 @@ func (c *Collector) commit(ctx context.Context, p *permit, ops []metalog.Op) (in
 }
 
 // checkpoint asks for one. What waits for it can also wait for the next one.
-func (c *Collector) checkpoint(ctx context.Context) {
-	if err := c.o.Checkpoint(ctx); err != nil && ctx.Err() == nil {
+func (c *Collector) checkpoint(ctx context.Context) bool {
+	err := c.o.Checkpoint(ctx)
+	if err != nil && ctx.Err() == nil {
 		c.o.Logger.Warn("collector: no checkpoint", "err", err)
 	}
+	return err == nil
 }

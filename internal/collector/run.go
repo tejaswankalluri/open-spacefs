@@ -16,6 +16,10 @@ import (
 const (
 	// sweepEvery is longer than apart, so that each daily sweep counts.
 	sweepEvery = 24 * time.Hour
+	// moreAfter is when to sweep again if a run has got something done with which only
+	// the next sweep can go on, such as a checkpoint. There is one such sweep after a
+	// normal one, as each may download a lot. Without it a pack takes two days longer.
+	moreAfter = time.Hour
 	// askEvery is how often to look whether the lease or the alarm is gone.
 	askEvery = 6 * time.Hour
 	// rounds is how often AtOnce sweeps: what one round gives up, the next one deletes.
@@ -81,6 +85,8 @@ type Report struct {
 	GivenUp int   // packs whose wait is over
 	Deleted int   // objects
 	Freed   int64 // their bytes
+
+	more bool // the next sweep can go on with something at once
 }
 
 // NewsKind says what a News is about.
@@ -200,7 +206,8 @@ func (c *Collector) Acknowledge(until time.Time) error {
 	})
 }
 
-// Due reports whether it is time for a Run. That is about once a day.
+// Due reports whether it is time for a Run. That is about once a day, and once more an
+// hour later if there is something to go on with.
 func (c *Collector) Due() bool {
 	next, now := time.UnixMilli(c.known().Next), c.o.Clock()
 	return !now.Before(next) || next.Sub(now) > 2*sweepEvery // the clock was set back
@@ -246,6 +253,10 @@ func (c *Collector) Run(ctx context.Context, o Order) (*Report, error) {
 func (c *Collector) finish(ctx context.Context, rep *Report, err error) error {
 	note := func(f *file) {
 		wait := sweepEvery
+		extra := err == nil && rep.more && !f.Extra
+		if f.Extra = extra; extra {
+			wait = moreAfter
+		}
 		switch f.Err = ""; {
 		case err == nil:
 			f.Fails = 0
