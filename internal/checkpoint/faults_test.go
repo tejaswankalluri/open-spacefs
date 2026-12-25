@@ -308,16 +308,19 @@ func TestRootChangesMeanwhile(t *testing.T) {
 			return nil
 		}
 		n++
-		pass(t, w.b, metalog.TruncateGrace+time.Minute)
+		pass(t, w.b, maxWriteTime/4)
 		root := loadRoot(t, w.b)
 		_, err := metalog.UpdateRoot(ctx, w.b, testSpace, root, func(r *metalog.Root) error {
-			r.LogFloor, r.LogFloorAt = uint64(1+n), root.At.UnixMilli()
+			if n == 1 {
+				r.LogFloor, r.LogFloorAt = 2, root.At.UnixMilli()
+			}
+			r.GC = &metalog.Lease{Owner: metalog.NewID(), Epoch: uint64(n), Expires: root.At.Add(time.Hour).UnixMilli()}
 			return nil
 		})
 		return err
 	}})
 	check(t, err)
-	if root.LogFloor != 4 || root.Checkpoint == nil {
+	if root.LogFloor != 2 || root.GC == nil || root.GC.Epoch != 3 || root.Checkpoint == nil {
 		t.Errorf("ROOT is %+v", root)
 	}
 }
@@ -330,6 +333,68 @@ func TestStopsWhenTooSlow(t *testing.T) {
 	wr := &writer{c: newClient(w.b, testSpace, 0), start: time.Now().Add(-maxWriteTime - time.Second), stats: &Stats{}}
 	if _, err := wr.run(ctx); err == nil || rootBytes(t, w.b) != old {
 		t.Errorf("published after too long: %v", err)
+	}
+}
+
+// TestPausedWriter: a virtual machine is paused just before the swap, and its clocks
+// with it. Meanwhile the collector deletes the new packs, by the rules in the package
+// doc. The writer must not publish them.
+func TestPausedWriter(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		pause time.Duration // of the machine, by the server's clock
+		blind bool          // the server does not say its time
+	}{
+		{"days", 72 * time.Hour, false},
+		{"just too long", maxWriteTime + 2*time.Second, false},
+		{"the server's clock is set back", -time.Hour, false},
+		{"no server time", 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := memWorld(t, 6)
+			var b store.Backend = w.b
+			if tt.blind {
+				b = &noTime{w.b}
+			}
+			packs := func() []store.ObjectInfo {
+				return must[[]store.ObjectInfo](t)(w.b.ListAfter(ctx, pack.KeyPrefix(testSpace), "", 1000))
+			}
+			before, old := packs(), loadRoot(t, w.b)
+			paused := false
+			_, _, err := Write(ctx, Store{b, testSpace}, WriteOptions{step: func(s string) error {
+				if s != "publish" || paused {
+					return nil
+				}
+				paused = true
+				pass(t, w.b, tt.pause)
+				_, err := metalog.UpdateRoot(ctx, w.b, testSpace, loadRoot(t, w.b), func(r *metalog.Root) error {
+					r.GC = &metalog.Lease{Owner: metalog.NewID(), Epoch: 1, Expires: 1}
+					return nil
+				})
+				check(t, err)
+				n := 0
+				for _, o := range packs() {
+					if !slices.ContainsFunc(before, func(x store.ObjectInfo) bool { return x.Key == o.Key }) {
+						check(t, w.b.Delete(ctx, o.Key))
+						n++
+					}
+				}
+				if n == 0 {
+					t.Error("no pack was written")
+				}
+				return nil
+			}})
+			if !errors.Is(err, errTooSlow) || !paused {
+				t.Errorf("Write: %v", err)
+			}
+			if now := loadRoot(t, w.b); !sameCheckpoint(now, old) {
+				t.Errorf("published %+v", now.Checkpoint)
+			}
+			// It can simply be called again.
+			_, _, err = Write(ctx, Store{w.b, testSpace}, WriteOptions{})
+			check(t, err)
+			checkCheckpoint(t, w)
+		})
 	}
 }
 
