@@ -129,6 +129,68 @@ func TestPageSums(t *testing.T) {
 	check(t, c.close())
 }
 
+// afterRead is called by slowRead with each whole page 1 that SQLite read.
+var (
+	afterRead func()
+	fastRead  uintptr
+)
+
+func slowRead(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
+	rc := goFunc[ioFunc](fastRead)(tls, file, buf, n, off)
+	if off == 0 && n == pageSize {
+		afterRead()
+	}
+	return rc
+}
+
+// TestEmptyWAL: after a clean Open the WAL is empty until the first commit. A new
+// connection must take part in it all the same. Or else a checkpoint can replace the
+// first page while that is read, and a healthy database looks damaged.
+func TestEmptyWAL(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+	check(t, d.Close())
+	d = openDB(t, d.dir)
+	if walSize(t, d) != 0 {
+		t.Fatal("the WAL is not empty")
+	}
+	setWAL(d, 1, 1)
+	d.stop() // it reads as well
+	<-d.watched
+
+	// Hold up the reads of this database between SQLite's own functions and ours.
+	system := libc.Xcalloc(nil, 1, libc.Tsize_t(unsafe.Sizeof(sqlite3.Tsqlite3_io_methods{})))
+	sums.mu.Lock()
+	for key, p := range sums.tables {
+		if key.list == sums.numbers[d.path()] {
+			m := at[ioMethods](p)
+			*at[sqlite3.Tsqlite3_io_methods](system) = *at[sqlite3.Tsqlite3_io_methods](m.system)
+			fastRead, m.system = at[sqlite3.Tsqlite3_io_methods](system).FxRead, system
+		}
+	}
+	sums.mu.Unlock()
+	at[sqlite3.Tsqlite3_io_methods](system).FxRead = cFunc(slowRead)
+	held := 0
+	afterRead = func() {
+		if held++; held == 1 {
+			before := must[[]byte](t)(os.ReadFile(d.path()))[:pageSize]
+			check(t, d.Apply(ctx, m.segmentOf(50, 50)))
+			if !bytes.Equal(before, must[[]byte](t)(os.ReadFile(d.path()))[:pageSize]) {
+				t.Error("a checkpoint replaced a page that is being read")
+			}
+		}
+	}
+	c := must[*conn](t)(openConn(d.path(), readerPragmas...))
+	_, err := (&view{conn: c}).Position()
+	check(t, err)
+	check(t, c.close())
+	if held == 0 {
+		t.Error("nobody read the first page")
+	}
+	check(t, d.Check(ctx))
+	check(t, d.Close())
+}
+
 // TestFailedWrite: if a page could not be written, nobody knows what the file has there.
 // The list must not go on to expect what was there before.
 func TestFailedWrite(t *testing.T) {

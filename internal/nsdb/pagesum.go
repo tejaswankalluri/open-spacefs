@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -63,6 +64,7 @@ type tableKey struct {
 type (
 	openFunc   = func(tls *libc.TLS, vfs, name, file uintptr, flags int32, out uintptr) int32
 	ioFunc     = func(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32
+	accessFunc = func(tls *libc.TLS, vfs, name uintptr, flags int32, out uintptr) int32
 	fileFunc   = func(tls *libc.TLS, file uintptr) int32
 	sqliteFile = sqlite3.Tsqlite3_file
 )
@@ -94,7 +96,7 @@ func registerSums() error {
 		}
 		vfs := at[sqlite3.Tsqlite3_vfs](p)
 		*vfs = *at[sqlite3.Tsqlite3_vfs](sums.system)
-		vfs.FpNext, vfs.FzName, vfs.FxOpen = 0, name, cFunc(sumOpen)
+		vfs.FpNext, vfs.FzName, vfs.FxOpen, vfs.FxAccess = 0, name, cFunc(sumOpen), cFunc(sumAccess)
 		if rc := sqlite3.Xsqlite3_vfs_register(tls, p, 0); rc != sqlite3.SQLITE_OK {
 			sums.err = errors.New("nsdb: SQLite does not take the file system")
 		}
@@ -139,6 +141,17 @@ func sumOpen(tls *libc.TLS, _, name, file uintptr, flags int32, out uintptr) int
 	}
 	f.FpMethods = sums.tables[key]
 	return rc
+}
+
+// sumAccess says that an empty WAL exists, where SQLite says no. Then a new connection
+// would read the first page as without a WAL, before it finds out, and no lock would
+// keep a checkpoint from writing that page meanwhile. What was read could be of both
+// versions, or not fit the list of pages, though nothing is damaged.
+func sumAccess(tls *libc.TLS, _, name uintptr, flags int32, out uintptr) int32 {
+	if flags == sqlite3.SQLITE_ACCESS_EXISTS && strings.HasSuffix(libc.GoString(name), "-wal") {
+		flags = sqlite3.SQLITE_ACCESS_READWRITE // does not look at the size
+	}
+	return goFunc[accessFunc](at[sqlite3.Tsqlite3_vfs](sums.system).FxAccess)(tls, sums.system, name, flags, out)
 }
 
 // followPages lets connections that are opened to path from now on use a list.
@@ -190,6 +203,10 @@ func sealPage(b []byte, off int64) {
 // sumOf returns the checksum in a page.
 func sumOf(b []byte) uint32 { return binary.LittleEndian.Uint32(b[pageSize-reserved:]) }
 
+// pageWrite writes the page first and then its checksum into the list. In between they
+// do not fit, but nobody reads the page: SQLite writes to the file only in checkpoints,
+// and whoever has a snapshot finds this page in the WAL or keeps the checkpoint away.
+// See sumAccess for those without one.
 func pageWrite(tls *libc.TLS, file, buf uintptr, n int32, off int64) int32 {
 	if n != pageSize || off%pageSize != 0 {
 		return sqlite3.SQLITE_IOERR_WRITE

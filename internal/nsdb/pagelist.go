@@ -27,22 +27,24 @@ type pageList struct {
 func (l *pageList) put(page int64, sum uint32) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.set(page, sum)
+}
+
+func (l *pageList) set(page int64, sum uint32) {
 	if n := int(page) + 1 - len(l.sums); n > 0 {
 		l.sums = append(l.sums, make([]uint32, n)...)
 	}
 	l.sums[page] = sum
 }
 
-// fits compares a page that was read, and notes it if it was not known. SQLite never
-// reads a page of the file while a checkpoint may write it.
+// fits compares a page that was read, and notes it if it was not known.
 func (l *pageList) fits(page int64, sum uint32) bool {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if page < int64(len(l.sums)) && l.sums[page] != 0 {
-		defer l.mu.Unlock()
 		return l.sums[page] == sum
 	}
-	l.mu.Unlock()
-	l.put(page, sum)
+	l.set(page, sum)
 	return true
 }
 
