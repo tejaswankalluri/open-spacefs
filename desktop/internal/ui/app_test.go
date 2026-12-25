@@ -69,6 +69,9 @@ func TestNothingWaitsForASpace(t *testing.T) {
 	if s.space("a").Busy == "" || s.space("a").CanMount || time.Since(start) > 3*time.Second {
 		t.Errorf("after %v: %+v", time.Since(start), s.space("a"))
 	}
+	if err := a.start("a", "x", nil); codeOf(err) != "busy" { // between two looks at the state
+		t.Error(err)
+	}
 	if err := a.Mount("a"); err != nil || len(f.calls("mount", "--", "a")) > 1 {
 		t.Errorf("mounted twice: %v", err)
 	}
