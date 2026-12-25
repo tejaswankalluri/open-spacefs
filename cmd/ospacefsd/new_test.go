@@ -178,7 +178,7 @@ func eventually(t *testing.T, what string, limit time.Duration, ok func() bool) 
 	}
 }
 
-func TestNewDrive(t *testing.T) {
+func TestV3Drive(t *testing.T) {
 	b := s3test.New(t, "")
 	c := newComputer(t, b)
 	c.run(0, []string{"create", testSpace}, "is ready", "Keep a copy of your files elsewhere")

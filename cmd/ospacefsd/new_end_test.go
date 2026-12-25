@@ -1,0 +1,307 @@
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/control"
+	"github.com/tejaswankalluri/open-spacefs/internal/fence"
+	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
+	"github.com/tejaswankalluri/open-spacefs/internal/store/s3test"
+)
+
+// These tests are about the ways in which a daemon ends or cannot start.
+
+// newMounted returns a computer with a new drive that is mounted.
+func newMounted(t *testing.T) (*s3test.Server, *computer) {
+	t.Helper()
+	b := s3test.New(t, "")
+	c := newComputer(t, b)
+	c.run(0, []string{"create", testSpace})
+	c.mount()
+	return b, c
+}
+
+func (c *computer) wantEnd(limit time.Duration) {
+	c.t.Helper()
+	e := c.entry()
+	if e == nil {
+		c.t.Fatal("no entry")
+	}
+	eventually(c.t, "the end of the daemon", limit, func() bool { return !e.Running() })
+}
+
+// lastPending is what the daemon has noted at its end.
+func (c *computer) lastPending() string {
+	c.t.Helper()
+	data, err := os.ReadFile(filepath.Join(c.folder(), "last-status.json"))
+	must(c.t, err)
+	var st control.Status
+	must(c.t, json.Unmarshal(data, &st))
+	return st.Pending.String()
+}
+
+func TestV3UnmountOffline(t *testing.T) {
+	b, c := newMounted(t)
+	must(t, write(c.path("a"), []byte("before"), false))
+	c.run(0, []string{"sync", testSpace})
+	b.SetDown(true)
+	must(t, write(c.path("a"), []byte("after"), false))
+	must(t, write(c.path("b"), []byte("new"), false))
+	c.run(1, []string{"sync", testSpace, "--wait", "1s"}, "cannot be reached", "not uploaded yet")
+	c.run(0, []string{"unmount", testSpace, "--wait", "1s"}, "not uploaded yet", "Mount the drive again")
+	if !c.has("unsent") || c.lastPending() == "0" {
+		t.Errorf("the mark is gone, or %s changes are left", c.lastPending())
+	}
+	c.run(0, []string{"status"}, "not mounted", "are saved on this computer")
+	c.run(1, []string{"forget", testSpace}, "nothing was removed")
+
+	c.mount() // without a network
+	c.want("a", []byte("after"))
+	c.want("b", []byte("new"))
+	if st := c.status(); st.Online || !st.Looked.IsZero() || st.Pending.None() {
+		t.Errorf("status without a network: %+v", st)
+	}
+	b.SetDown(false)
+	c.run(0, []string{"sync", testSpace, "--wait", "1m"}, "Everything is uploaded.")
+	c.unmount()
+	if c.has("unsent") || c.lastPending() != "0" {
+		t.Error("the mark is there, or changes are left")
+	}
+	c.run(0, []string{"forget", testSpace}, "still in the bucket")
+	other := newComputer(t, b)
+	other.mount()
+	other.want("a", []byte("after"))
+	other.want("b", []byte("new"))
+}
+
+func TestV3FirstMountOffline(t *testing.T) {
+	b := s3test.New(t, "")
+	c := newComputer(t, b)
+	c.run(0, []string{"create", testSpace})
+	b.SetDown(true)
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "needs the internet")
+	c.run(0, []string{"status"}, "no mounts")
+	b.SetDown(false)
+	c.mount()
+}
+
+func TestV3UnmountInUse(t *testing.T) {
+	_, c := newMounted(t)
+	must(t, os.Mkdir(c.path("d"), 0o755))
+	sleep := exec.Command("sleep", "60")
+	sleep.Dir = c.path("d")
+	must(t, sleep.Start())
+	defer func() { _ = sleep.Process.Kill(); _ = sleep.Wait() }()
+	c.run(1, []string{"unmount", testSpace}, "still in use", fmt.Sprintf("sleep (%d)", sleep.Process.Pid))
+	must(t, write(c.path("d/a"), []byte("goes on"), false))
+	must(t, sleep.Process.Kill())
+	_ = sleep.Wait()
+	c.unmount()
+}
+
+func TestV3Signals(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprint("busy ", busy), func(t *testing.T) {
+			_, c := newMounted(t)
+			must(t, write(c.path("a"), noise(3<<20), false))
+			var f *os.File
+			if busy {
+				f = open(t, c.path("a"), os.O_RDWR)
+				_, err := f.WriteAt([]byte("changed"), 5)
+				must(t, err)
+			}
+			must(t, syscall.Kill(c.entry().PID, syscall.SIGTERM))
+			c.wantEnd(15 * time.Second)
+			if c.has("unsent") {
+				t.Error("not everything is uploaded")
+			}
+			c.run(0, []string{"status"}, "has ended")
+			if busy {
+				if _, err := f.WriteAt([]byte("x"), 0); err == nil {
+					t.Error("a write after the end was taken")
+				}
+				f.Close()
+			}
+			c.mount()
+			want := noise(3 << 20)
+			if busy {
+				copy(want[5:], "changed")
+			}
+			c.want("a", want)
+			c.unmount()
+		})
+	}
+	t.Run("twice", func(t *testing.T) { // the second one means: now
+		b, c := newMounted(t)
+		b.SetDown(true)
+		must(t, write(c.path("a"), []byte("a"), false))
+		pid := c.entry().PID
+		must(t, syscall.Kill(pid, syscall.SIGTERM))
+		time.Sleep(time.Second)
+		must(t, syscall.Kill(pid, syscall.SIGTERM))
+		c.wantEnd(5 * time.Second)
+		if !c.has("unsent") || c.lastPending() == "0" {
+			t.Error("it forgets what is not uploaded")
+		}
+		b.SetDown(false)
+		c.mount()
+		c.want("a", []byte("a"))
+	})
+}
+
+func TestV3UnmountedByOthers(t *testing.T) {
+	_, c := newMounted(t)
+	must(t, write(c.path("a"), []byte("a"), false))
+	if out, err := exec.Command("fusermount3", "-u", c.mnt).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	c.wantEnd(15 * time.Second)
+	if c.has("unsent") {
+		t.Error("not everything is uploaded")
+	}
+	c.run(0, []string{"unmount", testSpace}, "unmounted", "There may be changes")
+}
+
+// After SIGKILL the dead mount goes away, and what was saved is there.
+func TestV3Killed(t *testing.T) {
+	b, c := newMounted(t)
+	b.SetDown(true)
+	must(t, write(c.path("a"), []byte("a"), true))
+	must(t, syscall.Kill(c.entry().PID, syscall.SIGKILL))
+	c.wantEnd(5 * time.Second)
+	b.SetDown(false)
+	c.run(0, []string{"status"}, "has ended", "There may be changes")
+	c.mount()
+	c.want("a", []byte("a"))
+	c.unmount()
+}
+
+// The daemon can be reached although the ospacefs that has started it was killed.
+func TestV3CommandKilled(t *testing.T) {
+	b := s3test.New(t, "")
+	c := newComputer(t, b)
+	c.run(0, []string{"create", testSpace})
+	b.Set(func(s *s3test.Server) { s.Latency = 100 * time.Millisecond })
+	cmd := c.cmd("mount", testSpace, "--at", c.mnt)
+	must(t, cmd.Start())
+	eventually(t, "an entry", 10*time.Second, func() bool { return c.entry() != nil })
+	must(t, cmd.Process.Kill())
+	_ = cmd.Wait()
+	eventually(t, "a socket in the entry", 20*time.Second, func() bool { return c.entry().Socket != "" })
+	must(t, write(c.path("a"), []byte("a"), false))
+	c.unmount()
+}
+
+func TestV3RefusedDrives(t *testing.T) {
+	b, c := newMounted(t)
+	must(t, write(c.path("a"), []byte("a"), false))
+	c.unmount()
+
+	b.Delete(fence.Key(testSpace)) // it comes back
+	c.run(0, []string{"mount", testSpace, "--at", c.mnt}, "was made again")
+	if _, _, ok := b.Get(fence.Key(testSpace)); !ok {
+		t.Error("no fence")
+	}
+	c.run(0, []string{"status"}, "Needs you: Somebody has deleted")
+	c.unmount()
+
+	b.Delete(metalog.RootKey(testSpace))
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "missing or damaged")
+	b.Put(metalog.RootKey(testSpace), []byte("damaged"))
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "missing or damaged")
+
+	// Another drive of the same name. Nothing may be sent to it.
+	for _, k := range b.Keys("spaces/" + testSpace + "/v3/") {
+		b.Delete(k)
+	}
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "Check the settings first")
+	c.run(1, []string{"create", testSpace}, "Check the settings first")
+	other := newComputer(t, b)
+	other.run(0, []string{"create", testSpace})
+	before := b.Counts()["PUT"]
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "deleted and made again")
+	if n := b.Counts()["PUT"]; n != before {
+		t.Errorf("%d PUTs", n-before)
+	}
+	c.run(0, []string{"forget", testSpace, "--keep-copy"}, "forgotten")
+	c.mount()
+	c.unmount()
+
+	// The same drive at another address, as if the bucket was renamed or copied.
+	conf := c.dir + "/config.yaml"
+	data, err := os.ReadFile(conf)
+	must(t, err)
+	must(t, os.WriteFile(conf, []byte(strings.Replace(string(data), "127.0.0.1", "localhost", 1)), 0o600))
+	c.run(6, []string{"mount", testSpace, "--at", c.mnt}, "or a copy of it", "--folder")
+}
+
+// One folder, two daemons.
+func TestV3Twice(t *testing.T) {
+	_, c := newMounted(t)
+	must(t, os.Remove(filepath.Join(c.dir, "state", "open-spacefs", "mounts", testSpace+".json")))
+	second := c.mnt + "2"
+	out, err := c.cmd("mount", testSpace, "--at", second).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "in use by another ospacefs") {
+		t.Errorf("%v: %s", err, out)
+	}
+	must(t, write(c.path("a"), []byte("a"), false))
+	_ = exec.Command("fusermount3", "-u", c.mnt).Run()
+	eventually(t, "the end", 20*time.Second, func() bool { return !c.has("unsent") })
+}
+
+func TestV3Socket(t *testing.T) {
+	_, c := newMounted(t)
+	e := c.entry()
+	for path, want := range map[string]os.FileMode{e.Socket: 0o600, filepath.Dir(e.Socket): 0o700} {
+		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != want {
+			t.Errorf("%s: %v, %v", path, st.Mode(), err)
+		}
+	}
+	ask := func(request string) string {
+		conn, err := net.Dial("unix", e.Socket)
+		must(t, err)
+		defer conn.Close()
+		_, err = io.WriteString(conn, request)
+		must(t, err)
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		out, _ := io.ReadAll(conn)
+		return string(out)
+	}
+	for request, want := range map[string]string{
+		`{"call":"stop","gently":true}`:  "other-version",
+		`{"call":"dance"}`:               "other-version",
+		`{"call":"changes"}`:             "not-yet",
+		`{"call":"discard","id":"1"}`:    "not-yet",
+		`{"call":"status"}`:              `"end":true`,
+		`{"call":"sync","wait":1000000}`: `"end":true`,
+	} {
+		if got := ask(request); !strings.Contains(got, want) {
+			t.Errorf("%s: %s", request, got)
+		}
+	}
+	// Whoever knows only the address must not take it for an old drive.
+	resp, err := http.Get("http://" + e.AdminAddr + "/readyz")
+	must(t, err)
+	defer resp.Body.Close()
+	var ready struct{ Format, Socket string }
+	if err := json.NewDecoder(resp.Body).Decode(&ready); err != nil || ready.Format != "v3" || ready.Socket != e.Socket {
+		t.Errorf("readyz: %+v, %v", ready, err)
+	}
+	c.unmount()
+	if _, err := os.Stat(e.Socket); err == nil {
+		t.Error("the socket is still there")
+	}
+}

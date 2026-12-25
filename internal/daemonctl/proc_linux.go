@@ -23,7 +23,11 @@ func systemProcStart(pid int) (string, error) {
 		return "", fmt.Errorf("unknown format of /proc/%d/stat", pid)
 	}
 	if f[0] == "Z" || f[0] == "X" { // ended, but its parent has not asked yet
-		return "", errGone
+		// This is about its first thread. As long as there are others, its files are open,
+		// and so its mount answers and its locks hold.
+		if threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid)); err != nil || len(threads) < 2 {
+			return "", errGone
+		}
 	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
