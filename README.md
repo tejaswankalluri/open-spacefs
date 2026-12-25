@@ -43,11 +43,40 @@ This will produce the `ospacefs` CLI binary in the `bin/` directory. You can mov
    ospacefs spaces list
    ospacefs mount my-space-name  # Mounts to ~/OpenSpaceFS/my-space-name
    ```
+   A name that is not in the bucket yet becomes a new drive of the old format. On Linux, run `ospacefs create NAME` first to get the [new one](#drives-of-the-new-storage-format).
 4. **Check Status & Unmount**:
    ```bash
    ospacefs status
    ospacefs unmount my-space-name
    ```
+
+## Drives of the new storage format
+
+`ospacefs create NAME` makes a drive of the new storage format (v3). Then `mount`, `status` and `unmount` work as with any other drive. It uploads many small files much faster, and you can go on saving files without a network.
+
+```bash
+ospacefs create trial
+ospacefs mount trial      # at ~/OpenSpaceFS/trial
+ospacefs sync trial       # waits until everything is uploaded
+ospacefs unmount trial    # what is not uploaded yet stays on this computer until the next mount
+```
+
+**This format is new. Keep a copy of your files elsewhere.** What does not work yet:
+
+- It needs Linux. Macs cannot open such a drive.
+- Files that you delete still take up space in the bucket.
+- Files of old drives cannot be moved automatically. Mount both drives and copy them.
+- Hard links do not work: programs that make one get "Operation not permitted". `npm install` works all the same.
+- It is tested on Linux with kernel 7.0. On older ones, `sync` may miss what a program has just written through a memory map.
+- If a program still changes a file through a memory map while the drive is taken away, for example because the computer is switched off, what it writes at the very end is lost.
+- Without a network you can save files, and open what this computer has read before. A file that is uploaded and was not read here since cannot be opened until the network is back, not even if it was saved on this computer.
+- Programs that watch files, such as Vite or an editor, do not notice when another computer has changed one. The file itself is right.
+- Never copy the folder `~/.local/state/open-spacefs` to another computer. Each computer makes its own when it mounts the drive.
+- Never open programs with a database (mail programs, photo catalogues, accounting, password files, browser profiles, virtual machines) on two computers at once. Close the program, run `ospacefs sync NAME`, wait for "Everything is uploaded", and only then open it on the other computer.
+
+If two computers change a file at the same time, both versions stay: one of them gets a name with "conflict" in it. `ospacefs status NAME` shows that, and everything else that needs you. With `--details` it also shows how many requests were sent since the mount, in the two groups that Cloudflare R2 has free limits for.
+
+After a restart of the computer nothing mounts a drive by itself. `ospacefs status` says if changes still wait to be uploaded.
 
 ## CLI Usage
 
@@ -73,6 +102,9 @@ Commands:
   unmount          Unmount and stop the daemon
   logs             Tail daemon logs
   status           Mounted spaces and cache stats
+  create           Make a drive of the new format
+  sync             Wait until everything is uploaded
+  forget           Remove what this computer knows about a drive
   cache stats      Show cache stats for mounted spaces
   cache clear      Clear on-disk cache (space must be unmounted)
   version          Print version

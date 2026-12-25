@@ -19,11 +19,12 @@ import (
 // errGone means that there is no process with this number, or that it has ended.
 var errGone = errors.New("no such process")
 
-// These two depend on the system. Tests replace them.
+// These depend on the system. Tests replace them.
 var (
 	// procStart returns something that no two processes with one number have in
 	// common, also across restarts of the computer.
-	procStart = systemProcStart
+	procStart  = systemProcStart
+	procKilled = systemProcKilled
 	// procCommand returns the command line with a space between the arguments.
 	procCommand = systemProcCommand
 )
@@ -36,7 +37,10 @@ func (e *Entry) running() (bool, error) {
 	}
 	start, err := procStart(e.PID)
 	if err == nil && e.ProcStart != "" {
-		return start == e.ProcStart, nil
+		if start != e.ProcStart {
+			return false, nil
+		}
+		return !(e.Format != FormatOld && procKilled(e.PID) && e.release()), nil
 	}
 	var cmd string
 	if err == nil {
@@ -89,6 +93,9 @@ func (e *Entry) stop(first ...syscall.Signal) error {
 		return fmt.Errorf("%w; nothing was stopped or unmounted", err)
 	} else if !ok {
 		return nil
+	}
+	if err := e.Stuck(); err != nil {
+		return err
 	}
 	for _, s := range append(first, syscall.SIGTERM) {
 		err = p.Signal(s)

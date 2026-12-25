@@ -44,3 +44,5 @@ func systemProcCommand(pid int) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+func systemProcKilled(int) bool { return false }

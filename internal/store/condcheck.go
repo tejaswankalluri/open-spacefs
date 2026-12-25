@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -56,10 +57,12 @@ func CheckConditionalWrites(ctx context.Context, b Backend, keyPrefix string) er
 	raceKey := c.key + "-race"
 	defer c.cleanUp(ctx, c.key, raceKey)
 
-	if err := c.sequence(ctx); err != nil {
-		return err
-	}
-	return c.race(ctx, raceKey)
+	// At once, as each works on its own key. What the sequence says is easier to
+	// understand, so it comes first.
+	raced := make(chan error, 1)
+	go func() { raced <- c.race(ctx, raceKey) }()
+	err := c.sequence(ctx)
+	return cmp.Or(err, <-raced)
 }
 
 type condCheck struct {
@@ -71,11 +74,15 @@ func (c *condCheck) cleanUp(ctx context.Context, keys ...string) {
 	// Also after failure or cancellation: a write may have landed.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	var wg sync.WaitGroup
 	for _, key := range keys {
-		if err := c.b.Delete(ctx, key); err != nil {
-			slog.Warn("store: conditional write check left an object behind", "key", key, "err", err)
-		}
+		wg.Go(func() {
+			if err := c.b.Delete(ctx, key); err != nil {
+				slog.Warn("store: conditional write check left an object behind", "key", key, "err", err)
+			}
+		})
 	}
+	wg.Wait()
 }
 
 // body returns a payload unique to this run and step.

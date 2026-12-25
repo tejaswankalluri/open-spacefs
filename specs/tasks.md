@@ -405,7 +405,7 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   reviewed. Follow-ups in T6-D21, T6-D23, T6-D33, T6-D35. Tested on Linux 7.0 only; before 6.15
   listings come without attributes and writes through a map are untested. Speeds and known limits
   in .git/agent-tools/t6-15-report.md. The real R2 comes with T6-16.
-- [ ] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
+- [x] T6-16 Daemon switch, crash matrix, multi-mount soak, live R2 run.
   Design 2026-12-25. First usable version: new v3 drives through `ospacefs create` and
   `mount`, with status, sync and forget. Before real files are copied to a v3 drive:
   `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
@@ -425,6 +425,10 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   saving takes 5 s; only 20 s of upload after a foreign unmount, and "There may be changes"
   with none left; a late command can empty the socket in the registry entry; a drive in a
   copied bucket needs `forget` first.
+  → **Daemon merged 2026-12-25** (e8d3fcd), reviewed: the first version of v3 to try, on Linux, with
+  files that also exist elsewhere. Soak: 20 minutes, two computers, 53 kills, network cuts, no wrong
+  file. Follow-ups in T6-D37. Still to come before real files: 12-hour soak, `rescue`,
+  `changes`, `cleanup`, T6-D35.
 - [ ] T6-17 Remove what v3 replaces. **Approved by the owner 2026-12-25.** In two parts:
   1. → **Done 2026-12-25:** `internal/importer` and its texts, 10,000 lines. The fence, which
      makes old programs refuse a v3 drive, is now `internal/fence`, tested with the old code and
@@ -742,6 +746,19 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   cache when they land. Also: the first GET of a read gives up after a few seconds, long before
   `ReadTimeout` (60 s), so a short outage of the Wi-Fi ends a build with EIO; a read should go on
   trying for longer. Found by the soak of T6-16 (`TestV3Soak`, 2026-12-25).
+- [ ] T6-D37 Follow-ups for the daemon of v3 from its review (none loses data in normal use):
+  1. Two `sync` at the same time: only one names the files that were not saved, the other can say
+     "Everything is uploaded."
+  2. `mount` of an unknown name makes a drive of the old format. Say "run `ospacefs create` first"
+     instead, once v3 has replaced it.
+  3. Drive also visible through a bind mount: a daemon that hangs after a kill is not freed.
+  4. `/debug/pprof` can be read by other users of the computer (no secrets found).
+  5. After a failed mount the text can speak of changes that may not be uploaded, with none left;
+     `--json` lists a crashed drive under "mounts" and "waiting".
+  6. Tests: the mount probes when the kernel hangs, no access to the connection, a dead mount seen
+     by statfs only, planted mistakes for the new code, CRASH_FULL=1, a disk that is really full,
+     kernels before 6.15. Delete trydrive when nothing uses it.
+  7. The review findings under T6-16 that can wait.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19

@@ -17,8 +17,11 @@
 package fence
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 	"github.com/tejaswankalluri/open-spacefs/proto"
@@ -57,16 +60,21 @@ func Present(ctx context.Context, b store.Backend, space string) (bool, error) {
 // HasOldFiles says whether there is anything of an old drive in the space. Blocks
 // without a manifest count too: an old program uploads them first.
 func HasOldFiles(ctx context.Context, b store.Backend, space string) (bool, error) {
-	for _, dir := range []string{"files/", "blocks/"} {
-		objs, err := b.ListAfter(ctx, "spaces/"+space+"/"+dir, "", 2) // one can be the fence
-		if err != nil {
-			return false, fmt.Errorf("fence: look for files of old versions: %w", err)
-		}
-		for _, o := range objs {
-			if o.Key != Key(space) {
-				return true, nil
+	var found [2]bool
+	var errs [2]error
+	var wg sync.WaitGroup
+	for i, dir := range []string{"files/", "blocks/"} {
+		wg.Go(func() {
+			objs, err := b.ListAfter(ctx, "spaces/"+space+"/"+dir, "", 2) // one can be the fence
+			if err != nil {
+				errs[i] = fmt.Errorf("fence: look for files of old versions: %w", err)
 			}
-		}
+			found[i] = slices.ContainsFunc(objs, func(o store.ObjectInfo) bool { return o.Key != Key(space) })
+		})
 	}
-	return false, nil
+	wg.Wait()
+	if err := cmp.Or(errs[0], errs[1]); err != nil {
+		return false, err
+	}
+	return found[0] || found[1], nil
 }

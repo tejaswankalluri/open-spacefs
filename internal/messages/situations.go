@@ -118,7 +118,7 @@ func ForKind(info spaces.Info, create bool) *Error {
 		about.NeverUsed = false // there is something on this computer
 		return &Error{Explain(errors.Join(metalog.ErrNoLog, info.Why), about)}
 	case spaces.Damaged:
-		m = Message{Code: "drive-damaged", Text: `Parts of "{drive}" are missing or damaged in the bucket.`, Next: "Do not delete anything. Copy the files that can be read: ospacefs copy-out {drive} FOLDER"}
+		m = Message{Code: "drive-damaged", Text: `Parts of "{drive}" are missing or damaged in the bucket.`, Next: "Do not delete anything there, and ask for help."}
 	default:
 		m = Message{Code: "unknown-drive", Text: `ospacefs cannot tell what "{drive}" is, so it does nothing with it.`, Next: "Check the connection and the settings: ospacefs config verify"}
 	}
@@ -219,6 +219,15 @@ func NoAnswer(drive string, reason error) *Error {
 	}}
 }
 
+// Finishing is for a drive that is unmounted, while its daemon still uploads what is left.
+func Finishing(drive string) *Error {
+	return &Error{Message{
+		Code: "finishing",
+		Text: fmt.Sprintf("%q is unmounted, but its ospacefsd still uploads what is left.", drive),
+		Next: "Try again when that has ended. To wait for it: ospacefs unmount " + drive,
+	}}
+}
+
 // Waiting says what is not uploaded. It returns "" if there is nothing.
 func Waiting(pending maybe.Int) string {
 	switch n, known := pending.Known(); {
@@ -257,12 +266,27 @@ func Unsent(drive string, pending maybe.Int) *Error {
 // Created is what to say after a drive was made.
 func Created(drive string) string {
 	return fill(`"{drive}" is ready. It uses the new storage format.
-This format is new. Keep a copy of your files elsewhere. Macs cannot open it yet.
 
-`+databases+`
-
-Mount it with: ospacefs mount {drive}`, drive)
+`+limits, drive)
 }
+
+// ExistsEmpty is for a drive that somebody has made before, and that was never used.
+func ExistsEmpty(drive string) string {
+	return fill(`There is a drive with the name "{drive}" already, so none was made. Nothing was saved in it yet.
+It uses the new storage format.
+
+`+limits, drive)
+}
+
+const limits = `This format is new. Keep a copy of your files elsewhere. What does not work yet:
+- Macs cannot open the drive. It needs Linux.
+- Files that you delete still take up space in the bucket.
+- Never copy the folder ~/.local/state/open-spacefs to another computer. Each computer
+  makes its own when it mounts the drive.
+
+` + databases + `
+
+Mount it with: ospacefs mount {drive}`
 
 // Databases is what everybody has to know who uses a drive on two computers.
 func Databases(drive string) string { return fill(databases, drive) }
@@ -271,3 +295,16 @@ const databases = `Programs with a database (mail programs, photo catalogues, ac
 browser profiles, virtual machines): never open them on two computers at once. Close the
 program, run "ospacefs sync {drive}", wait for "Everything is uploaded", and only then open
 it on the other computer. Two open copies can damage the data of the program.`
+
+// Stuck is for a daemon that was killed and cannot end, as the kernel waits for its answer.
+func Stuck(drive string, pid int, abort string) *Error {
+	next := "Restart this computer. Everything that was saved is kept."
+	if abort != "" {
+		next = fmt.Sprintf("Run this, as root if need be: echo 1 > %s. If that does not help, restart this computer. Everything that was saved is kept.", abort)
+	}
+	return &Error{Message{
+		Code: "stuck",
+		Text: fmt.Sprintf("The ospacefsd of %q was killed, but it cannot end (process %d): the system waits for an answer from it. Programs that use the drive may hang too.", drive, pid),
+		Next: next,
+	}}
+}

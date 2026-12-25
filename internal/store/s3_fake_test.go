@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -494,8 +495,9 @@ func TestCheckConditionalWritesOwn412(t *testing.T) {
 		t.Run(fmt.Sprint("stored put ", nth), func(t *testing.T) {
 			f := newFakeS3(t)
 			var stored atomic.Int64
-			f.After = afterPut(func(w http.ResponseWriter, _ string) bool {
-				if stored.Add(1) != nth {
+			f.After = afterPut(func(w http.ResponseWriter, key string) bool {
+				// The race runs at the same time, and cannot do without the answer to its one PUT.
+				if strings.HasSuffix(key, "-race") || stored.Add(1) != nth {
 					return false
 				}
 				s3test.Error(w, 412, "PreconditionFailed")
@@ -566,9 +568,13 @@ func TestCheckConditionalWritesStaleReads(t *testing.T) {
 	for _, always := range []bool{false, true} {
 		t.Run(fmt.Sprint("always ", always), func(t *testing.T) {
 			f := newFakeS3(t)
-			var gets atomic.Int64
-			f.Before = func(w http.ResponseWriter, r *http.Request, _ string) bool {
-				if r.Method != http.MethodGet || (gets.Add(1)%2 == 0 && !always) {
+			var gets sync.Map // of each key, as two are read at the same time
+			f.Before = func(w http.ResponseWriter, r *http.Request, key string) bool {
+				if r.Method != http.MethodGet {
+					return false
+				}
+				n, _ := gets.LoadOrStore(key, new(atomic.Int64))
+				if n.(*atomic.Int64).Add(1)%2 == 0 && !always {
 					return false
 				}
 				s3test.Error(w, http.StatusNotFound, "NoSuchKey") // from before the write

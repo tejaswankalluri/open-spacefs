@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -23,7 +24,11 @@ func systemProcStart(pid int) (string, error) {
 		return "", fmt.Errorf("unknown format of /proc/%d/stat", pid)
 	}
 	if f[0] == "Z" || f[0] == "X" { // ended, but its parent has not asked yet
-		return "", errGone
+		// This is about its first thread. As long as there are others, its files are open,
+		// and so its mount answers and its locks hold.
+		if threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid)); err != nil || len(threads) < 2 {
+			return "", errGone
+		}
 	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
@@ -49,4 +54,30 @@ func readProc(pid int, name string) (string, error) {
 		return "", errGone
 	}
 	return string(b), err
+}
+
+// systemProcKilled reports whether the process has been killed, or ends, and still has a
+// thread that did not notice. Nothing can keep it from ending then.
+func systemProcKilled(pid int) bool {
+	threads, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+	if err != nil {
+		return false
+	}
+	for _, t := range threads {
+		status, err := readProc(pid, "task/"+t.Name()+"/status")
+		if err != nil {
+			continue
+		}
+		for line := range strings.Lines(status) {
+			name, value, _ := strings.Cut(line, ":")
+			if name != "SigPnd" && name != "ShdPnd" {
+				continue
+			}
+			set, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+			if err == nil && set&(1<<(syscall.SIGKILL-1)) != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }

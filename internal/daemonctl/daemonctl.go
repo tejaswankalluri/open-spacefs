@@ -28,6 +28,7 @@ type Entry struct {
 	MountPoint string    `json:"mountpoint"`
 	AdminAddr  string    `json:"admin_addr"`
 	Socket     string    `json:"socket,omitempty"` // only for FormatNew
+	Device     string    `json:"device,omitempty"` // of the mount, see release
 	Folder     string    `json:"folder,omitempty"` // the ID of localstate; two buckets can have drives of one name
 	LogPath    string    `json:"log_path"`
 	StartedAt  time.Time `json:"started_at"`
@@ -168,6 +169,9 @@ func (e *Entry) unmount(first ...syscall.Signal) error {
 	}
 	// Somebody may have mounted the drive again since the daemon has ended.
 	return e.remove(func() error {
+		if runtime.GOOS == "linux" {
+			return clearOwn(e.MountPoint)
+		}
 		if IsMountPoint(e.MountPoint) {
 			_ = ForceUnmount(e.MountPoint)
 		}
@@ -175,8 +179,12 @@ func (e *Entry) unmount(first ...syscall.Signal) error {
 	})
 }
 
-// PrepareMountPoint creates the directory and recovers poisoned NFS mountpoints.
+// PrepareMountPoint creates the directory. On Linux it unmounts only what a dead ospacefsd
+// has left there, whatever is to be mounted. On a Mac it also recovers poisoned NFS mounts.
 func PrepareMountPoint(dir string) error {
+	if runtime.GOOS == "linux" {
+		return prepareCarefully(dir)
+	}
 	if IsMountPoint(dir) {
 		if err := ForceUnmount(dir); err != nil {
 			return fmt.Errorf("unmount existing %s: %w", dir, err)
@@ -243,8 +251,21 @@ func isMountPointIn(abs, mountOutput string) bool {
 	if strings.Contains(mountOutput, " on "+abs+" ") {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil && resolved != abs {
-		return strings.Contains(mountOutput, " on "+resolved+" ")
+	// Not EvalSymlinks: it asks the folder itself, and a dead mount may never answer. What
+	// is not in the list can be asked.
+	for range 10 {
+		abs = resolved(abs)
+		if strings.Contains(mountOutput, " on "+abs+" ") {
+			return true
+		}
+		to, err := os.Readlink(abs)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(to) {
+			to = filepath.Join(filepath.Dir(abs), to)
+		}
+		abs = to
 	}
 	return false
 }

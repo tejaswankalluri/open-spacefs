@@ -22,9 +22,6 @@ type ForgetCmd struct {
 }
 
 func (c *ForgetCmd) Run(ctx *Context) error {
-	if parts.lock == nil {
-		return messages.NotYet("forget")
-	}
 	if err := sanitizeSpace(c.Drive); err != nil {
 		return exitf(ExitUsage, "%v", err)
 	}
@@ -49,6 +46,14 @@ func (c *ForgetCmd) Run(ctx *Context) error {
 	})
 	switch {
 	case mounted:
+		if e, err := daemonctl.LoadEntry(c.Drive); err == nil && e != nil {
+			if err := e.Stuck(); err != nil {
+				return err
+			}
+			if e.Finishing() {
+				return messages.Finishing(c.Drive)
+			}
+		}
 		return exitf(ExitAlreadyMounted, "%s is mounted. Unmount it first: ospacefs unmount %s", c.Drive, c.Drive)
 	case errors.Is(err, localstate.ErrNewer):
 		return explained(err, messages.About{Drive: c.Drive})

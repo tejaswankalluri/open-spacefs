@@ -24,7 +24,12 @@ func init() { // in every program that has this package, before anything else is
 	if len(os.Args) != 2 || os.Args[0] != lookName {
 		return
 	}
-	switch _, err := os.Stat(os.Args[1]); {
+	// The kernel may still know what stat asks for. How much space is free it never does.
+	_, err := os.Stat(os.Args[1])
+	if err == nil {
+		err = syscall.Statfs(os.Args[1], new(syscall.Statfs_t))
+	}
+	switch {
 	case err == nil:
 		os.Exit(0)
 	case errors.Is(err, syscall.ENOTCONN):
