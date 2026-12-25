@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,6 +526,39 @@ func TestDamagedCopy(t *testing.T) {
 	}
 }
 
+// TestDamagedLater: a file is in a pack that is emptied with the first group, and in a
+// damaged one that comes later. It leaves the first one nevertheless.
+func TestDamagedLater(t *testing.T) {
+	w := newWorld(t, 80, 1)
+	w.rules.minGain = 1
+	m := w.machines[0]
+	some := func(keep int) ([]metalog.Inode, pack.ID) {
+		is, id := m.together(names(15), 1<<20)
+		for _, x := range is[keep:] {
+			m.remove(x)
+		}
+		return is[:keep], id
+	}
+	a, first := some(3)
+	d, bad := some(7)
+	for range 3 {
+		some(6) // these come in between, by how empty they are, and fill the first group
+	}
+	both := metalog.NewContent(a[0].Content.Chunks[0], d[0].Content.Chunks[0])
+	must[metalog.Result](t)(m.commit(&metalog.Write{Ino: a[0].Ino, Base: a[0].Ver, Ver: metalog.NewVersion(), Content: both, Parent: metalog.RootIno, Name: "f00", ParentName: "p", Mode: 0o600}))
+	key := pack.Key(testSpace, bad)
+	body := make([]byte, must[store.ObjectInfo](t)(w.b.Stat(ctx, key)).Size)
+	must[int](t)(object{w.b, key}.ReadAt(ctx, body, 0))
+	ref, _ := d[2].Content.Chunks[0].Ref()
+	body[ref.Off+7] ^= 1
+	check(t, w.b.Put(ctx, key, bytes.NewReader(body), int64(len(body))))
+	w.write()
+	rep := run(t, open(t, m.options(w.b)), Order{Act: true})
+	if n := w.packs(); rep.Emptied != 4 || rep.Moved != 3+3*6 || n[first] != 0 || n[bad] != 8 {
+		t.Errorf("%+v, %v", rep, n)
+	}
+}
+
 // TestTwoCompact: while one machine copies, another one takes the lease and does the
 // same. What the first one has is refused as a whole, or not even sent.
 func TestTwoCompact(t *testing.T) {
@@ -819,19 +853,23 @@ func TestLostEndOfCompaction(t *testing.T) {
 // killer stops everything at the nth request or transaction, before or after it.
 type killer struct {
 	store.Backend
+	mu    sync.Mutex // a checkpoint reads several segments at once
 	n, at int
 	after bool
 	stop  context.CancelFunc
 }
 
 func (k *killer) do(f func() error) error {
+	k.mu.Lock()
 	k.n++
-	if k.at > 0 && (k.n > k.at || k.n == k.at && !k.after) {
+	n := k.n
+	k.mu.Unlock()
+	if k.at > 0 && (n > k.at || n == k.at && !k.after) {
 		k.stop()
 		return errCrash
 	}
 	err := f()
-	if k.n == k.at {
+	if n == k.at {
 		k.stop()
 		return errCrash
 	}

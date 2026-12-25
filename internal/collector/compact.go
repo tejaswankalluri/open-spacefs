@@ -170,6 +170,7 @@ func (c *Collector) compact(ctx context.Context, p *permit, plan *Plan, rep *Rep
 		return err
 	}
 	var group []*moving
+	var later []uint64 // files that relocate has left for another group
 	finish := func() error {
 		if len(group) == 0 {
 			return nil
@@ -187,7 +188,9 @@ func (c *Collector) compact(ctx context.Context, p *permit, plan *Plan, rep *Rep
 		if err != nil {
 			return err
 		}
-		return c.relocate(ctx, p, inos, left, rep)
+		skipped, err := c.relocate(ctx, p, inos, left, rep)
+		later = append(later, skipped...)
+		return err
 	}
 	size, chunks := int64(0), 0
 	for _, s := range todo {
@@ -230,7 +233,13 @@ func (c *Collector) compact(ctx context.Context, p *permit, plan *Plan, rep *Rep
 		}
 		group, size, chunks = append(group, m), size+m.size, chunks+len(m.chunks)
 	}
-	return finish()
+	if err := finish(); err != nil {
+		return err
+	}
+	// The other pack of these may have turned out to be damaged. Those that are done have
+	// nothing to move any more.
+	_, err = c.relocate(ctx, p, later, nil, rep)
+	return err
 }
 
 // look finds out which files use a pack now, and which of its chunks. It returns nil if
@@ -433,8 +442,9 @@ func (c *Collector) empty(ctx context.Context, p *permit, b *pack.Builder, group
 }
 
 // relocate writes the present places into files. Those that also have chunks in packs
-// that are in left come again with these. One that somebody has changed is left out.
-func (c *Collector) relocate(ctx context.Context, p *permit, inos []uint64, left map[pack.ID]bool, rep *Report) error {
+// that are in left come again with these, and are returned. One that somebody has changed
+// is left out.
+func (c *Collector) relocate(ctx context.Context, p *permit, inos []uint64, left map[pack.ID]bool, rep *Report) (later []uint64, err error) {
 	slices.Sort(inos)
 	var ops []metalog.Op
 	chunks := 0
@@ -458,6 +468,7 @@ func (c *Collector) relocate(ctx context.Context, p *permit, inos []uint64, left
 					continue
 				}
 				if left[ref.Pack] {
+					later = append(later, n.Ino)
 					return nil
 				}
 				to, err := present(v, ref)
@@ -476,16 +487,16 @@ func (c *Collector) relocate(ctx context.Context, p *permit, inos []uint64, left
 			}
 			return nil
 		}); err != nil {
-			return err
+			return later, err
 		}
 		for _, m := range moves {
 			if len(ops) > 0 && (len(ops) == moveOps || chunks+len(m.Content.Chunks) > moveChunks) {
 				if err := flush(); err != nil {
-					return err
+					return later, err
 				}
 			}
 			ops, chunks = append(ops, m), chunks+len(m.Content.Chunks)
 		}
 	}
-	return flush()
+	return later, flush()
 }
