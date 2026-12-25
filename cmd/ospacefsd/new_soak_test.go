@@ -62,9 +62,11 @@ func TestV3Soak(t *testing.T) {
 		}
 		for time.Until(end) > 15*time.Second { // the network
 			time.Sleep(time.Duration(rnd.IntN(12_000)) * time.Millisecond)
+			network.cut()
 			b.SetDown(true)
 			time.Sleep(time.Duration(rnd.IntN(8_000)) * time.Millisecond)
 			b.SetDown(false)
+			network.back()
 		}
 		wg.Wait()
 		if t.Failed() {
@@ -99,7 +101,7 @@ func TestV3Soak(t *testing.T) {
 				t.Errorf("round %d: %s: %+v", round, u.name, st)
 			}
 			mb, files := u.resources()
-			t.Logf("%v round %d, %s: %d files, %d steps, %d kills, %d mounts, %d MB, %d open files", time.Since(begin).Round(time.Second), round, u.name, len(u.files), u.steps, u.kills, u.mounts, mb, files)
+			t.Logf("%v round %d, %s: %d files, %d steps, %d kills, %d mounts, %d reads without a network, %d MB, %d open files", time.Since(begin).Round(time.Second), round, u.name, len(u.files), u.steps, u.kills, u.mounts, u.unread, mb, files)
 			if mb > 800 || files > 300 {
 				t.Errorf("round %d: %s uses too much", round, u.name)
 			}
@@ -126,6 +128,38 @@ func TestV3Soak(t *testing.T) {
 	third.unmount()
 }
 
+// outage knows when the network was away.
+type outage struct {
+	mu    sync.Mutex
+	down  bool
+	ended time.Time
+}
+
+var network outage
+
+func (o *outage) cut()  { o.mu.Lock(); o.down = true; o.mu.Unlock() }
+func (o *outage) back() { o.mu.Lock(); o.down, o.ended = false, time.Now(); o.mu.Unlock() }
+
+// felt says whether the network was away at some time after t.
+func (o *outage) felt(t time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.down || o.ended.After(t)
+}
+
+// read reads a file. What is uploaded and not in the cache needs the network, so while that
+// is away EIO is right. It must work again soon after, and any other EIO is a mistake.
+func (u *user) read(name string) ([]byte, error) {
+	for until := time.Now().Add(30 * time.Second); ; time.Sleep(300 * time.Millisecond) {
+		began := time.Now()
+		data, err := os.ReadFile(u.path(name))
+		if !errors.Is(err, syscall.EIO) || !network.felt(began.Add(-time.Second)) || time.Now().After(until) {
+			return data, err
+		}
+		u.unread++
+	}
+}
+
 // user works on one computer, one step after the other.
 type user struct {
 	*computer
@@ -137,6 +171,7 @@ type user struct {
 	// killed, since no fsync has confirmed them: all that they have been, "" for not there.
 	loose                map[string][]string
 	steps, kills, mounts int
+	unread               int // reads that failed while the network was away
 }
 
 func newUser(t *testing.T, b *s3test.Server, name string, seed uint64) *user {
@@ -185,7 +220,7 @@ func (u *user) kill() {
 func (u *user) settle() {
 	for name, states := range u.loose {
 		now := ""
-		if data, err := os.ReadFile(u.path(name)); err == nil {
+		if data, err := u.read(name); err == nil {
 			now = hash(data)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			u.t.Errorf("%s: %s: %v", u.name, name, err)
@@ -274,7 +309,7 @@ func (u *user) step() error {
 		}
 		return nil
 	case what < 14:
-		data, err := os.ReadFile(u.path(name))
+		data, err := u.read(name)
 		if err == nil && hash(data) != u.files[name] {
 			err = fmt.Errorf("%s has another content than was saved", name)
 		}
