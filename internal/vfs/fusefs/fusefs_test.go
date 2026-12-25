@@ -34,6 +34,7 @@ type mount struct {
 	t     testing.TB
 	dir   string // the mount point
 	d     *drive.Drive
+	fs    *FS
 	m     *Mounted
 	state string
 	down  bool
@@ -92,7 +93,7 @@ func start(t testing.TB, b store.Backend, state string, tn tune) *mount {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &mount{t: t, dir: t.TempDir(), d: d, state: state, store: b, tune: tn}
+	m := &mount{t: t, dir: t.TempDir(), d: d, fs: fs, state: state, store: b, tune: tn}
 	if m.m, err = fs.Mount(m.dir, d); err != nil {
 		_ = d.Close(context.Background())
 		t.Fatal(err)
