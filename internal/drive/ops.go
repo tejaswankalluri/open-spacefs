@@ -627,10 +627,10 @@ func (d *Drive) make(ctx context.Context, dir uint64, name string, fn func(ctx c
 // Remove deletes an entry: an empty folder if rmdir is set, anything else if not.
 // Open files can still be used.
 func (d *Drive) Remove(ctx context.Context, dir uint64, name string, rmdir bool) error {
-	d.names.Lock()
-	defer d.names.Unlock()
 	defer kick(d.keep)
 	return d.change(ctx, func(ctx context.Context, e *engine) error {
+		d.names.Lock() // here, so that it is not held while change waits for something
+		defer d.names.Unlock()
 		parent, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
@@ -694,10 +694,10 @@ func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint
 	if err := tooLong(newName); err != nil {
 		return err
 	}
-	d.names.Lock()
-	defer d.names.Unlock()
 	defer kick(d.keep)
 	return d.change(ctx, func(ctx context.Context, e *engine) error {
+		d.names.Lock() // here, so that it is not held while change waits for something
+		defer d.names.Unlock()
 		from, err := d.folder(ctx, dir)
 		if err != nil {
 			return err
@@ -764,6 +764,7 @@ func (d *Drive) SetAttr(ctx context.Context, id uint64, s SetAttr) (Attr, error)
 	if err != nil {
 		return Attr{}, err
 	}
+	ctx = withWaited(ctx)
 	if s.Size != nil {
 		if n.typ != metalog.TypeFile {
 			return Attr{}, ingest.ErrIsDir
@@ -776,11 +777,30 @@ func (d *Drive) SetAttr(ctx context.Context, id uint64, s SetAttr) (Attr, error)
 		}
 	}
 	if s.Mode != nil || s.Mtime != nil {
-		if err := d.setAttr(ctx, n, &s); err != nil {
+		err := d.setAttr(ctx, n, &s)
+		if errors.Is(err, ErrStale) {
+			if to := d.heir(ctx, n); to != nil {
+				defer d.unhold(to, true)
+				if err = d.setAttr(ctx, to.n, &s); err == nil {
+					var c changes
+					c.inode(d.ino(to.n), false)
+					d.changed(&c)
+				}
+			}
+		}
+		if err != nil {
 			return Attr{}, err
 		}
 	}
-	return d.Stat(ctx, id)
+	a, err := d.Stat(ctx, id)
+	if errors.Is(err, ErrStale) {
+		if to := d.heir(ctx, n); to != nil { // the change is done
+			defer d.unhold(to, true)
+			a, err = d.Stat(ctx, to.n.id)
+			a.ID, a.Cache = id, false
+		}
+	}
+	return a, err
 }
 
 func (d *Drive) setAttr(ctx context.Context, n *node, s *SetAttr) error {

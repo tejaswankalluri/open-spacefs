@@ -191,6 +191,9 @@ type Drive struct {
 	// settling is one too: called by the keeper after it has found that nothing is
 	// pending for an inode, and before it draws a conclusion.
 	settling atomic.Pointer[func()] // once
+	// landWait is the constant, but in tests.
+	landWait atomic.Int64
+	landings atomic.Int64 // how often a call waited so
 	// times has when the entries of a folder changed last, as the log has no such
 	// time.
 	times map[uint64]int64
@@ -250,6 +253,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		streams: map[metalog.ID]bool{}, copies: map[uint64][]*file{}, twins: map[uint64][]*node{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
 	close(d.flow)
+	d.landWait.Store(int64(landWait))
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	root := &node{id: RootID, ino: metalog.RootIno, typ: metalog.TypeDir, refs: 1}
 	d.ids[RootID], d.inos[root.ino] = root, root
@@ -432,7 +436,7 @@ func (d *Drive) openEngine(ctx context.Context, wait time.Duration) (_ *engine, 
 
 	c := ingest.Config{
 		WAL: e.wal, Log: e.own, State: e.st, Index: e.ns, Reader: chunkReader{d.fetch}, Backend: gate{d.cfg.Backend, d, e}, Space: d.cfg.Space,
-		OnEvent: d.event, OnNumber: d.onNumber, OnLanded: d.onLanded, OnStored: d.fetch.Keep,
+		OnEvent: d.event, OnNumber: d.onNumber, OnLanded: d.onLanded, InUse: d.inUse, OnStored: d.fetch.Keep,
 		Damaged: func(err error) bool { return errors.Is(err, checkpoint.ErrCorrupt) },
 		Fatal:   func(err error) bool { return Classify(err) > Retry }, Logger: d.cfg.Logger,
 	}
@@ -715,10 +719,26 @@ func (d *Drive) do(ctx context.Context, fn func(context.Context, *engine) error)
 // load calls fn until the namespace lacks nothing that it needs.
 func (e *engine) load(ctx context.Context, fn func(context.Context) error) error {
 	d, moves := e.own.d, 0
+	var until time.Time // see waitLanded
 	for loads := 0; ; loads++ {
 		err := fn(d.numbered(ctx, e))
 		if errors.Is(err, ingest.ErrNumbers) && moves < maxMoves && ctx.Err() == nil {
 			moves++
+			loads--
+			continue
+		}
+		var landing *ingest.LandingError
+		if errors.As(err, &landing) {
+			if w, _ := ctx.Value(waitedKey{}).(*atomic.Bool); w != nil {
+				w.Store(true)
+			}
+			d.landings.Add(1)
+			if until.IsZero() {
+				until = time.Now().Add(time.Duration(d.landWait.Load()))
+			}
+			if err := waitLanded(ctx, landing, until); err != nil {
+				return err
+			}
 			loads--
 			continue
 		}
@@ -731,6 +751,24 @@ func (e *engine) load(ctx context.Context, fn func(context.Context) error) error
 			return err
 		}
 	}
+}
+
+// landWait bounds how long one call waits for the outcome of a change of ours. That
+// mostly takes milliseconds.
+const landWait = 10 * time.Second
+
+// waitLanded waits until ingest knows of the conflict copy that a change from here has
+// just become, so that it can be changed. No lock may be held here, or everybody else
+// would wait too. It ends at a repair, at Close, and when the program is interrupted, as
+// ctx does. The call has done nothing yet, so it can be made again.
+func waitLanded(ctx context.Context, l *ingest.LandingError, until time.Time) error {
+	wait, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	err := l.Wait(wait)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return ErrLanding
+	}
+	return err
 }
 
 // within returns ctx, but it also ends when e is about to be closed.

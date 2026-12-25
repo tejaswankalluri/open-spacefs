@@ -22,6 +22,8 @@ type file struct {
 	// goes is the number of the conflict copy with which it goes on, until its node is
 	// there too. Also guarded by Drive.mu. See Drive.copies.
 	goes uint64
+	// detached: it was open when the engine was replaced, see inUse. Guarded by Drive.mu.
+	detached bool
 
 	// stale: the content in the log has changed since it was loaded.
 	stale atomic.Bool
@@ -168,6 +170,7 @@ func (d *Drive) detach() {
 	var fs []*file
 	for _, n := range d.ids {
 		if n.file != nil {
+			n.file.detached = true
 			fs = append(fs, n.file)
 		}
 	}
@@ -188,6 +191,15 @@ func (d *Drive) detach() {
 		f.stale.Store(true)
 		f.mu.Unlock()
 	}
+}
+
+// inUse tells ingest whether a program has the file open since before a repair. Ingest
+// calls it under its lock, as onLanded.
+func (d *Drive) inUse(ino uint64) (used bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.each(ino, func(n *node) { used = used || n.file != nil && n.file.detached })
+	return used
 }
 
 // load finds out where the content is. f.mu is held for writing, and neither ing
@@ -541,6 +553,27 @@ func (f *file) openBase(ctx context.Context, e *engine, ino uint64, v *version, 
 }
 
 func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
+	ctx = withWaited(ctx)
+	err := f.truncateOne(ctx, size, reader)
+	if errors.Is(err, ErrStale) {
+		if to := f.d.heir(ctx, f.n); to != nil {
+			defer f.d.unhold(to, true)
+			if err = to.truncateOne(ctx, size, reader); err == nil {
+				var c changes
+				c.inode(f.d.ino(to.n), true)
+				f.d.changed(&c)
+			}
+		}
+	}
+	if err == nil { // the callers of the heir have not heard of the size
+		f.d.mu.Lock()
+		f.n.told, f.n.olds = size, nil
+		f.d.mu.Unlock()
+	}
+	return err
+}
+
+func (f *file) truncateOne(ctx context.Context, size int64, reader bool) error {
 	now := time.Now().UnixNano()
 	err := f.d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
 		return f.modify(ctx, e, false, reader, func(x *ingest.File) error {
@@ -551,11 +584,6 @@ func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 			return err
 		})
 	})
-	if err == nil {
-		f.d.mu.Lock()
-		f.n.told, f.n.olds = size, nil
-		f.d.mu.Unlock()
-	}
 	if !errors.Is(err, errKept) {
 		return err
 	}
@@ -792,38 +820,57 @@ func (h *Handle) write(ctx context.Context, p []byte, off int64, page bool) (int
 	if !h.flags.Write {
 		return 0, ErrNotWritable
 	}
-	f, d := h.f, h.f.d
+	f, n, d := h.f, h.f.n, h.f.d
 	now := time.Now().UnixNano()
 	atEnd, placed := false, false
 	if h.flags.Append {
 		d.mu.Lock()
-		atEnd = off == f.n.told || !page && f.n.maybeEnd(off)
+		atEnd = off == n.told || !page && n.maybeEnd(off)
 		d.mu.Unlock()
 	}
 	reader := !atEnd && (page || !h.flags.WriteOnly)
 	asked := off
-	err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
-		return f.modify(ctx, e, atEnd, reader, func(x *ingest.File) error {
-			if atEnd && !placed { // not again if a part was written and this is tried again
-				off, placed = x.Stat().Size, true
-			}
-			_, err := x.WriteAt(ctx, p, off, now)
-			return err
+	if page {
+		// The kernel does not send it again if this fails, and it can have more in it than
+		// what the program has changed. So it does not wait, nor go to another file.
+		ctx = ingest.WithoutWait(ctx)
+	} else {
+		ctx = withWaited(ctx)
+	}
+	write := func(f *file) error {
+		err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
+			return f.modify(ctx, e, atEnd, reader, func(x *ingest.File) error {
+				if atEnd && !placed { // not again if a part was written and this is tried again
+					off, placed = x.Stat().Size, true
+				}
+				_, err := x.WriteAt(ctx, p, off, now)
+				return err
+			})
 		})
-	})
-	if errors.Is(err, errKept) {
-		f.mu.Lock()
-		err = f.kept.write(p, off, now)
-		f.mu.Unlock()
+		if errors.Is(err, errKept) {
+			f.mu.Lock()
+			err = f.kept.write(p, off, now)
+			f.mu.Unlock()
+		}
+		return err
+	}
+	err := write(f)
+	moved := false
+	if errors.Is(err, ErrStale) {
+		if to := d.heir(ctx, n); to != nil {
+			defer d.unhold(to, true)
+			f, moved = to, true
+			err = write(to)
+		}
 	}
 	if err != nil {
 		return 0, err
 	}
 	d.mu.Lock()
-	f.n.wrote(asked+int64(len(p)), atEnd)
+	n.wrote(asked+int64(len(p)), atEnd)
 	ino := f.n.ino
 	d.mu.Unlock()
-	if off != asked {
+	if off != asked || moved {
 		var c changes
 		c.inode(ino, true)
 		d.changed(&c)

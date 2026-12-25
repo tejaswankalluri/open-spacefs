@@ -74,6 +74,58 @@ func (g *Ingest) sameNumbers(ctx context.Context) error {
 	return nil
 }
 
+// LandingError means that a file cannot be changed yet, and the call did nothing. The
+// file is the conflict copy that a change from here has just become, and that is not taken
+// over yet (OnLanded). Wait, and repeat the call with numbers that were looked up again.
+//
+// It is the answer of Open, OpenBase, SetAttr, Rename and Remove, and only if another
+// machine has changed the same file. Lookup and Stat show the copy at once.
+type LandingError struct {
+	g    *Ingest
+	done <-chan struct{}
+}
+
+func (e *LandingError) Error() string {
+	return "ingest: file has just become a conflict copy, and cannot be changed yet"
+}
+
+// Wait returns once the outcome is taken over. That mostly takes milliseconds, but if the
+// network fails half way through a commit it takes until that is back, so ctx should have
+// a limit. The caller must not hold a lock that OnLanded, OnNumber or OnEvent take, nor
+// one that others need who do something else. It returns ErrClosed after Close.
+func (e *LandingError) Wait(ctx context.Context) error {
+	select {
+	case <-e.done:
+		return nil
+	default:
+	}
+	select {
+	case <-e.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-e.g.ctx.Done():
+		return ErrClosed
+	}
+}
+
+type withoutWait struct{}
+
+// WithoutWait returns a context with which Open and OpenBase do not give a LandingError, for
+// a change that cannot be made later. The copy can become two files then, so it is only for
+// that. Who waits for a copy is woken, and finds this one open.
+func WithoutWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutWait{}, true)
+}
+
+// wakeLanding ends the wait of all who got a LandingError. They ask again. g.mu is held.
+func (g *Ingest) wakeLanding() {
+	if g.landing != nil {
+		close(g.landing) // they have to wait for g.mu
+		g.landing = nil
+	}
+}
+
 // view runs fn with the committed state while the pending state stands still. ctx is
 // that of a call with inode numbers.
 func (g *Ingest) view(ctx context.Context, fn func(metalog.View) error) error {
@@ -250,6 +302,9 @@ func (g *Ingest) create(ctx context.Context, r createRec, made func(*node)) (uin
 // change of the content, that is all of the old content: the State may have moved
 // on when it is needed.
 func (g *Ingest) introduce(n *node, content bool) error {
+	if n.landing != nil {
+		return n.landing
+	}
 	if n.created() || n.intro != 0 && (!content || n.full) {
 		return nil
 	}
@@ -485,6 +540,9 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 		if err != nil {
 			return err
 		}
+		if n.landing != nil && ctx.Value(withoutWait{}) == nil {
+			return n.landing
+		}
 		if !n.base.hasContent {
 			if n.firstWrite() != nil {
 				// This cannot be. What is written was meant for a content that is not
@@ -509,6 +567,10 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 			}
 			n.base.content, n.base.size, n.base.hasContent = *c, c.Size, true
 			n.refresh()
+		}
+		if n.landing != nil {
+			n.landing = nil // there are two now, so nobody has to wait any more
+			g.wakeLanding()
 		}
 		g.remember(n)
 		n.handles++

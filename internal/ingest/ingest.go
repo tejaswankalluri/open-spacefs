@@ -90,7 +90,9 @@ type Ingest struct {
 	nextN     uint64
 	old       []oldStream
 	open      []*txn // submitted, or about to be, without an outcome
-	flushTo   uint64 // upload everything up to this record now
+	// landing is closed when open has an outcome, nil if nobody waits for that.
+	landing chan struct{}
+	flushTo uint64 // upload everything up to this record now
 	// flushing counts the calls of Flush that wait.
 	flushing int
 	notices  []notice

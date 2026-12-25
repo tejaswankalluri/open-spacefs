@@ -128,6 +128,9 @@ func boot(t testing.TB, c Config) *machine {
 			t.Errorf("%d IDs were given up, and there is only one machine", n)
 		}
 		m.Drive.mu.Unlock()
+		if n := m.landings.Load(); n > 0 && alone(t) {
+			t.Errorf("%d calls waited for the outcome of a conflict, and there is only one machine", n)
+		}
 		m.log.mu.Lock()
 		m.log.t = nil
 		m.log.mu.Unlock()

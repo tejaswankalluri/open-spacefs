@@ -3,6 +3,7 @@ package drive
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -29,6 +30,8 @@ type node struct {
 	gone bool
 	// retired: the ID was given up, see move. Every call with it fails.
 	retired bool
+	// heir is the node of the same file that is left then, see heir.
+	heir *node
 	// twin: there is another node for the same folder.
 	twin bool
 	// seq grows when somebody else changes the content or the names in it.
@@ -322,7 +325,7 @@ func (d *Drive) move(n *node, to uint64) (out []Change) {
 		}
 		d.unlink(o)
 		d.put(o, metalog.Place{})
-		o.retired, o.gone = true, true
+		o.retired, o.gone, o.heir = true, true, n
 		d.retired++
 		if o.file != nil {
 			o.file.retired.Store(true)
@@ -333,6 +336,48 @@ func (d *Drive) move(n *node, to uint64) (out []Change) {
 	}
 	d.inos[to] = n
 	return out
+}
+
+// heir returns the file that a call goes on with whose ID n was retired while it waited
+// for an outcome, see waitLanded. The change is for the same content, and nothing of it
+// was done. So the program does not have to hear of what happened meanwhile. Any later call
+// gets ErrStale, as the caller may have cached something of the retired ID. It returns nil
+// if this is not such a call. The caller has to unhold it as a writer.
+func (d *Drive) heir(ctx context.Context, n *node) *file {
+	if !hasWaited(ctx) {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !n.retired {
+		return nil
+	}
+	for n.retired {
+		n = n.heir
+	}
+	if d.ids[n.id] != n { // nobody knows it any more
+		if o := d.inos[n.ino]; o != nil {
+			n = o // with the place where it was looked up
+		} else {
+			n = d.know(n.ino, n.typ, metalog.Place{})
+		}
+	}
+	return d.holdLocked(n, true)
+}
+
+// waitedKey is for whether a call has waited for an outcome.
+type waitedKey struct{}
+
+func hasWaited(ctx context.Context) bool {
+	w, _ := ctx.Value(waitedKey{}).(*atomic.Bool)
+	return w != nil && w.Load()
+}
+
+func withWaited(ctx context.Context) context.Context {
+	if ctx.Value(waitedKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, waitedKey{}, new(atomic.Bool))
 }
 
 // come is called before an ID is given out for each of these. If it is a conflict copy that

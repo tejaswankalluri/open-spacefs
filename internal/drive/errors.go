@@ -29,6 +29,10 @@ var (
 	// ErrRepairing means that the local state is being opened again and this takes
 	// longer than a call may wait.
 	ErrRepairing = errors.New("drive: local state is being repaired")
+	// ErrLanding means that a file has just become a conflict copy, and it takes long to
+	// hear from the store that the change is complete. Nothing was done, and the same
+	// call works later.
+	ErrLanding = errors.New("drive: file has just become a conflict copy, try again later")
 	// ErrNotWritable means that the Handle was opened for reading.
 	ErrNotWritable = errors.New("drive: handle is not open for writing")
 )
@@ -72,6 +76,7 @@ var actions = []struct {
 	{ErrNotAdmitted, Stop, syscall.EROFS}, // first, as it wraps others
 	{ErrHalted, Answer, syscall.EROFS},
 	{ErrRepairing, Retry, syscall.EIO},
+	{ErrLanding, Retry, syscall.EBUSY},
 	{ingest.ErrNumbers, Answer, syscall.ESTALE},
 
 	{nsdb.ErrBadSegment, Stop, syscall.EIO}, // before ErrDiverged, which it wraps

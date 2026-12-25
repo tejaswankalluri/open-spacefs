@@ -81,6 +81,7 @@ var silent = map[string]string{
 	"drive.ErrNotWritable": "an answer for programs that use files",
 	"drive.ErrClosed":      "only at the end",
 	"drive.ErrRepairing":   "an answer for programs that use files; status has the reason, see Unusable",
+	"drive.ErrLanding":     "an answer for programs that use files, which can try again",
 	"drive.ErrHalted":      "goes around the reason, which has a text",
 	"drive.ErrNotAdmitted": "goes around the reason, which has a text",
 	"drive.ErrNotUploaded": "unmount and sync say it with the number of changes",

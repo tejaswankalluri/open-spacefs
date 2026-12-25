@@ -214,6 +214,21 @@
 // So does the inode number: File.Ino is then that of the copy, and the old number
 // is the file of the other machine.
 //
+// The State shows the copy a moment before its outcome is taken over here, or for as long
+// as the network is away if the log needs two segments for the commit and only one got
+// through. In that time there is no node with the number of the copy, and the open file is
+// under the old one. If another program changed the copy then, it would get a second node
+// for the same file, and the first program could go on in that one later. So who wants to
+// change the copy gets a LandingError, waits for the outcome without any lock, and asks
+// again (Ingest.copyLanding). Only a page of a mapped file does not wait, see WithoutWait.
+// A write whose outcome is still open is recognized by its
+// version, which is random, together with the file it was meant for. If it landed where it
+// should, that is the same number, and nobody waits. A copy that a third machine has
+// changed already has another version and is not recognized. After a restart it only
+// matters if the file is open again, so without a network a copy can be changed then. The
+// drive, which opens an Ingest again under programs that go on, says what is still open
+// (Config.InUse).
+//
 // A program may have read a version before it opens the file for writing, and
 // another one may have arrived since. OpenBase takes the version that it has
 // read, so that this is a conflict too.

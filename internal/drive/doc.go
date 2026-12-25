@@ -98,6 +98,24 @@
 // log, which is bounded by FullWait. Reads take what they need under the lock, and
 // fetch without it and without the engine.
 //
+// When a change of ours has become a conflict copy, the copy is in the namespace a moment
+// before ingest knows of it. A first change of the copy by another program, or an open for
+// writing, waits for ingest then (ingest.LandingError), or there would be two pending
+// contents of one file. This is awaited in engine.load, where only the engine is held:
+// other calls go on, for the same file as well. It mostly takes milliseconds. It ends after
+// landWait with ErrLanding (EBUSY), at an interrupt, a repair and Close. Then nothing was
+// done, and the same call works later. The limit is only reached offline, in two cases: the
+// network goes away just between two segments of one commit, or there is none after a
+// repair, and the first program still has the file open. A machine that is alone never
+// waits, as it takes a conflict: what lands without one has the number that the open file
+// has.
+//
+// A page of a mapped file does not wait, as the kernel does not send it again if it is
+// refused. Then the copy has two pending contents, and can become two files: one with what
+// the first program has written since, and one with the page. The page can have older bytes
+// around those that its program has changed. Calls that wait for the same copy go on with
+// the page (ingest.WithoutWait).
+//
 // # Numbers
 //
 // The log knows an inode by a number that can change for the one who has it open:
@@ -118,6 +136,8 @@
 // faster: the copy, or something new that got another number, was looked up just before.
 // Then the ID that was looked up is retired: each call with it or its handles fails with
 // ErrStale, and the next Lookup finds the other one. What was written through it stays.
+// Only a call that waited for the outcome meanwhile, see "Locks", is still done, with the
+// file that is left (heir).
 // This needs a second machine, or a state folder that was copied.
 //
 // A folder can have two IDs for a while. Both work, and nothing about them may be cached
@@ -290,9 +310,10 @@
 //   - A program that has mapped a file (mmap) which becomes a conflict copy, and whose ID
 //     is retired then, see "Numbers", loses what it writes to the mapping after that.
 //     msync says so, but not a program that never calls it and has closed the file.
-//   - If two programs write to a new conflict copy in the moment before ingest knows that
-//     it is one, the first can go on in the wrong one of two copies: after a repair, or if
-//     it closes one Handle and keeps another. Nothing is lost (T6-D35).
+//   - If a new conflict copy has been changed by a third machine already when it is seen
+//     here, ingest does not recognize it as ours, and two programs that write to it can
+//     get two copies. The same goes after a restart, if the file is not open. Nothing is
+//     lost.
 //   - Two machines that use one database file at the same time, as with SQLite, get
 //     conflict copies. There are no locks between machines.
 //   - A folder without a log-id, of a build before this one, whose database is lost
