@@ -100,8 +100,9 @@ func changes(n int64) string {
 	return fmt.Sprintf("%d changes", n)
 }
 
-// describe says how a mounted space is, or one that was mounted.
-func describe(r mountRow) Space {
+// describe says how a mounted space is, or one that was mounted. A text can name ospacefs
+// for the terminal.
+func describe(r mountRow, ospacefs string) Space {
 	s := Space{Name: r.Space}
 	switch {
 	case r.Alive == nil:
@@ -144,7 +145,11 @@ func describe(r mountRow) Space {
 	}
 	for _, m := range st.NeedsYou {
 		s.State = Attention
-		s.Notes = append(s.Notes, Note{m.Text, m.Next})
+		next := strings.NewReplacer("{ospacefs}", ospacefs, "{space}", r.Space).Replace(message(&m).Next)
+		if last := len(s.Notes) - 1; last >= 0 && s.Notes[last].Next == next {
+			s.Notes[last].Next = "" // once is enough
+		}
+		s.Notes = append(s.Notes, Note{m.Text, next})
 	}
 	if s.State == Attention {
 		s.Text = "Needs you" // the notes say why; "uploading" would contradict them
@@ -179,14 +184,14 @@ func describeOld(s *Space, r mountRow) {
 }
 
 // merge makes the list out of the names in the bucket and what this computer knows.
-func merge(names []string, sizes map[string]int64, st statusAnswer) []Space {
+func merge(names []string, sizes map[string]int64, st statusAnswer, ospacefs string) []Space {
 	by := map[string]*Space{}
 	add := func(s Space) { by[s.Name] = &s }
 	for _, name := range names {
 		add(Space{Name: name, State: Unmounted, Text: "Not mounted", CanMount: true})
 	}
 	for _, r := range st.Mounts {
-		add(describe(r))
+		add(describe(r, ospacefs))
 	}
 	for _, w := range st.Waiting {
 		s := by[w.Space]

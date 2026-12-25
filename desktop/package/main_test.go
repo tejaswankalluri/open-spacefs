@@ -15,9 +15,20 @@ import (
 )
 
 func TestDebVersion(t *testing.T) {
-	for v, want := range map[string]string{"v1.2.3": "1.2.3", "v0.1.0-5-gabc": "0.1.0+5+gabc", "v1.0.0-5-gabc-dirty": "1.0.0+5+gabc+dirty", "dev": "", "v1/2": "", "": ""} {
+	for v, want := range map[string]string{"v1.2.3": "1.2.3", "v0.1.0-5-gabc": "0.1.0+5+gabc", "v1.0.0-5-gabc-dirty": "1.0.0+5+gabc+dirty", "v1.0.0-rc1": "1.0.0~rc1", "v1.0.0-rc1-2-gabc": "1.0.0~rc1+2+gabc", "v1.0.0-dirty": "1.0.0+dirty", "dev": "", "v1/2": "", "": ""} {
 		if got, err := debVersion(v); got != want || (err != nil) != (want == "") {
 			t.Errorf("%q: %q, %v", v, got, err)
+		}
+	}
+	if _, err := exec.LookPath("dpkg"); err != nil {
+		t.Skip("needs dpkg")
+	}
+	order := []string{"v0.9.0", "v1.0.0-rc1", "v1.0.0-rc1-2-gabc", "v1.0.0-rc2", "v1.0.0", "v1.0.0-5-gabc", "v1.0.1"}
+	for i := range order[1:] {
+		a, _ := debVersion(order[i])
+		b, _ := debVersion(order[i+1])
+		if err := exec.Command("dpkg", "--compare-versions", a, "lt", b).Run(); err != nil {
+			t.Errorf("%s does not come before %s: %v", a, b, err)
 		}
 	}
 }

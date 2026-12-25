@@ -100,6 +100,8 @@ type prefs struct {
 	Hint  bool   `json:"hint,omitempty"` // it was read
 }
 
+var themes = []string{"system", "light", "dark"}
+
 // New returns an App that keeps its few settings in dir.
 func New(places []string, dir string) *App {
 	a := &App{
@@ -109,6 +111,9 @@ func New(places []string, dir string) *App {
 	}
 	if data, err := os.ReadFile(a.prefsFile()); err == nil {
 		_ = json.Unmarshal(data, &a.prefs) // else the defaults
+	}
+	if !slices.Contains(themes, a.prefs.Theme) { // it goes into the page
+		a.prefs.Theme = themes[0]
 	}
 	return a
 }
@@ -248,12 +253,12 @@ func (a *App) beginLook() int {
 func (a *App) uploaded(now statusAnswer) bool {
 	left := map[string]int64{}
 	for _, r := range a.status.Mounts {
-		if n := describe(r).Left; n != nil {
+		if n := describe(r, "").Left; n != nil {
 			left[r.Space] = *n
 		}
 	}
 	return slices.ContainsFunc(now.Mounts, func(r mountRow) bool {
-		n := describe(r).Left
+		n := describe(r, "").Left
 		return n != nil && *n < left[r.Space]
 	})
 }
@@ -292,15 +297,16 @@ func (a *App) list(ctx context.Context) {
 func (a *App) State() State {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	command := "ospacefs"
+	if a.program != nil {
+		command = a.program.Path
+	}
 	s := State{
 		// Whether it must be set up is known at the latest after the first list.
 		Ready:   a.ready && (a.problem != nil || a.setup || a.settings.Endpoint+a.settings.Account != "" || a.listErr != nil || !a.listed.IsZero()),
 		Problem: a.problem, Setup: a.setup, Bucket: a.settings.Bucket,
-		Spaces: merge(a.names, a.sizes, a.status), Listing: a.listing, Listed: a.listed, ListError: a.listErr, Creating: a.creating, Warning: a.warning, NewAsked: a.newAsked,
+		Spaces: merge(a.names, a.sizes, a.status, command), Listing: a.listing, Listed: a.listed, ListError: a.listErr, Creating: a.creating, Warning: a.warning, NewAsked: a.newAsked,
 		Theme: a.prefs.Theme,
-	}
-	if s.Theme == "" {
-		s.Theme = "system"
 	}
 	var sum int64
 	for i := range s.Spaces {
@@ -585,7 +591,7 @@ func (a *App) Dismiss(name string) {
 
 // SetTheme takes system, light or dark.
 func (a *App) SetTheme(theme string) error {
-	if !slices.Contains([]string{"system", "light", "dark"}, theme) {
+	if !slices.Contains(themes, theme) {
 		return &program.Message{Code: "bad-theme", Text: "There is no such look."}
 	}
 	a.update(func() { a.prefs.Theme = theme })
@@ -627,6 +633,10 @@ var buttons = map[string]string{
 	"other-version":  "Click Unmount, then Mount. Then try again.",
 	"exists":         "Click Mount to use it, or choose another name.",
 	"not-configured": "Enter them in the settings.",
+	"unknown-drive":  "Check the internet connection and the settings. Then try again.",
+	// There is no button for it yet. The path is there because a terminal can find an older
+	// ospacefs first, which does not know the command.
+	"cannot-upload": "You can save a copy of it in a terminal. This shows how: {ospacefs} changes list {space}",
 }
 
 // message returns err for the page.

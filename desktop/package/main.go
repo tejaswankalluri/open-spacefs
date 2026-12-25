@@ -52,11 +52,14 @@ func main() {
 	fmt.Println(file)
 }
 
+var afterTag = regexp.MustCompile(`(-[0-9]+-g[0-9a-f]+)?(-dirty)?$`)
+
 // debVersion makes the version of a package out of what git describe says: v0.1.0-5-gabc
-// comes after 0.1.0 and before 0.1.1.
+// comes after 0.1.0 and before 0.1.1, and v1.0.0-rc1 before 1.0.0.
 func debVersion(v string) (string, error) {
-	d := strings.ReplaceAll(strings.TrimPrefix(v, "v"), "-", "+")
-	if !regexp.MustCompile(`^[0-9][0-9A-Za-z.+]*$`).MatchString(d) {
+	i := afterTag.FindStringIndex(v)[0]
+	d := strings.ReplaceAll(strings.TrimPrefix(v[:i], "v"), "-", "~") + strings.ReplaceAll(v[i:], "-", "+")
+	if !regexp.MustCompile(`^[0-9][0-9A-Za-z.+~]*$`).MatchString(d) {
 		return "", fmt.Errorf("%q cannot be the version of a package", v)
 	}
 	return d, nil

@@ -285,7 +285,7 @@ func TestDescribe(t *testing.T) {
 		"old": {Uploading, "Uploading, 3 changes left", unmount | open}, "mute": {Unknown, "Its ospacefsd does not answer", unmount | open},
 		"left": {Attention, "Not mounted", mount}, "names": {Attention, "Not mounted", mount}, "plain": {Unmounted, "Not mounted", mount},
 	}
-	got := merge([]string{"plain", "names", "fine"}, map[string]int64{"plain": 5}, st)
+	got := merge([]string{"plain", "names", "fine"}, map[string]int64{"plain": 5}, st, "ospacefs")
 	if len(got) != len(want) || !slices.IsSortedFunc(got, func(a, b Space) int { return strings.Compare(a.Name, b.Name) }) {
 		t.Errorf("%d spaces", len(got))
 	}
@@ -301,6 +301,49 @@ func TestDescribe(t *testing.T) {
 		}
 		if s.State == Attention && s.Name != "dead" && len(s.Notes) == 0 {
 			t.Errorf("%s does not say why", s.Name)
+		}
+	}
+}
+
+// People without a terminal read no command where the app can say it in another way. Where
+// it cannot yet, the path is that of the ospacefs that the app uses.
+func TestOwnTexts(t *testing.T) {
+	f := newFake(t)
+	f.says("spaces list", `{"spaces":["notes","odd"],"sizes":{}}`)
+	const needs = `[
+	 {"code":"cannot-upload","text":"A change of \"a.txt\" cannot be uploaded. It is kept on this computer.","next":"To save a copy or to give it up, see: ospacefs changes list notes"},
+	 {"code":"cannot-upload","text":"A change of \"b.txt\" cannot be uploaded. It is kept on this computer.","next":"To save a copy or to give it up, see: ospacefs changes list notes"},
+	 {"code":"other","text":"More.","next":"Another one."}]`
+	f.says("status", `{"mounts":[{"space":"notes","alive":true,"mountpoint":"/m","status":{"online":true,"pending":2,"needs_you":`+needs+`}}]}`)
+	f.fails("mount -- odd", "unknown-drive", "What is it?", "Check the connection and the settings: ospacefs config verify")
+	a, _ := serve(t, f)
+	notes := until(t, a, "mounted", func(s State) bool { return listed(s) && len(s.space("notes").Notes) > 0 }).space("notes").Notes
+	want := []Note{
+		{Text: `A change of "a.txt" cannot be uploaded. It is kept on this computer.`},
+		{Text: `A change of "b.txt" cannot be uploaded. It is kept on this computer.`, Next: "You can save a copy of it in a terminal. This shows how: " + a.program.Path + " changes list notes"},
+		{Text: "More.", Next: "Another one."},
+	}
+	if !slices.Equal(notes, want) || !filepath.IsAbs(a.program.Path) {
+		t.Errorf("%q", notes)
+	}
+	if err := a.Mount("odd"); err != nil {
+		t.Fatal(err)
+	}
+	s := until(t, a, "ended", func(s State) bool { return s.space("odd").Error != nil }).space("odd")
+	if s.Error.Text != "What is it?" || s.Error.Next != "Check the internet connection and the settings. Then try again." {
+		t.Errorf("%+v", s.Error)
+	}
+}
+
+// The file with the look can be changed by hand, and the look goes into the page.
+func TestThemeOfTheFile(t *testing.T) {
+	for in, want := range map[string]string{`"dark"`: "dark", `"\"><b>"`: "system", `""`: "system", `7`: "system"} {
+		a := New(nil, t.TempDir())
+		if err := os.WriteFile(a.prefsFile(), []byte(`{"theme":`+in+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := New(nil, a.dir).State().Theme; got != want {
+			t.Errorf("%s: %q", in, got)
 		}
 	}
 }
