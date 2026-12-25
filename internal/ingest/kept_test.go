@@ -243,6 +243,68 @@ func TestGiveUpReplaced(t *testing.T) {
 	}
 }
 
+// TestGiveUpFolder: a new folder is parked, and has a new file in it. It is not given up
+// before that is gone.
+func TestGiveUpFolder(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		b.down.Store(true)
+		d := m.mkdir(root, "d")
+		m.save(d, "in", []byte("in"))
+		m.in.mu.Lock()
+		i := slices.IndexFunc(m.in.steps, func(s *step) bool { return s.kind == stepCreate && s.name == "d" })
+		s := m.in.steps[i]
+		m.in.mu.Unlock()
+		m.in.park(s, errRecord)
+		k := m.one("d")
+		if err := m.in.Discard(bg, k.ID); !errors.Is(err, ErrTied) {
+			t.Errorf("%v", err)
+		}
+		if m.lookup(d, "in").Size != 2 || m.one("d").ID != k.ID {
+			t.Error("something was given up")
+		}
+		check(t, m.in.Remove(bg, d, "in", false))
+		check(t, m.in.Discard(bg, k.ID))
+		m.takeEvents() // that it is parked
+		b.down.Store(false)
+		m.clean(b, tree{})
+	})
+}
+
+// TestGiveUpSentReplacer: the rename that replaced a new file since is on its way. Then the
+// outcome is needed first.
+func TestGiveUpSentReplacer(t *testing.T) {
+	bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+		m.save(root, "app", []byte("old"))
+		m.flush()
+		b.down.Store(true)
+		for _, text := range []string{"one", "two"} {
+			m.save(root, "tmp", []byte(text))
+			check(t, m.in.Rename(bg, root, "tmp", root, "app"))
+		}
+		spoil(t, m, isData("one"))
+		b.down.Store(false)
+		time.Sleep(3 * time.Minute)
+		k := m.one("app")
+		m.in.mu.Lock()
+		n, _ := m.in.findKept(k.ID)
+		by := n.replacedBy()
+		m.in.mu.Unlock()
+		set := func(state stepState) {
+			m.in.mu.Lock()
+			defer m.in.mu.Unlock()
+			by.state = state
+		}
+		set(stepGrouped)
+		err := m.in.Discard(bg, k.ID)
+		set(stepPending)
+		if !errors.Is(err, ErrInUse) {
+			t.Fatalf("%v", err)
+		}
+		check(t, m.in.Discard(bg, k.ID))
+		m.flush()
+	})
+}
+
 // TestGiveUpNotStored: there is no room to store what was given up. Until there is, nothing
 // else is sent, not even what was about to be.
 func TestGiveUpNotStored(t *testing.T) {
