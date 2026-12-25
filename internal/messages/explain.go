@@ -236,7 +236,7 @@ var table = []entry{
 	{
 		code: "busy", errs: []error{wal.ErrLocked, nsdb.ErrLocked, chunkcache.ErrLocked},
 		text: `"{drive}" is in use by another ospacefs on this computer.`,
-		next: "If it is mounted, unmount it first: ospacefs unmount {drive}",
+		next: "If it is mounted, unmount it first: ospacefs unmount {drive}. If not, another command was only looking at it: try again in a moment.",
 	}, {
 		code: "local-newer", errs: []error{wal.ErrUnsupported, localstate.ErrNewer},
 		text: `What this computer has saved of "{drive}" was written by a newer version of ospacefs.`, pending: true,
