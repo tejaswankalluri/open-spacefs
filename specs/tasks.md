@@ -767,6 +767,9 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
      by statfs only, planted mistakes for the new code, CRASH_FULL=1, a disk that is really full,
      kernels before 6.15. Delete trydrive when nothing uses it.
   7. The review findings under T6-16 that can wait.
+  8. The soak keeps the bucket in memory, about 65 MB more each minute, so one run cannot last
+     longer than about an hour. For the 12-hour soak s3test needs a bucket on disk. In the night of
+     2026-12-25 it runs in pieces of 40 minutes, each with a new seed.
 - [ ] T6-D38 Follow-ups for the fast reading (T6-D33) from its review, none loses data:
   1. The short last chunk of a large file counts as a small file: reading the start and end of
      60 photos of 3 MB fetched 220 MB instead of 65 MB, with 72 requests instead of 120.
