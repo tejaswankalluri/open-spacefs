@@ -221,6 +221,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		answer = refuse(http.StatusForbidden, "InvalidAccessKeyId")
 	case name != Bucket:
 		answer = refuse(http.StatusNotFound, "NoSuchBucket")
+	case key == "" && len(q) == 0 && r.Method == http.MethodHead: // is there such a bucket?
+		answer = func(http.ResponseWriter) {}
+	case key == "" && q.Has("location") && r.Method == http.MethodGet: // of a client without a region
+		answer = func(w http.ResponseWriter) { fmt.Fprint(w, "<LocationConstraint></LocationConstraint>") }
 	case what == "?list" && r.Method == http.MethodGet:
 		answer = s.list(q, c)
 	case key != "" && len(q) == 0 && r.Method == http.MethodPut:
