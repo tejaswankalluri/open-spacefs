@@ -13,6 +13,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/collector"
+	"github.com/tejaswankalluri/open-spacefs/internal/drive"
 	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -107,26 +108,30 @@ var table = []entry{
 		text: `"{drive}" is not in the bucket, but this computer has used it. The settings may name another bucket or folder.`, pending: true,
 		next: "Check the settings first: ospacefs config verify. Only if the drive was really deleted, put aside what this computer has of it: ospacefs forget {drive} --keep-copy",
 	}, {
+		code: "other-drive", errs: []error{drive.ErrOtherDrive},
+		text: `The bucket has another drive with the name "{drive}" now. The one that this computer has used was deleted and made again.`, pending: true,
+		next: "To use the new one, put aside what this computer has of the earlier one: ospacefs forget {drive} --keep-copy",
+	}, {
 		code: "no-drive", errs: []error{metalog.ErrNoLog},
 		text: `There is no drive of the new format with the name "{drive}".`,
 		next: "See which names there are: ospacefs spaces list",
 	}, {
 		code: "history-damaged", errs: historyDamaged, used: yes,
 		text: `The history of "{drive}" is damaged in the bucket. You can read what this computer knows, but nothing is uploaded any more.`, pending: true,
-		next: "Do not delete anything. Copy the files that can be read: ospacefs copy-out {drive} FOLDER",
+		next: "Do not delete anything. Copy the files that you can still open to another disk.",
 	}, {
 		code: "history-damaged", errs: historyDamaged,
 		text: `The history of "{drive}" is damaged in the bucket, so it cannot be opened here.`,
-		next: "Do not delete anything. Copy the files that can be read: ospacefs copy-out {drive} FOLDER",
+		next: "Do not delete anything. Copy the files that you can still open to another disk.",
 	}, {
 		code: "data-damaged", errs: []error{readpath.ErrMissing, readpath.ErrInvalid, pack.ErrCorrupt, chunkcache.ErrIntegrity},
 		text: `Part of a file of "{drive}" is missing or damaged in the bucket. That part cannot be read.`,
-		next: "Do not delete anything. See which files can be read: ospacefs copy-out {drive} FOLDER",
+		next: "Do not delete anything. Copy the files that you can still open to another disk.",
 	}, {
 		// The caller shows the names of the files.
 		code: "data-missing", is: func(err error) bool { return errors.As(err, new(*collector.DamageError)) },
 		text: `Data that files of "{drive}" need is missing in the bucket. These files cannot be read completely.`,
-		next: "Do not delete anything. See which files can be read: ospacefs copy-out {drive} FOLDER",
+		next: "Do not delete anything. Copy the files that you can still open to another disk.",
 	}, {
 		code: "history-changed", errs: []error{collector.ErrAhead, collector.ErrHistory},
 		text: `The history of "{drive}" in the bucket is not the one that this computer has read before. Its end may be lost.`, pending: true,
@@ -156,13 +161,13 @@ var table = []entry{
 		text: `"{drive}" is in use by another ospacefs on this computer.`,
 		next: "If it is mounted, unmount it first: ospacefs unmount {drive}. If not, another command was only looking at it: try again in a moment.",
 	}, {
-		code: "local-newer", errs: []error{wal.ErrUnsupported, localstate.ErrNewer},
+		code: "local-newer", errs: []error{wal.ErrUnsupported, localstate.ErrNewer, drive.ErrOtherVersion},
 		text: `What this computer has saved of "{drive}" was written by a newer version of ospacefs.`, pending: true,
 		next: "Update ospacefs on this computer.",
 	}, {
 		code: "local-changes-damaged", errs: []error{wal.ErrCorrupt},
 		text: `The list of changes that were not uploaded is damaged on this computer. Files that are already uploaded are not affected.`,
-		next: "See what can be saved: ospacefs rescue {drive}",
+		next: "Keep this computer as it is, and ask for help. Do not delete the folder that the log names: ospacefs logs {drive}",
 	}, {
 		code: "rescue-too-large", errs: []error{wal.ErrSalvageLimit},
 		text: "The damaged list of changes is too long to be examined. Nothing was changed, and it is kept.",
@@ -183,7 +188,7 @@ var table = []entry{
 			metalog.ErrPackState, metalog.ErrStreamInUse, wal.ErrTooLarge,
 		},
 		text: `A change does not fit "{drive}" and cannot be uploaded.`, pending: true,
-		next: "See: ospacefs changes list {drive}",
+		next: "See which one: ospacefs status {drive}",
 	}, {
 		code: "too-many-changes", errs: []error{ingest.ErrFull, ingest.ErrSmallWAL},
 		text: `Too many changes of "{drive}" wait on this computer, so it takes no new ones. The last change was not saved.`, pending: true,

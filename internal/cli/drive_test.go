@@ -70,16 +70,16 @@ func TestNewDrive(t *testing.T) {
 				NeedsYou: []messages.Message{{Text: "1 change cannot be uploaded.", Next: "See it."}},
 				Events:   []control.Event{{Path: "Notes.txt", Message: messages.Message{Text: "Changed twice."}}},
 				Stored:   &control.Stored{Bytes: maybe.Exactly(int64(3_100_000_000))},
-				Details:  map[string]any{"segment": 7},
+				Details:  map[string]any{"segment": 7, "bytes": 8560524},
 			}),
 			control.CallSync: result(control.Status{Pending: maybe.Exactly(3)}),
 			control.CallStop: append([]control.Reply{left(12)}, result(control.Status{Pending: maybe.Exactly(0)})...),
 		},
 		Dies: control.CallStop,
 	})
-	w.run(ExitOK, []string{"mount", "photos", "--at", w.at, "--use-folder", "12"},
+	w.run(ExitOK, []string{"mount", "photos", "--at", w.at},
 		"reading what is new in the bucket, 1 of 14", "14 old files.\nCopy them.", "mounted photos", "never open them on two computers")
-	if got := w.noted(); len(got) != 1 || !strings.HasSuffix(got[0], "-use-folder 12") {
+	if got := w.noted(); len(got) != 1 || !strings.Contains(got[0], "-mount "+w.at+" -space photos -admin-addr ") {
 		t.Errorf("arguments %q", got)
 	}
 	w.run(ExitAlreadyMounted, []string{"mount", "photos", "--at", w.at}, "already mounted")
@@ -87,7 +87,7 @@ func TestNewDrive(t *testing.T) {
 		"Not checked yet", "Notes.txt: Changed twice.", "3.1 GB"); strings.Contains(text, "segment") {
 		t.Error("technical values for everybody")
 	}
-	w.run(ExitOK, []string{"status", "--details"}, "segment: 7")
+	w.run(ExitOK, []string{"status", "--details"}, "segment: 7", "bytes: 8560524")
 	var out struct {
 		Mounts []struct{ Status control.Status }
 	}
@@ -249,7 +249,9 @@ func TestCrash(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	w.run(ExitOK, []string{"status"}, "ospacefsd has ended", "photos  not mounted. There may be changes")
+	if text := w.run(ExitOK, []string{"status"}, "ospacefsd has ended. There may be changes", "ospacefs mount photos"); strings.Contains(text, "photos  not mounted") {
+		t.Errorf("two entries for one drive: %s", text)
+	}
 	w.run(ExitNotMounted, []string{"sync", "photos"}, "not mounted")
 	w.run(ExitOK, []string{"unmount", "photos"}, "unmounted photos", "There may be changes")
 	if text := w.run(ExitOK, []string{"status"}, "There may be changes"); strings.Contains(text, "has ended") {
@@ -319,7 +321,7 @@ func TestCreate(t *testing.T) {
 	}{
 		{name: "new", before: spaces.Info{Kind: spaces.None}, after: fresh, made: true, says: `"photos" is ready`},
 		{name: "go on", before: spaces.Info{Kind: spaces.Begun}, after: fresh, made: true, says: `"photos" is ready`},
-		{name: "again", before: fresh, says: `"photos" is ready`},
+		{name: "again", before: fresh, says: "Nothing was saved in it yet"},
 		{name: "there", before: spaces.Info{Kind: spaces.V3}, code: ExitRuntime, says: "already"},
 		{name: "old", before: spaces.Info{Kind: spaces.Old}, code: ExitRuntime, says: "old format"},
 		{name: "gone", before: spaces.Info{Kind: spaces.Gone}, code: ExitRuntime, says: "Check the settings first"},
@@ -338,13 +340,12 @@ func TestCreate(t *testing.T) {
 				return c.after, c.createErr
 			}
 			text := w.run(c.code, []string{"create", "photos"}, c.says)
-			if made != c.made || strings.Contains(text, "is ready") != (c.code == ExitOK) {
+			if made != c.made || strings.Contains(text, "is ready") != (c.code == ExitOK && c.made) {
 				t.Errorf("made %v, want %v: %s", made, c.made, text)
 			}
 		})
 	}
 	w := newWorld(t)
-	w.run(ExitRuntime, []string{"create", "photos"}, "cannot do this yet")
 	for _, name := range []string{"Photos", "a b", "-a", "a-", "a/b", "..", "ä", strings.Repeat("a", 64)} {
 		w.run(ExitUsage, []string{"create", "--", name}, "cannot be the name")
 	}
@@ -355,7 +356,6 @@ func TestCreate(t *testing.T) {
 
 func TestForget(t *testing.T) {
 	w := newWorld(t)
-	w.run(ExitRuntime, []string{"forget", "photos"}, "cannot do this yet")
 	locked := ""
 	var lockErr error
 	parts.lock = func(dir string) (io.Closer, error) { locked = dir; return io.NopCloser(nil), lockErr }
@@ -426,40 +426,5 @@ func TestStatusShowsWhatWaits(t *testing.T) {
 	var out struct{ Waiting []waitingRow }
 	if err := json.Unmarshal([]byte(w.run(ExitOK, []string{"--json", "status"})), &out); err != nil || len(out.Waiting) != 2 {
 		t.Errorf("%+v, %v", out, err)
-	}
-}
-
-// What is at the mount point may be unmounted by force only for an old drive.
-func TestCareful(t *testing.T) {
-	w := newWorld(t)
-	cfg := &config.Config{Storage: w.bucket.Storage("")}
-	c := &MountCmd{Space: "photos"}
-	calls := filepath.Join(t.TempDir(), "calls")
-	bin, _, _ := strings.Cut(os.Getenv("PATH"), ":")
-	if err := os.WriteFile(filepath.Join(bin, "mount"), []byte("#!/bin/sh\necho x >> "+calls+"\necho x on "+w.at+" type fuse\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if c.careful(t.Context(), cfg, w.state, w.at, maybe.No) {
-		t.Error("careful without a way to know the format")
-	}
-	if _, err := os.Stat(calls); err == nil {
-		t.Error("it has looked at the mount point for nothing")
-	}
-	for kind := spaces.Unknown; kind <= spaces.Gone; kind++ {
-		fakeDetect(spaces.Info{Kind: kind}, nil)
-		if got, want := c.careful(t.Context(), cfg, w.state, w.at, maybe.No), kind != spaces.Old && kind != spaces.None; got != want {
-			t.Errorf("%v: %v", kind, got)
-		}
-	}
-	fakeDetect(spaces.Info{Kind: spaces.Old}, errors.New("no network"))
-	if !c.careful(t.Context(), cfg, w.state, w.at, maybe.No) {
-		t.Error("not careful although the format is not known")
-	}
-	fakeDetect(spaces.Info{Kind: spaces.Old}, nil)
-	if !c.careful(t.Context(), cfg, w.state, w.at, maybe.Yes) || !c.careful(t.Context(), cfg, w.state, w.at, maybe.Unknown) {
-		t.Error("not careful with a drive that was used in the new format")
-	}
-	if daemonctl.Occupied(t.TempDir()) || !daemonctl.Occupied(w.at) {
-		t.Error("Occupied")
 	}
 }

@@ -132,7 +132,7 @@ func TestDamageOnTheWay(t *testing.T) {
 }
 
 func TestShortObject(t *testing.T) {
-	s := newSetup(t)
+	s := newSetup(t, noSweeps)
 	data, c := packedFile(t, s.b, 1, 10, 1000, 10)
 	damage(t, s.mem, pack.Key(space, c.Chunks[0].Pack), func(b []byte) []byte { return b[:pack.HeaderSize+3500] })
 	f := s.open(c)

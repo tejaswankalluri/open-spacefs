@@ -11,7 +11,16 @@ const (
 	maxFreq = 3
 	// probationShare is the divisor for the probation queue's target share.
 	probationShare = 10
+
+	// unreadShare is the divisor for the shares of chunks that nobody has read: those
+	// of PutAhead and those of PutSaved have one each, but not less than unreadBytes.
+	unreadShare = 10
+	unreadBytes = 16 << 20
+	minUnread   = 4 * unreadBytes // smaller caches take none
 )
+
+// unreadLimit is what each kind of unread chunks may keep of a full cache.
+func unreadLimit(budget int64) int64 { return max(budget/unreadShare, unreadBytes) }
 
 // usage records how a chunk was read. The zero value means never.
 //

@@ -7,52 +7,12 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tejaswankalluri/open-spacefs/internal/config"
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
+	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
-	"github.com/tejaswankalluri/open-spacefs/internal/spaces"
-	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
-
-// daemonArgs are what the user has decided.
-func (c *MountCmd) daemonArgs() (args []string) {
-	if c.UseFolder != "" {
-		args = append(args, control.ArgUseFolder, c.UseFolder)
-	}
-	if c.NewFolder {
-		args = append(args, control.ArgNewFolder)
-	}
-	return args
-}
-
-// folder is the ID of the folder that the daemon will use, if the drive is new.
-func (c *MountCmd) folder(cfg *config.Config) string {
-	if c.UseFolder != "" {
-		return c.UseFolder
-	}
-	return address(cfg, c.Space).ID()
-}
-
-// careful reports whether what is at the mount point must not simply be unmounted, as is
-// done for drives of the old format. It looks there only if that matters, and asks the
-// bucket only if there is something.
-func (c *MountCmd) careful(ctx context.Context, cfg *config.Config, state, at string, used maybe.Bool) bool {
-	if used != maybe.No {
-		return true
-	}
-	if parts.detect == nil || !daemonctl.Occupied(at) {
-		return false
-	}
-	b, err := store.OpenS3(cfg.Storage)
-	if err != nil {
-		return true
-	}
-	defer b.Close()
-	info, err := parts.detect(ctx, b, state, address(cfg, c.Space))
-	return err != nil || info.Kind != spaces.Old && info.Kind != spaces.None
-}
 
 // endWait is how long a daemon may take to end after it has answered.
 var endWait = control.Silence
@@ -83,6 +43,9 @@ func (c *UnmountCmd) unmountNew(ctx *Context, e *daemonctl.Entry) error {
 		return c.unmounted(ctx, e, st)
 	}
 	if e.Running() {
+		if err := e.Stuck(); err != nil {
+			return err
+		}
 		err := e.Call(run, control.Request{Call: control.CallStop, Wait: c.Wait}, ctx.progress(e.Space), &st)
 		if errors.Is(err, daemonctl.ErrNoAnswer) && ended(run, e, 2*time.Second) {
 			err, st = nil, control.Status{}
@@ -97,7 +60,33 @@ func (c *UnmountCmd) unmountNew(ctx *Context, e *daemonctl.Entry) error {
 	if err := e.CleanUp(); err != nil {
 		return err
 	}
+	if _, known := st.Pending.Known(); !known { // it has ended by itself, and has left a note
+		if f, ok := folderOf(e); ok {
+			st.Pending = lastStatus(f).Pending
+			if f.Unsent == maybe.No {
+				st.Pending = maybe.Exactly(0)
+			}
+		}
+	}
 	return c.unmounted(ctx, e, st)
+}
+
+// folderOf returns the folder that a daemon of the new format works with.
+func folderOf(e *daemonctl.Entry) (localstate.Folder, bool) {
+	state, err := daemonctl.StateDir()
+	if err != nil {
+		return localstate.Folder{}, false
+	}
+	folders, err := localstate.List(state)
+	if err != nil {
+		return localstate.Folder{}, false
+	}
+	for _, f := range folders {
+		if f.Space == e.Space && f.ID() == e.Folder {
+			return f, true
+		}
+	}
+	return localstate.Folder{}, false
 }
 
 // unmounted says what is left.

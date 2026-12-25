@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
 )
@@ -33,8 +34,8 @@ func Used(dir string) maybe.Bool {
 // daemon that starts meanwhile fails with wal.ErrLocked. So this is for whoever starts the
 // daemon afterwards, or does not want one to start; not for a mere look, such as status.
 //
-// Any record that is not released counts, also one with which the write log only keeps
-// its own books.
+// Any record of a change that is not released counts, also if the change may be in the
+// bucket already.
 func Changes(dir string) maybe.Bool {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -66,8 +67,21 @@ func Changes(dir string) maybe.Bool {
 		return maybe.Unknown
 	}
 	defer s.Close()
-	switch r := s.Report(); {
-	case r.Live > 0:
+	changes := 0
+	if s.Report().Live > 0 {
+		err := s.Records(func(r wal.SalvagedRecord) error {
+			if r.State == wal.StateLive && !ingest.IsBookkeeping(r.Type) {
+				changes++
+			}
+			return nil
+		})
+		if err != nil {
+			return maybe.Unknown
+		}
+	}
+	r := s.Report() // Records can find more damage
+	switch {
+	case changes > 0:
 		return maybe.Yes
 	case r.Unknown+len(r.Damage)+len(r.Damaged)+len(r.Missing) > 0:
 		return maybe.Unknown

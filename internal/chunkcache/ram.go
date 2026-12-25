@@ -58,6 +58,7 @@ type ramShard struct {
 	entries   map[Hash]*ramEntry
 	probation ramQueue
 	main      ramQueue
+	unread    ramQueue // only if there is no disk tier, see PutAhead
 	ghost     ghost
 	budget    int64
 }
@@ -127,7 +128,9 @@ func (r *ramTier) contains(h *Hash) bool {
 }
 
 // put inserts a private copy of data. Chunks over half a shard are refused.
-func (r *ramTier) put(h *Hash, data []byte) {
+func (r *ramTier) put(h *Hash, data []byte) { r.putAs(h, data, false) }
+
+func (r *ramTier) putAs(h *Hash, data []byte, unread bool) {
 	if r == nil {
 		return
 	}
@@ -146,11 +149,13 @@ func (r *ramTier) put(h *Hash, data []byte) {
 	if s.entries[*h] != nil {
 		return
 	}
-	for s.probation.bytes+s.main.bytes+cost > s.budget {
-		r.evictOne(s)
+	for s.probation.bytes+s.main.bytes+s.unread.bytes+cost > s.budget {
+		r.evictOne(s, unread)
 	}
 	s.entries[*h] = e
-	if s.ghost.take(h) {
+	if unread {
+		s.unread.push(e)
+	} else if s.ghost.take(h) {
 		s.main.push(e)
 	} else {
 		s.probation.push(e)
@@ -158,8 +163,23 @@ func (r *ramTier) put(h *Hash, data []byte) {
 }
 
 // evictOne takes one S3-FIFO step. Every step drops an entry, moves one out of
-// probation, or lowers a frequency, so the caller's loop ends.
-func (r *ramTier) evictOne(s *ramShard) {
+// a queue it cannot return to, or lowers a frequency, so the caller's loop ends.
+func (r *ramTier) evictOne(s *ramShard, unread bool) {
+	limit := unreadLimit(s.budget*int64(len(r.shards))) / int64(len(r.shards))
+	if s.unread.head != nil && (!unread || s.unread.bytes > limit || s.probation.head == nil && s.main.head == nil) {
+		e := s.unread.pop()
+		switch {
+		case e.freq > 0:
+			e.freq = 0
+			s.main.push(e)
+		case e.wasRead():
+			s.probation.push(e)
+		default:
+			delete(s.entries, e.hash)
+			r.evictions.Add(1)
+		}
+		return
+	}
 	if s.probation.head != nil && (s.probation.bytes > s.budget/probationShare || s.main.head == nil) {
 		e := s.probation.pop()
 		if e.freq > 0 {
@@ -189,7 +209,7 @@ func (r *ramTier) usage() (entries, bytes int64) {
 		s := &r.shards[i]
 		s.mu.Lock()
 		entries += int64(len(s.entries))
-		bytes += s.probation.bytes + s.main.bytes
+		bytes += s.probation.bytes + s.main.bytes + s.unread.bytes
 		s.mu.Unlock()
 	}
 	return entries, bytes

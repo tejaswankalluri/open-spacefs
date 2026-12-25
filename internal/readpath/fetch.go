@@ -201,6 +201,7 @@ func (r *Fetcher) place(f *fetch, chunks []*chunk) {
 		packed = append(packed, c)
 	}
 	ready = append(ready, r.plan(f, packed)...)
+	ready = r.swept(f, ready)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -494,6 +495,7 @@ var (
 
 func (s *stream) read() {
 	drops, stalls := 0, 0
+	began := time.Now()
 	for resumes := 0; ; resumes++ {
 		err := guard("backend", func() error { return s.attempt(resumes > 0) })
 		if err == nil {
@@ -507,6 +509,14 @@ func (s *stream) read() {
 		if store.IsNotFound(err) {
 			s.lost(rest, err)
 			return
+		}
+		if !errors.Is(err, errBroken) && store.IsTransient(err) && time.Since(began) < s.r.o.Outage && s.f.waitedFor(s.r) {
+			resumes = 0 // not a broken body
+			select {
+			case <-time.After(outagePause):
+			case <-s.f.ctx.Done():
+			}
+			continue
 		}
 		if s.got >= progress {
 			drops = 0
@@ -525,6 +535,13 @@ func (s *stream) read() {
 		case <-s.f.ctx.Done():
 		}
 	}
+}
+
+// waitedFor reports whether a reader waits for f.
+func (f *fetch) waitedFor(r *Fetcher) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return f.urgent
 }
 
 // lost sorts out chunks whose object does not exist.

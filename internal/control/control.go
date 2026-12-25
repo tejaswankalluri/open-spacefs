@@ -58,12 +58,6 @@ const (
 	PhaseStop    = "stop"   // ospacefs itself says this while it waits for the end of a daemon
 )
 
-// Arguments of the daemon that the user has to decide about. ospacefs passes them on.
-const (
-	ArgUseFolder = "-use-folder" // with the ID of the folder of the drive's earlier address
-	ArgNewFolder = "-new-folder" // the drive is a copy; leave the folder of the other one
-)
-
 // Progress says what is being done. Total is 0 if nobody knows how much there is.
 type Progress struct {
 	Phase string `json:"phase"`

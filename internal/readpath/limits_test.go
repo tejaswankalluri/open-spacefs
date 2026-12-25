@@ -464,7 +464,7 @@ func TestCatchUpFails(t *testing.T) {
 	log.err = errors.New("no network")
 	goOn := make(chan struct{})
 	log.hook = func(context.Context) { <-goOn }
-	s := newSetup(t, func(o *Options) { o.Locator = log; o.catchUpPause = time.Hour })
+	s := newSetup(t, noSweeps, func(o *Options) { o.Locator = log; o.catchUpPause = time.Hour })
 	_, c := packedFile(t, s.b, 1, 30, 1000, 1)
 	for _, ch := range c.Chunks {
 		check(t, s.mem.Delete(t.Context(), pack.Key(space, ch.Pack)))

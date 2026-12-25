@@ -93,7 +93,7 @@ func modelWorld(t *testing.T, rng *rand.Rand, b store.Backend) ([]modelFile, [][
 // that it evicts all the time.
 func TestModel(t *testing.T) {
 	for _, fatal := range []bool{false, true} {
-		for seed := range uint64(3) {
+		for seed := range uint64(5) {
 			t.Run(map[bool]string{false: "survivable", true: "fatal"}[fatal], func(t *testing.T) {
 				t.Parallel()
 				model(t, seed, fatal)
@@ -118,6 +118,9 @@ func model(t *testing.T, seed uint64, fatal bool) {
 		}
 		o.Backend, o.Locator, o.Cache = ch, log, cache
 		o.Fetches, o.FetchBytes, o.Readahead, o.InsertQueue = 6, 2*mib, mib, mib
+		if seed >= 2 {
+			o.sweeps = 1
+		}
 	})
 	files, packs := modelWorld(t, rng, s.mem)
 

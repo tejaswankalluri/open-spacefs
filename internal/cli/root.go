@@ -59,10 +59,9 @@ type Root struct {
 	Logs    LogsCmd    `cmd:"" help:"Tail daemon logs"`
 	Status  StatusCmd  `cmd:"" help:"Mounted spaces and cache stats"`
 	Cache   CacheCmd   `cmd:"" help:"Cache clear / stats"`
-	// Hidden until the daemon can mount drives of the new format.
-	Create CreateCmd `cmd:"" hidden:"" help:"Make a drive of the new format"`
-	Sync   SyncCmd   `cmd:"" hidden:"" help:"Wait until everything is uploaded"`
-	Forget ForgetCmd `cmd:"" hidden:"" help:"Remove what this computer knows about a drive"`
+	Create  CreateCmd  `cmd:"" help:"Make a drive of the new format"`
+	Sync    SyncCmd    `cmd:"" help:"Wait until everything is uploaded"`
+	Forget  ForgetCmd  `cmd:"" help:"Remove what this computer knows about a drive"`
 
 	Version VersionCmd `cmd:"" help:"Print version"`
 }

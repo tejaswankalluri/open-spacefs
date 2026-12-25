@@ -46,6 +46,8 @@ type S3 struct {
 	once   *minio.Client
 	bucket string
 	prefix string
+
+	traffic *traffic
 }
 
 // OpenS3 builds an S3 Backend from storage config. Credentials may be empty
@@ -73,11 +75,12 @@ func openS3(cfg config.Storage, tune func(*http.Transport)) (*S3, error) {
 	if tune != nil {
 		tune(transport)
 	}
+	sent := new(traffic)
 	opts := minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
 		Secure:    secure,
 		Region:    cfg.Region,
-		Transport: datedTransport{transport},
+		Transport: datedTransport{countingTransport{transport, sent}},
 	}
 	opts.MaxRetries = maxAttempts
 	client, err := minio.New(u.Host, &opts)
@@ -90,7 +93,7 @@ func openS3(cfg config.Storage, tune func(*http.Transport)) (*S3, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: s3 client: %w", err)
 	}
-	return &S3{client: client, transport: transport, once: once, bucket: cfg.Bucket, prefix: cfg.Prefix}, nil
+	return &S3{client: client, transport: transport, once: once, bucket: cfg.Bucket, prefix: cfg.Prefix, traffic: sent}, nil
 }
 
 // Key joins the configured prefix with key. Empty path elements are dropped.

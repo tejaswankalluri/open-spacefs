@@ -397,7 +397,9 @@ func (d *diskTier) verify(h *Hash, e entry, s *segment) (entry, error) {
 
 // put stores chunks whose hashes were already checked and reports whether all of
 // them are now on disk. Failures are absorbed: the cache just stays colder.
-func (d *diskTier) put(chunks []Chunk) bool {
+func (d *diskTier) put(chunks []Chunk) bool { return d.putAs(kindProbation, chunks) }
+
+func (d *diskTier) putAs(as segKind, chunks []Chunk) bool {
 	if d == nil {
 		return false
 	}
@@ -426,8 +428,8 @@ func (d *diskTier) put(chunks []Chunk) bool {
 		if _, ok := d.idx.get(&c.Hash); ok {
 			continue
 		}
-		kind := kindProbation
-		if d.ghost.take(&c.Hash) {
+		kind := as
+		if kind == kindProbation && d.ghost.take(&c.Hash) {
 			kind = kindMain
 		}
 		err := d.append(kind, pendingRecord{record: record{hash: c.Hash}}, c.Data, false)
@@ -568,7 +570,7 @@ func (d *diskTier) segmentFor(kind segKind, n int, evicting bool) (*segment, err
 			if i >= maxRequeues {
 				mode = keepHalf
 			}
-			if !d.evictOne(mode) {
+			if !d.evictFor(kind, mode) {
 				return nil, errNoRoom
 			}
 		}
@@ -587,7 +589,7 @@ func (d *diskTier) create(kind segKind) (*segment, error) {
 	}
 	s.f, s.charge = f, d.segCost()
 	d.charge(s.charge)
-	if err := writeFull(f, appendSegHeader(nil, s.id, kind), 0); err != nil {
+	if err := writeFull(f, appendSegHeader(nil, s.id, kind.stored()), 0); err != nil {
 		f.Close()
 		d.unlink(s.path, s.charge)
 		return nil, err
@@ -655,7 +657,10 @@ const maxRequeues = 16
 // share, normally deleting it. It reports false when there is no segment left.
 // Files that could not be read at startup go first: they serve nobody, and may
 // stay unreadable for good.
-func (d *diskTier) evictOne(mode keepMode) bool {
+func (d *diskTier) evictOne(mode keepMode) bool { return d.evictFor(kindProbation, mode) }
+
+// evictFor is evictOne to make room for a chunk of the given kind.
+func (d *diskTier) evictFor(want segKind, mode keepMode) bool {
 	d.retryZombies()
 	if len(d.unread) > 0 {
 		z := d.unread[0]
@@ -663,15 +668,7 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 		d.unlink(z.path, z.charge)
 		return true
 	}
-	var probation int64
-	for _, s := range d.sealed[kindProbation] {
-		probation += s.charge
-	}
-	kind := kindProbation
-	if len(d.sealed[kindProbation]) == 0 ||
-		(probation <= d.limit/probationShare && len(d.sealed[kindMain]) > 0) {
-		kind = kindMain
-	}
+	kind := d.overShare(want)
 	if len(d.sealed[kind]) == 0 {
 		return false
 	}
@@ -691,18 +688,27 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 	}
 	if mode != keepNone && recs != nil {
 		var picks [maxFreq + 1][]record // by frequency
-		var reused int64
+		var reused, read int64
 		for _, r := range recs {
 			e, ok := d.idx.get(&r.hash)
-			f := e.usage().freq
-			if !ok || e.location != (location{v.id, r.off}) || f == 0 {
+			u := e.usage()
+			f := u.freq
+			if !ok || e.location != (location{v.id, r.off}) || f == 0 && !(kind.unread() && u.wasRead()) {
 				continue
 			}
 			picks[f] = append(picks[f], r)
-			reused += int64(r.size) + recHeaderSize
+			read += int64(r.size) + recHeaderSize
+			if f > 0 {
+				reused += int64(r.size) + recHeaderSize
+			}
 		}
 		if mode == keepAll && reused > d.survivorQuota(v) {
 			d.requeue(v, recs)
+			return true
+		}
+		if mode == keepAll && read > d.survivorQuota(v) { // they are normal chunks now
+			v.kind = kindProbation
+			d.sealed[kindProbation] = append(d.sealed[kindProbation], v)
 			return true
 		}
 		d.copySurvivors(v, picks)
@@ -716,7 +722,7 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 			continue // moved, or dropped earlier as corrupt
 		}
 		d.evictions.Add(1)
-		if u := e.usage(); kind == kindProbation {
+		if u := e.usage(); kind == kindProbation || kind.unread() && u.wasRead() {
 			d.ghost.drop(&recs[i].hash, e.size(), u.wasRead())
 		}
 	}
@@ -727,6 +733,42 @@ func (d *diskTier) evictOne(mode keepMode) bool {
 	v.mu.Unlock()
 	d.unlink(v.path, v.charge)
 	return true
+}
+
+// overShare returns the kind whose oldest segment goes next to make room for want.
+// Unread chunks go before all others, but do not push out more than their share.
+func (d *diskTier) overShare(want segKind) segKind {
+	unread := unreadLimit(d.limit)
+	if len(d.sealed[kindAhead]) > 0 && (want != kindAhead || d.held(kindAhead) > unread) {
+		return kindAhead
+	}
+	if len(d.sealed[kindSaved]) > 0 && d.held(kindSaved) > unread {
+		return kindSaved
+	}
+	var probation int64
+	for _, s := range d.sealed[kindProbation] {
+		probation += s.charge
+	}
+	switch {
+	case len(d.sealed[kindMain]) > 0 && probation <= d.limit/probationShare:
+		return kindMain
+	case len(d.sealed[kindProbation]) > 0:
+		return kindProbation
+	case len(d.sealed[kindSaved]) > 0:
+		return kindSaved
+	}
+	return kindAhead
+}
+
+// held is how much a kind has on disk.
+func (d *diskTier) held(kind segKind) (n int64) {
+	for _, s := range d.sealed[kind] {
+		n += s.charge
+	}
+	if s := d.active[kind]; s != nil {
+		n += s.end
+	}
+	return n
 }
 
 // requeue moves a segment with many re-used chunks to the back of the main queue without
@@ -749,11 +791,16 @@ func (d *diskTier) requeue(v *segment, recs []record) {
 func (d *diskTier) survivorQuota(v *segment) int64 { return min(v.end/2, d.maxCopy) }
 
 // copySurvivors moves chunks to the main queue, most used first, up to the quota.
+// Those read once, which are given only for a segment of unread ones, go to probation.
 // Any failure just leaves the remaining chunks to be evicted.
 func (d *diskTier) copySurvivors(v *segment, picks [maxFreq + 1][]record) {
 	quota := d.survivorQuota(v)
 	var buf []byte
-	for f := maxFreq; f > 0; f-- {
+	for f := maxFreq; f >= 0; f-- {
+		to := kindMain
+		if f == 0 {
+			to = kindProbation
+		}
 		for _, r := range picks[f] {
 			if quota -= int64(r.size) + recHeaderSize; quota < 0 {
 				break
@@ -768,13 +815,15 @@ func (d *diskTier) copySurvivors(v *segment, picks [maxFreq + 1][]record) {
 				continue
 			}
 			p := pendingRecord{record: record{hash: r.hash}, moved: true, from: location{v.id, r.off}}
-			if d.append(kindMain, p, buf, true) != nil {
+			if d.append(to, p, buf, true) != nil {
 				return
 			}
 		}
 	}
-	if s := d.active[kindMain]; s != nil && d.flush(s) != nil {
-		d.ioErrors.Add(1)
+	for _, kind := range []segKind{kindMain, kindProbation} {
+		if s := d.active[kind]; s != nil && d.flush(s) != nil {
+			d.ioErrors.Add(1)
+		}
 	}
 }
 

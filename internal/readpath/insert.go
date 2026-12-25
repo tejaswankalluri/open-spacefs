@@ -111,13 +111,13 @@ func (r *Fetcher) insert(batch []*chunk) {
 		for i, p := range pieces {
 			hashes[i] = p.Hash
 		}
-		r.put(pieces)
+		putParts(pieces, r.o.Cache.PutBatch)
 		r.pieces.Add(legacyKey{c.ref.Hash, c.ref.Len}, hashes)
 	}
-	r.put(puts)
+	putParts(puts, r.o.Cache.PutBatch)
 }
 
-func (r *Fetcher) put(chunks []chunkcache.Chunk) {
+func putParts(chunks []chunkcache.Chunk, put func([]chunkcache.Chunk) error) {
 	total := 0
 	for _, c := range chunks {
 		total += len(c.Data)
@@ -134,7 +134,7 @@ func (r *Fetcher) put(chunks []chunkcache.Chunk) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = r.o.Cache.PutBatch(part)
+			_ = put(part)
 		}()
 	}
 	wg.Wait()

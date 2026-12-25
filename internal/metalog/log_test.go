@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -173,11 +174,14 @@ func TestOpenOutcomeBlocksSeq(t *testing.T) {
 	cancel()
 	_, err = m.l.Commit(gone, first)
 	wantErr(t, err, ErrOutcomeUnknown)
-	if len(bodies) != 1 {
-		t.Fatalf("%d different segments were sent", len(bodies))
+	mu.Lock() // the log may still be trying for the request that was given up
+	sent := maps.Clone(bodies)
+	mu.Unlock()
+	if len(sent) != 1 {
+		t.Fatalf("%d different segments were sent", len(sent))
 	}
 	// Now the write lands after all.
-	for body, key := range bodies {
+	for body, key := range sent {
 		must[string](t)(f.Backend.PutIfAbsent(t.Context(), key, []byte(body)))
 	}
 	f.onPut(nil)
