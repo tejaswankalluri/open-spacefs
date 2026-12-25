@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 )
 
-// ErrDeletionOff means that Truncate was called without TruncateOptions.Delete.
+// ErrDeletionOff means that Truncator.Run was called without Truncator.Delete.
 var ErrDeletionOff = errors.New("checkpoint: deletion of log segments is switched off")
+
+// deleteBatch is how many segments are deleted before ROOT is read again.
+const deleteBatch = 200
 
 // TruncatePlan says what may be done about the log at one moment, by the rules of
 // ADR-023 §4. At most one of RaiseTo and DeleteBelow is set.
@@ -19,113 +23,171 @@ type TruncatePlan struct {
 	DeleteBelow uint64
 	// RaiseTo is the new floor, 0 if it has to stay.
 	RaiseTo uint64
-	// Wait is how long it takes until more can be done, 0 if that depends on the
-	// next checkpoint.
+	// Wait is about how long it takes until more can be done, 0 if that depends on
+	// the next checkpoint.
 	Wait time.Duration
 }
 
+// Truncator deletes the segments of a log that a checkpoint has replaced. Keep one
+// for as long as the process runs: each update of ROOT hides for how long it has
+// had its floor, and a Truncator remembers the oldest ROOT with that floor that it
+// has seen. Otherwise nothing would be deleted in a space whose ROOT changes more
+// often than every two hours. The zero value with a Store only plans.
+type Truncator struct {
+	Store Store
+	// Delete allows Run to do anything at all.
+	Delete bool
+
+	clock  func() time.Time // of this machine, for tests
+	mu     sync.Mutex
+	oldest *metalog.StoredRoot
+}
+
+// Saw tells of a ROOT that was read. Run does so itself. Who updates ROOT before
+// Run, say to take the lease, passes the one that was read before that. Any ROOT of
+// this space may be passed at any time.
+func (t *Truncator) Saw(root *metalog.StoredRoot) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if o := t.oldest; root.Written.IsZero() || o != nil && o.LogID == root.LogID &&
+		(root.LogFloor < o.LogFloor || root.LogFloor == o.LogFloor && !root.Written.Before(o.Written)) {
+		return
+	}
+	t.oldest = root
+}
+
+func (t *Truncator) now() time.Time {
+	if t.clock != nil {
+		return t.clock()
+	}
+	return time.Now()
+}
+
 // planTruncate decides from a ROOT that was just read. stale says that there are
-// segments below the floor. now is the server's time.
-func planTruncate(root *metalog.Root, stale bool, now time.Time) TruncatePlan {
-	var since time.Duration
+// segments below the floor. local is the time of this machine.
+func planTruncate(root, earlier *metalog.StoredRoot, stale bool, local time.Time) (TruncatePlan, error) {
 	if root.LogFloor > 1 {
-		since = now.Sub(time.UnixMilli(root.LogFloorAt))
-		if since < metalog.TruncateGrace { // also if the clock says it is in the future
-			return TruncatePlan{Wait: metalog.TruncateGrace - since}
+		err := root.MayTruncate(earlier, local)
+		if errors.Is(err, metalog.ErrTooEarly) {
+			// The later one of the two things that MayTruncate asks for, as far as is known.
+			left := metalog.TruncateGrace - root.At.Sub(time.UnixMilli(root.LogFloorAt))
+			return TruncatePlan{Wait: max(left, time.Hour)}, nil
+		}
+		if err != nil {
+			return TruncatePlan{}, err
 		}
 	}
 	// First delete, then raise: raising starts the wait again.
 	if stale {
-		return TruncatePlan{DeleteBelow: root.LogFloor}
+		return TruncatePlan{DeleteBelow: root.LogFloor}, nil
 	}
 	if ck := root.Checkpoint; ck != nil && ck.Seq > root.LogFloor {
-		return TruncatePlan{RaiseTo: ck.Seq}
+		return TruncatePlan{RaiseTo: ck.Seq}, nil
 	}
-	return TruncatePlan{}
+	return TruncatePlan{}, nil
 }
 
-// PlanTruncate reads ROOT and the start of the log and says what may be done.
-// now must be the server's time: a local clock that is ahead would delete what
-// others still need.
-func PlanTruncate(ctx context.Context, st Store, now time.Time) (*metalog.StoredRoot, TruncatePlan, error) {
-	root, err := metalog.LoadRoot(ctx, st.Backend, st.Space)
+// Plan reads ROOT and the start of the log and says what may be done. It returns
+// metalog.ErrClock if the server's time is not known for sure.
+func (t *Truncator) Plan(ctx context.Context) (*metalog.StoredRoot, TruncatePlan, error) {
+	root, err := metalog.LoadRoot(ctx, t.Store.Backend, t.Store.Space)
 	if err != nil {
 		return nil, TruncatePlan{}, err
 	}
-	objs, err := st.Backend.ListAfter(ctx, metalog.LogPrefix(st.Space), "", 1)
+	local := t.now()
+	t.Saw(root)
+	objs, err := t.Store.Backend.ListAfter(ctx, metalog.LogPrefix(t.Store.Space), "", 1)
 	if err != nil {
 		return nil, TruncatePlan{}, fmt.Errorf("checkpoint: list segments: %w", err)
 	}
-	stale := len(objs) > 0 && objs[0].Key < metalog.SegmentKey(st.Space, root.LogFloor)
-	return root, planTruncate(&root.Root, stale, now), nil
+	stale := len(objs) > 0 && objs[0].Key < metalog.SegmentKey(t.Store.Space, root.LogFloor)
+	t.mu.Lock()
+	earlier := t.oldest
+	t.mu.Unlock()
+	plan, err := planTruncate(root, earlier, stale, local)
+	return root, plan, err
 }
 
-// TruncateOptions switch on what Truncate does.
-type TruncateOptions struct {
-	// Delete allows Truncate to do anything at all. Do not set it before the store
-	// API gives the server's time (T6-D8).
-	Delete bool
-	// ServerTime returns the time of the store's server, never of this machine.
-	ServerTime func(context.Context) (time.Time, error)
-}
-
-// Truncate does what PlanTruncate says: it raises the log floor to the
-// checkpoint, or, two days later, deletes the segments below the floor. Before it
-// raises the floor it reads the whole checkpoint, because from then on nothing
-// else holds what the old segments said.
-func Truncate(ctx context.Context, st Store, o TruncateOptions) (TruncatePlan, error) {
-	if !o.Delete || o.ServerTime == nil {
+// Run does what Plan says: it raises the log floor to the checkpoint, or, two days
+// later, deletes the segments below the floor. Before it raises the floor it reads
+// the whole checkpoint, because from then on nothing else holds what the old
+// segments said. After metalog.ErrRootChanged call it again.
+func (t *Truncator) Run(ctx context.Context) (TruncatePlan, error) {
+	if !t.Delete {
 		return TruncatePlan{}, ErrDeletionOff
 	}
-	// The time comes first, so that it is not later than ROOT.
-	now, err := o.ServerTime(ctx)
-	if err != nil {
-		return TruncatePlan{}, err
-	}
-	root, plan, err := PlanTruncate(ctx, st, now)
-	if err != nil {
-		return plan, err
-	}
+	root, plan, err := t.Plan(ctx)
 	switch {
-	case plan.RaiseTo > 0:
-		r, err := OpenReader(ctx, st, root, 0)
-		if err != nil {
-			return plan, err
-		}
-		if err := r.Verify(ctx); err != nil {
-			return plan, fmt.Errorf("checkpoint %d must not replace the log: %w", root.Checkpoint.Seq, err)
-		}
-		// The wait begins now and not when the check did.
-		if now, err = o.ServerTime(ctx); err != nil {
-			return plan, err
-		}
-		_, err = metalog.UpdateRoot(ctx, st.Backend, st.Space, root, func(r *metalog.Root) error {
-			r.LogFloor, r.LogFloorAt = plan.RaiseTo, now.UnixMilli()
-			return nil
-		})
+	case err != nil:
 		return plan, err
+	case plan.RaiseTo > 0:
+		return plan, t.raise(ctx, root, plan.RaiseTo)
 	case plan.DeleteBelow > 0:
-		prefix, end := metalog.LogPrefix(st.Space), metalog.SegmentKey(st.Space, plan.DeleteBelow)
-		for {
-			// Always from the start, where a machine that slept may have left one.
-			objs, err := st.Backend.ListAfter(ctx, prefix, "", 1000)
-			if err != nil {
-				return plan, fmt.Errorf("checkpoint: list segments: %w", err)
-			}
-			n := 0
-			for _, x := range objs {
-				if x.Key >= end {
-					break
-				}
-				if err := st.Backend.Delete(ctx, x.Key); err != nil {
-					return plan, fmt.Errorf("checkpoint: delete %s: %w", x.Key, err)
-				}
-				n++
-			}
-			if n == 0 {
-				return plan, nil
-			}
-		}
+		return plan, t.deleteBelow(ctx, root, plan.DeleteBelow)
 	}
 	return plan, nil
+}
+
+func (t *Truncator) raise(ctx context.Context, root *metalog.StoredRoot, floor uint64) error {
+	if _, err := root.ServerTime(t.now()); err != nil {
+		return err // before all the work
+	}
+	r, err := OpenReader(ctx, t.Store, root, 0)
+	if err != nil {
+		return err
+	}
+	if err := r.Verify(ctx); err != nil {
+		return fmt.Errorf("checkpoint %d must not replace the log: %w", root.Checkpoint.Seq, err)
+	}
+	// That may have taken long, and the wait begins now.
+	now, err := metalog.LoadRoot(ctx, t.Store.Backend, t.Store.Space)
+	if err != nil {
+		return err
+	}
+	if now.LogID != root.LogID || now.LogFloor != root.LogFloor || !sameCheckpoint(now, root) {
+		return fmt.Errorf("%w while the checkpoint was read", metalog.ErrRootChanged)
+	}
+	at, err := now.ServerTime(t.now())
+	if err != nil {
+		return err
+	}
+	now, err = metalog.UpdateRoot(ctx, t.Store.Backend, t.Store.Space, now, func(r *metalog.Root) error {
+		r.LogFloor, r.LogFloorAt = floor, at.UnixMilli()
+		return nil
+	})
+	if err == nil {
+		t.Saw(now)
+	}
+	return err
+}
+
+func (t *Truncator) deleteBelow(ctx context.Context, root *metalog.StoredRoot, floor uint64) error {
+	b, prefix, end := t.Store.Backend, metalog.LogPrefix(t.Store.Space), metalog.SegmentKey(t.Store.Space, floor)
+	for {
+		// Always from the start, where a machine that slept may have left one.
+		objs, err := b.ListAfter(ctx, prefix, "", deleteBatch)
+		if err != nil {
+			return fmt.Errorf("checkpoint: list segments: %w", err)
+		}
+		if len(objs) == 0 || objs[0].Key >= end {
+			return nil
+		}
+		// If the space was deleted and made again, these may be segments of the new one.
+		// So this comes after the listing.
+		now, err := metalog.LoadRoot(ctx, b, t.Store.Space)
+		if err != nil {
+			return err
+		}
+		if now.LogID != root.LogID || now.LogFloor < floor {
+			return fmt.Errorf("%w: the space now has log %s", metalog.ErrForked, now.LogID)
+		}
+		for _, x := range objs {
+			if x.Key >= end {
+				return nil
+			}
+			if err := b.Delete(ctx, x.Key); err != nil {
+				return fmt.Errorf("checkpoint: delete %s: %w", x.Key, err)
+			}
+		}
+	}
 }

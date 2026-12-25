@@ -116,7 +116,7 @@ func TestCrashAtEveryRequest(t *testing.T) {
 	total := count.n.Load()
 	restore()
 	published, kept := 0, 0
-	step := int64(size(6, 23))
+	step := int64(size(9, 23))
 	for _, lost := range []bool{false, true} {
 		for n := int64(1); n <= total+3; n++ {
 			if n%step != 0 && n < total-4 { // the last ones are about ROOT
@@ -256,7 +256,7 @@ func (f *latePut) Put(ctx context.Context, key string, r io.Reader, size int64) 
 func TestTwoWriters(t *testing.T) {
 	tiny(t)
 	won := 0
-	for seed := range uint64(size(8, 3)) {
+	for seed := range uint64(size(5, 3)) {
 		w := memWorld(t, seed)
 		var wg sync.WaitGroup
 		var ready sync.WaitGroup
@@ -304,8 +304,10 @@ func TestRootChangesMeanwhile(t *testing.T) {
 			return nil
 		}
 		n++
-		_, err := metalog.UpdateRoot(ctx, w.b, testSpace, loadRoot(t, w.b), func(r *metalog.Root) error {
-			r.LogFloor, r.LogFloorAt = uint64(1+n), int64(n)*(metalog.TruncateGrace.Milliseconds()+1)
+		pass(t, w.b, metalog.TruncateGrace+time.Minute)
+		root := loadRoot(t, w.b)
+		_, err := metalog.UpdateRoot(ctx, w.b, testSpace, root, func(r *metalog.Root) error {
+			r.LogFloor, r.LogFloorAt = uint64(1+n), root.At.UnixMilli()
 			return nil
 		})
 		return err

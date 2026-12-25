@@ -10,7 +10,9 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,18 +30,26 @@ func writeCheckpoint(t testing.TB, w *world) *metalog.StoredRoot {
 	return root
 }
 
+// pass lets time go by for the server. It is ahead of the clock of this machine
+// after that, so a Truncator needs serverClock.
+func pass(t testing.TB, b *store.Memory, d time.Duration) {
+	t.Helper()
+	ahead := time.Until(loadRoot(t, b).At) + d
+	b.SetClock(func() time.Time { return time.Now().Add(ahead) })
+}
+
+func serverClock(t testing.TB, b *store.Memory) func() time.Time {
+	return func() time.Time { return loadRoot(t, b).At }
+}
+
 // truncate raises the floor to the checkpoint and deletes all below it, as after
 // four days.
-func truncate(t testing.TB, b store.Backend) {
+func truncate(t testing.TB, b *store.Memory) {
 	t.Helper()
-	now := time.Now().Add(-10 * 24 * time.Hour)
-	if at := loadRoot(t, b).LogFloorAt; at > 0 {
-		now = time.UnixMilli(at)
-	}
-	o := TruncateOptions{Delete: true, ServerTime: func(context.Context) (time.Time, error) { return now, nil }}
+	tr := &Truncator{Store: Store{b, testSpace}, Delete: true, clock: serverClock(t, b)}
 	for range 4 {
-		now = now.Add(metalog.TruncateGrace + time.Minute)
-		must[TruncatePlan](t)(Truncate(ctx, Store{b, testSpace}, o))
+		pass(t, b, metalog.TruncateGrace+time.Minute)
+		must[TruncatePlan](t)(tr.Run(ctx))
 	}
 	root := loadRoot(t, b)
 	objs := must[[]store.ObjectInfo](t)(b.ListAfter(ctx, metalog.LogPrefix(testSpace), "", 1))
@@ -419,6 +429,11 @@ func TestPolicy(t *testing.T) {
 		{"not yet", Status{Position: 255, LastCommit: now}, false},
 		{"busy, but soon after the last", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(-time.Minute), LastCommit: now}, false},
 		{"busy", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(-p.MinAge), LastCommit: now}, true},
+		{"busy, soon after the last, but a mount gets slow", Status{Position: 10 + p.Backlog, Checkpoint: 10, CheckpointAt: now, LastCommit: now}, true},
+		{"busy and large", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(-p.MinAge), LastCommit: now, Files: p.LargeFiles + 1}, false},
+		{"busy and large, later", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(-p.LargeMinAge), LastCommit: now, Files: p.LargeFiles + 1}, true},
+		{"made in ten minutes", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(10 * time.Minute), LastCommit: now}, false},
+		{"made next year", Status{Position: 1000, Checkpoint: 10, CheckpointAt: now.Add(9000 * time.Hour), LastCommit: now}, true},
 		{"import", Status{Position: 20, Checkpoint: 10, CheckpointAt: now, LastCommit: now, Records: p.Records}, true},
 		{"quiet", Status{Position: 42, Checkpoint: 10, CheckpointAt: now.Add(-time.Hour), LastCommit: now.Add(-p.Quiet)}, true},
 		{"not quiet", Status{Position: 42, Checkpoint: 10, CheckpointAt: now.Add(-time.Hour), LastCommit: now.Add(-time.Second)}, false},
@@ -436,8 +451,8 @@ func TestPolicy(t *testing.T) {
 
 func TestPlanTruncate(t *testing.T) {
 	now := time.UnixMilli(1766620800000)
-	root := func(ck, floor uint64, ago time.Duration) *metalog.Root {
-		r := &metalog.Root{LogFloor: floor}
+	root := func(ck, floor uint64, ago time.Duration) *metalog.StoredRoot {
+		r := &metalog.StoredRoot{Root: metalog.Root{LogFloor: floor}, At: now, Written: now.Add(-ago)}
 		if ck > 0 {
 			r.Checkpoint = &metalog.Checkpoint{Seq: ck}
 		}
@@ -446,24 +461,34 @@ func TestPlanTruncate(t *testing.T) {
 		}
 		return r
 	}
+	updated := func(r *metalog.StoredRoot) *metalog.StoredRoot { r.Written = now; return r }
+	const h = time.Hour
 	for _, c := range []struct {
-		name  string
-		root  *metalog.Root
-		stale bool
-		want  TruncatePlan
+		name    string
+		root    *metalog.StoredRoot
+		earlier *metalog.StoredRoot
+		stale   bool
+		off     time.Duration // the local clock
+		want    TruncatePlan
+		err     error
 	}{
-		{"no checkpoint", root(0, 1, 0), false, TruncatePlan{}},
-		{"first", root(9, 1, 0), false, TruncatePlan{RaiseTo: 9}},
-		{"checkpoint of the first segment", root(1, 1, 0), false, TruncatePlan{}},
-		{"too early", root(9, 5, 47*time.Hour), true, TruncatePlan{Wait: time.Hour}},
-		{"too early to raise again", root(9, 5, 47*time.Hour), false, TruncatePlan{Wait: time.Hour}},
-		{"clock is wrong", root(9, 5, -time.Hour), true, TruncatePlan{Wait: 49 * time.Hour}},
-		{"delete", root(9, 5, 48*time.Hour), true, TruncatePlan{DeleteBelow: 5}},
-		{"raise again", root(9, 5, 48*time.Hour), false, TruncatePlan{RaiseTo: 9}},
-		{"nothing new", root(9, 9, 48*time.Hour), false, TruncatePlan{}},
+		{"no checkpoint", root(0, 1, 0), nil, false, 0, TruncatePlan{}, nil},
+		{"first", root(9, 1, 0), nil, false, 0, TruncatePlan{RaiseTo: 9}, nil},
+		{"checkpoint of the first segment", root(1, 1, 0), nil, false, 0, TruncatePlan{}, nil},
+		{"too early", root(9, 5, 46*h), nil, true, 0, TruncatePlan{Wait: 2 * h}, nil},
+		{"too early to raise again", root(9, 5, 46*h), nil, false, 0, TruncatePlan{Wait: 2 * h}, nil},
+		{"floor from the future", root(9, 5, -time.Second), nil, true, 0, TruncatePlan{Wait: 48*h + time.Second}, nil},
+		{"delete", root(9, 5, 48*h), nil, true, 0, TruncatePlan{DeleteBelow: 5}, nil},
+		{"raise again", root(9, 5, 48*h), nil, false, 0, TruncatePlan{RaiseTo: 9}, nil},
+		{"nothing new", root(9, 9, 48*h), nil, false, 0, TruncatePlan{}, nil},
+		{"ROOT changed just now", updated(root(9, 5, 48*h)), nil, true, 0, TruncatePlan{Wait: h}, nil},
+		{"but was seen before", updated(root(9, 5, 48*h)), root(8, 5, 47*h), true, 0, TruncatePlan{DeleteBelow: 5}, nil},
+		{"with another floor", updated(root(9, 5, 48*h)), root(8, 4, 47*h), true, 0, TruncatePlan{Wait: h}, nil},
+		{"local clock is wrong", root(9, 5, 48*h), nil, true, h, TruncatePlan{}, metalog.ErrClock},
 	} {
-		if got := planTruncate(c.root, c.stale, now); got != c.want {
-			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
+		got, err := planTruncate(c.root, c.earlier, c.stale, now.Add(c.off))
+		if got != c.want || !errors.Is(err, c.err) {
+			t.Errorf("%s: %+v, %v, want %+v, %v", c.name, got, err, c.want, c.err)
 		}
 	}
 }
@@ -472,14 +497,20 @@ func TestTruncate(t *testing.T) {
 	tiny(t)
 	w := memWorld(t, 29)
 	st := Store{w.b, testSpace}
-	now := time.Now().Truncate(time.Millisecond)
-	clock := func(context.Context) (time.Time, error) { return now, nil }
 	before := loadEnd(t, w.b)
-	for _, o := range []TruncateOptions{{}, {ServerTime: clock}, {Delete: true}} {
-		_, err := Truncate(ctx, st, o)
-		wantErr(t, err, ErrDeletionOff)
+	if _, err := (&Truncator{Store: st}).Run(ctx); !errors.Is(err, ErrDeletionOff) {
+		t.Fatal(err)
 	}
-	on := TruncateOptions{Delete: true, ServerTime: clock}
+	tr := &Truncator{Store: st, Delete: true, clock: serverClock(t, w.b)}
+	refused := func(want error) {
+		t.Helper()
+		old := rootBytes(t, w.b)
+		_, err := tr.Run(ctx)
+		wantErr(t, err, want)
+		if rootBytes(t, w.b) != old || loadEnd(t, w.b) != before {
+			t.Fatal("something was changed")
+		}
+	}
 
 	// A checkpoint that is damaged must not replace the log, wherever the damage is.
 	r := openReader(t, w.b)
@@ -492,17 +523,39 @@ func TestTruncate(t *testing.T) {
 	bad := bytes.Clone(body)
 	bad[ref.Off] ^= 1
 	check(t, w.b.Put(ctx, key, bytes.NewReader(bad), int64(len(bad))))
-	_, err = Truncate(ctx, st, on)
-	wantErr(t, err, ErrCorrupt)
-	if loadRoot(t, w.b).LogFloor != 1 {
-		t.Fatal("the floor was raised")
-	}
+	refused(ErrCorrupt)
 	check(t, w.b.Put(ctx, key, bytes.NewReader(body), int64(len(body))))
+	// Nor does one without a clock that can be trusted.
+	tr.clock = func() time.Time { return loadRoot(t, w.b).At.Add(time.Hour) }
+	refused(metalog.ErrClock)
+	tr.clock = serverClock(t, w.b)
+	// Or if there is another one after the check.
+	f := &flaky{Backend: w.b}
+	var other atomic.Bool
+	f.before = func(_ int64, _, key string) error {
+		if strings.Contains(key, "/packs/") && !other.Swap(true) {
+			writeCheckpoint(t, w)
+		}
+		return nil
+	}
+	tr.Store.Backend = f
+	_, err = tr.Run(ctx)
+	wantErr(t, err, metalog.ErrRootChanged)
 
+	// The check of the next one takes an hour. The wait begins after it.
+	var slow atomic.Bool
+	start := loadRoot(t, w.b).At
+	f.before = func(_ int64, _, key string) error {
+		if strings.Contains(key, "/packs/") && !slow.Swap(true) {
+			pass(t, w.b, time.Hour)
+		}
+		return nil
+	}
 	ck := loadRoot(t, w.b).Checkpoint.Seq
 	step := func(want TruncatePlan, left uint64) {
 		t.Helper()
-		if got := must[TruncatePlan](t)(Truncate(ctx, st, on)); got != want {
+		got := must[TruncatePlan](t)(tr.Run(ctx))
+		if (got.Wait > 0) != (want.Wait > 0) || got.RaiseTo != want.RaiseTo || got.DeleteBelow != want.DeleteBelow {
 			t.Errorf("did %+v, want %+v", got, want)
 		}
 		if n := loadEnd(t, w.b); n != left {
@@ -510,9 +563,20 @@ func TestTruncate(t *testing.T) {
 		}
 	}
 	step(TruncatePlan{RaiseTo: ck}, before)
-	now = now.Add(metalog.TruncateGrace - time.Hour)
-	step(TruncatePlan{Wait: time.Hour}, before)
-	now = now.Add(time.Hour + time.Second)
+	if at := time.UnixMilli(loadRoot(t, w.b).LogFloorAt); at.Before(start.Add(59 * time.Minute)) {
+		t.Errorf("the wait began at %v, the check at %v", at, start)
+	}
+	// ROOT changes every hour, as with a busy lease.
+	for range 47 {
+		pass(t, w.b, time.Hour)
+		must[*metalog.StoredRoot](t)(metalog.UpdateRoot(ctx, w.b, testSpace, loadRoot(t, w.b), func(*metalog.Root) error { return nil }))
+	}
+	step(TruncatePlan{Wait: 1}, before)
+	pass(t, w.b, time.Hour+time.Minute)
+	// One that starts now cannot know how old the floor is. This one does.
+	if _, plan, err := (&Truncator{Store: st, clock: tr.clock}).Plan(ctx); err != nil || plan.Wait == 0 {
+		t.Errorf("%+v, %v", plan, err)
+	}
 	step(TruncatePlan{DeleteBelow: ck}, before-ck+1)
 	step(TruncatePlan{}, before-ck+1)
 
@@ -525,6 +589,33 @@ func TestTruncate(t *testing.T) {
 	w.run(20)
 	writeCheckpoint(t, w)
 	check(t, openReader(t, w.b).Verify(ctx))
+}
+
+// TestTruncateNewSpace: the space is deleted and made again while the segments of
+// the old one are being deleted.
+func TestTruncateNewSpace(t *testing.T) {
+	w := memWorld(t, 30)
+	f := &flaky{Backend: w.b}
+	tr := &Truncator{Store: Store{f, testSpace}, Delete: true, clock: serverClock(t, w.b)}
+	must[TruncatePlan](t)(tr.Run(ctx))
+	pass(t, w.b, metalog.TruncateGrace+time.Minute)
+	other := newWorld(t, 31, metalog.NewMemState())
+	other.run(20)
+	lists := 0
+	f.after = func(_ int64, op, _ string) error {
+		if op == "list" {
+			if lists++; lists == 1 { // that of Plan
+				become(t, w.b, other.b)
+			}
+		}
+		return nil
+	}
+	n := loadEnd(t, other.b)
+	_, err := tr.Run(ctx)
+	wantErr(t, err, metalog.ErrForked)
+	if got := loadEnd(t, w.b); got != n {
+		t.Errorf("%d of %d segments of the new space are left", got, n)
+	}
 }
 
 // TestMovedIntoFolder: files that were moved while a machine had neither them nor

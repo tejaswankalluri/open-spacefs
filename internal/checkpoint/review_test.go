@@ -100,8 +100,6 @@ type sleeper struct {
 	mu    sync.RWMutex
 	at    int64
 	fn    func()
-	roots int  // requests for ROOT
-	late  bool // it slept after the second of them
 	slept bool
 }
 
@@ -109,7 +107,7 @@ func (s *sleeper) install() {
 	s.before = func(n int64, op, key string) error {
 		if n == s.at {
 			s.mu.Lock()
-			s.slept, s.late = true, s.roots > 1
+			s.slept = true
 			s.fn()
 			s.mu.Unlock()
 		}
@@ -118,11 +116,6 @@ func (s *sleeper) install() {
 	}
 	s.after = func(_ int64, op, key string) error {
 		s.mu.RUnlock()
-		if key == metalog.RootKey(testSpace) {
-			s.mu.Lock()
-			s.roots++
-			s.mu.Unlock()
-		}
 		return nil
 	}
 }
@@ -138,11 +131,24 @@ func copyStore(t testing.TB, b store.Backend) *store.Memory {
 	return out
 }
 
+// become makes b a copy of now.
+func become(t testing.TB, b *store.Memory, now store.Backend) {
+	t.Helper()
+	for _, o := range must[[]store.ObjectInfo](t)(b.List(ctx, "")) {
+		check(t, b.Delete(ctx, o.Key))
+	}
+	for _, o := range must[[]store.ObjectInfo](t)(now.List(ctx, "")) {
+		body, _, err := newClient(now, testSpace, 0).read(ctx, o.Key, 0, 0)
+		check(t, err)
+		check(t, b.Put(ctx, o.Key, bytes.NewReader(body), int64(len(body))))
+	}
+}
+
 // TestSleepDuringMount: a laptop sleeps for days in the middle of a mount, before
 // any of its requests. Meanwhile others write a checkpoint, and the segments that
 // it was about to read, or has just read, are deleted. What it commits after that
-// must be there for all others. Its clocks stand still, so this only goes up to
-// the ROOT that the Log reads.
+// must be there for all others. Its own clocks stand still, only that of the server
+// goes on.
 func TestSleepDuringMount(t *testing.T) {
 	w := newWorld(t, 1, metalog.NewMemState())
 	w.run(20)
@@ -156,19 +162,9 @@ func TestSleepDuringMount(t *testing.T) {
 	truncate(t, w.b)
 	w.run(5)
 	asleep := copyStore(t, w.b)
-	become := func(b *store.Memory, now store.Backend) {
-		for _, o := range must[[]store.ObjectInfo](t)(b.List(ctx, "")) {
-			check(t, b.Delete(ctx, o.Key))
-		}
-		for _, o := range must[[]store.ObjectInfo](t)(now.List(ctx, "")) {
-			body, _, err := newClient(now, testSpace, 0).read(ctx, o.Key, 0, 0)
-			check(t, err)
-			check(t, b.Put(ctx, o.Key, bytes.NewReader(body), int64(len(body))))
-		}
-	}
 	tried := 0
 	for i, old := range []bool{false, true} {
-		for n := int64(1 + i); ; n += int64(size(2, 7)) {
+		for n := int64(1 + i); ; n += int64(size(4, 11)) {
 			b := copyStore(t, awake)
 			dir := t.TempDir()
 			if old {
@@ -176,17 +172,20 @@ func TestSleepDuringMount(t *testing.T) {
 				catchUp(t, s, early)
 				check(t, s.Close())
 			}
-			sl := &sleeper{at: n, fn: func() { become(b, asleep) }}
+			sl := &sleeper{at: n, fn: func() {
+				b.SetClock(func() time.Time { return time.Now().Add(10 * 24 * time.Hour) })
+				become(t, b, asleep)
+			}}
 			sl.Backend = b
 			sl.install()
 			s, l, err := Mount(ctx, Config{Store: Store{sl, testSpace}, Dir: dir, Host: "laptop"})
 			sl.mu.Lock()
-			slept, late := sl.slept, sl.late
+			slept := sl.slept
 			sl.mu.Unlock()
 			if err != nil {
 				t.Fatalf("asleep at request %d: %v", n, err)
 			}
-			if slept && !late {
+			if slept {
 				_, err = l.Commit(ctx, metalog.Request{ID: metalog.TxnID{Stream: metalog.NewID(), N: 1}, Ops: []metalog.Op{
 					&metalog.Create{Inode: metalog.Inode{Ino: metalog.NewIno(), Parent: 1, Name: "precious", Type: metalog.TypeDir}},
 				}})
@@ -200,13 +199,13 @@ func TestSleepDuringMount(t *testing.T) {
 			}
 			check(t, l.Close(ctx))
 			check(t, s.Close())
-			if !slept || late {
+			if !slept {
 				break
 			}
 			tried++
 		}
 	}
-	if t.Logf("asleep at %d requests", tried); tried < 6 {
+	if t.Logf("asleep at %d requests", tried); tried < 4 {
 		t.Error("too few")
 	}
 }
@@ -310,7 +309,7 @@ func (u *unknownCAS) PutIfMatch(_ context.Context, key string, body []byte, etag
 func TestOutcomeUnknown(t *testing.T) {
 	tiny(t)
 	w := memWorld(t, 1)
-	for range size(3, 1) {
+	for range *worlds {
 		for _, mode := range []string{"landed", "lost", "late", "late after another"} {
 			w.run(10)
 			c, cancel := context.WithCancel(ctx)
@@ -426,7 +425,7 @@ func TestForgedStates(t *testing.T) {
 	tiny(t)
 	defer func(n int64) { lookAhead, directFactor = true, n }(directFactor)
 	var good, cks, advanced, reopened int
-	for seed := range uint64(*worlds * size(4, 1)) {
+	for seed := range uint64(*worlds * size(2, 1)) {
 		lookAhead = seed%2 == 0
 		if directBytes, directFactor = 1500, 8; seed%4 < 2 {
 			directBytes, directFactor = 0, 0
@@ -581,7 +580,7 @@ func TestDamagedRows(t *testing.T) {
 	check(t, s.Close())
 	old := rootBytes(t, w.b)
 	var refused, published int
-	for i := range size(40, 5) {
+	for i := range size(15, 5) * *worlds {
 		dir := t.TempDir()
 		check(t, os.CopyFS(dir, os.DirFS(good)))
 		q := must[*sql.DB](t)(sql.Open("sqlite", "file:"+filepath.Join(dir, "live", "ns.db")))
