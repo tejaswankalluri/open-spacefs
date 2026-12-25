@@ -730,6 +730,8 @@ func (g *Ingest) formGroup() {
 			}
 			if _, ok := vers[n]; n.hidden && !ok {
 				w.Base = metalog.NewVersion() // which no file has
+				// If the file is gone, its name can be free, and is so for the user.
+				w.Name = besideName(s.name, n.base.typ, 1)
 			}
 			t.certain = p.certain
 			vers[n] = seen{ver: w.Ver}

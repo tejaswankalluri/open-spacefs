@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -1120,4 +1121,117 @@ func TestLateThenSent(t *testing.T) {
 			t.Errorf("the log has %s", have)
 		}
 	})
+}
+
+// TestLateName: something new under the name c is set aside. The user, who does not
+// see it, does something about the name, and that is pending when all can be read
+// again. If the late one landed under c, it could come between the moment an editor
+// looks at the name and the one when it renames a file to it.
+func TestLateName(t *testing.T) {
+	for _, late := range []string{"file", "save over the old one", "folder", "link", "text of a file"} {
+		for _, then := range []string{"move", "remove", "remove, make anew"} {
+			for _, how := range []string{"on its way", "landed", "landed, and dies again"} {
+				landed := how != "on its way"
+				t.Run(fmt.Sprintf("%s, %s, %s", late, then, how), func(t *testing.T) {
+					bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+						b.latency = 300 * time.Millisecond
+						m.save(root, "keep", nil)
+						if late != "file" && late != "folder" && late != "link" {
+							m.save(root, "c", []byte("old"))
+						}
+						m.flush()
+						b.down.Store(true)
+						pick := ofType(recCreate)
+						switch late {
+						case "file":
+							m.save(root, "c", []byte("LATE"))
+						case "save over the old one":
+							m.save(root, "tmp", []byte("LATE"))
+							check(t, m.in.Rename(bg, root, "tmp", root, "c"))
+						case "folder":
+							m.save(m.mkdir(root, "c"), "in", []byte("LATE"))
+						case "link":
+							_, err := m.in.Symlink(bg, root, "c", "LATE", 1)
+							check(t, err)
+						default:
+							f := m.open(root, "c")
+							m.write(f, 0, []byte("LATE"))
+							check(t, f.Close())
+							pick = ofType(recBase)
+						}
+						m.crash()
+						undo := spoil(t, m, pick)
+						check(t, m.start(&gate{}))
+						if _, err := m.in.Lookup(bg, root, "c"); errors.Is(err, ErrNotExist) {
+							m.save(root, "c", []byte("old"))
+							b.down.Store(false)
+							time.Sleep(time.Minute)
+							b.down.Store(true)
+						}
+						if then == "move" {
+							check(t, m.in.Rename(bg, root, "c", root, "d"))
+						} else {
+							check(t, m.in.Remove(bg, root, "c", false))
+						}
+						if then == "remove, make anew" {
+							m.save(root, "c", []byte("new"))
+						}
+						m.mem.noDone.Store(true)
+						if b.down.Store(!landed); landed {
+							time.Sleep(time.Minute)
+						}
+						m.crash()
+						m.mem.noDone.Store(false)
+						undo()
+						m.takeEvents()
+						b.down.Store(false)
+						check(t, m.start(&gate{}))
+						if how == "landed, and dies again" {
+							for n := 0; n < 1; time.Sleep(time.Millisecond) { // until the late one is sent
+								m.in.mu.Lock()
+								for _, x := range m.in.open {
+									for _, s := range x.steps {
+										if s.kind == stepCreate && s.name != "c" || s.kind == stepWrite && s.node.hidden {
+											n++
+										}
+									}
+								}
+								m.in.mu.Unlock()
+							}
+							m.crash()
+							check(t, m.start(&gate{}))
+						}
+						for range 50 {
+							time.Sleep(50 * time.Millisecond)
+							s, err := m.in.Lookup(bg, root, "c")
+							if then != "remove, make anew" {
+								wantErr(t, err, ErrNotExist)
+							} else if check(t, err); string(m.readFile(m.open(root, "c"))) != "new" {
+								t.Fatalf("c is %+v", s)
+							}
+						}
+						m.save(root, "tmp", []byte("edited"))
+						check(t, m.in.Rename(bg, root, "tmp", root, "c"))
+						m.flush()
+						tree := logTree(t, b)
+						at := ""
+						for path, x := range tree {
+							if strings.HasSuffix(x, fmt.Sprintf("%x", pack.Sum([]byte("LATE")))) || x == "link LATE" || strings.HasSuffix(path, "/in") {
+								at, _, _ = strings.Cut(path, "/")
+							}
+						}
+						if !strings.HasPrefix(at, "c (conflict") && !(then == "move" && strings.HasPrefix(at, "d (conflict")) {
+							t.Errorf("the late one is at %q: %v", at, tree)
+						}
+						if e := m.takeEvents(); !slices.ContainsFunc(e, func(e Event) bool { return e.Kind == Conflict && e.Name == at }) {
+							t.Errorf("nothing tells about %q: %+v", at, e)
+						}
+						if s := diff(m.seen(), tree); s != "" {
+							t.Error(s)
+						}
+					})
+				})
+			}
+		}
+	}
 }

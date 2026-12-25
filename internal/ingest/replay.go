@@ -7,7 +7,9 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/wal"
@@ -503,8 +505,12 @@ func (r *replayer) open() {
 				s.w.frozen = true
 			}
 			if s.kind == stepCreate {
-				g.setIno(s.node, t.ops[0].(*metalog.Create).Inode.Ino, s.node.base.typ == metalog.TypeDir) // see below
+				i := t.ops[0].(*metalog.Create).Inode
+				g.setIno(s.node, i.Ino, s.node.base.typ == metalog.TypeDir) // see below
 				s.node.spent = true
+				if s.name != i.Name { // by beside
+					g.putAt(s, i.Name)
+				}
 			}
 		}
 	}
@@ -547,6 +553,86 @@ func (r *replayer) open() {
 		n := s.node
 		n.hidden = n.hidden || s.kind == stepWrite && s.state == stepPending && !n.created() && g.nodes[n.base.logIno] != n
 	}
+	for _, s := range slices.Clone(g.steps) {
+		if s.kind == stepCreate && s.state == stepPending && s.intent == 0 {
+			r.beside(s.node)
+		}
+	}
+}
+
+// beside gives n, which is not in the log yet, another name if a newer change is
+// about the one it has. The user made that without seeing n, or n would be gone. If n
+// were sent under this name, it would show up there once the newer change has
+// landed, under the hands of a user for whom the name is free.
+func (r *replayer) beside(n *node) {
+	g := r.g
+	i := slices.IndexFunc(n.steps, func(s *step) bool { return s.intent != 0 }) // is sent again as it is
+	if n.gone || i >= 0 {
+		return
+	}
+	names := g.names[g.logIno(n.view.parent)]
+	edits := names[n.view.name]
+	if len(edits) == 0 || edits[len(edits)-1].step.node == n {
+		return
+	}
+	var s *step // which gave it the name
+	for _, x := range n.steps {
+		if x.kind == stepCreate || x.kind == stepRename {
+			s = x
+		}
+	}
+	for i := 1; ; i++ {
+		if name := besideName(n.view.name, n.base.typ, i); len(names[name]) == 0 {
+			g.putAt(s, name)
+			break
+		}
+	}
+	e := g.event(Conflict, s, nil)
+	e.Parent, e.Name = g.callerIno(n.view.parent), n.view.name
+	g.tell(e)
+}
+
+// putAt changes the name that s, a creation or rename, gives to its file.
+func (g *Ingest) putAt(s *step, name string) {
+	n := s.node
+	g.leave(s, metalog.Place{Parent: s.parent, Name: s.name})
+	s.name = name
+	if s.kind == stepCreate {
+		n.base.name = name
+	}
+	for _, x := range n.steps[slices.Index(n.steps, s)+1:] {
+		if x.kind != stepWrite && x.kind != stepAttr {
+			break
+		}
+		x.name = name
+	}
+	if s.kind == stepRename {
+		g.useDir(s, s.from.Parent) // both can be the same
+	}
+	g.useDir(s, s.parent)
+	g.editName(s, s.parent, name, n)
+	n.refresh()
+}
+
+// besideName returns a name for what goes beside a file. It looks like those that
+// the metadata log makes, which adds one of its own if this one is taken there.
+func besideName(name string, typ metalog.FileType, i int) string {
+	ext := ""
+	if dot := strings.LastIndexByte(name, '.'); typ != metalog.TypeDir && dot > 0 && len(name)-dot <= 16 && !strings.Contains(name[dot:], " ") {
+		name, ext = name[:dot], name[dot:]
+	}
+	suffix := " (conflict set aside " + time.Now().UTC().Format(time.DateOnly)
+	if i > 1 {
+		suffix += fmt.Sprint(" ", i)
+	}
+	suffix += ")" + ext
+	if most := metalog.MaxName - len(suffix); len(name) > most {
+		for most > 0 && !utf8.RuneStart(name[most]) {
+			most--
+		}
+		name = name[:most]
+	}
+	return name + suffix
 }
 
 // report tells the user what was set aside, once for each inode.

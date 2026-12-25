@@ -86,8 +86,11 @@
 //     (Refused), and a late rename does not replace a file that is in the log.
 //     Late content is sent. If the user has changed the file since and that is
 //     still pending too, they see the file without the late content, so that goes
-//     beside it, as a conflict copy. Thus nothing late can remove anything, or
-//     change a file while the user looks at it.
+//     beside it, as a conflict copy. The same is true of a late new file, folder or
+//     link, if a newer change that is pending is about its name, such as the move of
+//     the file that had it before: it gets a conflict name. Thus nothing late can
+//     remove anything, change a file while the user looks at it, or show up under a
+//     name that is free for the user.
 //  3. If something is set aside, or a commit (type 9) cannot be used, no commit that
 //     is open is submitted again. All changes up to there are sent as new ones, new
 //     files with new inode numbers. What had landed is there twice, and the user is
