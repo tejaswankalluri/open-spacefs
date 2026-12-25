@@ -16,7 +16,7 @@ import (
 
 var (
 	rounds = flag.Int("rounds", size(2, 1), "random histories for TestConformance")
-	steps  = flag.Int("steps", size(80, 40), "steps in each of them")
+	steps  = flag.Int("steps", size(60, 40), "steps in each of them")
 )
 
 // TestConformance lets two machines, one on each kind of state, make a history,

@@ -282,6 +282,9 @@ func (d *DB) Replace(ctx context.Context, pos metalog.Position, fn func(*Base) e
 			if err = t.setMeta(metaReindex, nil); err == nil {
 				err = t.setNumber(metaBase, pos.Seq)
 			}
+			if err == nil {
+				err = t.setNumber(metaPartial, 1)
+			}
 		}
 		if err == nil {
 			err = t.SetPosition(pos)

@@ -416,7 +416,25 @@ func (t *tx) flush() error {
 		}
 	}
 	clear(t.touched)
-	return nil
+	return t.completed()
+}
+
+// completed notes when nothing is missing any more.
+func (t *tx) completed() error {
+	if partial, err := t.isPartial(); err != nil || !partial {
+		return err
+	}
+	if r, err := t.row(sUnloaded, 1); err != nil || r != nil {
+		return err
+	}
+	if r, err := t.row(sUnloadedScan, 1); err != nil {
+		return err
+	} else if r != nil {
+		return damaged("an unloaded directory is not in the index of them")
+	}
+	partial := false
+	t.partial = &partial
+	return t.setNumber(metaPartial, 0)
 }
 
 func (t *tx) putDir(ino, state, seq uint64) error {

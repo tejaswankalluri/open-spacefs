@@ -43,7 +43,8 @@
 // or ends early. So ns.db-mark records, before each checkpoint, up to which frame
 // pages may be copied, and Open compares the WAL with it. A program that closes
 // ns.db after a crash, such as the sqlite3 shell, removes the WAL without knowing
-// of the mark; that costs a rebuild.
+// of the mark; that costs a rebuild. SQLite itself does the same whenever the last
+// connection closes. So one is opened that nobody uses until Close.
 //
 // Checkpoints run after a commit, on the writing connection: every 16 MiB of WAL
 // as far as readers allow, and above 64 MiB with a short wait for readers, so that
@@ -61,10 +62,18 @@
 // then publish a create for a name that is taken, which every other machine
 // refuses. So whenever a read finds nothing, it also reads the rows on both sides
 // of the gap and checks them, whatever folder or stream they belong to: the search
-// for the true key ends beside the damaged row. What this cannot see is a page that
-// is lost or stale as a whole, or a damaged key in an inner page that leads the
-// search to another place. Check finds those. It runs by itself after an unclean
-// stop, and once a week.
+// for the true key ends beside the damaged row.
+//
+// SQLite does not see a row at all if the page counts fewer cells than it has, and
+// passes over one whose key has become NULL. So the pages of the two rows are
+// checked, too: their cells and their free space must fill them. That takes less
+// than counting the entries of the folder, which grows with it, and unlike a second
+// index it costs nothing when files are written. The driver offers no checksums of
+// pages.
+//
+// What this cannot see is a page that is lost or stale as a whole, or a damaged page
+// number or key in an inner page that leads the search to another place. Check
+// finds those. It runs by itself after an unclean stop, and once a week.
 //
 // A segment that does not fit means that the database or the log is wrong. The
 // first is far more likely, so Apply condemns the database and returns ErrDamaged.
@@ -82,12 +91,16 @@
 // loaded since the last Apply is still there. Copies, aliases, packs, remaps and
 // streams are always complete.
 //
+// meta says, with a checksum, whether something is not loaded. The index that finds
+// it is only asked when a segment ends, and is compared with the table before the
+// database is called complete.
+//
 // A partly loaded database cannot notice every segment that does not fit, but it
 // never refuses one that does.
 //
 // # Tables
 //
-//	meta      k, v            Position, progress of Reindex, and others
+//	meta      k, v            Position, whether all is loaded, and others
 //	entries   parent, name -> ino, v
 //	contents  ino -> v        contents over maxInline bytes
 //	copies    origin, ver -> ino

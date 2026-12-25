@@ -20,11 +20,21 @@ type view struct {
 
 func (v *view) isPartial() (bool, error) {
 	if v.partial == nil {
-		r, err := v.row(sUnloaded, 1)
+		body, err := v.meta(metaPartial)
 		if err != nil {
 			return false, err
 		}
-		p := r != nil
+		if body == nil {
+			return false, damaged("value %d is not in meta", metaPartial)
+		}
+		n, err := v.metaNumber(metaPartial)
+		if err != nil {
+			return false, err
+		}
+		if n > 1 {
+			return false, damaged("value %d in meta", metaPartial)
+		}
+		p := n == 1
 		v.partial = &p
 	}
 	return *v.partial, nil
@@ -35,20 +45,73 @@ func (v *view) isPartial() (bool, error) {
 // refuse if it were wrong. A row with a damaged key is not found, but it is still
 // in its old place, and that is where the search ended: just before or after the
 // key. So look checks the rows there against their checksums.
-func (v *view) neighbours(before, after stmtID, cols int, look func(r []driver.Value) error, key ...driver.Value) error {
+//
+// The row could also be one that SQLite does not see, because the page counts fewer
+// cells than it has. Those are the last ones of a page, so the row before them is
+// the last that is seen, in the same page: a leaf, or an inner page if a whole
+// subtree is hidden. So the pages of both rows are checked, too. tree is the table
+// or index that both statements read.
+func (v *view) neighbours(tree string, before, after stmtID, cols int, look func(r []driver.Value) error, key ...driver.Value) error {
 	if !v.confirm {
 		return nil
 	}
-	for _, id := range []stmtID{before, after} {
-		r, err := v.row(id, cols, key...)
+	var pages [2]uint64
+	for i, id := range []stmtID{before, after} {
+		r, err := v.row(id, cols+1, key...)
 		if err != nil {
 			return err
 		}
-		if r != nil {
-			if err := look(append([]driver.Value(nil), r...)); err != nil {
-				return err
-			}
+		if r == nil {
+			continue
 		}
+		at, err := num(r[0])
+		if err != nil {
+			return err
+		}
+		pages[i] = at/pageSize + 1
+		if err := look(append([]driver.Value(nil), r[1:]...)); err != nil {
+			return err
+		}
+	}
+	if pages == [2]uint64{} { // it looks empty
+		return v.checkRoot(tree)
+	}
+	for i, n := range pages {
+		if n == 0 || i == 1 && n == pages[0] {
+			continue
+		}
+		if err := v.checkPage(tree, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *view) checkRoot(tree string) error {
+	r, err := v.row(sRoot, 1, tree)
+	if err != nil {
+		return err
+	}
+	if r == nil {
+		return damaged("%s is missing", tree)
+	}
+	n, err := num(r[0])
+	if err != nil {
+		return err
+	}
+	return v.checkPage(tree, n)
+}
+
+func (v *view) checkPage(tree string, n uint64) error {
+	r, err := v.row(sPage, 1, int64(n))
+	if err != nil {
+		return err
+	}
+	if r == nil {
+		return damaged("page %d is missing", n)
+	}
+	if b, _ := r[0].([]byte); !wholePage(b) {
+		return damaged("page %d of %s does not add up", n, tree)
 	}
 	return nil
 }
@@ -92,7 +155,15 @@ func (v *view) metaNumber(k uint64) (uint64, error) {
 	return n, nil
 }
 
-func (v *view) Position() (metalog.Position, error) { return v.metaPosition(metaPosition) }
+func (v *view) Position() (metalog.Position, error) {
+	p, err := v.metaPosition(metaPosition)
+	if err == nil && p == (metalog.Position{}) { // or has meta, which is one page, lost rows?
+		if _, err = v.isPartial(); err == nil {
+			err = v.checkRoot("meta")
+		}
+	}
+	return p, err
+}
 
 // dir returns the row of dirs, or dirNone.
 func (v *view) dir(ino uint64) (state, changed uint64, err error) {
@@ -156,7 +227,7 @@ func (v *view) noInode(ino uint64) error {
 		}
 		return &metalog.NotLoadedError{Ino: ino}
 	}
-	return v.neighbours(sInoBefore, sInoAfter, 3, func(r []driver.Value) error {
+	return v.neighbours("entries_ino", sInoBefore, sInoAfter, 3, func(r []driver.Value) error {
 		// The table is read by its own key, because SQLite skips an entry of the
 		// index that leads nowhere.
 		other, err := num(r[0])
@@ -213,22 +284,36 @@ func (v *view) named(parent uint64, name string) (*row, error) {
 
 // unloaded reports whether a folder may have entries that are not known.
 func (v *view) unloaded(dir uint64) (bool, error) {
-	partial, err := v.isPartial()
-	if err != nil || !partial || dir == 0 {
-		return false, err
+	if dir == 0 {
+		return false, nil
+	}
+	if !v.confirm { // or else ask the folder itself, whatever the database says
+		if partial, err := v.isPartial(); err != nil || !partial {
+			return false, err
+		}
 	}
 	state, _, err := v.dir(dir)
 	if err != nil || state != dirNone {
 		return state == dirUnloaded, err
 	}
+	// It is a file, or not known, or was made in this transaction.
 	r, err := v.entry(dir)
-	return r == nil || !r.known(), err // or else it is a file, or was made in this transaction
+	if err != nil {
+		return false, err
+	}
+	if v.confirm && r != nil && r.Type == metalog.TypeDir {
+		return false, damaged("directory %d has no row", dir)
+	}
+	if r != nil && r.known() {
+		return false, nil
+	}
+	return v.isPartial()
 }
 
 // noEntry makes sure that the entry does not exist, or with the name "" that
 // there is none in the folder.
 func (v *view) noEntry(dir uint64, name string) error {
-	return v.neighbours(sEntryBefore, sEntryAfter, 4, func(r []driver.Value) error {
+	return v.neighbours("entries", sEntryBefore, sEntryAfter, 4, func(r []driver.Value) error {
 		_, err := scanRow(r)
 		return err
 	}, int64(dir), []byte(name))
@@ -341,7 +426,7 @@ func (v *view) CopyOf(origin, ver uint64) (uint64, error) {
 	if err != nil || ino != 0 {
 		return ino, err
 	}
-	return 0, v.neighbours(sCopyBefore, sCopyAfter, 2, v.checkCopy, int64(origin), int64(ver))
+	return 0, v.neighbours("copies", sCopyBefore, sCopyAfter, 2, v.checkCopy, int64(origin), int64(ver))
 }
 
 // checkCopy, and the others like it, check the row whose key r is.
@@ -374,7 +459,7 @@ func (v *view) Alias(ino uint64) (uint64, error) {
 	if err != nil || to != 0 {
 		return to, err
 	}
-	return 0, v.neighbours(sAliasBefore, sAliasAfter, 1, v.checkAlias, int64(ino))
+	return 0, v.neighbours("aliases", sAliasBefore, sAliasAfter, 1, v.checkAlias, int64(ino))
 }
 
 func (v *view) checkAlias(r []driver.Value) error {
@@ -420,7 +505,7 @@ func (v *view) Pack(id pack.ID) (*metalog.PackInfo, error) {
 		return nil, err
 	}
 	if p == nil {
-		return nil, v.neighbours(sPackBefore, sPackAfter, 1, v.checkPack, id[:])
+		return nil, v.neighbours("sqlite_autoindex_packs_1", sPackBefore, sPackAfter, 1, v.checkPack, id[:])
 	}
 	return &p.PackInfo, nil
 }
@@ -483,7 +568,7 @@ func (v *view) aStream(id metalog.ID) (*stream, error) {
 	if err != nil || s != nil {
 		return s, err
 	}
-	return nil, v.neighbours(sStreamBefore, sStreamAfter, 1, v.checkStream, id[:])
+	return nil, v.neighbours("sqlite_autoindex_streams_1", sStreamBefore, sStreamAfter, 1, v.checkStream, id[:])
 }
 
 func (v *view) checkStream(r []driver.Value) error {
@@ -565,7 +650,7 @@ func (v *view) txnSeq(s *stream, n uint64) (uint64, error) {
 }
 
 func (v *view) noTxn(s *stream, n uint64) error {
-	return v.neighbours(sTxnBefore, sTxnAfter, 5, func(r []driver.Value) error {
+	return v.neighbours("txns", sTxnBefore, sTxnAfter, 5, func(r []driver.Value) error {
 		_, err := decodeStreamRun(r)
 		return err
 	}, int64(s.n), order(n))

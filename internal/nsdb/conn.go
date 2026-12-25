@@ -23,7 +23,7 @@ type conn struct {
 	stmts [numStmts]driver.Stmt
 	ctx   context.Context // of the current call
 	args  [6]driver.NamedValue
-	vals  [5]driver.Value
+	vals  [6]driver.Value
 }
 
 // openConn opens the database file, which must exist.

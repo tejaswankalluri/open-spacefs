@@ -20,7 +20,7 @@ import (
 
 var (
 	scaleFiles = flag.Int("scale", 0, "files for TestScale, such as 1000000")
-	scaleOnly  = flag.String("scaleonly", "", "after filling the database: reads, writes, reindex, check or nothing; empty for all")
+	scaleOnly  = flag.String("scaleonly", "", "after filling the database: reads, misses, writes, reindex, check or nothing; empty for all")
 	scaleDir   = flag.String("scaledir", "", "where TestScale puts its database")
 )
 
@@ -226,6 +226,8 @@ func TestScale(t *testing.T) {
 		}
 		if want("reads") {
 			scaleReads(t, d, m, cold)
+		}
+		if want("misses") && cold == "warm OS cache" {
 			scaleMisses(t, d, m, cold)
 		}
 		t.Logf("RSS %s", rss())
@@ -262,7 +264,9 @@ func TestScale(t *testing.T) {
 // WAL copied but the WAL not started anew.
 func killed(t *testing.T, d *DB, m *maker, flatMax int) {
 	setWAL(d, 1<<40, 1<<40)
-	for d.Stats().WALBytes < 60<<20 {
+	// Stats is about the last segment, and the next may start the WAL anew. So look
+	// only after one.
+	for first := true; first || d.Stats().WALBytes < 60<<20; first = false {
 		check(t, d.Apply(ctx, m.segmentOf(1000, flatMax)))
 	}
 	setWAL(d, 1, 1<<40)
@@ -271,6 +275,9 @@ func killed(t *testing.T, d *DB, m *maker, flatMax int) {
 	dir := t.TempDir()
 	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
 	mark := must[walMark](t)(readMark(d.live()))
+	if size := must[os.FileInfo](t)(os.Stat(filepath.Join(dir, "live", dbFile+"-wal"))).Size(); mark.frames*walFrameSize < 56<<20 || size < 56<<20 {
+		t.Errorf("the WAL has %d bytes, of which %d frames are marked: nothing was measured", size, mark.frames)
+	}
 	start := time.Now()
 	must[bool](t)(checkWAL(filepath.Join(dir, "live")))
 	own := time.Since(start)
@@ -284,17 +291,19 @@ func killed(t *testing.T, d *DB, m *maker, flatMax int) {
 }
 
 // scaleMisses measures what a create asks before it is published, with and
-// without the look at the neighbours.
+// without the look at the neighbours and their pages.
 func scaleMisses(t *testing.T, d *DB, m *maker, state string) {
 	check(t, d.read(ctx, func(v *view) error {
 		for _, v.confirm = range []bool{false, true, false, true} {
-			measure(t, fmt.Sprintf("%s, name and inode are free, confirm %v", state, v.confirm), 20_000, func(int) {
+			before, count := cpuTime(), 20_000
+			measure(t, fmt.Sprintf("%s, name and inode are free, confirm %v", state, v.confirm), count, func(int) {
 				name, err := v.Child(m.dirs[m.r.IntN(len(m.dirs))], fmt.Sprint(m.r.Uint64()))
 				n, ierr := v.Inode(m.r.Uint64() >> 1)
 				if name != 0 || n != nil || err != nil || ierr != nil {
 					t.Fatal(name, n, err, ierr)
 				}
 			})
+			t.Logf("    CPU %v each", (cpuTime()-before)/time.Duration(count))
 		}
 		return nil
 	}))

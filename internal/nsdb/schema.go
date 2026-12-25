@@ -3,7 +3,7 @@ package nsdb
 // schemaVersion covers the tables and the encoding of their values. There are no
 // migrations: a database of another version is moved aside and rebuilt.
 const (
-	schemaVersion = 2
+	schemaVersion = 3
 	applicationID = 0x6f73666e // "osfn"
 )
 
@@ -34,6 +34,7 @@ const (
 	metaBase     = 3 // the oldest checkpoint that patches fit
 	metaSuspect  = 4 // the segment that broke the database before this one
 	metaChecked  = 5 // when Check last found nothing
+	metaPartial  = 6 // 1 if something is not loaded; never absent, as that could be damage
 )
 
 // States in dirs. While something is not loaded, dirRemoved also marks files, as
@@ -57,6 +58,8 @@ const (
 	sWalCopy
 	sWalCopyAll
 	sWalRestart
+	sPage
+	sRoot
 	sMetaGet
 	sMetaPut
 	sMetaDel
@@ -90,6 +93,7 @@ const (
 	sDir
 	sDirPut
 	sUnloaded
+	sUnloadedScan
 	sUsed
 	sDirsForget
 	sPatch
@@ -148,20 +152,25 @@ var statements = [numStmts]string{
 	sWalCopyAll: `PRAGMA wal_checkpoint(FULL)`,
 	sWalRestart: `PRAGMA wal_checkpoint(RESTART)`,
 
+	sPage: `SELECT data FROM sqlite_dbpage WHERE pgno = ?`,
+	sRoot: `SELECT rootpage FROM sqlite_schema WHERE name = ?`,
+
 	sMetaGet: `SELECT v FROM meta WHERE k = ?`,
 	sMetaPut: `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v`,
 	sMetaDel: `DELETE FROM meta WHERE k = ?`,
 
-	sEntry:       `SELECT ino, v FROM entries WHERE parent = ? AND name = ?`,
-	sEntryByIno:  `SELECT parent, name, v FROM entries WHERE ino = ?`,
-	sEntryAdd:    `INSERT INTO entries (parent, name, ino, v) VALUES (?, ?, ?, ?)`,
-	sEntrySet:    `UPDATE entries SET v = ? WHERE parent = ? AND name = ?`,
-	sEntryDel:    `DELETE FROM entries WHERE parent = ? AND name = ?`,
-	sEntryBefore: `SELECT parent, name, ino, v FROM entries WHERE (parent, name) < (?, ?) ORDER BY parent DESC, name DESC LIMIT 1`,
-	sEntryAfter:  `SELECT parent, name, ino, v FROM entries WHERE (parent, name) > (?, ?) ORDER BY parent, name LIMIT 1`,
+	sEntry:      `SELECT ino, v FROM entries WHERE parent = ? AND name = ?`,
+	sEntryByIno: `SELECT parent, name, v FROM entries WHERE ino = ?`,
+	sEntryAdd:   `INSERT INTO entries (parent, name, ino, v) VALUES (?, ?, ?, ?)`,
+	sEntrySet:   `UPDATE entries SET v = ? WHERE parent = ? AND name = ?`,
+	sEntryDel:   `DELETE FROM entries WHERE parent = ? AND name = ?`,
+	// The first column of these and of the like is where the row is in the file, see
+	// neighbours.
+	sEntryBefore: `SELECT sqlite_offset(parent), parent, name, ino, v FROM entries WHERE (parent, name) < (?, ?) ORDER BY parent DESC, name DESC LIMIT 1`,
+	sEntryAfter:  `SELECT sqlite_offset(parent), parent, name, ino, v FROM entries WHERE (parent, name) > (?, ?) ORDER BY parent, name LIMIT 1`,
 	// These two read only the index, which has all three columns.
-	sInoBefore:   `SELECT ino, parent, name FROM entries WHERE ino < ? ORDER BY ino DESC LIMIT 1`,
-	sInoAfter:    `SELECT ino, parent, name FROM entries WHERE ino >= ? ORDER BY ino LIMIT 1`,
+	sInoBefore:   `SELECT sqlite_offset(ino), ino, parent, name FROM entries WHERE ino < ? ORDER BY ino DESC LIMIT 1`,
+	sInoAfter:    `SELECT sqlite_offset(ino), ino, parent, name FROM entries WHERE ino >= ? ORDER BY ino LIMIT 1`,
 	sList:        `SELECT name, ino, v FROM entries WHERE parent = ? AND name > ? ORDER BY name LIMIT ?`,
 	sListUnknown: `SELECT ino FROM entries WHERE parent = ? AND substr(v, 1, 1) = x'00'`,
 	sCount:       `SELECT count(*) FROM entries WHERE parent = ?`,
@@ -175,31 +184,33 @@ var statements = [numStmts]string{
 	sCopyByIno:  `SELECT origin, ver FROM copies WHERE ino = ?`,
 	sCopyPut:    `INSERT INTO copies (origin, ver, ino, sum) VALUES (?, ?, ?, ?)`,
 	sCopyDel:    `DELETE FROM copies WHERE origin = ? AND ver = ?`,
-	sCopyBefore: `SELECT origin, ver FROM copies WHERE (origin, ver) < (?, ?) ORDER BY origin DESC, ver DESC LIMIT 1`,
-	sCopyAfter:  `SELECT origin, ver FROM copies WHERE (origin, ver) > (?, ?) ORDER BY origin, ver LIMIT 1`,
+	sCopyBefore: `SELECT sqlite_offset(ver), origin, ver FROM copies WHERE (origin, ver) < (?, ?) ORDER BY origin DESC, ver DESC LIMIT 1`,
+	sCopyAfter:  `SELECT sqlite_offset(ver), origin, ver FROM copies WHERE (origin, ver) > (?, ?) ORDER BY origin, ver LIMIT 1`,
 
 	sAlias:       `SELECT dir, sum FROM aliases WHERE ino = ?`,
 	sAliasPut:    `INSERT OR REPLACE INTO aliases (ino, dir, sum) VALUES (?, ?, ?)`,
 	sAliasDel:    `DELETE FROM aliases WHERE ino = ?`,
-	sAliasBefore: `SELECT ino FROM aliases WHERE ino < ? ORDER BY ino DESC LIMIT 1`,
-	sAliasAfter:  `SELECT ino FROM aliases WHERE ino > ? ORDER BY ino LIMIT 1`,
+	sAliasBefore: `SELECT sqlite_offset(ino), ino FROM aliases WHERE ino < ? ORDER BY ino DESC LIMIT 1`,
+	sAliasAfter:  `SELECT sqlite_offset(ino), ino FROM aliases WHERE ino > ? ORDER BY ino LIMIT 1`,
 
-	sDir:        `SELECT state, changed, sum FROM dirs WHERE ino = ?`,
-	sDirPut:     `INSERT INTO dirs (ino, state, changed, sum) VALUES (?, ?, ?, ?) ON CONFLICT (ino) DO UPDATE SET state = excluded.state, changed = excluded.changed, sum = excluded.sum`,
-	sUnloaded:   `SELECT 1 FROM dirs WHERE state = 0 UNION ALL SELECT 1 FROM patches LIMIT 1`,
-	sUsed:       `SELECT 1 FROM dirs WHERE ino = ? AND state <> 2 UNION ALL SELECT 1 FROM copies WHERE ino = ? UNION ALL SELECT 1 FROM entries WHERE parent = ? LIMIT 1`,
-	sDirsForget: `DELETE FROM dirs WHERE state = 2 AND changed <= ?`,
-	sPatch:      `SELECT v FROM patches WHERE ino = ?`,
-	sPatchPut:   `INSERT INTO patches (ino, v) VALUES (?, ?) ON CONFLICT (ino) DO UPDATE SET v = excluded.v`,
-	sPatchDel:   `DELETE FROM patches WHERE ino = ?`,
+	sDir:      `SELECT state, changed, sum FROM dirs WHERE ino = ?`,
+	sDirPut:   `INSERT INTO dirs (ino, state, changed, sum) VALUES (?, ?, ?, ?) ON CONFLICT (ino) DO UPDATE SET state = excluded.state, changed = excluded.changed, sum = excluded.sum`,
+	sUnloaded: `SELECT 1 FROM dirs WHERE state = 0 UNION ALL SELECT 1 FROM patches LIMIT 1`,
+	// Does not trust the index, whose loss would make the database look complete.
+	sUnloadedScan: `SELECT 1 FROM dirs NOT INDEXED WHERE state = 0 LIMIT 1`,
+	sUsed:         `SELECT 1 FROM dirs WHERE ino = ? AND state <> 2 UNION ALL SELECT 1 FROM copies WHERE ino = ? UNION ALL SELECT 1 FROM entries WHERE parent = ? LIMIT 1`,
+	sDirsForget:   `DELETE FROM dirs WHERE state = 2 AND changed <= ?`,
+	sPatch:        `SELECT v FROM patches WHERE ino = ?`,
+	sPatchPut:     `INSERT INTO patches (ino, v) VALUES (?, ?) ON CONFLICT (ino) DO UPDATE SET v = excluded.v`,
+	sPatchDel:     `DELETE FROM patches WHERE ino = ?`,
 
 	sPack:       `SELECT n, v FROM packs WHERE id = ?`,
 	sPackByN:    `SELECT id, v FROM packs WHERE n = ?`,
 	sPackAdd:    `INSERT INTO packs (id, v) VALUES (?, ?) RETURNING n`,
 	sPackSet:    `UPDATE packs SET v = ? WHERE n = ?`,
 	sPackDel:    `DELETE FROM packs WHERE n = ?`,
-	sPackBefore: `SELECT id FROM packs WHERE id < ? ORDER BY id DESC LIMIT 1`,
-	sPackAfter:  `SELECT id FROM packs WHERE id > ? ORDER BY id LIMIT 1`,
+	sPackBefore: `SELECT sqlite_offset(id), id FROM packs WHERE id < ? ORDER BY id DESC LIMIT 1`,
+	sPackAfter:  `SELECT sqlite_offset(id), id FROM packs WHERE id > ? ORDER BY id LIMIT 1`,
 	sRemap:      `SELECT v FROM remaps WHERE pack = ? AND hash = ?`,
 	sRemapPut:   `INSERT OR REPLACE INTO remaps (pack, hash, v) VALUES (?, ?, ?)`,
 	sRemapsDel:  `DELETE FROM remaps WHERE pack = ?`,
@@ -208,14 +219,14 @@ var statements = [numStmts]string{
 	sStreamAdd:    `INSERT INTO streams (id, floor, sum) VALUES (?, ?, ?) RETURNING n`,
 	sStreamSet:    `UPDATE streams SET floor = ?, sum = ? WHERE n = ?`,
 	sStreamDel:    `DELETE FROM streams WHERE n = ?`,
-	sStreamBefore: `SELECT id FROM streams WHERE id < ? ORDER BY id DESC LIMIT 1`,
-	sStreamAfter:  `SELECT id FROM streams WHERE id > ? ORDER BY id LIMIT 1`,
+	sStreamBefore: `SELECT sqlite_offset(id), id FROM streams WHERE id < ? ORDER BY id DESC LIMIT 1`,
+	sStreamAfter:  `SELECT sqlite_offset(id), id FROM streams WHERE id > ? ORDER BY id LIMIT 1`,
 
 	// first and last are stored as order returns them.
 	sTxnFrom: `SELECT last, first, seq, sum FROM txns WHERE stream = ? AND last >= ? ORDER BY last LIMIT 1`,
 	// These two look past the ends of the stream, see neighbours.
-	sTxnBefore: `SELECT s.id, t.last, t.first, t.seq, t.sum FROM txns t LEFT JOIN streams s ON s.n = t.stream WHERE (t.stream, t.last) < (?, ?) ORDER BY t.stream DESC, t.last DESC LIMIT 1`,
-	sTxnAfter:  `SELECT s.id, t.last, t.first, t.seq, t.sum FROM txns t LEFT JOIN streams s ON s.n = t.stream WHERE (t.stream, t.last) > (?, ?) ORDER BY t.stream, t.last LIMIT 1`,
+	sTxnBefore: `SELECT sqlite_offset(t.last), s.id, t.last, t.first, t.seq, t.sum FROM txns t LEFT JOIN streams s ON s.n = t.stream WHERE (t.stream, t.last) < (?, ?) ORDER BY t.stream DESC, t.last DESC LIMIT 1`,
+	sTxnAfter:  `SELECT sqlite_offset(t.last), s.id, t.last, t.first, t.seq, t.sum FROM txns t LEFT JOIN streams s ON s.n = t.stream WHERE (t.stream, t.last) > (?, ?) ORDER BY t.stream, t.last LIMIT 1`,
 	sTxnLast:   `SELECT last, first, seq, sum FROM txns WHERE stream = ? ORDER BY last DESC LIMIT 1`,
 	sTxnPut:    `INSERT INTO txns (stream, last, first, seq, sum) VALUES (?, ?, ?, ?, ?)`,
 	sTxnTrim:   `DELETE FROM txns WHERE stream = ? AND last < ?`,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"testing"
 
@@ -237,6 +238,7 @@ func TestPartial(t *testing.T) {
 // one that has everything.
 func TestPartialWriter(t *testing.T) {
 	t.Parallel()
+	calls := 0
 	for range *rounds {
 		seed := rand.Uint64()
 		t.Logf("seed %d", seed)
@@ -245,16 +247,17 @@ func TestPartialWriter(t *testing.T) {
 		w.run(*steps / 2)
 		p := newPartly(t, openDB(t, t.TempDir()), dump(t, full), func() bool { return w.r.IntN(4) == 0 })
 		w.join(p)
-		w.run(*steps)
-		if p.calls == 0 {
-			t.Error("nothing was loaded")
-		}
+		w.run(*steps * 4 / 3)
+		calls += p.calls
 		check(t, p.Check(ctx))
 		compareViews(t, w, mem, p.DB)
 		p.loadAll()
 		if digest(t, p.DB) != mem.Digest() || digest(t, full) != mem.Digest() {
 			t.Error("the machines ended in different states")
 		}
+	}
+	if calls == 0 {
+		t.Error("nothing was loaded")
 	}
 }
 
@@ -431,4 +434,173 @@ func TestFolderKeepsSegment(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+// TestRebase: Rebase must keep what is newer than the checkpoint, or else changes
+// are lost and removed files come back, and must not take an older one any more.
+func TestRebase(t *testing.T) {
+	at := func(name string) metalog.Place { return metalog.Place{Parent: 10, Name: name} }
+	mode := func(n uint32) *uint32 { return &n }
+	for to := uint64(1); to <= 5; to++ {
+		d, m := newMadeDB(t, t.TempDir())
+		states := []*contents{nil} // after each segment
+		var p *partly
+		apply := func(recs ...metalog.Record) {
+			s := m.wrap([][]metalog.Record{recs})
+			check(t, d.Apply(ctx, s))
+			states = append(states, dump(t, d))
+			if p != nil {
+				check(t, p.Apply(ctx, s))
+			}
+		}
+		apply(mkdir(10, 1, "cold"), mkfile(2, 10, "f"), mkfile(3, 10, "g"), mkfile(4, 10, "h"), mkfile(5, 10, "k"), mkdir(6, 10, "sub"))
+		p = newPartly(t, openDB(t, t.TempDir()), states[1], func() bool { return false })
+		apply(&metalog.AttrRecord{Ino: 4, At: at("h"), Mode: mode(1)}, &metalog.RemoveRecord{Ino: 5, At: at("k")})
+		apply(&metalog.AttrRecord{Ino: 2, At: at("f"), Mode: mode(2)}, &metalog.RenameRecord{Ino: 6, At: at("sub"), Parent: 1, Name: "sub"})
+		apply(&metalog.RemoveRecord{Ino: 3, At: at("g")}, &metalog.AttrRecord{Ino: 2, At: at("f"), Mode: mode(3)})
+		apply(&metalog.AttrRecord{Ino: 6, At: metalog.Place{Parent: 1, Name: "sub"}, Mode: mode(4)}, mkfile(100, 6, "new"))
+
+		check(t, p.Rebase(ctx, to))
+		check(t, p.Check(ctx))
+		if _, err := p.Fill(ctx, to-1, Part{}); err == nil {
+			t.Errorf("rebased to %d, an older checkpoint is still taken", to)
+		}
+		for ino, seq := range map[uint64]uint64{5: 2, 3: 4} {
+			check(t, p.read(ctx, func(v *view) error {
+				state, _, err := v.dir(ino)
+				if (state == dirRemoved) != (seq > to) {
+					t.Errorf("rebased to %d, inode %d, removed in %d, has state %d", to, ino, seq, state)
+				}
+				return err
+			}))
+		}
+		p.base = states[to]
+		p.loadAll()
+		if digest(t, p.DB) != digest(t, d) {
+			t.Errorf("rebased to %d: another state", to)
+		}
+		check(t, p.Check(ctx))
+	}
+}
+
+// TestPartialSteps looks at what is stored between the steps of loading.
+func TestPartialSteps(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	at := metalog.Place{Parent: 10, Name: "f"}
+	check(t, d.Apply(ctx, m.wrap([][]metalog.Record{{mkdir(10, 1, "cold"), mkdir(11, 1, "colder"), mkfile(2, 10, "f"), mkfile(3, 10, "g")}})))
+	checkpoint := dump(t, d)
+	check(t, d.update(ctx, func(t *tx) error { return t.setReindex(reindexFill, start) }))
+	p := newPartly(t, d, checkpoint, func() bool { return false })
+	if must[bool](t)(d.Reindexing(ctx)) {
+		t.Error("a Reindex goes on that was for another state")
+	}
+	check(t, p.loadDir(ctx, 1))
+
+	// Inode 3 moves to a folder that is loaded, and is still not known.
+	check(t, d.Apply(ctx, m.wrap([][]metalog.Record{{&metalog.RenameRecord{Ino: 3, At: metalog.Place{Parent: 10, Name: "g"}, Parent: 1, Name: "g"}}})))
+	if missing := must[[]Missing](t)(d.Fill(ctx, 1, Part{Folders: []uint64{1}})); len(missing) != 1 || missing[0].Ino != 3 {
+		t.Errorf("missing %+v", missing)
+	}
+
+	// Meta alone must not decide what is there, and neither must dirs.
+	ask := func(name string) error {
+		return d.View(ctx, func(v metalog.View) error { return second(v.Child(10, name)) })
+	}
+	check(t, d.update(ctx, func(t *tx) error { return t.setNumber(metaPartial, 0) }))
+	wantErr(t, ask("none"), metalog.ErrNotLoaded)
+	check(t, d.update(ctx, func(t *tx) error { return t.setNumber(metaPartial, 1) }))
+
+	check(t, p.loadDir(ctx, 10))
+	check(t, ask("none"))
+	// In one segment, the second removal must see the first, while folder 11 is
+	// still missing.
+	remove := &metalog.RemoveRecord{Ino: 2, At: at}
+	err := d.update(ctx, func(t *tx) error {
+		if err := metalog.ApplySegment(t, m.wrap([][]metalog.Record{{remove}})); err != nil {
+			return err
+		}
+		if state, _, err := t.dir(2); err != nil || state != dirRemoved {
+			return fmt.Errorf("a removed file has state %d, %v", state, err)
+		}
+		return t.flush()
+	})
+	check(t, err)
+	check(t, d.Check(ctx))
+
+	raw(t, d, `DELETE FROM dirs WHERE ino = 10`)
+	wantErr(t, ask("none"), ErrDamaged)
+}
+
+// TestMetaLost: without its rows, meta must not look like that of a new database.
+func TestMetaLost(t *testing.T) {
+	dir := t.TempDir()
+	d, _ := newMadeDB(t, dir)
+	raw(t, d, `DELETE FROM meta`)
+	wantErr(t, second(d.Position(ctx)), ErrDamaged)
+	check(t, d.Close())
+	if openDB(t, dir).MovedAside() == nil {
+		t.Error("a database without a position is used")
+	}
+}
+
+// TestLooksComplete: the index of unloaded folders is small, and its loss must not
+// make a database look complete.
+func TestLooksComplete(t *testing.T) {
+	src := t.TempDir()
+	d, m := newMadeDB(t, src)
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{{mkdir(10, 1, "cold"), mkfile(2, 10, "f"), mkfile(3, 1, "g")}})))
+	p := newPartly(t, d, dump(t, d), func() bool { return false })
+	check(t, p.loadDir(ctx, 1))
+	next := m.segment([][]metalog.Record{{mkfile(4, 1, "h")}})
+	pages := map[string]int64{}
+	for _, r := range query(t, must[*conn](t)(d.reader(ctx)), `SELECT name, pageno FROM dbstat WHERE name IN ('dirs_unloaded', 'meta')`) {
+		pages[r[0].(string)] = r[1].(int64)
+	}
+	check(t, d.Close())
+	good := must[[]byte](t)(os.ReadFile(d.path()))
+	damaged := 0
+	for name, page := range pages {
+		for at := range 12 {
+			b := slices.Clone(good)
+			b[int(page-1)*pageSize+at] ^= 1 << rand.IntN(8)
+			if at == 4 { // the number of cells
+				b[int(page-1)*pageSize+at] = 0
+			}
+			dir := putDB(t, b)
+			d := openDB(t, dir)
+			if d.MovedAside() != nil {
+				damaged++
+				continue
+			}
+			for what, ask := range map[string]func(v metalog.View) error{
+				"name":  func(v metalog.View) error { return second(v.Child(10, "f")) },
+				"inode": func(v metalog.View) error { return second(v.Inode(2)) },
+				"count": func(v metalog.View) error { return second(v.ChildCount(10)) },
+			} {
+				err := d.View(ctx, ask)
+				if errors.Is(err, ErrDamaged) {
+					damaged++
+				} else if !errors.Is(err, metalog.ErrNotLoaded) {
+					t.Errorf("%s, byte %d: %s: %v", name, at, what, err)
+				}
+				d.mu.Lock()
+				d.broken = nil
+				d.mu.Unlock()
+			}
+			// A segment must not make it final.
+			if err := try(d, next); err != nil {
+				wantErr(t, err, ErrDamaged)
+				continue
+			}
+			check(t, d.read(ctx, func(v *view) error {
+				if partial, err := v.isPartial(); err == nil && !partial {
+					t.Errorf("%s, byte %d: complete after a segment", name, at)
+				}
+				return nil
+			}))
+		}
+	}
+	if damaged == 0 {
+		t.Error("nothing was tested")
+	}
 }

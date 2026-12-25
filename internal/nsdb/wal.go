@@ -59,7 +59,7 @@ func (d *DB) writeMark(dir string, m walMark) error {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	_, err = f.WriteAt(b, 0)
-	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+	if err := errors.Join(err, syncFile(f), f.Close()); err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	return nil
@@ -190,7 +190,7 @@ func (d *DB) mark(frames int64) error {
 	defer f.Close()
 	// Or else a power loss could leave a mark for frames that are not there, though
 	// nothing was copied yet.
-	if err := f.Sync(); err != nil {
+	if err := syncFile(f); err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	m := walMark{frames: uint64(frames)}

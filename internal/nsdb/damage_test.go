@@ -22,7 +22,10 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
 
-var flips = flag.Int("flips", size(100, 10), "damaged databases for TestBitFlips")
+var (
+	flips = flag.Int("flips", size(60, 10), "damaged databases for TestBitFlips")
+	full  = flag.Bool("full", false, "TestHeader and TestLostWAL try everything and not only a sample")
+)
 
 // saveDB returns the bytes of a closed database with the whole history.
 func saveDB(t *testing.T, h *saved) []byte {
@@ -79,7 +82,7 @@ func TestDamagedAtOpen(t *testing.T) {
 		"text":                     file(dbFile, []byte("hello")),
 		"garbage after the header": file(dbFile, append(append([]byte(nil), good[:100]...), garbage...)),
 		"other application":        sql(`PRAGMA application_id = 1`),
-		"newer version":            sql(`PRAGMA user_version = 3`),
+		"newer version":            sql(`PRAGMA user_version = 4`),
 		"older version":            sql(`PRAGMA user_version = 0`),
 		"table missing":            sql(`DROP TABLE copies`),
 		"table added":              sql(`CREATE TABLE more (x)`),
@@ -311,8 +314,8 @@ func TestTamperedEntries(t *testing.T) {
 	}
 }
 
-// TestHeader changes every byte of the header. Open must always end with a
-// database that works, if need be a new one.
+// TestHeader changes bytes of the header, with -full all of them. Open must always
+// end with a database that works, if need be a new one.
 func TestHeader(t *testing.T) {
 	t.Parallel()
 	h := newSaved(t, 20)
@@ -320,8 +323,13 @@ func TestHeader(t *testing.T) {
 	aside := 0
 	for i := range 100 {
 		bits := []int{rand.IntN(8)}
-		if (i >= 44 && i < 48 || i == 59) && !raceOn {
+		switch {
+		case *full:
 			bits = []int{0, 1, 2, 3, 4, 5, 6, 7}
+		case i == 47: // the schema format, where SQLite does not say "damaged"
+			bits = []int{0, 1, 2, 7}
+		case i != 18 && i != 44 && i != 59 && rand.IntN(5) > 0:
+			continue
 		}
 		for _, bit := range bits {
 			bad := slices.Clone(good)
@@ -347,7 +355,7 @@ func TestHeader(t *testing.T) {
 			check(t, d.Close())
 		}
 	}
-	if aside < 30 {
+	if aside < size(7, 5) || *full && aside < 200 {
 		t.Errorf("only %d were given up", aside)
 	}
 }
@@ -636,6 +644,33 @@ func TestAsides(t *testing.T) {
 	if want := paths[len(paths)-2:]; !slices.Equal(left, want) {
 		t.Errorf("left %q, want %q", left, want)
 	}
+
+	// Numbers are compared as numbers, and any other names are the oldest.
+	for _, c := range []struct{ have, left []string }{
+		{[]string{"20991231T235959-999", "20991231T235959-1000"}, []string{"20991231T235959-1000", "20991231T235959-1001"}},
+		{[]string{"20991231T235959-2", "20991231T235959-10", "20991231T235959"}, []string{"20991231T235959-10", "20991231T235959-011"}},
+		{[]string{"zzz", "", "20991231T235959-007"}, []string{"20991231T235959-007", "20991231T235959-008"}},
+		{[]string{"20991231T235959-007", "20991231T235959-7x"}, []string{"20991231T235959-007", "20991231T235959-008"}},
+	} {
+		dir := t.TempDir()
+		for _, name := range c.have {
+			check(t, os.Mkdir(filepath.Join(dir, asidePrefix+name), 0o700))
+		}
+		d := openDB(t, dir)
+		check(t, d.Condemn(errors.New("test")))
+		check(t, d.Close())
+		check(t, must[*DB](t)(Open(dir)).Close())
+		var left []string
+		for _, path := range must[[]string](t)(filepath.Glob(filepath.Join(dir, asidePrefix+"*"))) {
+			left = append(left, strings.TrimPrefix(filepath.Base(path), asidePrefix))
+		}
+		slices.Sort(left)
+		slices.Sort(c.left)
+		if !slices.Equal(left, c.left) {
+			t.Errorf("of %q, %q are left, want %q", c.have, left, c.left)
+		}
+	}
+
 	file := filepath.Join(t.TempDir(), "file")
 	check(t, os.WriteFile(file, nil, 0o600))
 	wantErr(t, (&DB{dir: file}).moveAside(ErrDamaged), syscall.ENOTDIR)

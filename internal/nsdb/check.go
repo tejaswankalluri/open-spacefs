@@ -37,6 +37,9 @@ func (d *DB) Check(ctx context.Context) error {
 				return err
 			}
 		}
+		if err := v.checkPartial(); err != nil {
+			return err
+		}
 		if err := v.checkEntries(); err != nil {
 			return err
 		}
@@ -234,4 +237,16 @@ func (v *view) checkTxns() error {
 		before, stream = x, id
 		return nil
 	})
+}
+
+func (v *view) checkPartial() error {
+	partial, err := v.isPartial()
+	if err != nil {
+		return err
+	}
+	r, err := v.row(sUnloaded, 1)
+	if err == nil && partial != (r != nil) {
+		err = damaged("something is not loaded: %v, but meta says %v", r != nil, partial)
+	}
+	return err
 }
