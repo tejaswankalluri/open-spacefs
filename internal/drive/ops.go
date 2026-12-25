@@ -300,7 +300,27 @@ type Listing struct {
 	// ask for them each time would take longer the more there are, for each few entries.
 	names []string
 	have  bool
-	added []string // names that were changed since. Guarded by Drive.mu
+
+	// running is set from the first Read to the end of the listing: a program can have a
+	// folder open for weeks. added are the names that were changed since the last Read, and
+	// lost says that there were too many. Drive.mu guards the three.
+	running bool
+	added   []string
+	lost    bool
+}
+
+// maxAdded bounds Listing.added.
+const maxAdded = 1000
+
+// note adds a name that is changed here. d.mu is held.
+func (l *Listing) note(name string) {
+	switch {
+	case !l.running || l.lost:
+	case len(l.added) < maxAdded:
+		l.added = append(l.added, name)
+	default:
+		l.added, l.lost = nil, true
+	}
 }
 
 // List returns a Listing of a folder. It is for one caller at a time, who has to Close it
@@ -328,7 +348,8 @@ func (l *Listing) Close() {
 func (l *Listing) news() {
 	l.d.mu.Lock()
 	added := l.added
-	l.added = nil
+	l.have = l.have && !l.lost // then ingest says again what it has
+	l.running, l.added, l.lost = true, nil, false
 	l.d.mu.Unlock()
 	if l.have && len(added) > 0 {
 		l.names = append(l.names, added...)
@@ -360,6 +381,9 @@ func (l *Listing) Read(ctx context.Context, after string, limit int, give bool, 
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		n, l.names, l.have = len(is), names, true
+		if n == 0 {
+			l.names, l.have, l.running, l.added, l.lost = nil, false, false, nil, false
+		}
 		d.emit(is, give, emit)
 		return nil
 	})

@@ -333,6 +333,54 @@ func TestListNumber(t *testing.T) {
 	eq(t, "entries", len(seen), 40)
 }
 
+// TestListKeptOpen changes many files of a folder that a program keeps open, before,
+// during and after a listing. Nothing may pile up, and nothing may be missing.
+func TestListKeptOpen(t *testing.T) {
+	t.Parallel()
+	f := &noCommit{Backend: newStore()}
+	m := boot(t, testConfig(f, t.TempDir()))
+	f.down.Store(true)
+	d, err := m.Mkdir(bg, RootID, "d", 0o755)
+	ok(t, err)
+	l := m.List(d.ID)
+	defer l.Close()
+	put := func(format string, n int) {
+		for i := range n {
+			a, h, err := m.Create(bg, d.ID, fmt.Sprintf(format, i), 0o644, Flags{})
+			ok(t, err)
+			ok(t, h.Close())
+			m.Forget(a.ID, 1)
+		}
+	}
+	noted := func() int { m.Drive.mu.Lock(); defer m.Drive.mu.Unlock(); return len(l.added) }
+	put("a%04d", 50)
+	eq(t, "noted before", noted(), 0)
+	all, after := 0, ""
+	read := func() int {
+		n, err := l.Read(bg, after, 20, false, func(e *Entry) bool { after = e.Name; all++; return true })
+		ok(t, err)
+		return n
+	}
+	read()
+	put("b%04d", 30)
+	eq(t, "noted meanwhile", noted() >= 30, true)
+	read()
+	eq(t, "noted after the next read", noted(), 0)
+	put("c%04d", 2*maxAdded) // too many
+	eq(t, "noted then", noted() <= maxAdded, true)
+	for read() > 0 {
+	}
+	eq(t, "entries", all, 50+30+2*maxAdded)
+	put("d%04d", 50)
+	eq(t, "noted after the end", noted(), 0)
+	after = "c9999" // it can go on all the same
+	all = 0
+	for read() > 0 {
+	}
+	eq(t, "entries since", all, 50)
+	f.down.Store(false)
+}
+
 // TestListRefs counts the references that a listing gives: one for each entry that was
 // taken, and none for the one that did not fit.
 func TestListRefs(t *testing.T) {

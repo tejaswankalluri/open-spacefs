@@ -173,7 +173,7 @@ func (d *Drive) touchPlace(p metalog.Place, inos ...uint64) {
 	t.inos = append(t.inos, inos...)
 	if n := d.inos[p.Parent]; n != nil {
 		for _, l := range n.lists {
-			l.added = append(l.added, p.Name)
+			l.note(p.Name)
 		}
 	}
 }
