@@ -449,12 +449,18 @@
 // # Newer formats
 //
 // Every format of ROOT keeps the four outer fields, their order and what the
-// checksum covers. So every build can tell a newer ROOT from a damaged one, and
-// all that a newer build needs to stop the older ones is a higher number. A build
-// that meets one returns ErrUnsupported from every call, without a look at the
-// body. It writes no segment and no ROOT, deletes nothing, and keeps the
-// transactions that are not in the log yet: they can still be committed by a build
-// that knows the format.
+// checksum covers, and has no fifth one. The whole file, body included, is byte for
+// byte what json.Marshal writes: no space or newline outside of strings, and in
+// strings <, >, & and the characters U+2028 and U+2029 only as \u003c and so on.
+// Builds in use take anything else for damage, and the user would read that the
+// drive is broken instead of that ospacefs has to be updated. So what is new goes
+// into the body, and nothing but json.Marshal may write it.
+//
+// So every build can tell a newer ROOT from a damaged one, and all that a newer
+// build needs to stop the older ones is a higher number. A build that meets one
+// returns ErrUnsupported from every call, whatever the body says. It writes no
+// segment and no ROOT, deletes nothing, and keeps the transactions that are not in
+// the log yet: they can still be committed by a build that knows the format.
 //
 // Where a Log is open already, this takes until it reads ROOT again. No commit is
 // reported as done unless ROOT was read less than RootMaxAge before the segment

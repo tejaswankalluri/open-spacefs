@@ -101,11 +101,12 @@
 //  4. It deletes the fence, and changes the tombstone to "reopened". From now on the
 //     old client can be used.
 //
-// Clients trust the ROOT they have read for metalog.RootMaxAge. As long as one may
-// have the real ROOT, nothing of the log is deleted: with the stopper gone it could
-// write to a drive that is not there any more, and be told that this worked. So only
-// a later call, when the tombstone is two hours old by the clock of the server, does
-// the rest:
+// Clients trust the ROOT they have read for metalog.RootMaxAge, and older builds for
+// an hour, which is what the two hours below are for. As long as one may have the
+// real ROOT, nothing of the log is deleted: with the stopper gone it could write to a
+// drive that is not there any more, and be told that this worked. So only a later
+// call, when the tombstone is two hours old by the clock of the server, does the
+// rest:
 //
 //  5. It changes the tombstone to "deleting", with its own ID.
 //  6. It deletes everything below v3/, ROOT last. It leaves the fence alone, which

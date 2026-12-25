@@ -63,6 +63,41 @@ func TestRootOuterFields(t *testing.T) {
 	}
 }
 
+// TestNewerRootSpelling: the body of a newer format has to be spelled as json.Marshal
+// does it. That is no virtue, but builds in use demand it, so it is as frozen as the
+// outer fields. The checksum is right in all cases.
+func TestNewerRootSpelling(t *testing.T) {
+	file := func(body string) []byte {
+		return fmt.Appendf(nil, `{"magic":"open-spacefs root","format":2,"sha256":"%s","body":%s}`, rootSum(2, []byte(body)), body)
+	}
+	for body, want := range map[string]error{
+		`{"host":"a\u003cb"}`:       ErrUnsupported,
+		`{"host":"a<b"}`:            ErrCorrupt,
+		`{"host":"a\u003eb"}`:       ErrUnsupported,
+		`{"host":"a>b"}`:            ErrCorrupt,
+		`{"host":"a\u0026b"}`:       ErrUnsupported,
+		`{"host":"a&b"}`:            ErrCorrupt,
+		`{"host":"a\u2028b"}`:       ErrUnsupported,
+		"{\"host\":\"a\u2028b\"}":   ErrCorrupt,
+		`{"host":"a\u2029b"}`:       ErrUnsupported,
+		"{\"host\":\"a\u2029b\"}":   ErrCorrupt,
+		`{"host":"ü","n":[1,2.50]}`: ErrUnsupported,
+		`{"host": "a"}`:             ErrCorrupt,
+		`{"host":"a","n":[1, 2]}`:   ErrCorrupt,
+		"{\n\"host\":\"a\"}":        ErrCorrupt,
+		` {}`:                       ErrCorrupt,
+		`{} `:                       ErrCorrupt,
+		`{}`:                        ErrUnsupported,
+	} {
+		if _, err := DecodeRoot(file(body)); !errors.Is(err, want) {
+			t.Errorf("%q: %v, want %v", body, err, want)
+		}
+	}
+	if _, err := DecodeRoot(append(file(`{}`), '\n')); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a newline at the end: %v", err)
+	}
+}
+
 // TestRootMaxAgeOnlyFalls: a repair waits for what this build promises.
 func TestRootMaxAgeOnlyFalls(t *testing.T) {
 	if RootMaxAge > 10*time.Minute || RootMaxAge < 2*time.Minute {
