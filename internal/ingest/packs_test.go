@@ -346,6 +346,44 @@ func (m *machine) over(name, text string) {
 	check(m.t, f.Close())
 }
 
+// TestStaysOpen: a file is written once while nothing else goes on, and stays open. It is
+// uploaded all the same, also if there is a parked change.
+func TestStaysOpen(t *testing.T) {
+	for _, parked := range []bool{false, true} {
+		t.Run(fmt.Sprint("parked=", parked), func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.save(root, "f", []byte("old"))
+				m.save(root, "bad", []byte("old"))
+				m.flush()
+				if parked {
+					b.down.Store(true)
+					m.over("bad", "one")
+					spoil(t, m, isData("one"))
+					b.down.Store(false)
+				}
+				time.Sleep(10 * time.Minute) // nothing goes on any more
+				if n := m.in.Stats().Parked; n != map[bool]int{true: 1}[parked] {
+					t.Fatalf("%d are parked", n)
+				}
+				f := m.open(root, "f")
+				m.write(f, 0, []byte("new"))
+				time.Sleep(time.Minute)
+				_, files := logFiles(t, b)
+				n := 0
+				for _, text := range files {
+					if string(text) == "new" {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Error("it is not in the log after a minute")
+				}
+				check(t, f.Close())
+			})
+		})
+	}
+}
+
 // TestLaterSaveDamaged: neither a change nor the later save of all of the file can be read.
 // Each is tried once, not one for the other in a circle.
 func TestLaterSaveDamaged(t *testing.T) {
