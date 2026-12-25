@@ -292,7 +292,7 @@ dedup deferred (store-layout restructure).
   `ospacefs config`; `status`/`GET /v1/status` report logical-vs-stored
   bytes, dedup ratio, shared-chunk counts; `specs/benchmarks/M5-dedup.md`.
   *Verify: `status --json` on a deduped space shows ratio >1.*
-- [ ] T5-08 Offline migration `ospacefs migrate --space S [--dry-run]`:
+- [ ] (dropped 2026-12-25, no migration) T5-08 Offline migration `ospacefs migrate --space S [--dry-run]`:
   v1 → v2 idempotent (rerun uploads nothing new); dead fixed-blocks GC'd
   after grace; rollback = old manifests untouched until commit confirms.
   *Verify: migrate twice against live R2; second run zero PUTs; v1 space
@@ -410,8 +410,15 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
   `cache clear` no longer deletes waiting files if the entry of a drive is damaged.
   **Commands merged 2026-12-25** (create, mount, unmount, status, sync, forget), hidden until
-  the daemon of v3 exists; tested against a fake one. Open: the daemon, then `copy-out`, `move`.
-- [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
+  the daemon of v3 exists; tested against a fake one. Open: the daemon.
+  **Owner's decision 2026-12-25: no migration of old drives.** Dropped: `move`, `copy-out` for old
+  drives, the import (T6-14 stays unused), the way back, the daily look at old manifests and
+  the look at the fence in the old path. Whoever has an old drive mounts both and copies the
+  files. Kept: old programs must refuse a v3 drive, `rescue` and reading out a damaged v3
+  drive, the soaks and the live run, now before real files are copied to a v3 drive.
+- [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.** Also
+  `internal/importer` (9,600 lines), unused since the decision against a migration; first check
+  what `internal/messages` and the fence for old programs still need of it.
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
 macOS code must keep compiling. v3 stays off by default there until tested on a real Mac.
@@ -572,7 +579,7 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   after the key was queued; 1,000 deletes cost about 6,000 requests instead of 242,000. An upload
   of old content could count for a file that was emptied and written anew; fixed as well.
 - [ ] T6-D30 Follow-ups of T6-D26 (tests in .git/review-artifacts/t6-d26):
-  1. **Before drives are moved to v3:** a block can be longer than its manifest says (write 100
+  1. Only the import cared, which is dropped, so low priority: a block can be longer than its manifest says (write 100
      bytes, longer by truncate, sync, shorter again). Reading is right, but the importer leaves
      the file out with `WrongBlockSize` (`TestRV14LongerAndShorter`).
   2. A DELETE without an answer that arrives after the block was uploaded again loses the block.
@@ -615,11 +622,30 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   and at the end), and ask the list for what has changed instead of reading every manifest.
   v3 has no manifest per file and doesn't need this. Also: the GC section of
   specs/architecture.md after T6-D26.
+- [ ] T6-D31 Notice a copied state folder (backup, cloned machine, restored folder) when it is
+  opened, and give it an identity of its own before it sends anything. **Before real files go
+  on a v3 drive.** Several bugs in `internal/ingest` needed two processes with one write log
+  (B14, B16, B19, B20: second copies, a file in the wrong folder, a lost change). Each is fixed
+  for itself; this closes the kind. Must also cover a copy taken while the drive is in use, and
+  must not lose what is only in the copy. Input: the report of T6-09.
+  From the review: a copy must neither end the old stream nor send anything under the old
+  numbers when it is opened. A snapshot of a whole machine, or a folder put back in its old
+  place, looks like the original from inside, so noticing it needs a mark in the bucket. The
+  fixes of B19 and B20 stay in any case.
+  Also open there: an editor saves twice while offline over a file that is in the log already, and
+  the number of the first save is taken. Then the first save gets the name and the newest one
+  lands beside it as a conflict copy, with an event (`TestReplacedNumberTaken`). If this task
+  doesn't cover that, the whole chain has to go into one transaction.
+- [ ] T6-D32 `Rename.resolve` in `internal/metalog`: a target that is not a file must never match a
+  `ReplaceSeen` other than 0. Today a rename over one of our own new files whose number belongs
+  to somebody else's symlink replaces that symlink. **Before real files go on a v3 drive**: this
+  rule decides how each machine replays the log, so machines with different builds would come
+  to different trees. Needs a note in ADR-023 and a test with an old and a new log.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
      stops that, but files stored that way before stay damaged. Find them (size of the manifest
-     against its blocks) and name them in `status` or a check; the import must do so too.
+     against its blocks) and name them in `status` or a check.
   2. `rm -r` reports errors although everything is deleted: the drive drops a folder as soon as
      it is empty, so `rm` no longer finds it.
 - [ ] T6-D23 Follow-ups for `internal/vfs/fusefs` from its review. After T6-15.
