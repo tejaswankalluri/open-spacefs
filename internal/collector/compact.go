@@ -1,12 +1,14 @@
 package collector
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
 )
@@ -181,7 +183,6 @@ func (c *Collector) compact(ctx context.Context, p *permit, plan *Plan, rep *Rep
 		}
 		return c.relocate(ctx, p, inos, left, rep)
 	}
-	failed := 0
 	size, chunks := int64(0), 0
 	for _, s := range todo {
 		m, err := c.look(ctx, s)
@@ -204,13 +205,13 @@ func (c *Collector) compact(ctx context.Context, p *permit, plan *Plan, rep *Rep
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err != nil {
-			c.o.Logger.Warn("collector: a pack can't be compacted", "pack", s.id, "err", err)
+		if errors.Is(err, checkpoint.ErrCorrupt) || errors.Is(err, checkpoint.ErrGone) {
+			c.o.Logger.Warn("collector: a damaged pack can't be compacted", "pack", s.id, "err", err)
 			delete(left, s.id)
-			if failed++; failed == maxFailed {
-				return fmt.Errorf("collector: compact pack %s: %w", s.id, err)
-			}
 			continue
+		}
+		if err != nil {
+			return fmt.Errorf("collector: compact pack %s: %w", s.id, err)
 		}
 		for i, ref := range m.chunks {
 			to, err := b.Add(data[i])
@@ -372,6 +373,8 @@ func (c *Collector) empty(ctx context.Context, p *permit, b *pack.Builder, group
 	if err != nil {
 		return err
 	}
+	// An attempt that was given up may still read the body when b has the next chunks.
+	body = bytes.Clone(body)
 	if err := p.check(ctx); err != nil {
 		return err
 	}

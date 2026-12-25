@@ -124,6 +124,10 @@ func TestCompact(t *testing.T) {
 	if rep.Emptied != 1 || rep.Moved != 1 || rep.Copied != 300<<10 {
 		t.Fatalf("%+v", rep)
 	}
+	w.h.catchUp(t, w.b, w.now())
+	if root := w.storedRoot(); root.Checkpoint.Seq != uint64(len(w.h.segs)) {
+		t.Error("no checkpoint after it")
+	}
 	w.verify()
 	if n := w.packs(); n[id] != 0 || len(n) != 1 {
 		t.Fatalf("the file is in %v", n)
@@ -203,8 +207,8 @@ func TestNotCompacted(t *testing.T) {
 			before := w.packs()
 			for range 3 {
 				rep := run(t, open(t, o), Order{Act: true})
-				if rep.Emptied+rep.Moved > 0 || rep.Copied > 0 {
-					t.Fatalf("%+v", rep)
+				if n := len(rep.Plan.sources); n > 0 && o.State != nil || rep.Emptied+rep.Moved > 0 || rep.Copied > 0 {
+					t.Fatalf("%d chosen, %+v", n, rep)
 				}
 				w.ahead += day
 			}
@@ -315,7 +319,7 @@ func TestChangedWhileCopying(t *testing.T) {
 			other := w.machines[1]
 			var changed metalog.Content
 			change := func() {
-				check(t, other.log.CatchUp(ctx))
+				other.catchUp()
 				changed, _ = other.move([]metalog.Chunk{{Hash: w.bytes()}})
 				must[metalog.Result](t)(other.commit(&metalog.Write{Ino: is[0].Ino, Base: is[0].Ver, Ver: metalog.NewVersion(), Content: changed, Parent: metalog.RootIno, Name: "f00", ParentName: "p", Mode: 0o600}))
 				other.remove(is[1])
@@ -439,9 +443,12 @@ func TestDamagedCopy(t *testing.T) {
 			check(t, w.b.Put(ctx, key, bytes.NewReader(body), int64(len(body))))
 		}
 		damage()
+		// One file is in both, and leaves the good one.
+		both := metalog.NewContent(more[0].Content.Chunks[0], is[0].Content.Chunks[0])
+		must[metalog.Result](t)(m.commit(&metalog.Write{Ino: more[0].Ino, Base: more[0].Ver, Ver: metalog.NewVersion(), Content: both, Parent: metalog.RootIno, Name: "f00", ParentName: "p", Mode: 0o600}))
 		w.write()
 		rep := run(t, open(t, m.options(w.b)), Order{Act: true})
-		if rep.Emptied != 1 || rep.Moved != 2 || w.packs()[id] != 4 || w.packs()[good] != 0 || !m.live(id) {
+		if rep.Emptied != 1 || rep.Moved != 2 || w.packs()[id] != 5 || w.packs()[good] != 0 || !m.live(id) {
 			t.Fatalf("%+v, %v", rep, w.packs())
 		}
 		damage() // and back
@@ -508,6 +515,19 @@ func TestTwoCompact(t *testing.T) {
 	if rep, err := open(t, o).Run(ctx, Order{Act: true}); err == nil || rep.Emptied+rep.Moved > 0 || !m.live(id) {
 		t.Errorf("without the lease: %v, %+v", err, rep)
 	}
+	// If a pack becomes retiring in the last moment, all is refused.
+	w, m, _, id = halfEmpty(t, 78, 20, 4)
+	o = m.options(w.b)
+	o.Log = &commits{Log: m.log, before: func([]metalog.Op) error {
+		if w.machines[1].catchUp(); w.machines[1].live(id) {
+			must[metalog.Result](t)(w.machines[1].commit(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring}))
+		}
+		return nil
+	}}
+	if rep := run(t, open(t, o), Order{Act: true}); rep.Emptied+rep.Moved > 0 || rep.Copied > 0 || len(w.h.remaps) > 0 {
+		t.Errorf("in the last moment: %+v", rep)
+	}
+	w.finish(m.options(w.b), id)
 	// Even if both have it, the log and what is looked at again still hold.
 	for _, stuck := range []bool{false, true} {
 		w, m, is, id := halfEmpty(t, 67, 20, 4)
@@ -519,7 +539,7 @@ func TestTwoCompact(t *testing.T) {
 		o := m.options(&hooked{Backend: w.b, before: func(key string) error {
 			if key != metalog.RootKey(testSpace) && !done {
 				done = true
-				check(t, other.log.CatchUp(ctx))
+				other.catchUp()
 				b := w.builder[pack.KindData]
 				for _, i := range is {
 					must[pack.Ref](t)(b.Add(w.data[i.Content.Chunks[0].Hash]))
@@ -625,7 +645,7 @@ func TestSinceTheSweep(t *testing.T) {
 			o.Checkpoint = m.options(w.b).Checkpoint
 			o.Log = &behindLog{Log: m.log}
 			o.planned = func(*Plan) { test.do(w, w.machines[1], is, id, &o) }
-			check(t, w.machines[1].log.CatchUp(ctx))
+			w.machines[1].catchUp()
 			rep, err := open(t, o).Run(ctx, Order{Act: true})
 			if errors.Is(err, ErrBehind) != test.fails || err != nil && !test.fails {
 				t.Fatal(err)
@@ -841,6 +861,25 @@ func (w *world) days2(n int, o Options) {
 	}
 }
 
+// slowPut keeps the bodies, like an attempt that still goes on when the next one is
+// done.
+type slowPut struct {
+	store.Backend
+	bodies []io.ReadSeeker
+	sums   []pack.Hash
+}
+
+func (s *slowPut) Put(ctx context.Context, key string, r io.Reader, n int64) error {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if x, ok := r.(io.ReadSeeker); ok {
+		s.bodies, s.sums = append(s.bodies, x), append(s.sums, pack.Sum(b))
+	}
+	return s.Backend.Put(ctx, key, bytes.NewReader(b), n)
+}
+
 // TestManyFiles: one that has chunks in all packs, in several groups, and more files
 // than one transaction has.
 func TestManyFiles(t *testing.T) {
@@ -859,7 +898,8 @@ func TestManyFiles(t *testing.T) {
 			m.remove(x)
 		}
 	}
-	for i := range moveOps + 50 {
+	const small = 2*moveOps + 50
+	for i := range small {
 		m.create(metalog.Inode{
 			Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: fmt.Sprint("small", i), Type: metalog.TypeFile, Ver: metalog.NewVersion(),
 			Content: metalog.NewContent(all[i%len(all)]),
@@ -869,8 +909,28 @@ func TestManyFiles(t *testing.T) {
 		Ino: metalog.NewIno(), Parent: metalog.RootIno, Name: "large", Type: metalog.TypeFile, Ver: metalog.NewVersion(), Content: metalog.NewContent(all...),
 	})
 	w.write()
-	rep := run(t, open(t, m.options(w.b)), Order{Act: true})
-	if rep.Emptied != 3 || rep.Copied != 18<<20 || rep.Moved != moveOps+51+0+1+2 {
+	slow := &slowPut{Backend: w.b}
+	o := m.options(slow)
+	most := 0
+	o.Log = &commits{Log: m.log, before: func(ops []metalog.Op) error {
+		if isMove(ops) {
+			most = max(most, len(ops))
+		}
+		return nil
+	}}
+	rep := run(t, open(t, o), Order{Act: true})
+	for _, r := range slow.bodies {
+		_, err := r.Seek(0, io.SeekStart)
+		check(t, err)
+		body := must[[]byte](t)(io.ReadAll(r))
+		if !slices.Contains(slow.sums, pack.Sum(body)) {
+			t.Error("a slow upload would store something else now")
+		}
+	}
+	if most != moveOps {
+		t.Errorf("%d files in one transaction", most)
+	}
+	if rep.Emptied != 3 || rep.Copied != 18<<20 || rep.Moved != small+1+0+1+2 {
 		t.Errorf("%+v", rep)
 	}
 	n := w.packs()
@@ -914,7 +974,7 @@ func TestMovedOften(t *testing.T) {
 		t.Errorf("%d moves, %d bytes copied, %d free", moves, copied, freed)
 	}
 	for _, m := range w.machines {
-		check(t, m.log.CatchUp(ctx))
+		m.catchUp()
 		check(t, m.st.View(ctx, func(v metalog.View) error {
 			to, err := metalog.ResolveRef(v, place)
 			if err != nil || w.packs()[to.Pack] == 0 {

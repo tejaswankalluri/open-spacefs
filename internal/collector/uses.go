@@ -40,7 +40,7 @@ type use struct {
 	remap  bool  // a remap leads here from a pack in use
 
 	inos  []uint64 // of the contents, with repeats
-	paged bool     // a chunk list is in it, or refers to it
+	paged bool     // in Content.PagePacks: a chunk list is in it, or refers to it
 }
 
 // long is a file whose chunk list is in pages.
@@ -111,9 +111,7 @@ func (u *uses) content(ino uint64, c *metalog.Content) {
 		return
 	}
 	for _, p := range c.Pages {
-		x := u.of(p.Ref.Pack, ino, u.n, u.base)
-		x.add(p.Ref.Off, p.Ref.StoredLen)
-		x.paged = true
+		u.of(p.Ref.Pack, ino, u.n, u.base).add(p.Ref.Off, p.Ref.StoredLen)
 	}
 	for _, id := range c.PagePacks {
 		u.of(id, ino, u.n, u.base).paged = true
@@ -174,7 +172,7 @@ func (u *uses) readLists(ctx context.Context, st checkpoint.Store, known map[pac
 			}
 			for id := range l.Packs {
 				seen[id] = true
-				u.of(id, f.ino, f.n, f.base).paged = true // also those that PagePacks lacks
+				u.of(id, f.ino, f.n, f.base) // also those that PagePacks lacks
 			}
 		}
 		for _, id := range f.packs {
