@@ -202,14 +202,11 @@
 // quarters full. But changes that cannot go, such as parked ones, never let others
 // pass: not if a Flush waits for them, and not if they are what fills the WAL.
 //
-// A commit is counted once, but the metadata log may write it as two segments. It
-// closes a segment a fiftieth of the time of a PUT after the first transaction
-// arrives, 9 ms if that takes 450 ms. A commit with hundreds of transactions on a
-// busy machine can take longer to hand over. The rest is handed over while the first
-// segment is on its way, and goes into the next one. For a third one, that would
-// have to take longer than a whole PUT. It needs no disk. So a slow machine makes at
-// most about twice the segments, and it cannot go on without limit. Attempts
-// that failed are not counted either; those have their own growing pauses.
+// The metadata log may write a commit as several segments: two if a busy machine
+// takes longer than a fiftieth of the time of a PUT to hand over the transactions,
+// and more only if that takes longer than a whole PUT. Each takes one credit too,
+// once it is known. Attempts that failed are not counted; those have their own
+// growing pauses.
 //
 // Every intent and done record has the state of the credit, so a process that
 // crashes again and again does not get a new one each time. Only packs that were

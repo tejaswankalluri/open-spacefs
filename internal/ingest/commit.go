@@ -1010,6 +1010,8 @@ func (g *Ingest) finishGroup() bool {
 // error that is not an outcome it waits for all tickets and submits what is left
 // in the old order. The metadata log keeps the rest from going ahead.
 func (g *Ingest) send() bool {
+	segments := map[uint64]struct{}{} // the log may write a commit as several
+	defer func() { g.credit.takeMore(len(segments)-1, time.Now()) }()
 	for wait := backoffMin; ; wait = min(2*wait, backoffMax) {
 		var sent []*txn
 		var tickets []*metalog.Ticket
@@ -1025,6 +1027,9 @@ func (g *Ingest) send() bool {
 			var refused *metalog.RejectError
 			if err == nil || errors.As(err, &refused) || errors.Is(err, metalog.ErrTxnSettled) {
 				t.done, t.res, t.err = true, res, err
+				if err == nil && !res.Duplicate {
+					segments[res.Seq] = struct{}{}
+				}
 				continue
 			}
 			t.resubmit = true
