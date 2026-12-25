@@ -23,14 +23,17 @@ var underLock = strings.Fields(`
 	metalog.NewIno d.wg.Go d.version.Add d.moves.Add d.moves.Load ctx.Value ctx.Value(movesKey{}).
 	n.file.stale.Store o.file.stale.Store f.own.Load f.own.Store f.news.Add
 	held Classify isNewer notOurs kick
-	d.now d.still d.each d.unlink d.know d.drop d.move d.attr d.giveLocked d.holdLocked d.emit d.newParent d.goOn
+	d.now d.still d.each d.unlink d.know d.drop d.move d.attr d.giveLocked d.holdLocked d.emit d.newParent
 	n.tell n.maybeEnd n.wrote f.n.maybeEnd f.n.wrote l.note c.inode c.place
-	fn
+	d.put d.mark d.goOn d.places.get d.places.add d.places.remove d.places.moved d.places.all
+	m.get m.set m.add m.remove t.at o.at maps.Clone
+	fn yield
 	emit
 `)
 
 // receivers are the names that variables of these types have in this package.
-var receivers = map[string]string{"d": "*Drive", "n": "*node", "f": "*file", "l": "*Listing", "c": "*changes"}
+var receivers = map[string]string{"d": "*Drive", "n": "*node", "f": "*file", "l": "*Listing", "c": "*changes",
+	"places": "*marks", "m": "*marks", "t": "*touch", "o": "*touch"}
 
 // TestNothingUnderLock lists what is called between d.mu.Lock and d.mu.Unlock, in the
 // order of the source, and in the functions of this package that are called there. fn is

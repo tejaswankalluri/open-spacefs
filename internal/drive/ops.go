@@ -550,7 +550,7 @@ func (d *Drive) dirtyOf(dir uint64, es []nsdb.Entry) []bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for i := range es {
-		out[i] = d.unsure || d.dirty[es[i].Ino] != 0 || d.places[metalog.Place{Parent: dir, Name: es[i].Name}] != nil
+		out[i] = d.unsure || d.dirty[es[i].Ino] != 0 || d.places.get(metalog.Place{Parent: dir, Name: es[i].Name}) != nil
 	}
 	return out
 }
@@ -668,7 +668,8 @@ func (d *Drive) removed(ino uint64, n *node) {
 		all = append(all, n)
 	}
 	for _, n := range all {
-		n.gone, n.place = true, metalog.Place{}
+		n.gone = true
+		d.put(n, metalog.Place{})
 		d.unlink(n)
 	}
 }
@@ -729,7 +730,7 @@ func (d *Drive) Rename(ctx context.Context, dir uint64, name string, newDir uint
 			n = d.inos[i.ino]
 		}
 		if n != nil {
-			n.place = at
+			d.put(n, at)
 		}
 		d.mu.Unlock()
 		return nil

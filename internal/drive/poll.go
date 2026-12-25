@@ -222,10 +222,10 @@ func (d *Drive) event(ev ingest.Event) {
 		d.mu.Unlock()
 	}
 	kick(d.keep)
-	if ev.Kind == ingest.Conflict && ev.Op == "create" && ev.NewIno != ev.Ino && d.asked(ev) {
-		// It is where it should be, and only has another number. For a file that means
-		// that the state folder was copied at some time.
-		d.cfg.Logger.Info("drive: something new got another number in the log", "ino", ev.Ino, "now", ev.NewIno)
+	if ev.Kind == ingest.Conflict && ev.Op == "create" && d.asked(ev) {
+		// It is where it should be. Only it has another number, which for a file means that
+		// the state folder was copied at some time, or its folder has one.
+		d.cfg.Logger.Debug("drive: something new is under another number in the log", "ino", ev.Ino, "now", ev.NewIno, "folder", ev.Parent)
 		return
 	}
 	if d.cfg.OnEvent != nil {
@@ -236,13 +236,33 @@ func (d *Drive) event(ev ingest.Event) {
 // asked reports whether the inode of ev was to be where it is now.
 func (d *Drive) asked(ev ingest.Event) bool {
 	at := metalog.Place{Parent: ev.Parent, Name: ev.Name}
+	var from []uint64 // folders in which it was made under that name
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	for _, i := range []uint64{ev.Ino, ev.NewIno} {
-		if n := d.inos[i]; n != nil && n.place == at {
+		ps := slices.Clone(d.places.of[i])
+		if n := d.inos[i]; n != nil {
+			ps = append(ps, n.place)
+		}
+		if slices.Contains(ps, at) {
+			d.mu.Unlock()
 			return true
 		}
-		if t := d.places[at]; t != nil && slices.Contains(t.inos, i) {
+		for _, p := range ps {
+			if p.Name == ev.Name && !slices.Contains(from, p.Parent) {
+				from = append(from, p.Parent)
+			}
+		}
+	}
+	d.mu.Unlock()
+	// The folder may have got another number, or have become one with that of another
+	// machine, of which onNumber tells only after that.
+	e := d.current()
+	if e == nil {
+		return false
+	}
+	defer d.release(e)
+	for _, dir := range from {
+		if s, err := e.ing.Stat(d.numbered(e.ctx, e), dir); err == nil && s.LogIno == ev.Parent {
 			return true
 		}
 	}
@@ -260,13 +280,9 @@ func (d *Drive) around(inos ...uint64) *changes {
 			c.place(n.place)
 		}
 	}
-	for p, t := range d.places {
-		for _, i := range t.inos {
-			for _, j := range inos {
-				if i == j {
-					c.place(p)
-				}
-			}
+	for _, i := range inos {
+		for _, p := range d.places.of[i] {
+			c.place(p)
 		}
 	}
 	return &c
@@ -277,7 +293,7 @@ func (d *Drive) keeper() {
 	const least = 250 * time.Millisecond
 	for {
 		d.mu.Lock()
-		busy := len(d.dirty) > 0 || len(d.places) > 0 || d.unsure
+		busy := len(d.dirty) > 0 || d.places.n > 0 || d.unsure
 		d.mu.Unlock()
 		if !busy {
 			select {
@@ -345,13 +361,14 @@ func (d *Drive) settle(ctx context.Context, e *engine) {
 	dirs := map[uint64][]spot{}
 	d.mu.Lock()
 next:
-	for p, t := range d.places {
+	for p, t := range d.places.all() {
 		for _, i := range t.inos {
 			if d.dirty[i] != 0 {
 				continue next
 			}
 		}
-		dirs[p.Parent] = append(dirs[p.Parent], spot{p.Name, t.gen})
+		gen, _ := t.at()
+		dirs[p.Parent] = append(dirs[p.Parent], spot{p.Name, gen})
 	}
 	d.mu.Unlock()
 	for dir, spots := range dirs {
@@ -359,8 +376,13 @@ next:
 		d.mu.Lock()
 		for _, s := range spots {
 			p := metalog.Place{Parent: dir, Name: s.name}
-			if _, ok := over[s.name]; !ok && d.places[p] != nil && d.places[p].gen == s.gen && d.places[p].busy == 0 {
-				delete(d.places, p)
+			if _, ok := over[s.name]; ok {
+				continue
+			}
+			if t := d.places.get(p); t != nil {
+				if gen, busy := t.at(); gen == s.gen && !busy {
+					d.places.remove(p)
+				}
 			}
 		}
 		d.mu.Unlock()
@@ -415,15 +437,12 @@ func (d *Drive) renumber(n *node, to uint64) {
 
 // newParent moves what is known of the entries of a folder. d.mu is held.
 func (d *Drive) newParent(from, to uint64) {
-	for p, t := range d.places {
-		if p.Parent == from {
-			delete(d.places, p)
-			d.places[metalog.Place{Parent: to, Name: p.Name}] = t
-		}
+	d.places.moved(from, to)
+	var in []*node
+	for n := range d.under[from] {
+		in = append(in, n)
 	}
-	for _, x := range d.ids {
-		if x.place.Parent == from {
-			x.place.Parent = to
-		}
+	for _, n := range in {
+		d.put(n, metalog.Place{Parent: to, Name: n.place.Name})
 	}
 }

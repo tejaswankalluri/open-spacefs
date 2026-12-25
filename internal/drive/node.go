@@ -75,13 +75,6 @@ func (n *node) wrote(end int64, appended bool) {
 	}
 }
 
-// touch is a place that ingest may know more about than the namespace.
-type touch struct {
-	gen  uint64 // of the last change
-	inos []uint64
-	busy int // changes that are under way, see begin
-}
-
 // know returns the node of an inode and makes one if needed. d.mu is held.
 func (d *Drive) know(ino uint64, typ metalog.FileType, at metalog.Place) *node {
 	n := d.inos[ino]
@@ -97,7 +90,7 @@ func (d *Drive) know(ino uint64, typ metalog.FileType, at metalog.Place) *node {
 		}
 		d.ids[n.id], d.inos[ino] = n, n
 	}
-	n.place = at
+	d.put(n, at)
 	return n
 }
 
@@ -110,6 +103,25 @@ func (d *Drive) drop(n *node) {
 		delete(d.ids, n.id)
 	}
 	d.unlink(n)
+	d.put(n, metalog.Place{})
+}
+
+// put notes where n is. d.mu is held.
+func (d *Drive) put(n *node, at metalog.Place) {
+	if was := n.place.Parent; was != at.Parent {
+		if in := d.under[was]; in != nil {
+			if delete(in, n); len(in) == 0 {
+				delete(d.under, was)
+			}
+		}
+		if at.Parent != 0 {
+			if d.under[at.Parent] == nil {
+				d.under[at.Parent] = map[*node]bool{}
+			}
+			d.under[at.Parent][n] = true
+		}
+	}
+	n.place = at
 }
 
 // each calls fn for all nodes of an inode. That is one, or none, unless something got the
@@ -229,19 +241,20 @@ func (d *Drive) touchIno(inos ...uint64) {
 func (d *Drive) touchPlace(p metalog.Place, inos ...uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.mark(p, inos...)
+}
+
+// mark is touchPlace with d.mu held.
+func (d *Drive) mark(p metalog.Place, inos ...uint64) *touch {
 	d.gen++
-	t := d.places[p]
-	if t == nil {
-		t = &touch{}
-		d.places[p] = t
-	}
+	t := d.places.add(p, inos...)
 	t.gen = d.gen
-	t.inos = append(t.inos, inos...)
 	d.each(p.Parent, func(n *node) {
 		for _, l := range n.lists {
 			l.note(p.Name)
 		}
 	})
+	return t
 }
 
 // begin notes that a change begins, like touchIno and touchPlace. It may have to wait,
@@ -250,9 +263,6 @@ func (d *Drive) touchPlace(p metalog.Place, inos ...uint64) {
 // for that either.
 func (d *Drive) begin(inos []uint64, places ...metalog.Place) (end func()) {
 	d.touchIno(inos...)
-	for _, p := range places {
-		d.touchPlace(p, inos...)
-	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var nodes []*node
@@ -264,8 +274,8 @@ func (d *Drive) begin(inos []uint64, places ...metalog.Place) (end func()) {
 	}
 	var ts []*touch
 	for _, p := range places {
-		t := d.places[p]
-		t.busy++
+		t := d.mark(p, inos...)
+		t.busy++ // in one go, or the mark could be gone
 		ts = append(ts, t)
 	}
 	return func() {
@@ -297,7 +307,7 @@ func (d *Drive) isDirty(ino uint64) bool {
 func (d *Drive) isDirtyPlace(p metalog.Place) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.places[p] != nil || d.unsure
+	return d.places.get(p) != nil || d.unsure
 }
 
 // move notes that n has another number in the log. d.mu is held.

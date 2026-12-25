@@ -156,7 +156,7 @@ func TestMarks(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		m.Drive.mu.Lock()
 		defer m.Drive.mu.Unlock()
-		return len(m.dirty) + len(m.places)
+		return len(m.dirty) + m.places.n
 	}
 	eq(t, "marks of two changes", marks(), 3)
 	two()

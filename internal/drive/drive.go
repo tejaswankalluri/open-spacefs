@@ -164,7 +164,9 @@ type Drive struct {
 	gen    uint64
 	dirty  map[uint64]uint64 // inode to gen
 	busy   map[uint64]int    // changes of these inodes that are under way, see begin
-	places map[metalog.Place]*touch
+	places marks
+	// under are the nodes that were seen last in a folder, by its number.
+	under  map[uint64]map[*node]bool
 	unsure bool // everything
 	// streams are those of our own transactions.
 	streams map[metalog.ID]bool
@@ -240,7 +242,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 	d := &Drive{
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
-		dirty: map[uint64]uint64{}, busy: map[uint64]int{}, places: map[metalog.Place]*touch{}, unsure: true,
+		dirty: map[uint64]uint64{}, busy: map[uint64]int{}, under: map[uint64]map[*node]bool{}, unsure: true,
 		streams: map[metalog.ID]bool{}, copies: map[uint64][]*file{}, twins: map[uint64][]*node{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}),
 	}
 	close(d.flow)

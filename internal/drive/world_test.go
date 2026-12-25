@@ -356,8 +356,8 @@ func (m *machine) atRest() {
 	eventually(m.t, "at rest", func() error {
 		m.Drive.mu.Lock()
 		defer m.Drive.mu.Unlock()
-		if len(m.ids) != 1 || len(m.inos) != 1 || len(m.dirty) != 0 || len(m.places) != 0 || m.unsure {
-			return fmt.Errorf("%d ids, %d inodes, %d dirty, %d places, unsure %t", len(m.ids), len(m.inos), len(m.dirty), len(m.places), m.unsure)
+		if len(m.ids) != 1 || len(m.inos) != 1 || len(m.dirty) != 0 || m.places.n != 0 || m.unsure {
+			return fmt.Errorf("%d ids, %d inodes, %d dirty, %d places, unsure %t", len(m.ids), len(m.inos), len(m.dirty), m.places.n, m.unsure)
 		}
 		return nil
 	})
@@ -369,8 +369,8 @@ func (m *machine) settled() {
 	eventually(m.t, "settled", func() error {
 		m.Drive.mu.Lock()
 		defer m.Drive.mu.Unlock()
-		if len(m.dirty) != 0 || len(m.places) != 0 || m.unsure {
-			return fmt.Errorf("%d dirty, %d places, unsure %t", len(m.dirty), len(m.places), m.unsure)
+		if len(m.dirty) != 0 || m.places.n != 0 || m.unsure {
+			return fmt.Errorf("%d dirty, %d places, unsure %t", len(m.dirty), m.places.n, m.unsure)
 		}
 		return nil
 	})
