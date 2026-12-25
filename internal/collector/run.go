@@ -377,9 +377,9 @@ func (c *Collector) position(ctx context.Context) (metalog.Position, error) {
 // log that does not exist any more, so all waits begin again. The news are saved in
 // the same step, so that this never happens without anybody being told.
 func (c *Collector) lostEnd(old *Memory, why error) error {
-	text := fmt.Sprintf("The last changes in the log of this drive are gone. They were there on %s. "+
+	text := fmt.Sprintf("The last changes in the log of this space are gone. They were there on %s. "+
 		"Files that were saved shortly before may be back in an older version, or missing. "+
-		"No space is freed for the next days, as all waiting times begin again. (%v)",
+		"Nothing is freed for the next days, as all waiting times begin again. (%v)",
 		time.UnixMilli(old.Time).UTC().Format("2006-01-02 15:04 MST"), why)
 	return c.tell(LogEndLost, text, func(f *file) { f.Memory = f.Memory.restart() })
 }

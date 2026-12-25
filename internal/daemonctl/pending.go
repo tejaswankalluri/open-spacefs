@@ -41,7 +41,7 @@ func (e *Entry) afterStopWait(told time.Time) (kill, wait bool) {
 }
 
 // ErrInUse means that a program has a file or a folder of the drive open.
-var ErrInUse = errors.New("the drive is in use")
+var ErrInUse = errors.New("the space is in use")
 
 // Detach unmounts a drive if nobody uses it, and never by force.
 func Detach(dir string) error {

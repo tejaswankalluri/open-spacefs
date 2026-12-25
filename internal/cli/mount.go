@@ -131,14 +131,14 @@ func checkFUSE() error {
 // UnmountCmd stops a supervised daemon.
 type UnmountCmd struct {
 	Target string `arg:"" help:"Space name or mountpoint directory"`
-	Force  bool   `name:"force" help:"Do not wait for uploads. Files that are not uploaded are listed and kept in a folder on this computer. Drives of the new format do not need it"`
+	Force  bool   `name:"force" help:"Do not wait for uploads. Files that are not uploaded are listed and kept in a folder on this computer. Spaces of the new format do not need it"`
 
 	Wait time.Duration `name:"wait" default:"5m" help:"New format: how long the upload may take. What is left stays on this computer"`
 }
 
 // Help is what "ospacefs unmount --help" shows below the summary.
 func (c *UnmountCmd) Help() string {
-	return `A drive of the new format can be unmounted while changes are not uploaded yet. They stay on this
+	return `A space of the new format can be unmounted while changes are not uploaded yet. They stay on this
 computer until the next mount, and the exit code is 0. A script that must know reads "pending" in
 the output of --json (null: not known), or runs "ospacefs sync" first.`
 }

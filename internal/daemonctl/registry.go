@@ -147,7 +147,7 @@ func (e *Entry) sameDaemon(other *Entry) bool {
 }
 
 // errReplaced means that the entry of a daemon is gone, or is that of another one.
-var errReplaced = errors.New("the drive was unmounted by another ospacefs meanwhile")
+var errReplaced = errors.New("the space was unmounted by another ospacefs meanwhile")
 
 // update writes e if the entry is still that of its daemon.
 func (e *Entry) update() error {

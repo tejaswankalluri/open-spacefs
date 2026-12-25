@@ -63,7 +63,7 @@ func runNew(ctx context.Context, start *daemon.Start, cfg *config.Config, l *slo
 	case ctx.Err() != nil:
 		err = ctx.Err()
 	case err != nil && info.UsedHere == maybe.Yes:
-		l.Warn("the bucket does not say what the drive is, but this computer knows", "err", err)
+		l.Warn("the bucket does not say what the space is, but this computer knows", "err", err)
 		err = nil
 		info.Kind = spaces.V3
 	}
@@ -81,7 +81,7 @@ func runNew(ctx context.Context, start *daemon.Start, cfg *config.Config, l *slo
 		left, dir, err := pipeline.Left(cfg.Cache.Dir, o.Space, false)
 		if err != nil {
 			b.Close()
-			return true, fmt.Errorf("cannot tell whether there are files of an old drive in %s: %w", dir, err)
+			return true, fmt.Errorf("cannot tell whether there are files of an old space in %s: %w", dir, err)
 		}
 		if left == 0 {
 			b.Close()

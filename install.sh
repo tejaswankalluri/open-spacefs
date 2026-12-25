@@ -64,7 +64,7 @@ main() {
 		echo "For bash, run this and open a new terminal: echo 'export PATH=\"$bin:\$PATH\"' >> ~/.bashrc"
 		;;
 	esac
-	command -v fusermount3 >/dev/null || echo "To mount drives, also install the package fuse3."
+	command -v fusermount3 >/dev/null || echo "To mount spaces, also install the package fuse3."
 	echo "Go on with: ospacefs setup"
 }
 

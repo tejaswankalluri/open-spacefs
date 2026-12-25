@@ -23,10 +23,10 @@ import (
 // neither there nor here, and the drive need not be mounted. If it is, its daemon makes a
 // checkpoint first, as until then all that was deleted counts as used.
 type CleanupCmd struct {
-	Drive string `arg:"" help:"Drive name"`
+	Drive string `arg:"" help:"Space name"`
 
-	On         bool   `name:"on" xor:"do" help:"From now on, free the space of large files about 16 days after you delete them, while the drive is mounted here"`
-	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each drive begins"`
+	On         bool   `name:"on" xor:"do" help:"From now on, delete large files from the bucket about 16 days after you delete them, while the space is mounted here"`
+	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each space begins"`
 	Now        bool   `name:"now" xor:"do" help:"Once, delete now what has been left over for about 4 days or longer. The cleanup must be on"`
 	Yes        bool   `name:"yes" short:"y" help:"With --now: do not ask"`
 	Take       bool   `name:"take" xor:"do" help:"Do it on this computer from now on, and not on another one"`
@@ -38,10 +38,10 @@ type CleanupCmd struct {
 func (c *CleanupCmd) Help() string {
 	return `Without an option it only looks, and deletes nothing.
 
-If the drive is mounted and there were changes, the drive first writes its new list of files
+If the space is mounted and there were changes, the space first writes its new list of files
 into the bucket. Without that, files that you have just deleted would still count as used.
 
-If your file manager has a trash, files in it are still in the drive. Empty it first.`
+If your file manager has a trash, files in it are still in the space. Empty it first.`
 }
 
 // r2Free is what Cloudflare R2 stores for free, all buckets of an account together.
@@ -49,7 +49,7 @@ const r2Free = 10e9
 
 // room is where the space of a drive goes. All parts together are Total.
 type room struct {
-	Drive string    `json:"drive"`
+	Drive string    `json:"space"`
 	Time  time.Time `json:"time"` // by the clock of the storage service
 
 	Total int64 `json:"total_bytes"`
@@ -184,15 +184,15 @@ func (c *CleanupCmd) refresh(ctx context.Context, where localstate.Address) (hin
 		case ctx.Err() != nil:
 			return "", ctx.Err()
 		case errors.As(err, &said):
-			return "The mounted drive could not write its new list of files: " + said.String(), nil
+			return "The mounted space could not write its new list of files: " + said.String(), nil
 		case err != nil:
-			return "The mounted drive did not answer. " + again, nil
+			return "The mounted space did not answer. " + again, nil
 		case made.Wait > 0:
 			return fmt.Sprintf("Run this again in %s to see it.", rough(made.Wait+time.Second)), nil
 		}
 		return again, nil // somebody uses it right now
 	}
-	return "To see it, mount the drive and run this again: ospacefs mount " + c.Drive, nil
+	return "To see it, mount the space and run this again: ospacefs mount " + c.Drive, nil
 }
 
 // look reads the drive. If it gets a new checkpoint meanwhile, look begins again.
@@ -284,7 +284,7 @@ func (r *room) print(ctx *Context) {
 		used, half = used+half, 0
 	}
 	if r.Total == 0 {
-		ctx.println("%s is empty and takes no space in the bucket. What is not uploaded yet is not counted.", r.Drive)
+		ctx.println("%s is empty and takes nothing in the bucket. What is not uploaded yet is not counted.", r.Drive)
 		return
 	}
 	ctx.println("%s takes %s in the bucket:\n", r.Drive, bytesText(r.Total))
@@ -317,10 +317,10 @@ func (r *room) print(ctx *Context) {
 	}
 	ctx.println("What is not uploaded yet is not counted.")
 	if r.Foreign > 0 {
-		ctx.println("%s in the folder of the drive are not from ospacefs. They are not counted.", count(int64(r.Foreign), "object"))
+		ctx.println("Not counted, as not from ospacefs: %s in the folder of the space.", count(int64(r.Foreign), "object"))
 	}
 	if r.Cleanup.On {
-		ctx.println("Cleanup of the bucket: %s", cleanupText(r.Cleanup))
+		ctx.println("Cleanup of the bucket: %s", cleanupText(r.Cleanup, true))
 	} else {
 		ctx.println("Nothing of this is deleted from the bucket, as the cleanup is off. To switch it on: ospacefs cleanup %s --on", r.Drive)
 	}
@@ -329,13 +329,13 @@ func (r *room) print(ctx *Context) {
 
 // free compares the drive with what is free on R2.
 func (r *room) free() string {
-	const others = "Your other drives and buckets there count too. Other services have other limits."
+	const others = "Your other spaces and buckets there count too. Other services have other limits."
 	if r.Total > r.R2Free {
-		return fmt.Sprintf("On Cloudflare R2, %s are free. This drive alone takes more than that, so it costs money there. %s", bytesText(r.R2Free), others)
+		return fmt.Sprintf("On Cloudflare R2, %s are free. This space alone takes up more than that, so it costs money there. %s", bytesText(r.R2Free), others)
 	}
 	percent := "less than 1 %"
 	if n := r.Total * 100 / r.R2Free; n > 0 {
 		percent = fmt.Sprintf("%d %%", n)
 	}
-	return fmt.Sprintf("On Cloudflare R2, %s are free. This drive takes %s of that. %s", bytesText(r.R2Free), percent, others)
+	return fmt.Sprintf("On Cloudflare R2, %s are free. This space takes %s of that. %s", bytesText(r.R2Free), percent, others)
 }

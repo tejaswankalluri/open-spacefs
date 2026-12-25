@@ -157,9 +157,9 @@ func testNotOurs(t *testing.T, newer bool, when string) {
 	during := objects(t, b)
 	f.by.Store(int64(2 * time.Hour))
 
-	text := "This drive was changed by a newer version of ospacefs. Update it on this computer."
+	text := "This space was changed by a newer version of ospacefs. Update it on this computer."
 	if !newer {
-		text = "This is a different drive with the same name."
+		text = "This is a different space with the same name."
 	}
 	usable := true // files can be read
 	switch when {
