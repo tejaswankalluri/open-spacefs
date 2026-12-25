@@ -126,8 +126,8 @@ const (
 var (
 	// ErrClosed is returned after Close of the File or the Fetcher.
 	ErrClosed = errors.New("readpath: closed")
-	// ErrMissing means an object is gone although the log says that it is there, or the
-	// log could not be asked. In the first case the drive is damaged.
+	// ErrMissing means an object is gone although the log says that it is there, or does
+	// not know it, or could not be asked. In the first two cases the drive is damaged.
 	ErrMissing = errors.New("readpath: object is missing")
 	// ErrDeleted means the garbage collector has deleted an object, and the log knows no
 	// other place for the data. It happens to a content that is not the last one, some
@@ -338,9 +338,10 @@ type Locator interface {
 	// Resolve replaces every ref by the present place of the same chunk, as far
 	// as the local state knows. It does no network access.
 	Resolve(ctx context.Context, refs []pack.Ref) error
-	// Deleted reports whether the local state has this pack as deleted, or barred, or
-	// does not have it any more. It is asked only right after CatchUp and Resolve, about
-	// a pack that the store does not have.
+	// Deleted reports whether the local state has this pack as deleted, or barred. One
+	// that it does not know is not: nothing forgets a pack so far, so the drive is damaged.
+	// It is asked only right after CatchUp and Resolve, about a pack that the store does
+	// not have.
 	Deleted(ctx context.Context, id pack.ID) (bool, error)
 	// CatchUp brings the local state to the end of the log. It must return soon
 	// after ctx ends, which happens after catchUpLimit or when no reader waits any
@@ -377,9 +378,7 @@ func (l logLocator) Resolve(ctx context.Context, refs []pack.Ref) error {
 func (l logLocator) Deleted(ctx context.Context, id pack.ID) (deleted bool, err error) {
 	err = l.state.View(ctx, func(v metalog.View) error {
 		p, err := v.Pack(id)
-		// A content cannot get into the log before its packs. So one that the log does not
-		// know was there once, and is forgotten.
-		deleted = p == nil || p.State >= metalog.PackDeleted
+		deleted = p != nil && p.State >= metalog.PackDeleted
 		return err
 	})
 	return deleted && err == nil, err

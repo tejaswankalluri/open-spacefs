@@ -121,8 +121,12 @@ func TestOldPartsGone(t *testing.T) {
 			gc.delete(packs, how == "replaced, forgotten")
 			f.down.Store(false)
 			ok(t, m.put("other", "goes on"))
+			why := readpath.ErrDeleted
+			if how == "replaced, forgotten" {
+				why = readpath.ErrMissing
+			}
 			eventually(t, "the change to be parked", func() error {
-				if s := m.Status(bg); len(s.Parked) != 1 || s.Parked[0].Path != "db" || !errors.Is(s.Parked[0].Err, readpath.ErrDeleted) {
+				if s := m.Status(bg); len(s.Parked) != 1 || s.Parked[0].Path != "db" || !errors.Is(s.Parked[0].Err, why) {
 					return fmt.Errorf("%+v", s.Parked)
 				}
 				return nil

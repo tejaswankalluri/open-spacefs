@@ -512,7 +512,7 @@ func TestLogSaysDeleted(t *testing.T) {
 			t.Errorf("deleted %v, want %v", got, deleted)
 		}
 	}
-	want(true) // forgotten, as no content can use a pack before the log has it
+	want(false) // the log does not know it, so this is damage
 	commit(&metalog.AddPack{Pack: id, Size: 100, Kind: pack.KindData})
 	want(false)
 	for _, x := range []struct {
