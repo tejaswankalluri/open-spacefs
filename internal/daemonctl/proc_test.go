@@ -11,12 +11,14 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/messages"
+	"github.com/tejaswankalluri/open-spacefs/internal/testenv"
 )
 
 const (
@@ -28,7 +30,10 @@ const (
 func TestMain(m *testing.M) {
 	mode := os.Getenv(childEnv)
 	if mode == "" {
-		os.Exit(m.Run())
+		if filepath.Base(os.Args[0]) == DaemonName {
+			os.Exit(5) // SpawnAndWait of a test that does not say what the daemon does
+		}
+		os.Exit(testenv.Run(m))
 	}
 	if mode == "stubborn" {
 		signal.Ignore(syscall.SIGTERM)
@@ -349,14 +354,10 @@ func TestProcStart(t *testing.T) {
 // always mounted.
 func fakeSystem(t *testing.T) (at string) {
 	bin, at := t.TempDir(), filepath.Join(t.TempDir(), "photos")
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(exe, filepath.Join(bin, "ospacefsd")); err != nil {
-		t.Fatal(err)
-	}
-	for name, script := range map[string]string{"mount": "echo x on " + at + " type fuse", "umount": "", "fusermount3": "", "diskutil": ""} {
+	for name, script := range map[string]string{
+		"mount": "echo x on " + at + " type fuse", "umount": "", "fusermount3": "", "diskutil": "",
+		DaemonName: "echo ospacefsd: of another version >&2; exit 1", // it is never started
+	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -384,6 +385,12 @@ func TestSpawnAndUnmount(t *testing.T) {
 	t.Cleanup(func() { _ = syscall.Kill(e.PID, syscall.SIGKILL) })
 	if e.ProcStart != startOf(t, e.PID) {
 		t.Errorf("start time in the entry: %q", e.ProcStart)
+	}
+	if exe, _ := os.Executable(); runtime.GOOS == "linux" {
+		cmd, err := procCommand(e.PID)
+		if want := filepath.Join(filepath.Dir(exe), DaemonName) + " -mount " + at + " "; err != nil || !strings.HasPrefix(cmd, want) {
+			t.Errorf("command line %q, %v, want %q", cmd, err, want)
+		}
 	}
 	if ok, err := (&Entry{Space: e.Space, PID: e.PID, MountPoint: e.MountPoint, AdminAddr: e.AdminAddr}).running(); !ok || err != nil {
 		t.Errorf("as an entry of an older build: %v, %v", ok, err)

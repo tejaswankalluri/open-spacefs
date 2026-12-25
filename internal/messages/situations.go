@@ -83,8 +83,41 @@ func OtherVersion(drive string) *Error {
 	}}
 }
 
+// NoDrive is for a mount of a name that is not in the bucket.
+func NoDrive(drive, bucket string) *Error {
+	return &Error{Message{
+		Code: "no-drive",
+		Text: fmt.Sprintf("There is no drive with the name %q in the bucket %q, so nothing was mounted.", drive, bucket),
+		Next: fmt.Sprintf("To make it, run: ospacefs create %s. To see which names there are: ospacefs spaces list", drive),
+	}}
+}
+
+// NotConfigured is for all that needs the bucket when the settings do not name it, or no key.
+func NotConfigured() *Error {
+	return &Error{Message{
+		Code: "not-configured",
+		Text: "ospacefs does not know your bucket and its access key yet.",
+		Next: "Enter them with: ospacefs setup",
+	}}
+}
+
+// NoFUSE is for a computer that cannot mount any drive. missing is what was not found.
+func NoFUSE(missing string) *Error {
+	next := "Install the package fuse3. On Debian and Ubuntu: sudo apt install fuse3"
+	if missing == "/dev/fuse" {
+		next = "Install the package fuse3, or load the module of the kernel: sudo modprobe fuse. A container needs the option --device /dev/fuse."
+	}
+	return &Error{Message{
+		Code: "no-fuse",
+		Text: fmt.Sprintf("This computer cannot mount drives: %s is missing. It is a part of FUSE.", missing),
+		Next: next,
+	}}
+}
+
 // ForKind says why a drive cannot be mounted, or made if create is set. It returns nil
 // if there is no reason.
+//
+// It has none for a mount of a drive that does not exist: see NoDrive.
 //
 // For create that also holds for a new drive that nobody has used yet: its creation was
 // interrupted at the very end, or somebody repeats it.

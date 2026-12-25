@@ -20,6 +20,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/control"
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/store/s3test"
+	"github.com/tejaswankalluri/open-spacefs/internal/testenv"
 )
 
 // scenario is what the fake daemon does. It is this test binary under the name
@@ -42,8 +43,11 @@ const scenarioEnv = "CLI_TEST_DAEMON"
 
 func TestMain(m *testing.M) {
 	text := os.Getenv(scenarioEnv)
-	if text == "" || filepath.Base(os.Args[0]) != "ospacefsd" {
-		os.Exit(m.Run())
+	if filepath.Base(os.Args[0]) != daemonctl.DaemonName {
+		os.Exit(testenv.Run(m))
+	}
+	if text == "" {
+		os.Exit(5) // a mount in a test without a scenario
 	}
 	var sc scenario
 	if err := json.Unmarshal([]byte(text), &sc); err != nil {
@@ -157,19 +161,16 @@ func newWorld(t *testing.T) *world {
 	t.Setenv("XDG_STATE_HOME", xdg)
 	t.Setenv("HOME", t.TempDir())
 	bin := t.TempDir()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(exe, filepath.Join(bin, "ospacefsd")); err != nil {
-		t.Fatal(err)
-	}
-	for name, script := range map[string]string{"mount": "echo x on " + w.at + " type fuse", "umount": "", "fusermount3": "", "diskutil": ""} {
+	for name, script := range map[string]string{
+		"mount": "echo x on " + w.at + " type fuse", "umount": "", "fusermount3": "", "diskutil": "",
+		"ospacefsd": "exit 1", // it is never started
+	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	var err error
 	if w.state, err = daemonctl.StateDir(); err != nil || !strings.HasPrefix(w.state, xdg) {
 		t.Fatalf("state in %s, %v", w.state, err)
 	}
@@ -180,8 +181,9 @@ func newWorld(t *testing.T) *world {
 	if err := os.WriteFile(w.config, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := parts
-	t.Cleanup(func() { parts = old })
+	old, device := parts, fuseDevice
+	fuseDevice = os.DevNull // nothing is really mounted
+	t.Cleanup(func() { parts, fuseDevice = old, device })
 	return w
 }
 

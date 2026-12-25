@@ -38,9 +38,12 @@ func init() { // in every program that has this package, before anything else is
 	os.Exit(lookedError)
 }
 
+// selfOnLinux is this program, also if its file was replaced by an update.
+const selfOnLinux = "/proc/self/exe"
+
 // Tests replace these.
 var (
-	lookProgram = "/proc/self/exe" // also if the file was replaced by an update; only on Linux
+	lookProgram = selfOnLinux
 	lookWait    = 5 * time.Second
 )
 

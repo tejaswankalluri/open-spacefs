@@ -1,4 +1,6 @@
-package main
+// Package daemonmain is the program ospacefsd: the daemon of a mounted drive. ospacefs has it
+// in it and starts itself for it, see daemonctl.DaemonName.
+package daemonmain
 
 import (
 	"context"
@@ -22,6 +24,7 @@ import (
 	"github.com/tejaswankalluri/open-spacefs/internal/daemonctl"
 	"github.com/tejaswankalluri/open-spacefs/internal/fscore"
 	"github.com/tejaswankalluri/open-spacefs/internal/logging"
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
 	"github.com/tejaswankalluri/open-spacefs/internal/meta"
 	"github.com/tejaswankalluri/open-spacefs/internal/pipeline"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
@@ -32,7 +35,9 @@ import (
 
 var version = "dev"
 
-func main() {
+// Main runs the daemon with the arguments of this process.
+func Main(v string) {
+	version = v
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "ospacefsd: %v\n", err)
 		os.Exit(1)
@@ -41,6 +46,7 @@ func main() {
 
 func run() error {
 	start := daemon.OpenStart() // before anything else
+	daemonctl.NameProcess()
 	if os.Getenv("GOGC") == "" {
 		// The heap is mostly large buffers, which cost the collector nothing to look
 		// at. With the default of 100 the process takes twice what it uses.
@@ -65,12 +71,10 @@ func run() error {
 	if _, err := config.LoadDotEnv(".env"); err != nil {
 		return err
 	}
-	cfg, err := config.Load(*configPath)
+	cfg, err := loadConfig(*configPath)
 	if err != nil {
 		return err
 	}
-	cfg.Storage.ApplyEnv(os.LookupEnv)
-	cfg.ApplyEnv(os.LookupEnv)
 	if *logLevel != "" {
 		cfg.Log.Level = *logLevel
 	}
@@ -85,6 +89,7 @@ func run() error {
 		return err
 	}
 	slog.SetDefault(logger)
+	logger.Info("ospacefsd starting", "version", version, "space", *space, "pid", os.Getpid())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -118,9 +123,26 @@ func run() error {
 	return runMount(runCtx, cancel, giveUp, cfg, logger, opts, t, *nfsSoft, *adminAddr)
 }
 
+// loadConfig returns the settings of the file, if one is named, with those of the
+// environment over them. Only together they must be complete.
+func loadConfig(path string) (*config.Config, error) {
+	if path != "" {
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("config: %w", err)
+		}
+		return config.LoadEffective(path)
+	}
+	cfg, err := config.Load("")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Storage.ApplyEnv(os.LookupEnv)
+	cfg.ApplyEnv(os.LookupEnv)
+	return cfg, nil
+}
+
 func serveIdle(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
-	logger.Info("ospacefsd starting (idle; pass -mount to attach a drive)",
-		"version", version, "pid", os.Getpid())
+	logger.Info("idle; pass -mount to attach a drive")
 	<-ctx.Done()
 	logger.Info("ospacefsd stopped")
 	return nil
@@ -153,10 +175,10 @@ func runMount(ctx context.Context, cancel context.CancelFunc, giveUp <-chan stru
 	opts vfs.Options, transport string, nfsSoft bool, adminAddr string,
 ) error {
 	if cfg.Storage.Endpoint == "" || cfg.Storage.Bucket == "" {
-		return errors.New("storage not configured: set SPACEFS_* in .env or a config file")
+		return messages.NotConfigured()
 	}
 	if cfg.Storage.AccessKeyID == "" {
-		return errors.New("missing SPACEFS_ACCESS_KEY_ID / SECRET")
+		return messages.NotConfigured()
 	}
 	if err := os.MkdirAll(opts.MountPoint, 0o755); err != nil {
 		return fmt.Errorf("create mountpoint %s: %w", opts.MountPoint, err)

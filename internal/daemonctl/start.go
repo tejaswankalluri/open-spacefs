@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -41,6 +43,8 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	if err := ScrubStale(); err != nil {
 		return nil, err
 	}
+	_, err := os.Lstat(opts.MountPoint)
+	newFolder := errors.Is(err, os.ErrNotExist)
 	c, err := startNew(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -74,7 +78,12 @@ func SpawnAndWait(ctx context.Context, opts MountOpts) (*Entry, error) {
 	case err == errTimeout:
 		err = messages.StartTimeout(opts.Space)
 	}
-	_ = c.entry.remove(nil)
+	_ = c.entry.remove(func() error {
+		if newFolder { // it was made for this mount
+			_ = os.Remove(opts.MountPoint) // only if it is empty, and nothing is mounted there
+		}
+		return nil
+	})
 	return nil, err
 }
 
@@ -141,6 +150,35 @@ type starting struct {
 	logFrom int64                   // where its log begins
 }
 
+// DaemonName is the name under which ospacefs starts itself to be the daemon. Whoever has
+// this package and mounts drives must look at the name of the program in os.Args first, and
+// run daemonmain if it is this one.
+//
+// All versions know a daemon by it, see Entry.startedAs, so it must stay.
+const DaemonName = "ospacefsd"
+
+// self returns this program, and the name to start it with. No other file is ever used: an
+// ospacefsd that lies around can be of another version.
+func self() (program, name string, err error) {
+	if program, err = os.Executable(); err != nil {
+		return "", "", fmt.Errorf("ospacefs cannot find its own program: %w", err)
+	}
+	// With the folder, so that people see which one it is.
+	name = filepath.Join(filepath.Dir(program), DaemonName)
+	if runtime.GOOS == "linux" {
+		program = selfOnLinux
+	}
+	return program, name, nil
+}
+
+// NameProcess gives this process the name of the daemon for ps, top and killall. They would
+// show "exe" on Linux.
+func NameProcess() {
+	if runtime.GOOS == "linux" {
+		_ = os.WriteFile("/proc/self/comm", []byte(DaemonName), 0)
+	}
+}
+
 func start(opts MountOpts) (*starting, error) {
 	adminAddr, err := FreePort()
 	if err != nil {
@@ -162,7 +200,7 @@ func start(opts MountOpts) (*starting, error) {
 	if err != nil {
 		return nil, err
 	}
-	daemon, err := FindDaemon()
+	program, name, err := self()
 	if err != nil {
 		return nil, err
 	}
@@ -177,12 +215,13 @@ func start(opts MountOpts) (*starting, error) {
 	if opts.ConfigPath != "" {
 		args = append(args, "-config", opts.ConfigPath)
 	}
-	cmd := exec.Command(daemon, append(args, opts.Args...)...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.ExtraFiles = []*os.File{w} // this is number 3
-	cmd.Env = append(os.Environ(), control.StartFD+"=3")
-	cmd.SysProcAttr = detachSysProcAttr()
+	cmd := &exec.Cmd{
+		Path: program, Args: append(append([]string{name}, args...), opts.Args...),
+		Env:    append(os.Environ(), control.StartFD+"=3"),
+		Stdout: logFile, Stderr: logFile,
+		ExtraFiles:  []*os.File{w}, // this is number 3
+		SysProcAttr: detachSysProcAttr(),
+	}
 	if err := cmd.Start(); err != nil {
 		r.Close()
 		return nil, fmt.Errorf("spawn ospacefsd: %w", err)

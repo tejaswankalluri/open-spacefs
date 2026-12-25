@@ -47,9 +47,8 @@ func newComputer(t *testing.T, b *s3test.Server) *computer {
 	c := &computer{t: t, b: b, dir: dir, mnt: filepath.Join(dir, "mnt")}
 	exe, err := os.Executable()
 	must(t, err)
-	for _, name := range []string{"ospacefs", "ospacefsd"} {
-		must(t, os.Symlink(exe, filepath.Join(dir, name)))
-	}
+	// A real file, so that cleanUp finds its daemon by the folder.
+	must(t, os.Link(exe, filepath.Join(dir, "ospacefs")))
 	for _, kv := range os.Environ() { // nothing of a real setup
 		switch name, _, _ := strings.Cut(kv, "="); {
 		case strings.HasPrefix(name, "SPACEFS_"), strings.HasPrefix(name, "AWS_"), strings.HasPrefix(name, "R2_"), strings.HasPrefix(name, "XDG_"), name == "HOME", name == "PATH":
