@@ -78,9 +78,12 @@ type Registry struct {
 	mu     sync.Mutex
 	byPath map[string]*Entry
 
-	stopOnce sync.Once
-	stop     chan struct{}
-	done     chan struct{}
+	stop chan struct{} // closed when Stop begins
+	done chan struct{}
+
+	// InUse reports whether a program has the file open for writing. It is nil if the
+	// transport cannot tell. Set it before the first write.
+	InUse func(*Entry) bool
 }
 
 type Entry struct {
@@ -105,6 +108,12 @@ type Entry struct {
 	// was added after them. So each state is a good older one, also in the middle of
 	// writing. Guarded by subMu.
 	appended bool
+
+	// broken is set when a change was refused since the daemon ends, so the file may be
+	// half written.
+	broken atomic.Bool
+
+	unsent atomic.Int64 // what Pending has seen last
 
 	// removed is set by the unlink flows before anything is released or
 	// deleted. In-flight commits check it after Commit returns and roll back
@@ -159,6 +168,9 @@ func (w *Registry) sweep() {
 	ctx := context.Background()
 	now := time.Now()
 	for _, ent := range w.snapshotEntries() {
+		if w.stopping() {
+			return // the rest is up to Stop
+		}
 		if ent.removed.Load() {
 			continue // unlinked: committing would resurrect the file
 		}
@@ -288,6 +300,10 @@ func (w *Registry) WriteAt(ent *Entry, p []byte, off int64) (int64, error) {
 	}
 	n, err := ent.sess.WriteAt(p, off)
 	w.mutate(ent)
+	// Asked only now: either Stop sees the change, or the program gets an error.
+	if w.stopping() {
+		return 0, w.refuse(ent)
+	}
 	return n, err
 }
 
@@ -323,6 +339,9 @@ func (w *Registry) Truncate(ent *Entry, size int64) error {
 	ent.setAppended(false)
 	err := ent.sess.Truncate(size)
 	w.mutate(ent)
+	if w.stopping() {
+		return w.refuse(ent)
+	}
 	return err
 }
 
@@ -415,6 +434,9 @@ func (w *Registry) Create(p string) (*Entry, error) {
 		return nil, nil // caller sinks meta noise
 	}
 	clean := w.host.Clean(p)
+	if w.stopping() {
+		return nil, w.refuse(nil)
+	}
 	if node, rerr := w.host.Tree().Resolve(clean); rerr == nil && !node.IsDir && node.File != nil {
 		w.retireVersion(node.File.UUID)
 	}
@@ -435,6 +457,9 @@ func (w *Registry) Create(p string) (*Entry, error) {
 	}
 	ent := w.getOrAdd(clean, sess)
 	w.mutate(ent) // an empty file is also one
+	if w.stopping() {
+		return nil, w.refuse(ent)
+	}
 	slog.Info("ospacefs-writes: created", "space", w.space, "path", clean)
 	return ent, nil
 }
@@ -446,6 +471,9 @@ func (w *Registry) OpenWrite(p string, flag int) (*Entry, error) {
 		return nil, nil
 	}
 	clean := w.host.Clean(p)
+	if w.stopping() {
+		return nil, w.refuse(w.EntryFor(clean))
+	}
 	node, nerr := w.host.Tree().Resolve(clean)
 	switch {
 	case nerr == nil && !node.IsDir && node.File != nil:
@@ -490,6 +518,9 @@ func (w *Registry) OpenWrite(p string, flag int) (*Entry, error) {
 func (w *Registry) Rename(oldPath, newPath string) error {
 	if IsMetaNoise(oldPath) || IsMetaNoise(newPath) {
 		return nil // metadata companions are transient by design
+	}
+	if w.stopping() {
+		return w.refuse(nil)
 	}
 	oldClean, newClean := w.host.Clean(oldPath), w.host.Clean(newPath)
 	if oldClean == "/" || newClean == "/" {
@@ -817,6 +848,14 @@ func (w *Registry) Flush(ctx context.Context, ent *Entry) error {
 // commitEntry publishes the session's frozen state and refreshes local
 // indexes so readers on this mount see the new version.
 func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.CommitResult, error) {
+	res, err := w.commit(ctx, ent)
+	if ctx.Err() == nil && !errors.Is(err, ErrRemoved) {
+		w.d.Flusher.Report(err)
+	}
+	return res, err
+}
+
+func (w *Registry) commit(ctx context.Context, ent *Entry) (*pipeline.CommitResult, error) {
 	select {
 	case ent.committing <- struct{}{}:
 		defer func() { <-ent.committing }()
@@ -839,6 +878,9 @@ func (w *Registry) commitEntry(ctx context.Context, ent *Entry) (*pipeline.Commi
 		// The entry was unlinked before this commit started (possibly via a
 		// stale snapshot pointer); committing would resurrect the file.
 		return nil, ErrRemoved
+	}
+	if ent.broken.Load() && w.half(ent) {
+		return nil, w.refuse(ent)
 	}
 	var res *pipeline.CommitResult
 	var err error
@@ -915,39 +957,8 @@ func (w *Registry) rollbackPublished(man *proto.Manifest) {
 	}
 }
 
-// shutdown stops the sweeper, commits every live session best-effort, and
-// releases staging state. Called from Export's stop before the listener dies.
-
 // Space returns the space name this registry serves.
 func (w *Registry) Space() string { return w.space }
 
 // DB returns the metadata DB from Deps (chtimes / transport helpers).
 func (w *Registry) DB() *meta.DB { return w.d.DB }
-
-func (w *Registry) Shutdown(ctx context.Context) {
-	w.stopOnce.Do(func() {
-		close(w.stop)
-		<-w.done
-
-		w.mu.Lock()
-		ents := make([]*Entry, 0, len(w.byPath))
-		for _, e := range w.byPath {
-			ents = append(ents, e)
-		}
-		w.mu.Unlock()
-
-		for _, ent := range ents {
-			if err := w.d.Flusher.WaitIdle(ctx); err != nil {
-				slog.Warn("ospacefs-writes: shutdown wait", "err", err)
-			}
-			if _, err := w.commitEntry(ctx, ent); err != nil {
-				slog.Warn("ospacefs-writes: shutdown commit",
-					"path", ent.path, "err", err)
-			}
-			_ = ent.sess.Release()
-		}
-		w.mu.Lock()
-		w.byPath = map[string]*Entry{}
-		w.mu.Unlock()
-	})
-}

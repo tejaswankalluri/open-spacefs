@@ -37,7 +37,6 @@ type WriteStack struct {
 	Deps     writes.Deps
 	Cache    *cache.Cache
 	MaxAhead int
-	registry *writes.Registry
 }
 
 // Mounted is a live mount; use Join to block until unmounted.
@@ -70,7 +69,7 @@ func Mount(opts Options, backend store.Backend, tree *fscore.Tree) (*Mounted, er
 			readers:  newReaderCache(512),
 		}
 		reg := writes.New(opts.Space, host, opts.Write.Deps)
-		opts.Write.registry = reg
+		reg.InUse = srv.writing
 		srv.writes = reg
 		srv.writeHost = host
 		srv.blockCache = opts.Write.Cache
@@ -90,7 +89,7 @@ func Mount(opts Options, backend store.Backend, tree *fscore.Tree) (*Mounted, er
 	)
 	if err != nil {
 		if srv.writes != nil {
-			srv.writes.Shutdown(context.Background())
+			srv.writes.Stop(writes.StopOptions{})
 		}
 		return nil, fmt.Errorf("vfs: mount %s: %w", opts.MountPoint, err)
 	}
@@ -102,15 +101,12 @@ func (m *Mounted) Join(ctx context.Context) error {
 	return m.mfs.Join(ctx)
 }
 
-// Unmount detaches the filesystem and drains write sessions if any.
-func (m *Mounted) Unmount() error {
-	if m.srv != nil && m.srv.writes != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		m.srv.writes.Shutdown(ctx)
-	}
-	return fuse.Unmount(m.mfs.Dir())
-}
+// Unmount detaches the filesystem. It fails while a program has a file open. What is not
+// uploaded then is up to Writes().Stop.
+func (m *Mounted) Unmount() error { return fuse.Unmount(m.mfs.Dir()) }
+
+// Writes returns the registry of the files that are written.
+func (m *Mounted) Writes() *writes.Registry { return m.srv.writes }
 
 // Dir reports the active mount point.
 func (m *Mounted) Dir() string { return m.mfs.Dir() }

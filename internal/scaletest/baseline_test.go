@@ -251,7 +251,6 @@ func TestBaselineRegistry(t *testing.T) {
 		DB: db, Staging: r.staging, Flusher: r.flusher, Committer: r.commits, BlockSize: v1Block,
 		CommitIdle: time.Hour, SweepEvery: time.Hour, // only explicit flushes commit
 	})
-	t.Cleanup(func() { reg.Shutdown(context.Background()) })
 
 	for i := range fs.Count {
 		ent, err := reg.Create("/" + fs.Path(i))
@@ -268,9 +267,9 @@ func TestBaselineRegistry(t *testing.T) {
 	n := int64(fs.Count)
 	written := r.b.Snapshot()
 	t.Logf("%d files: %s", n, written)
-	AssertOps(t, "create, write, flush", written, map[Op]int64{OpPut: 2 * n, OpGet: 4 * n})
-	reg.Shutdown(t.Context())
-	AssertOps(t, "shutdown", r.b.Snapshot().Diff(written), map[Op]int64{OpGet: 2 * n})
+	AssertOps(t, "create, write, flush", written, map[Op]int64{OpPut: 2 * n, OpGet: 3 * n})
+	reg.Stop(writes.StopOptions{Dir: t.TempDir(), Patience: time.Minute})
+	AssertOps(t, "stop", r.b.Snapshot().Diff(written), nil)
 }
 
 // A mount reads every manifest twice: Recover, then LoadSpace. A cold and a

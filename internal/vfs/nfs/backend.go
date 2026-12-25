@@ -32,13 +32,14 @@ import (
 var errReadOnly = errors.New("ospacefs/nfs: read-only transport")
 
 // Export serves space over a fresh loopback listener and returns the chosen
-// port plus a stop function that drains write sessions before closing.
+// port, the registry of the files that are written, and a function that ends the
+// server. What is not uploaded then is up to the registry's Stop.
 func Export(space string, tree *fscore.Tree, backend store.Backend,
 	cacheH *cache.Cache, maxReadahead int, d Deps,
-) (port int, stop func(), err error) {
+) (port int, reg *writes.Registry, stop func(), err error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return 0, nil, fmt.Errorf("nfs: listen: %w", err)
+		return 0, nil, nil, fmt.Errorf("nfs: listen: %w", err)
 	}
 	b := newBackend(space, tree, backend, cacheH, maxReadahead)
 	b.enableWrites(d)
@@ -49,18 +50,13 @@ func Export(space string, tree *fscore.Tree, backend store.Backend,
 		srvErr <- nfsgo.Serve(listener, cached)
 	}()
 	stopFn := func() {
-		if d.Staging != nil { // writer attached ⇒ drain sessions first
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			b.w.Shutdown(ctx)
-		}
 		listener.Close()
 		select {
 		case <-srvErr:
 		case <-time.After(2 * time.Second):
 		}
 	}
-	return listener.Addr().(*net.TCPAddr).Port, stopFn, nil
+	return listener.Addr().(*net.TCPAddr).Port, b.w, stopFn, nil
 }
 
 // backend implements billy.Filesystem over the fscore tree.

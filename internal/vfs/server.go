@@ -34,7 +34,7 @@ type fileHandle struct {
 	reader *fscore.FileReader // lazy RO reader (no write stack / clean file)
 	cr     *cache.CachedReader
 	ent    *writes.Entry // non-nil when opened for write or overlay
-	write  bool
+	write  bool // written to, and not closed since. Guarded by server.mu
 }
 
 type server struct {
@@ -276,7 +276,7 @@ func (s *server) ReadFile(_ context.Context, op *fuseops.ReadFileOp) error {
 	}
 	if s.writes != nil {
 		if ent := s.writes.EntryFor(h.path); ent != nil {
-			h.ent = ent
+			s.setEntry(h, ent)
 			n, err := s.writes.ReadAt(h.ent, op.Dst, op.Offset)
 			op.BytesRead = n
 			if err != nil && err != io.EOF {
@@ -320,6 +320,9 @@ func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
 	}
 	s.mu.Lock()
 	h, ok := s.files[op.Handle]
+	if ok {
+		h.write = true
+	}
 	s.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("vfs: bad file handle %d", op.Handle)
@@ -332,19 +335,43 @@ func (s *server) WriteFile(_ context.Context, op *fuseops.WriteFileOp) error {
 		if ent == nil {
 			return nil // meta noise sink
 		}
-		h.ent = ent
-		h.write = true
+		s.setEntry(h, ent)
 	}
 	_, err := s.writes.WriteAt(h.ent, op.Data, op.Offset)
 	return fuseErr(err)
 }
 
+func (s *server) setEntry(h *fileHandle, ent *writes.Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h.ent = ent
+}
+
+// writing reports whether a program has written to a file and has it still open.
+func (s *server) writing(ent *writes.Entry) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range s.files {
+		if h.write && h.ent == ent {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *server) FlushFile(ctx context.Context, op *fuseops.FlushFileOp) error {
+	return s.flush(ctx, op.Handle, true)
+}
+
+func (s *server) flush(ctx context.Context, id fuseops.HandleID, closed bool) error {
 	if s.writes == nil {
 		return nil
 	}
 	s.mu.Lock()
-	h, ok := s.files[op.Handle]
+	h, ok := s.files[id]
+	if ok && closed {
+		h.write = false // until another copy of the handle is written to
+	}
 	s.mu.Unlock()
 	if !ok || h.ent == nil {
 		return nil
@@ -353,7 +380,7 @@ func (s *server) FlushFile(ctx context.Context, op *fuseops.FlushFileOp) error {
 }
 
 func (s *server) SyncFile(ctx context.Context, op *fuseops.SyncFileOp) error {
-	return s.FlushFile(ctx, &fuseops.FlushFileOp{Handle: op.Handle, Inode: op.Inode})
+	return s.flush(ctx, op.Handle, false)
 }
 
 func (s *server) ReleaseFileHandle(_ context.Context, op *fuseops.ReleaseFileHandleOp) error {
