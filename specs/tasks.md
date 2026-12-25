@@ -406,6 +406,10 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   `mount`, with status, sync and forget. Before the import of the real drive: `move`,
   `rescue`, `changes`, `cleanup`, a 12-hour soak and the live run. Old drives go on as they
   are. The first mount of an imported drive ends the way back, so it must be asked for.
+  **Base merged 2026-12-25:** texts for every error, the shared types, start and registry of
+  daemons with a lock per drive, the socket of the new daemon, a fake S3 server for tests.
+  `cache clear` no longer deletes waiting files if the entry of a drive is damaged.
+  Open: the commands (create, mount, unmount, status, sync, forget), then the daemon itself.
 - [ ] T6-17 Remove v1/v2 write paths and the old cache. **Needs owner approval.**
 
 **Later — macOS** (no Mac to test on since 2026-12-25; Linux goes first)
@@ -515,6 +519,23 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   deletes the files that wait for upload. Show how much is left, wait for it, and say so
   if something was not uploaded. Never delete staged files of a stop that was not clean.
   v3 does not have this. Found in the review of T6-D18.
+  Also in this task, found 2026-12-25 while building it: a save during the background upload
+  of the same file can be replaced by the older state; a change in the middle of a file whose
+  stored version cannot be read right then stores zeros around it. Both without an error.
+- [ ] T6-D20 A machine never publishes an inode number that it has not judged
+  (`internal/metalog`). Today a number that the partly loaded state does not know counts as
+  free, so a copied or restored state folder can create one that is taken, and then no
+  machine can replay the log any more. Look up every number that this open Log has not handed
+  out itself. No format change. **Before the first release of v3**, as older builds in use
+  would keep the gap. Found in the review of T6-15.
+- [ ] T6-D21 Follow-ups for `internal/drive` from its review (none loses data). After T6-15.
+  **Before the owner uses it daily:** status says that the number of waiting changes is not
+  known during a repair, not 0; a write log that cannot be opened again shows up as a problem;
+  closing wakes calls that wait for a repair; `d.times` and `touch.inos` stop growing.
+  Then: the format file is written under the lock; `newMark` is synced; a running checkpoint
+  stops when the drive becomes held; no `x.Close()` with `d.mu` held; waiting renames and
+  removals behind a full write log can be cancelled; tests for the planted mistakes 02, 03, 04,
+  05, 16, 17 and 18 of the review.
 - [ ] T6-D4 Chunk cache: move eviction to the background. On a saturated disk 1 MiB misses
   still wait about 1-2 s at p99; small misses are fine. Not needed before the switch.
 - [x] T6-D3 Scale harness follow-ups (`internal/scaletest/`). **With T6-11:** add a cold

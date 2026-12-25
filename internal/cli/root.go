@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -94,7 +95,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	ctx := &Context{Globals: &root.Globals, Stdout: stdout, Stderr: stderr}
 	if err := kctx.Run(ctx); err != nil {
 		var ee *ExitError
-		if asExit(err, &ee) {
+		if errors.As(err, &ee) { // kong wraps what a command returns
 			if ee.Err != nil {
 				fmt.Fprintf(stderr, "ospacefs: %v\n", ee.Err)
 			}
@@ -104,17 +105,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return ExitRuntime
 	}
 	return ExitOK
-}
-
-func asExit(err error, dest **ExitError) bool {
-	if err == nil {
-		return false
-	}
-	if e, ok := err.(*ExitError); ok {
-		*dest = e
-		return true
-	}
-	return false
 }
 
 // Main is the process entry used by cmd/ospacefs.

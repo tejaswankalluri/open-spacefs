@@ -1,0 +1,243 @@
+package daemonctl
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/tejaswankalluri/open-spacefs/internal/messages"
+)
+
+// The registry has a file for each space that is mounted, or is being mounted. Several
+// ospacefs can run at once, so whoever changes the entry of a space holds its lock:
+//
+//   - mount from the look whether there is a daemon until the entry of the new one is
+//     written. So there are never two daemons of which one is unknown.
+//   - Everybody else for a moment, and only after another look whether the entry is
+//     still that of the same daemon.
+//
+// Nobody waits for a daemon while holding it.
+
+// lockWait is how long to wait for another ospacefs. It only has to start a program.
+var lockWait = 30 * time.Second
+
+// lockEntry locks the entry of a space until unlock is called. The lock ends with this
+// process. A daemon does not inherit it.
+func lockEntry(space string) (unlock func(), err error) {
+	state, err := EnsureDirs()
+	if err != nil {
+		return nil, err
+	}
+	// The file stays for good. If it were deleted, two could lock two different ones.
+	f, err := os.OpenFile(filepath.Join(mountsDir(state), space+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for deadline := time.Now().Add(lockWait); ; time.Sleep(20 * time.Millisecond) {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) || time.Now().After(deadline) {
+			f.Close()
+			return nil, fmt.Errorf("another ospacefs is busy with %q: lock %s: %w", space, f.Name(), err)
+		}
+	}
+}
+
+// LoadEntry reads a registry entry; missing file returns (nil, nil). After an error
+// nobody knows whether there is a daemon.
+func LoadEntry(space string) (*Entry, error) {
+	state, err := StateDir()
+	if err != nil {
+		return nil, err
+	}
+	return readEntry(entryPath(state, space), space)
+}
+
+func readEntry(path, space string) (*Entry, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	var e Entry
+	if err == nil {
+		err = e.decode(data)
+	}
+	if err != nil {
+		return nil, messages.DamagedEntry(space, path, err)
+	}
+	return &e, nil
+}
+
+// SaveEntry writes a registry entry over any other. The caller holds the lock.
+func SaveEntry(e *Entry) error {
+	if e.Format == "" { // builds that know only the old format leave it out
+		unknown := *e
+		unknown.Format = formatUnknown
+		e = &unknown
+	}
+	state, err := EnsureDirs()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(e, "", "  ")
+	if err != nil {
+		return err
+	}
+	// At no time there is half an entry, also not if the disk is full.
+	path := entryPath(state, e.Space)
+	f, err := os.CreateTemp(filepath.Dir(path), e.Space+".*.new")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
+}
+
+// deleteEntry removes a registry entry. The caller holds the lock.
+func deleteEntry(space string) error {
+	state, err := StateDir()
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(entryPath(state, space)); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// sameDaemon reports whether both are about one process.
+func (e *Entry) sameDaemon(other *Entry) bool {
+	return e.PID == other.PID && e.ProcStart == other.ProcStart
+}
+
+// errReplaced means that the entry of a daemon is gone, or is that of another one.
+var errReplaced = errors.New("the drive was unmounted by another ospacefs meanwhile")
+
+// update writes e if the entry is still that of its daemon.
+func (e *Entry) update() error {
+	unlock, err := lockEntry(e.Space)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	now, err := LoadEntry(e.Space)
+	if err != nil {
+		return err
+	}
+	if now == nil || !now.sameDaemon(e) {
+		return errReplaced
+	}
+	return SaveEntry(e)
+}
+
+// remove ends the entry of a daemon that has ended. Before that it calls cleanUp, if that
+// is not nil. If there is another daemon by now it does nothing.
+func (e *Entry) remove(cleanUp func() error) error {
+	unlock, err := lockEntry(e.Space)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	now, err := LoadEntry(e.Space)
+	if err != nil {
+		return err
+	}
+	// Without an entry nobody has mounted it again: that needs the lock.
+	if now != nil && !now.sameDaemon(e) {
+		return nil
+	}
+	if cleanUp != nil {
+		if err := cleanUp(); err != nil {
+			return err
+		}
+	}
+	return deleteEntry(e.Space)
+}
+
+// ListEntries returns all registry entries (including stale), and by space the errors of
+// those that cannot be read: nobody knows whether these spaces are mounted.
+func ListEntries() (entries []Entry, damaged map[string]error, err error) {
+	state, err := StateDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	dir := mountsDir(state)
+	files, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	damaged = map[string]error{}
+	for _, f := range files {
+		space, ok := strings.CutSuffix(f.Name(), ".json")
+		if f.IsDir() || !ok {
+			continue
+		}
+		e, err := readEntry(filepath.Join(dir, f.Name()), space)
+		if err != nil {
+			damaged[space] = err
+		} else if e != nil {
+			entries = append(entries, *e)
+		}
+	}
+	return entries, damaged, nil
+}
+
+// ScrubStale deletes registry entries whose daemon is not running any more.
+func ScrubStale() error {
+	ents, _, err := ListEntries()
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if !e.Running() {
+			_ = e.remove(nil)
+		}
+	}
+	return nil
+}
+
+// FindByMountOrSpace resolves a registry entry by space name or mountpoint path.
+func FindByMountOrSpace(ref string) (*Entry, error) {
+	ents, damaged, err := ListEntries()
+	if err != nil {
+		return nil, err
+	}
+	abs, _ := filepath.Abs(ref)
+	for i := range ents {
+		e := &ents[i]
+		if e.Space == ref {
+			return e, nil
+		}
+		mp, _ := filepath.Abs(e.MountPoint)
+		if mp == abs || e.MountPoint == ref {
+			return e, nil
+		}
+	}
+	for space, err := range damaged {
+		// The mount point of a damaged entry is not known.
+		if space == ref || strings.ContainsRune(ref, filepath.Separator) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("not mounted: %s", ref)
+}

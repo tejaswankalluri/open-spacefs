@@ -4,9 +4,9 @@ package nsdb
 
 import (
 	"errors"
-	"os"
+	"io"
 )
 
-func lockFile(string) (*os.File, error) {
+func lockFile(string) (io.Closer, error) {
 	return nil, errors.New("nsdb: not supported on this platform")
 }
