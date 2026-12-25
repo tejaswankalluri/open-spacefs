@@ -119,11 +119,37 @@ func TestCredit(t *testing.T) {
 		t.Run(fmt.Sprint("crash loop, early ", early), func(t *testing.T) {
 			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 				b.latency = 100 * time.Millisecond
-				if early {
-					m.onSubmit = func(r *metalog.Request) {
-						if !r.Resubmit {
+				// The log may take the first transaction of a commit before the others are
+				// there; how often depends on the speed of this machine. The others need a
+				// request of their own then, and if the process ends before that, the next one
+				// makes it, without credit. So there are three counts: commits, the requests of
+				// a next process, and those that have no such reason.
+				var mu sync.Mutex
+				var last metalog.TxnID
+				var again bool
+				size := map[[16]byte]int{} // transactions of the commit; a stream has one
+				commits, resent, wrong := map[[16]byte]bool{}, 0, 0
+				m.onSubmit = func(r *metalog.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					last, again = r.ID, r.Resubmit
+					if !r.Resubmit {
+						size[r.ID.Stream]++
+						if early {
 							time.AfterFunc(50*time.Millisecond, m.gate.kill)
 						}
+					}
+				}
+				b.onPut = func(string) {
+					mu.Lock()
+					defer mu.Unlock()
+					switch {
+					case !again:
+						commits[last.Stream] = true
+					case size[last.Stream] > 1:
+						resent++
+					default:
+						wrong++
 					}
 				}
 				start := time.Now()
@@ -132,12 +158,14 @@ func TestCredit(t *testing.T) {
 					time.Sleep(3 * time.Second)
 					m.restart()
 				}
-				// Now and then the log takes the first transaction of a commit before the
-				// others are there, and needs a second request.
-				most := 20 + int64(time.Since(start)/(10*time.Second)) + 15
-				t.Logf("%d commits in %v", b.commits.Load(), time.Since(start))
-				if n := b.commits.Load(); n > most {
-					t.Errorf("%d commits, want at most %d", n, most)
+				mu.Lock()
+				defer mu.Unlock()
+				most := 20 + int(time.Since(start)/(10*time.Second))
+				t.Logf("%d commits in %v, %d requests, %d of them for the rest of a commit after a restart",
+					len(commits), time.Since(start), b.commits.Load(), resent)
+				if len(commits) > most || resent > len(commits) || wrong > 0 {
+					t.Errorf("%d commits, want at most %d; %d requests after a restart for a commit that was complete",
+						len(commits), most, wrong)
 				}
 			})
 		})

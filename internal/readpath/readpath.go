@@ -181,6 +181,7 @@ type Fetcher struct {
 	// Readahead, see readahead.go.
 	runs    map[*run]struct{} // that hold chunks
 	aheadBy int64             // bytes they hold
+	loading chan struct{}     // held while a chunk is loaded, see load
 
 	// Cache inserts, see insert.go.
 	inserts     list.List // of *chunk, oldest first
@@ -236,6 +237,7 @@ func New(o Options) (*Fetcher, error) {
 	r := &Fetcher{
 		o:           o,
 		warm:        make(chan struct{}, 1),
+		loading:     make(chan struct{}, maxLoads),
 		table:       map[pack.Ref]*chunk{},
 		loads:       map[metalog.Page]*pageLoad{},
 		runs:        map[*run]struct{}{},

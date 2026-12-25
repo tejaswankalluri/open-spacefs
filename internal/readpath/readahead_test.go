@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
 	"github.com/tejaswankalluri/open-spacefs/internal/scaletest"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -532,4 +535,59 @@ func TestResize(t *testing.T) {
 	step(0, time.Second, 7.5)
 	step(0, time.Second, 4)         // never less
 	step(1000*mib, time.Second, 64) // never more
+}
+
+// TestLoadAhead reads a file in order that an earlier run has left in the cache. The
+// chunks have to be on their way into memory before the reader needs them, and what
+// is damaged on the disk has to be fetched.
+func TestLoadAhead(t *testing.T) {
+	const size = 40
+	g := newBigFile(1, size)
+	dir := t.TempDir()
+	round := func(what string) (gets, ahead int64) {
+		b := scaletest.Wrap(g)
+		c := must[*chunkcache.Cache](t)(chunkcache.Open(chunkcache.Options{Dir: dir, DiskBytes: 512 * mib, RAMBytes: 64 * kib}))
+		r := must[*Fetcher](t)(New(Options{Space: space, Backend: b, Cache: c, StreamReadahead: 16 * mib, InsertQueue: 2 * size * mib}))
+		s := &setup{Fetcher: r, t: t, b: b}
+		f := must[*File](t)(r.Open(g.content()))
+		steady(t, f)
+		p, want := make([]byte, 128*kib), make([]byte, mib)
+		g.data(0, want)
+		for at := 128 * kib; at < size*mib; at += len(p) {
+			if at%mib == 0 {
+				g.data(at/mib, want)
+			}
+			n, err := f.ReadAt(t.Context(), p, int64(at))
+			if n != len(p) || !bytes.Equal(p, want[at%mib:][:n]) {
+				t.Fatalf("%s: read at %d: %d, %v, or other bytes", what, at, n, err)
+			}
+			held := s.Stats().AheadBytes
+			if held > 16*mib+reorder+2*mib {
+				t.Fatalf("%s: %d MiB held at %d MiB", what, held/mib, at/mib)
+			}
+			ahead = max(ahead, held)
+		}
+		check(t, f.Close())
+		s.wantEmpty()
+		check(t, r.Close())
+		check(t, c.Close())
+		return s.gets(), ahead
+	}
+	round("first")
+	if gets, ahead := round("cached"); gets != 0 || ahead < 6*mib {
+		t.Errorf("%d GETs, up to %d MiB held for a cached file", gets, ahead/mib)
+	}
+	files := must[[]string](t)(filepath.Glob(filepath.Join(dir, "seg-*.dat")))
+	for _, name := range files {
+		f := must[*os.File](t)(os.OpenFile(name, os.O_RDWR, 0))
+		st := must[os.FileInfo](t)(f.Stat())
+		for at := st.Size() / 4; at < st.Size()*3/4; at += 7 * mib {
+			_, err := f.WriteAt([]byte("damage"), at)
+			check(t, err)
+		}
+		check(t, f.Close())
+	}
+	if gets, _ := round("damaged"); gets == 0 || gets > 20 {
+		t.Errorf("%d GETs for a few damaged chunks in %d files", gets, len(files))
+	}
 }
