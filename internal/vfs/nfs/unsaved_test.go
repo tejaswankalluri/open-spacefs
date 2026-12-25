@@ -650,3 +650,13 @@ func TestCutOffBytesAreGone(t *testing.T) {
 		wantStored(t, st, "a", want)
 	}
 }
+
+// Both ways to ask for the size of a file with changes give the same answer.
+func TestSizeInFolder(t *testing.T) {
+	fx, _ := seedFaulty(t, map[string][]byte{"a": []byte("four")})
+	write(t, fx, "/a", "longer")
+	infos, err := fx.b.ReadDir("/")
+	if err != nil || len(infos) != 1 || infos[0].Size() != 6 {
+		t.Errorf("%v, %v", infos, err)
+	}
+}

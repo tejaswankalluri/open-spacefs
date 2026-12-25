@@ -227,6 +227,10 @@ func (b *backend) Stat(p string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, fs.ErrNotExist
 	}
+	return b.info(node), nil
+}
+
+func (b *backend) info(node *fscore.Node) os.FileInfo {
 	info := newNodeInfo(node)
 	// Overlay-aware size/mtime for paths with a live write session: ls and
 	// WCC post-attrs reflect staged progress without waiting for a commit.
@@ -235,7 +239,7 @@ func (b *backend) Stat(p string) (os.FileInfo, error) {
 			info.overrideSize(ent.Size())
 		}
 	}
-	return info, nil
+	return info
 }
 
 func (b *backend) Lstat(p string) (os.FileInfo, error) { return b.Stat(p) }
@@ -255,7 +259,7 @@ func (b *backend) ReadDir(p string) ([]os.FileInfo, error) {
 	sort.Slice(kids, func(i, j int) bool { return kids[i].Name < kids[j].Name })
 	out := make([]os.FileInfo, 0, len(kids))
 	for _, k := range kids {
-		out = append(out, newNodeInfo(k))
+		out = append(out, b.info(k)) // the client believes these sizes, too
 	}
 	return out, nil
 }
