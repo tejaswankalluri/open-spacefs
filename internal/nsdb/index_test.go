@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -101,7 +102,7 @@ func TestIndexMeta(t *testing.T) {
 	d, m := newMadeDB(t, t.TempDir())
 	meta, data := pack.NewID(), pack.NewID()
 	page, chunk := testRef(meta, "page", 0), testRef(data, "chunk", 0)
-	long := metalog.NewPagedContent([]metalog.Chunk{metalog.PackedChunk(chunk)}, []pack.Ref{page})
+	long := metalog.NewPagedContent([]metalog.Chunk{metalog.PackedChunk(chunk)}, []metalog.Page{{Ref: page, Len: chunk.Len}})
 	check(t, d.Apply(ctx, m.segment([][]metalog.Record{{
 		addPack(meta, pack.KindMeta), addPack(data, pack.KindData),
 		&metalog.CreateRecord{Inode: metalog.Inode{Ino: 2, Parent: 1, Name: "long", Type: metalog.TypeFile, Ver: 1, Content: long}},
@@ -156,8 +157,115 @@ func TestIndexTampered(t *testing.T) {
 	}
 }
 
+// TestIndexNotValid stores rows that are intact and still no places to read from.
+func TestIndexNotValid(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	p, q := pack.NewID(), pack.NewID()
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{{addPack(p, pack.KindData), addPack(q, pack.KindData)}})))
+	good := testRef(p, "a", 0)
+	noLen, outside := good, good
+	noLen.StoredLen, noLen.Len = 0, 9
+	outside.Off = 1 << 20
+	for name, row := range map[string]func(n, other uint64) []byte{
+		"good":            func(n, _ uint64) []byte { return encodeChunk(n, good) },
+		"no length":       func(n, _ uint64) []byte { return encodeChunk(n, noLen) },
+		"outside":         func(n, _ uint64) []byte { return encodeChunk(n, outside) },
+		"number of other": func(_, other uint64) []byte { return encodeChunk(other, good) },
+	} {
+		err := d.read(ctx, func(v *view) error {
+			a, b := must[*packRow](t)(v.packRow(p)), must[*packRow](t)(v.packRow(q))
+			c := must[*chunkRow](t)(decodeChunk(chunkKey(good.Hash), row(a.n, b.n)))
+			ref, err := liveRef(c, must[*packRow](t)(v.packByN(c.n)))
+			if err == nil && *ref != good {
+				t.Errorf("%s: %+v", name, ref)
+			}
+			if (err == nil) != (name == "good") {
+				t.Errorf("%s: %v", name, err)
+			}
+			return nil
+		})
+		check(t, err)
+	}
+	outside.Off, outside.StoredLen = 1<<20-9, 10
+	for _, ref := range []pack.Ref{outside, testRef(p, "b", 1<<21)} {
+		if err := d.AddChunks(ctx, []pack.Ref{good, ref}); err == nil {
+			t.Errorf("%+v was accepted", ref)
+		}
+		wantRef(t, d, ref.Hash, nil)
+	}
+	// In a segment it is not up to this package.
+	check(t, d.Apply(ctx, m.segment([][]metalog.Record{{mkfile(2, 1, "f", metalog.PackedChunk(outside))}})))
+	wantRef(t, d, outside.Hash, nil)
+}
+
+// TestMoveContent gives files new places under the same version.
+func TestMoveContent(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	p, q := pack.NewID(), pack.NewID()
+	apply := func(recs ...metalog.Record) { t.Helper(); check(t, d.Apply(ctx, m.segment([][]metalog.Record{recs}))) }
+	list := func(p pack.ID, from, n int) (out []metalog.Chunk) {
+		for i := range n {
+			out = append(out, metalog.PackedChunk(testRef(p, fmt.Sprint(from+i), int64(10*(from+i)))))
+		}
+		return out
+	}
+	apply(addPack(p, pack.KindData), addPack(q, pack.KindData), mkfile(2, 1, "short", list(p, 0, 1)...), mkfile(3, 1, "long", list(p, 1, 100)...),
+		mkfile(4, 1, "inline", metalog.InlineChunk([]byte("abcdefghij"))))
+	long := append(list(q, 1, 50), list(p, 51, 50)...) // only the first half
+	abc := testRef(q, "abc", 5000)
+	abc.Hash = pack.Sum([]byte("abcdefghij"))
+	apply(
+		&metalog.RelocateRecord{Ino: 2, Ver: 1, Content: metalog.NewContent(list(q, 0, 1)...)},
+		&metalog.RelocateRecord{Ino: 3, Ver: 1, Content: metalog.NewContent(long...)},
+		&metalog.RelocateRecord{Ino: 4, Ver: 1, Content: metalog.NewContent(metalog.PackedChunk(abc))})
+	for ino, want := range map[uint64][]metalog.Chunk{2: list(q, 0, 1), 3: long, 4: {metalog.PackedChunk(abc)}} {
+		n := must[*metalog.Inode](t)(d.Inode(ctx, ino))
+		if !reflect.DeepEqual(n.Content.Chunks, want) || n.Ver != 1 {
+			t.Errorf("inode %d has %+v", ino, n)
+		}
+	}
+	apply(setState(p, metalog.PackRetiring))
+	for i := range 51 { // the index has the new places
+		want := testRef(q, fmt.Sprint(i), int64(10*i))
+		wantRef(t, d, want.Hash, &want)
+	}
+	wantRef(t, d, abc.Hash, &abc)
+	check(t, d.Check(ctx))
+	// The change is one of the folder.
+	check(t, d.read(ctx, func(v *view) error {
+		if _, changed, err := v.dir(1); changed != 2 || err != nil {
+			t.Errorf("changed %d, %v", changed, err)
+		}
+		return nil
+	}))
+}
+
+// TestReindexRemaps: a file may name a pack whose chunks were moved.
+func TestReindexRemaps(t *testing.T) {
+	d, m := newMadeDB(t, t.TempDir())
+	p, q, r := pack.NewID(), pack.NewID(), pack.NewID()
+	apply := func(recs ...metalog.Record) { t.Helper(); check(t, d.Apply(ctx, m.segment([][]metalog.Record{recs}))) }
+	a := testRef(p, "a", 0)
+	b, c := a, a
+	b.Pack, b.Off = q, 100
+	c.Pack, c.Off = r, 200
+	apply(addPack(p, pack.KindData), addPack(q, pack.KindData), addPack(r, pack.KindData), mkfile(2, 1, "f", metalog.PackedChunk(a)))
+	apply(setState(p, metalog.PackRetiring), &metalog.RemapRecord{From: p, To: b}, setState(p, metalog.PackDeleted))
+	apply(setState(q, metalog.PackRetiring), &metalog.RemapRecord{From: q, To: c})
+	raw(t, d, `DELETE FROM chunks`)
+	check(t, d.Reindex(ctx))
+	wantRef(t, d, a.Hash, &c)
+	// Without the first pack, the way is lost.
+	apply(&metalog.ForgetPackRecord{Pack: p})
+	if n := rowsIn(t, d, "remaps"); n != 1 {
+		t.Errorf("%d remaps", n)
+	}
+	check(t, d.Check(ctx))
+}
+
 // TestReindexResumes interrupts a Reindex at every step and loses entries first.
 func TestReindexResumes(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	d, m := newMadeDB(t, dir)
 	for range 5 {
@@ -222,6 +330,7 @@ func (c countdown) Err() error {
 // TestIndexConcurrent asks for chunks while their packs retire, move and die,
 // and while the index is rebuilt.
 func TestIndexConcurrent(t *testing.T) {
+	t.Parallel()
 	d, m := newMadeDB(t, t.TempDir())
 	packs, per := size(60, 16), 20
 	var dead sync.Map // of packs whose retirement was applied

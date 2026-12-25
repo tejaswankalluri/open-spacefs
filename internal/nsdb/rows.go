@@ -32,6 +32,7 @@ const (
 	tagStream
 	tagTxn
 	tagChunk
+	tagPatch
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -136,12 +137,18 @@ func (r *reader) uvarint() uint64 {
 }
 
 // row is an entry as it is stored. Either data or ext says what its content is.
+// If Type is 0, only the name is known: the inode moved here, or was changed here,
+// and is not loaded. patches has what happened to it.
 type row struct {
 	Entry
 	origin uint64
 	ext    bool   // the content is in contents
 	data   []byte // encoded content of a file, or target of a symlink
 }
+
+func (r *row) known() bool { return r.Type != 0 }
+
+func (r *row) place() metalog.Place { return metalog.Place{Parent: r.Parent, Name: r.Name} }
 
 const (
 	flagExt    = 1 << 7

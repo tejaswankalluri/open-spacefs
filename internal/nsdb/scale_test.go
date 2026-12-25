@@ -20,7 +20,7 @@ import (
 
 var (
 	scaleFiles = flag.Int("scale", 0, "files for TestScale, such as 1000000")
-	scaleOnly  = flag.String("scaleonly", "", "after filling the database: reads, writes, jobs or nothing; empty for all")
+	scaleOnly  = flag.String("scaleonly", "", "after filling the database: reads, writes, reindex, check or nothing; empty for all")
 	scaleDir   = flag.String("scaledir", "", "where TestScale puts its database")
 )
 
@@ -40,12 +40,13 @@ type maker struct {
 	inos    []uint64
 	parents []uint64
 	hashes  []pack.Hash
+	places  map[uint64]metalog.Place // of inodes in segments made with segment
 }
 
 func fileName(i int) string { return fmt.Sprintf("IMG_20261225_%07d.jpg", i) }
 
 func newMaker(pos metalog.Position) *maker {
-	return &maker{r: rand.New(rand.NewPCG(1, 2)), pos: pos, stream: metalog.NewID(), dirs: []uint64{metalog.RootIno}}
+	return &maker{r: rand.New(rand.NewPCG(1, 2)), pos: pos, stream: metalog.NewID(), dirs: []uint64{metalog.RootIno}, places: map[uint64]metalog.Place{}}
 }
 
 func (m *maker) mkdir(parent uint64, name string) (uint64, metalog.Record) {
@@ -92,8 +93,32 @@ func (m *maker) file(flatMax int) []metalog.Record {
 	return append(recs, &metalog.CreateRecord{Inode: n})
 }
 
-// segment wraps transactions; the floor forgets those of earlier segments.
+// segment is wrap, but first adds to the records where their inode is.
 func (m *maker) segment(txns [][]metalog.Record) *metalog.Segment {
+	for _, recs := range txns {
+		for _, r := range recs {
+			switch r := r.(type) {
+			case *metalog.CreateRecord:
+				m.places[r.Inode.Ino] = metalog.Place{Parent: r.Inode.Parent, Name: r.Inode.Name}
+			case *metalog.WriteRecord:
+				r.At = m.places[r.Ino]
+			case *metalog.AttrRecord:
+				r.At = m.places[r.Ino]
+			case *metalog.RelocateRecord:
+				r.At = m.places[r.Ino]
+			case *metalog.RemoveRecord:
+				r.At = m.places[r.Ino]
+			case *metalog.RenameRecord:
+				r.At = m.places[r.Ino]
+				m.places[r.Ino] = metalog.Place{Parent: r.Parent, Name: r.Name}
+			}
+		}
+	}
+	return m.wrap(txns)
+}
+
+// wrap makes a segment. The floor forgets the transactions of earlier ones.
+func (m *maker) wrap(txns [][]metalog.Record) *metalog.Segment {
 	s := &metalog.Segment{Header: metalog.Header{Seq: m.pos.Seq + 1, Nonce: metalog.NewID(), Prev: m.pos.Nonce}}
 	if m.n > 0 {
 		s.Floors = []metalog.Floor{{Stream: m.stream, N: m.n + 1}}
@@ -111,7 +136,7 @@ func (m *maker) segmentOf(files, flatMax int) *metalog.Segment {
 	for range files {
 		txns = append(txns, m.file(flatMax))
 	}
-	return m.segment(txns)
+	return m.wrap(txns)
 }
 
 func newMadeDB(t testing.TB, dir string) (*DB, *maker) {
@@ -201,6 +226,7 @@ func TestScale(t *testing.T) {
 		}
 		if want("reads") {
 			scaleReads(t, d, m, cold)
+			scaleMisses(t, d, m, cold)
 		}
 		t.Logf("RSS %s", rss())
 	}
@@ -209,24 +235,69 @@ func TestScale(t *testing.T) {
 		measure(t, "apply, segments of 10 files", 500, func(int) { check(t, d.Apply(ctx, m.segmentOf(10, flatMax))) })
 		measure(t, "apply, one attribute change", 500, func(int) {
 			mode := uint32(m.r.IntN(0o777))
-			check(t, d.Apply(ctx, m.segment([][]metalog.Record{{&metalog.AttrRecord{Ino: m.inos[m.r.IntN(len(m.inos))], Mode: &mode}}})))
+			i := m.r.IntN(len(m.inos))
+			at := metalog.Place{Parent: m.parents[i], Name: fileName(i)}
+			check(t, d.Apply(ctx, m.wrap([][]metalog.Record{{&metalog.AttrRecord{Ino: m.inos[i], At: at, Mode: &mode}}})))
 		})
 		during(t, d, m, flatMax, 0)
 		during(t, d, m, flatMax, time.Millisecond)
-
+		killed(t, d, m, flatMax)
 	}
-	if !want("jobs") {
-		return
+	if want("reindex") {
+		start = time.Now()
+		check(t, d.Reindex(ctx))
+		t.Logf("reindex %v", time.Since(start))
 	}
-	start = time.Now()
-	check(t, d.Reindex(ctx))
-	t.Logf("reindex %v", time.Since(start))
-	start = time.Now()
-	check(t, d.Check(ctx))
-	t.Logf("check %v, RSS %s", time.Since(start), rss())
+	if want("check") {
+		start, before := time.Now(), cpuTime()
+		check(t, d.Check(ctx))
+		t.Logf("check %v, CPU %v, RSS %s", time.Since(start), cpuTime()-before, rss())
+	}
 	for _, table := range query(t, must[*conn](t)(d.reader(ctx)), `SELECT name, sum(pgsize), sum(unused) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 6`) {
 		t.Logf("table %-20s %5d MiB, %d MiB unused", table[0], table[1].(int64)>>20, table[2].(int64)>>20)
 	}
+}
+
+// killed measures Open after a kill at the worst moment, with nearly all of the
+// WAL copied but the WAL not started anew.
+func killed(t *testing.T, d *DB, m *maker, flatMax int) {
+	setWAL(d, 1<<40, 1<<40)
+	for d.Stats().WALBytes < 60<<20 {
+		check(t, d.Apply(ctx, m.segmentOf(1000, flatMax)))
+	}
+	setWAL(d, 1, 1<<40)
+	check(t, d.Apply(ctx, m.segmentOf(1, flatMax)))
+	defer setWAL(d, checkpointEvery, maxFrames)
+	dir := t.TempDir()
+	check(t, os.CopyFS(filepath.Join(dir, "live"), os.DirFS(d.live())))
+	mark := must[walMark](t)(readMark(d.live()))
+	start := time.Now()
+	must[bool](t)(checkWAL(filepath.Join(dir, "live")))
+	own := time.Since(start)
+	start = time.Now()
+	x := openDB(t, dir)
+	t.Logf("open after a kill, WAL %d MiB, %d of them marked: %v, and %v of that for the mark", d.Stats().WALBytes>>20, mark.frames*walFrameSize>>20, time.Since(start), own)
+	if x.MovedAside() != nil {
+		t.Error(x.MovedAside().Reason)
+	}
+	check(t, x.Close())
+}
+
+// scaleMisses measures what a create asks before it is published, with and
+// without the look at the neighbours.
+func scaleMisses(t *testing.T, d *DB, m *maker, state string) {
+	check(t, d.read(ctx, func(v *view) error {
+		for _, v.confirm = range []bool{false, true, false, true} {
+			measure(t, fmt.Sprintf("%s, name and inode are free, confirm %v", state, v.confirm), 20_000, func(int) {
+				name, err := v.Child(m.dirs[m.r.IntN(len(m.dirs))], fmt.Sprint(m.r.Uint64()))
+				n, ierr := v.Inode(m.r.Uint64() >> 1)
+				if name != 0 || n != nil || err != nil || ierr != nil {
+					t.Fatal(name, n, err, ierr)
+				}
+			})
+		}
+		return nil
+	}))
 }
 
 func scaleReads(t *testing.T, d *DB, m *maker, state string) {

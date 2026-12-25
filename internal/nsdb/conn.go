@@ -23,7 +23,7 @@ type conn struct {
 	stmts [numStmts]driver.Stmt
 	ctx   context.Context // of the current call
 	args  [6]driver.NamedValue
-	vals  [4]driver.Value
+	vals  [5]driver.Value
 }
 
 // openConn opens the database file, which must exist.
@@ -155,7 +155,8 @@ func (c *conn) row(id stmtID, cols int, args ...driver.Value) ([]driver.Value, e
 
 // wrap marks the errors that mean damage. A violated constraint is one, too: all
 // writes were checked against the tables before, so a table and its index
-// contradict each other.
+// contradict each other. Should a segment ever get past those checks, see
+// DB.Apply.
 func wrap(err error) error {
 	var e *sqlite.Error
 	if err == nil || !errors.As(err, &e) {
@@ -166,6 +167,11 @@ func wrap(err error) error {
 		return fmt.Errorf("%w: %w", ErrDamaged, err)
 	}
 	return fmt.Errorf("nsdb: %w", err)
+}
+
+func isConstraint(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_CONSTRAINT
 }
 
 // maxPoint is how many single reads run at once. More would only add

@@ -1,15 +1,12 @@
 package nsdb
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql/driver"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -63,110 +60,113 @@ func openDB(t testing.TB, dir string) *DB {
 	return d
 }
 
-// digest computes what metalog.MemState.Digest returns for the same state. That
-// one prints its private maps, so the types here have the same shape.
-func digest(t testing.TB, d *DB) [sha256.Size]byte {
+// contents is all that a full state holds.
+type contents struct {
+	pos     metalog.Position
+	inodes  map[uint64]*metalog.Inode // with their content
+	copies  map[[2]uint64]uint64      // by origin and version
+	aliases map[uint64]uint64
+	packs   []*metalog.PackInfo
+	remaps  []remapped
+	floors  map[metalog.ID]uint64
+	txns    map[metalog.TxnID]uint64
+}
+
+type remapped struct {
+	from pack.ID
+	to   pack.Ref
+}
+
+// dump reads everything. The keys come straight from the tables, so it also has
+// what should not be there any more.
+func dump(t testing.TB, d *DB) *contents {
 	t.Helper()
-	type childKey struct {
-		parent uint64
-		name   string
+	x := &contents{
+		inodes: map[uint64]*metalog.Inode{}, copies: map[[2]uint64]uint64{}, aliases: map[uint64]uint64{},
+		floors: map[metalog.ID]uint64{}, txns: map[metalog.TxnID]uint64{},
 	}
-	type copyKey struct{ origin, ver uint64 }
-	type remapKey struct {
-		from pack.ID
-		hash pack.Hash
-	}
-	h := sha256.New()
 	check(t, d.read(ctx, func(v *view) error {
-		pos, err := v.Position()
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(h, "%+v\n", pos)
-		names, counts := map[childKey]uint64{}, map[uint64]int64{}
-		inos := map[uint64]*row{}
-		if err := v.each(sWalk, 4, func(c []driver.Value) error {
-			r, err := scanRow(c)
-			inos[r.Ino] = r
-			return err
-		}, int64(-1), []byte{0}); err != nil {
-			return err
-		}
-		for _, ino := range slices.Sorted(maps.Keys(inos)) {
-			p, err := v.inode(inos[ino])
-			if err != nil {
-				return err
-			}
-			n := *p
-			content, err := metalog.AppendContent(nil, &n.Content)
-			if err != nil {
-				return err
-			}
-			n.Content = metalog.Content{}
-			fmt.Fprintf(h, "%+v %x\n", n, content)
-			if n.Ino != metalog.RootIno {
-				names[childKey{n.Parent, n.Name}] = n.Ino
-				counts[n.Parent]++
-			}
-		}
-		copies, alias := map[copyKey]uint64{}, map[uint64]uint64{}
-		packs, remaps := map[pack.ID]metalog.PackInfo{}, map[remapKey]pack.Ref{}
-		floors, txns := map[metalog.ID]uint64{}, map[metalog.ID]map[uint64]uint64{}
-		for sql, fn := range map[string]func(c []driver.Value) error{
-			`SELECT origin, ver FROM copies`: func(c []driver.Value) error {
-				k := copyKey{uint64(c[0].(int64)), uint64(c[1].(int64))}
-				copies[k], err = v.CopyOf(k.origin, k.ver)
-				return err
-			},
-			`SELECT ino FROM aliases`: func(c []driver.Value) error {
-				ino := uint64(c[0].(int64))
-				alias[ino], err = v.Alias(ino)
-				return err
-			},
-			`SELECT id FROM packs`: func(c []driver.Value) error {
-				p, err := v.Pack(pack.ID(c[0].([]byte)))
-				packs[p.ID] = *p
-				return err
-			},
-			`SELECT pack, hash FROM remaps`: func(c []driver.Value) error {
-				k := remapKey{pack.ID(c[0].([]byte)), pack.Hash(c[1].([]byte))}
-				ref, err := v.Remap(k.from, k.hash)
-				remaps[k] = *ref
-				return err
-			},
-			`SELECT id FROM streams`: func(c []driver.Value) error {
-				id := metalog.ID(c[0].([]byte))
-				if f, err := v.Floor(id); err != nil || f == 0 {
-					return err
-				} else {
-					floors[id] = f
-				}
-				return nil
-			},
-			// Straight from the table, to see what the floor should have removed.
-			`SELECT id, t.n, seq FROM txns t JOIN streams s ON s.n = t.stream`: func(c []driver.Value) error {
-				id := metalog.ID(c[0].([]byte))
-				if txns[id] == nil {
-					txns[id] = map[uint64]uint64{}
-				}
-				txns[id][uint64(c[1].(int64))] = uint64(c[2].(int64))
-				return nil
-			},
-		} {
-			for _, r := range query(t, v.conn, sql) {
-				if err := fn(r); err != nil {
-					return err
+		x.pos = must[metalog.Position](t)(v.Position())
+		num := func(c driver.Value) uint64 { return uint64(c.(int64)) }
+		for _, r := range query(t, v.conn, `SELECT ino FROM entries`) {
+			n := *must[*metalog.Inode](t)(v.Inode(num(r[0])))
+			if n.Type == metalog.TypeFile {
+				size := n.Content.Size
+				if n.Content = *must[*metalog.Content](t)(v.Content(n.Ino)); n.Content.Size != size {
+					t.Fatalf("inode %d has size %d, its content %d", n.Ino, size, n.Content.Size)
 				}
 			}
+			x.inodes[n.Ino] = &n
 		}
-		fmt.Fprintln(h, names, counts, copies, alias, packs, remaps, floors)
-		for _, id := range slices.SortedFunc(maps.Keys(txns), func(a, b metalog.ID) int { return bytes.Compare(a[:], b[:]) }) {
-			_ = binary.Write(h, binary.LittleEndian, id)
-			fmt.Fprintln(h, txns[id])
+		for _, r := range query(t, v.conn, `SELECT origin, ver FROM copies`) {
+			k := [2]uint64{num(r[0]), num(r[1])}
+			x.copies[k] = must[uint64](t)(v.CopyOf(k[0], k[1]))
+		}
+		for _, r := range query(t, v.conn, `SELECT ino FROM aliases`) {
+			x.aliases[num(r[0])] = must[uint64](t)(v.Alias(num(r[0])))
+		}
+		for _, r := range query(t, v.conn, `SELECT id FROM packs`) {
+			x.packs = append(x.packs, must[*metalog.PackInfo](t)(v.Pack(pack.ID(r[0].([]byte)))))
+		}
+		for _, r := range query(t, v.conn, `SELECT pack, hash FROM remaps`) {
+			from := pack.ID(r[0].([]byte))
+			x.remaps = append(x.remaps, remapped{from, *must[*pack.Ref](t)(v.Remap(from, pack.Hash(r[1].([]byte))))})
+		}
+		for _, r := range query(t, v.conn, `SELECT id FROM streams`) {
+			id := metalog.ID(r[0].([]byte))
+			x.floors[id] = must[uint64](t)(v.Floor(id))
+		}
+		for _, r := range query(t, v.conn, `SELECT s.id, t.last, t.first, t.seq, t.sum FROM txns t JOIN streams s ON s.n = t.stream`) {
+			id := metalog.ID(r[0].([]byte))
+			run := must[*run](t)(decodeRun(id, r[1:]))
+			if run.last < x.floors[id] {
+				t.Fatalf("transactions up to %d are still there below %d", run.last, x.floors[id])
+			}
+			for n := max(run.first, x.floors[id]); ; n++ {
+				x.txns[metalog.TxnID{Stream: id, N: n}] = run.seq
+				if n == run.last {
+					break
+				}
+			}
 		}
 		return nil
 	}))
-	return [sha256.Size]byte(h.Sum(nil))
+	return x
+}
+
+func (x *contents) digest(t testing.TB) [sha256.Size]byte {
+	t.Helper()
+	var s metalog.Digest
+	s.Position(x.pos)
+	for _, n := range x.inodes {
+		var c *metalog.Content
+		if n.Type == metalog.TypeFile {
+			c = &n.Content
+		}
+		check(t, s.Inode(n, c))
+	}
+	for ino, to := range x.aliases {
+		s.Alias(ino, to)
+	}
+	for _, p := range x.packs {
+		s.Pack(p)
+	}
+	for _, r := range x.remaps {
+		s.Remap(r.from, r.to)
+	}
+	for id, n := range x.floors {
+		s.Floor(id, n)
+	}
+	for id, seq := range x.txns {
+		s.Txn(id, seq)
+	}
+	return s.Sum()
+}
+
+// digest is what metalog.MemState.Digest returns for the same state.
+func digest(t testing.TB, d *DB) [sha256.Size]byte {
+	t.Helper()
+	return dump(t, d).digest(t)
 }
 
 // query returns all rows of any SQL.
@@ -182,6 +182,11 @@ func query(t testing.TB, c *conn, sql string) [][]driver.Value {
 		}
 		out = append(out, r)
 	}
+}
+
+// try is Apply without its consequences: the error is that of metalog.
+func try(d *DB, s *metalog.Segment) error {
+	return d.update(ctx, func(t *tx) error { return t.apply(s) })
 }
 
 // raw runs SQL on the database, behind the back of the package.
@@ -212,42 +217,76 @@ type world struct {
 	packs  []*worldPack
 	refs   []pack.Ref // all chunks ever stored in data packs
 
-	rejected, diverted, duplicates int
+	old []metalog.ID // streams that ended
+
+	rejected, diverted, duplicates, relocated int
 }
 
 type worldPack struct {
 	id    pack.ID
 	refs  []pack.Ref
 	state metalog.PackState
+
+	forgotten bool
 }
 
 func newWorld(t testing.TB, seed uint64, states ...metalog.State) *world {
 	t.Helper()
 	w := &world{t: t, r: rand.New(rand.NewPCG(seed, 8)), b: store.NewMemory(), inos: []uint64{metalog.RootIno}}
 	must[*metalog.StoredRoot](t)(metalog.CreateRoot(ctx, w.b, testSpace))
-	for i, st := range states {
-		a := &actor{w: w, name: fmt.Sprintf("m%d", i), st: st, stream: metalog.NewID()}
-		if i%2 == 1 { // numbers may use all 64 bits
-			a.n = 1<<63 - 20
-		}
-		a.l = must[*metalog.Log](t)(metalog.Open(ctx, metalog.Config{Backend: w.b, Space: testSpace, Host: a.name, State: st}))
-		t.Cleanup(func() {
-			done, cancel := context.WithCancel(ctx)
-			cancel()
-			_ = a.l.Close(done)
-		})
-		w.actors = append(w.actors, a)
+	for _, st := range states {
+		w.join(st)
 	}
 	return w
 }
 
-func (a *actor) inode(ino uint64) *metalog.Inode {
-	var n *metalog.Inode
-	check(a.w.t, a.st.View(ctx, func(v metalog.View) (err error) {
+func (w *world) join(st metalog.State) {
+	w.t.Helper()
+	i := len(w.actors)
+	a := &actor{w: w, name: fmt.Sprintf("m%d", i), st: st, stream: metalog.NewID()}
+	if i%2 == 1 { // numbers may use all 64 bits
+		a.n = 1<<63 - 20
+	}
+	a.l = must[*metalog.Log](w.t)(metalog.Open(ctx, metalog.Config{Backend: w.b, Space: testSpace, Host: a.name, State: st}))
+	w.t.Cleanup(func() {
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+		_ = a.l.Close(done)
+	})
+	w.actors = append(w.actors, a)
+}
+
+// view is a View that loads what is missing.
+func (a *actor) view(fn func(v metalog.View) error) {
+	a.w.t.Helper()
+	for {
+		err := a.st.View(ctx, fn)
+		var need *metalog.NotLoadedError
+		if !errors.As(err, &need) {
+			check(a.w.t, err)
+			return
+		}
+		check(a.w.t, a.st.(metalog.Loader).Load(ctx, []*metalog.NotLoadedError{need}))
+	}
+}
+
+func (a *actor) inode(ino uint64) (n *metalog.Inode) {
+	a.view(func(v metalog.View) (err error) {
 		n, err = v.Inode(ino)
 		return err
-	}))
+	})
 	return n
+}
+
+func (a *actor) contentOf(ino uint64) (c metalog.Content) {
+	a.view(func(v metalog.View) error {
+		p, err := v.Content(ino)
+		if p != nil { // it may be gone by now
+			c = *p
+		}
+		return err
+	})
+	return c
 }
 
 // pick returns an inode this actor sees, or nil.
@@ -266,7 +305,7 @@ func (a *actor) commit(ops ...metalog.Op) (metalog.Result, error) {
 	a.sent = append(a.sent, req)
 	res, err := a.l.Commit(ctx, req)
 	var rej *metalog.RejectError
-	if err != nil && !errors.As(err, &rej) || errors.Is(err, metalog.ErrDiverged) && !errors.Is(err, metalog.ErrPackNotLive) || errors.Is(err, metalog.ErrInvalid) {
+	if err != nil && !errors.As(err, &rej) || errors.Is(err, metalog.ErrDiverged) && !errors.Is(err, metalog.ErrPackNotLive) && !errors.Is(err, metalog.ErrStreamInUse) || errors.Is(err, metalog.ErrInvalid) {
 		a.w.t.Fatalf("%s: %v", a.name, err)
 	}
 	if err != nil {
@@ -348,7 +387,7 @@ func (a *actor) step() {
 	file, any := a.pick(metalog.TypeFile), a.pick(metalog.TypeFile, metalog.TypeDir, metalog.TypeSymlink)
 	name := testNames[r.IntN(len(testNames))]
 	n := metalog.Inode{Ino: metalog.NewIno(), Parent: dir.Ino, Name: name, Mode: uint32(r.IntN(metalog.MaxMode)), Mtime: int64(r.Uint64())}
-	switch k := r.IntN(24); {
+	switch k := r.IntN(26); {
 	case k < 4 || file == nil || any == nil:
 		n.Type, n.Ver, n.Content = metalog.TypeFile, metalog.NewVersion(), a.content()
 		_, _ = a.commit(&metalog.Create{Inode: n, ParentName: "p"})
@@ -361,7 +400,7 @@ func (a *actor) step() {
 	case k < 12:
 		c := a.content()
 		if r.IntN(3) == 0 { // a change in the middle of what is there
-			c = metalog.NewContent(append(slices.Clone(file.Content.Chunks), c.Chunks...)...)
+			c = metalog.NewContent(append(slices.Clone(a.contentOf(file.Ino).Chunks), c.Chunks...)...)
 		}
 		w := &metalog.Write{
 			Ino: file.Ino, Base: file.Ver, Ver: metalog.NewVersion(), Mtime: n.Mtime, Content: c,
@@ -376,10 +415,10 @@ func (a *actor) step() {
 		}
 	case k < 14:
 		mode, mtime := n.Mode, n.Mtime
-		_, _ = a.commit(&metalog.SetAttr{Ino: any.Ino, Seen: any.Ver, Mode: &mode, Mtime: &mtime})
+		_, _ = a.commit(&metalog.SetAttr{Ino: any.Ino, Seen: any.Ver, SeenInLog: r.IntN(4) > 0, Mode: &mode, Mtime: &mtime})
 	case k < 17 && any.Ino != metalog.RootIno:
-		op := &metalog.Rename{Ino: any.Ino, Seen: any.Ver, Parent: dir.Ino, Name: name, ParentName: "p"}
-		check(a.w.t, a.st.View(ctx, func(v metalog.View) error {
+		op := &metalog.Rename{Ino: any.Ino, Seen: any.Ver, SeenInLog: r.IntN(4) > 0, Parent: dir.Ino, Name: name, ParentName: "p"}
+		a.view(func(v metalog.View) error {
 			old, err := v.Child(dir.Ino, name)
 			if err != nil || old == 0 || old == any.Ino {
 				return err
@@ -389,7 +428,7 @@ func (a *actor) step() {
 				op.Replace, op.ReplaceSeen = old, o.Ver
 			}
 			return err
-		}))
+		})
 		_, _ = a.commit(op)
 	case k < 19 && any.Ino != metalog.RootIno:
 		_, _ = a.commit(&metalog.Remove{Ino: any.Ino, Seen: any.Ver})
@@ -401,8 +440,44 @@ func (a *actor) step() {
 		}
 	case k < 21:
 		a.l.Settled(a.stream, a.n-min(a.n, uint64(r.IntN(3))))
+	case k < 22:
+		a.forget()
 	default:
 		a.w.collect(a)
+	}
+}
+
+// forget removes something that only serves the past.
+func (a *actor) forget() {
+	w := a.w
+	var ops []metalog.Op
+	for _, ino := range w.inos {
+		var to uint64
+		a.view(func(v metalog.View) (err error) { to, err = v.Alias(ino); return err })
+		if to != 0 && w.r.IntN(3) == 0 {
+			ops = append(ops, &metalog.DropAlias{Ino: ino})
+			break
+		}
+	}
+	if len(w.old) > 0 && w.r.IntN(2) == 0 {
+		// It has to be settled by the one who used it, and may be gone already.
+		ops = append(ops, &metalog.DropStream{Stream: w.old[w.r.IntN(len(w.old))]})
+	}
+	if a.n > 0 && w.r.IntN(4) == 0 { // as after a restart
+		a.l.Settled(a.stream, a.n)
+		w.old = append(w.old, a.stream)
+		a.stream, a.n = metalog.NewID(), 0
+	}
+	for _, op := range ops {
+		_, _ = a.commit(op)
+	}
+	if w.r.IntN(3) == 0 { // a pack that nobody announced
+		id := pack.NewID()
+		ops := []metalog.Op{&metalog.AddPack{Pack: id, Size: 99, Kind: pack.KindMeta}}
+		for s := metalog.PackRetiring; s <= metalog.PackBarred; s++ {
+			ops = append(ops, &metalog.SetPackState{Pack: id, State: s})
+		}
+		must[metalog.Result](w.t)(a.commit(ops...))
 	}
 }
 
@@ -410,7 +485,7 @@ func (a *actor) step() {
 func (w *world) collect(a *actor) {
 	var p *worldPack
 	for _, x := range w.packs {
-		if x.state != metalog.PackDeleted && w.r.IntN(3) == 0 {
+		if !x.forgotten && w.r.IntN(3) == 0 {
 			p = x
 			break
 		}
@@ -418,36 +493,59 @@ func (w *world) collect(a *actor) {
 	if p == nil {
 		return
 	}
-	if p.state == metalog.PackLive {
-		if _, err := a.commit(&metalog.SetPackState{Pack: p.id, State: metalog.PackRetiring}); err != nil {
-			w.t.Fatal(err)
-		}
+	switch p.state {
+	case metalog.PackLive:
+		must[metalog.Result](w.t)(a.commit(&metalog.SetPackState{Pack: p.id, State: metalog.PackRetiring}))
 		p.state = metalog.PackRetiring
+		return
+	case metalog.PackDeleted: // some files still name it, which a collector would prevent
+		must[metalog.Result](w.t)(a.commit(&metalog.ForgetPack{Pack: p.id}))
+		p.forgotten = true
 		return
 	}
 	// Move some of its chunks, then delete it.
 	to := &worldPack{id: pack.NewID(), state: metalog.PackLive}
 	ops := []metalog.Op{&metalog.AddPack{Pack: to.id, Size: 1 << 20, Kind: pack.KindData}}
-	seen := map[pack.Hash]bool{}
+	moved := map[pack.Hash]pack.Ref{}
 	for _, ref := range p.refs {
-		if w.r.IntN(3) > 0 && !seen[ref.Hash] {
-			seen[ref.Hash] = true
+		if _, ok := moved[ref.Hash]; !ok && w.r.IntN(3) > 0 {
 			ref.Pack, ref.Off = to.id, ref.Off+7
+			moved[ref.Hash] = ref
 			to.refs = append(to.refs, ref)
 			ops = append(ops, &metalog.RemapChunk{From: p.id, To: ref})
 		}
 	}
 	if len(to.refs) > 0 {
-		if _, err := a.commit(ops...); err != nil {
-			w.t.Fatal(err)
-		}
+		must[metalog.Result](w.t)(a.commit(ops...))
 		w.packs, w.refs = append(w.packs, to), append(w.refs, to.refs...)
+		w.relocate(a, moved)
 	}
 	if w.r.IntN(2) == 0 {
-		if _, err := a.commit(&metalog.SetPackState{Pack: p.id, State: metalog.PackDeleted}); err != nil {
-			w.t.Fatal(err)
-		}
+		must[metalog.Result](w.t)(a.commit(&metalog.SetPackState{Pack: p.id, State: metalog.PackDeleted}))
 		p.state = metalog.PackDeleted
+	}
+}
+
+// relocate writes the new places into the files that can name live packs only.
+func (w *world) relocate(a *actor, moved map[pack.Hash]pack.Ref) {
+	for _, ino := range w.inos {
+		n := a.inode(ino)
+		if n == nil || n.Type != metalog.TypeFile {
+			continue
+		}
+		c, use := a.contentOf(ino), false
+		c.Chunks = slices.Clone(c.Chunks)
+		for i, ch := range c.Chunks {
+			if ref, ok := moved[ch.Hash]; ok && ch.Kind == metalog.ChunkPacked {
+				c.Chunks[i], use = metalog.PackedChunk(ref), true
+			}
+		}
+		if !use {
+			continue
+		}
+		if _, err := a.commit(&metalog.Relocate{Ino: ino, Ver: n.Ver, Content: c}); err == nil {
+			w.relocated++
+		}
 	}
 }
 

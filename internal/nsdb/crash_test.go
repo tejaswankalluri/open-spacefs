@@ -85,6 +85,7 @@ func TestApplyProcess(t *testing.T) {
 	if d.MovedAside() != nil {
 		t.Fatal(d.MovedAside().Reason)
 	}
+	setWAL(d, 30, 200) // so that kills hit checkpoints, too
 	segs := os.Getenv("NSDB_APPLY_SEGS")
 	if must[metalog.Position](t)(d.Position(ctx)) == (metalog.Position{}) {
 		var id metalog.ID
@@ -156,17 +157,20 @@ func TestKill(t *testing.T) {
 
 // TestPowerLoss cuts the WAL off anywhere, as happens to what was not synced.
 func TestPowerLoss(t *testing.T) {
+	t.Parallel()
 	h := newSaved(t, size(60, 30))
 	dir := t.TempDir()
 	d := openDB(t, dir)
 	h.finish(t, d)
 	main := must[[]byte](t)(os.ReadFile(d.path()))
+	mark := must[[]byte](t)(os.ReadFile(filepath.Join(d.live(), markFile)))
 	wal := must[[]byte](t)(os.ReadFile(d.path() + "-wal"))
 	seen := map[int]bool{}
 	for range size(25, 10) {
 		cut := t.TempDir()
 		check(t, os.Mkdir(filepath.Join(cut, "live"), 0o700))
 		check(t, os.WriteFile(filepath.Join(cut, "live", dbFile), main, 0o600))
+		check(t, os.WriteFile(filepath.Join(cut, "live", markFile), mark, 0o600))
 		part := append([]byte(nil), wal[:rand.IntN(len(wal)+1)]...)
 		if len(part) > 100_000 && rand.IntN(2) == 0 { // blocks can also arrive in any order
 			at := rand.IntN(len(part)/4096) * 4096
@@ -189,7 +193,7 @@ func TestPowerLoss(t *testing.T) {
 func TestSettings(t *testing.T) {
 	d := openDB(t, t.TempDir())
 	check(t, d.update(ctx, func(x *tx) error {
-		for pragma, want := range map[string]int64{"synchronous": 1, "checkpoint_fullfsync": 1, "application_id": applicationID, "user_version": schemaVersion} {
+		for pragma, want := range map[string]int64{"synchronous": 1, "checkpoint_fullfsync": 1, "cell_size_check": 1, "wal_autocheckpoint": 0, "application_id": applicationID, "user_version": schemaVersion} {
 			if got := query(t, x.conn, "PRAGMA "+pragma)[0][0]; got != want {
 				t.Errorf("%s is %v", pragma, got)
 			}
@@ -199,14 +203,30 @@ func TestSettings(t *testing.T) {
 		}
 		return nil
 	}))
+	check(t, d.read(ctx, func(v *view) error {
+		for pragma, want := range map[string]int64{"query_only": 1, "cell_size_check": 1, "trusted_schema": 0} {
+			if got := query(t, v.conn, "PRAGMA "+pragma)[0][0]; got != want {
+				t.Errorf("%s of a reader is %v", pragma, got)
+			}
+		}
+		return nil
+	}))
 }
 
 // TestFullDisk checks that a segment that does not fit leaves nothing behind.
 func TestFullDisk(t *testing.T) {
-	h := newSaved(t, size(60, 30))
+	failed := 0
+	for i := 0; i < 5 && failed == 0; i++ { // a short history may need no new pages
+		failed = fillDisk(t, newSaved(t, size(60, 30)))
+	}
+	if failed == 0 {
+		t.Error("the limit had no effect")
+	}
+}
+
+func fillDisk(t *testing.T, h *saved) (failed int) {
 	d := openDB(t, t.TempDir())
 	check(t, d.Init(ctx, h.logID))
-	failed := 0
 	for i, s := range h.segs {
 		// 1 means the present size. It goes with the connection, which is not
 		// used again after SQLite ended its transaction.
@@ -227,14 +247,13 @@ func TestFullDisk(t *testing.T) {
 		}
 	}
 	h.finish(t, d)
-	if failed == 0 {
-		t.Error("the limit had no effect")
-	}
+	return failed
 }
 
 // TestCancelAnywhere cancels at every point of Apply. Whatever it returns,
 // Position must say what is stored.
 func TestCancelAnywhere(t *testing.T) {
+	t.Parallel()
 	h := newSaved(t, size(40, 15))
 	d := openDB(t, t.TempDir())
 	check(t, d.Init(ctx, h.logID))

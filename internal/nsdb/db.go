@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -23,6 +25,11 @@ var (
 	// later calls return it. Close the DB and open it again: that moves the
 	// database aside and starts from empty.
 	ErrDamaged = errors.New("nsdb: database is damaged")
+	// ErrBadSegment means that a segment does not fit, and that the database is not
+	// the reason: it was rebuilt because an earlier one refused the same segment.
+	// So the log itself is at fault. The segment must not be skipped. The error is a
+	// metalog.ErrDiverged, too, and never an ErrDamaged.
+	ErrBadSegment = errors.New("nsdb: segment does not fit a rebuilt database either")
 	// ErrLocked means another process, or another DB, has the directory open.
 	ErrLocked = errors.New("nsdb: directory is in use")
 	// ErrClosed means the DB was closed.
@@ -31,23 +38,15 @@ var (
 	ErrNotExist = fmt.Errorf("nsdb: %w", fs.ErrNotExist)
 	// ErrNotDir means the inode is not a directory.
 	ErrNotDir = errors.New("nsdb: not a directory")
-	// ErrNotLoaded means the answer is in a folder whose entries are not in the
-	// database. It arrives as a *NotLoadedError.
-	ErrNotLoaded = errors.New("nsdb: folder is not loaded")
 )
-
-// NotLoadedError says which folder has to be loaded first.
-type NotLoadedError struct {
-	Dir uint64 // 0 if the inode asked for may be in any folder
-}
-
-func (e *NotLoadedError) Error() string { return fmt.Sprintf("%v: %d", ErrNotLoaded, e.Dir) }
-
-func (e *NotLoadedError) Unwrap() error { return ErrNotLoaded }
 
 const (
 	dbFile        = "ns.db"
 	condemnedFile = "CONDEMNED"
+	asidePrefix   = "aside-"
+
+	// maxAside is how many databases that were given up are kept.
+	maxAside = 2
 
 	// maxIdle connections are kept for later reads.
 	maxIdle = 8
@@ -55,11 +54,11 @@ const (
 
 var (
 	readerPragmas = []string{"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "query_only = ON", "cache_size = -4096"}
-	// The checkpoint runs inside the commit that finds 16 MiB in the WAL. It
-	// does not block readers. The WAL file shrinks again after a large segment.
+	// Checkpoints are up to DB.checkpoint. The WAL file shrinks again after a
+	// large segment.
 	writerPragmas = []string{
 		"busy_timeout = 10000", "trusted_schema = OFF", "cell_size_check = ON", "cache_size = -65536",
-		"synchronous = NORMAL", "checkpoint_fullfsync = ON", "wal_autocheckpoint = 4096", "journal_size_limit = 67108864",
+		"synchronous = NORMAL", "checkpoint_fullfsync = ON", "wal_autocheckpoint = 0", "journal_size_limit = 67108864",
 	}
 )
 
@@ -69,16 +68,29 @@ type DB struct {
 	dir   string
 	lock  *os.File
 	aside *Aside
+	// suspect is the segment that a condemned database failed on, for the new one.
+	suspect metalog.Position
 
 	writer chan *conn    // holds the one writing connection; nil if it has to be reopened
 	points chan struct{} // slots for single reads
 
-	mu     sync.Mutex
-	quiet  sync.Cond // active became 0
-	active int
-	closed bool
-	broken error
-	idle   []*conn // for reading
+	// For checkpoint. Only the holder of the writer uses the first three.
+	every, maxFrames int64
+	tried            int64 // size of the WAL at the last try
+	walFrames        atomic.Int64
+
+	stop    context.CancelFunc // ends watch
+	watched chan struct{}      // watch has ended
+
+	mu          sync.Mutex
+	quiet       sync.Cond // active became 0
+	active      int
+	closed      bool // no new calls
+	gone        bool // nothing is open any more
+	broken      error
+	idle        []*conn             // for reading
+	reads       map[*conn]time.Time // snapshots in use, since when
+	cancelCheck context.CancelFunc
 }
 
 var _ metalog.State = (*DB)(nil)
@@ -103,15 +115,18 @@ func Open(dir string) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("nsdb: %w", err)
 	}
-	d := &DB{dir: dir, writer: make(chan *conn, 1), points: make(chan struct{}, maxPoint)}
+	d := &DB{
+		dir: dir, writer: make(chan *conn, 1), points: make(chan struct{}, maxPoint), every: checkpointEvery, maxFrames: maxFrames,
+		watched: make(chan struct{}), reads: map[*conn]time.Time{},
+	}
 	d.quiet.L = &d.mu
 	if d.lock, err = lockFile(filepath.Join(dir, "lock")); err != nil {
 		return nil, err
 	}
-	c, err := d.openLive()
+	c, clean, err := d.openLive()
 	if errors.Is(err, ErrDamaged) {
 		if err = d.moveAside(err); err == nil {
-			c, err = d.openLive()
+			c, clean, err = d.openLive()
 		}
 	}
 	if err != nil {
@@ -119,6 +134,9 @@ func Open(dir string) (*DB, error) {
 		return nil, err
 	}
 	d.writer <- c
+	ctx, stop := context.WithCancel(context.Background())
+	d.stop = stop
+	go d.watch(ctx, clean, checkDelay, checkEvery, checkRetry)
 	return d, nil
 }
 
@@ -127,34 +145,38 @@ func (d *DB) live() string { return filepath.Join(d.dir, "live") }
 func (d *DB) path() string { return filepath.Join(d.live(), dbFile) }
 
 // openLive opens the database for writing, after creating it if there is none.
-func (d *DB) openLive() (*conn, error) {
+// clean is false if it was not closed.
+func (d *DB) openLive() (c *conn, clean bool, err error) {
 	if _, err := os.Lstat(d.live()); errors.Is(err, fs.ErrNotExist) {
 		if err := d.create(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	} else if err != nil {
-		return nil, fmt.Errorf("nsdb: %w", err)
+		return nil, false, fmt.Errorf("nsdb: %w", err)
 	}
 	reason, err := os.ReadFile(filepath.Join(d.live(), condemnedFile))
 	if err == nil {
-		return nil, damaged("%s", reason)
+		d.suspect, reason = cutSuspect(reason)
+		return nil, false, damaged("%s", reason)
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("nsdb: %w", err)
+		return nil, false, fmt.Errorf("nsdb: %w", err)
 	}
 	// Look before SQLite does, as opening a foreign database can change it.
 	if err := checkHeader(d.path()); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	c, err := openConn(d.path(), writerPragmas...)
-	if err != nil {
-		return nil, err
+	if clean, err = checkWAL(d.live()); err != nil {
+		return nil, false, err
+	}
+	if c, err = openConn(d.path(), writerPragmas...); err != nil {
+		return nil, false, err
 	}
 	if err := c.checkSchema(); err != nil {
 		c.close()
-		return nil, err
+		return nil, false, err
 	}
-	return c, nil
+	return c, clean, nil
 }
 
 // create makes an empty database. It gets its place only once it is complete.
@@ -180,8 +202,17 @@ func (d *DB) create() error {
 	if err == nil {
 		err = c.run("PRAGMA journal_mode = WAL")
 	}
+	if err == nil {
+		t := newTx(c)
+		if err = t.setNumber(metaChecked, uint64(time.Now().Unix())); err == nil && d.suspect != (metalog.Position{}) {
+			err = t.setPosition(metaSuspect, d.suspect)
+		}
+	}
 	if cerr := c.close(); err == nil {
 		err = wrap(cerr)
+	}
+	if err == nil {
+		err = d.writeMark(tmp, walMark{})
 	}
 	if err != nil {
 		return err
@@ -195,7 +226,8 @@ func (d *DB) create() error {
 	return syncDir(d.dir)
 }
 
-func syncDir(path string) error {
+// syncDir is a variable so that a test can see when it is called.
+var syncDir = func(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("nsdb: %w", err)
@@ -207,20 +239,45 @@ func syncDir(path string) error {
 	return nil
 }
 
+// moveAside gives the live database another name, and removes all but the newest of
+// those that were given up before. Or else a disk that goes bad would fill up with
+// them. The names sort by age, also if the clock went back.
 func (d *DB) moveAside(reason error) error {
-	base := filepath.Join(d.dir, "aside-"+time.Now().UTC().Format("20060102T150405"))
-	to := base
-	for i := 2; ; i++ {
-		if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
-			break
-		}
-		to = fmt.Sprintf("%s-%d", base, i)
+	es, err := os.ReadDir(d.dir) // sorted
+	if err != nil {
+		return fmt.Errorf("nsdb: %w", err)
 	}
+	var old []string
+	for _, e := range es {
+		if strings.HasPrefix(e.Name(), asidePrefix) {
+			old = append(old, e.Name())
+		}
+	}
+	name := asidePrefix + time.Now().UTC().Format("20060102T150405") + "-001"
+	if n := len(old); n > 0 && old[n-1] >= name {
+		last := old[n-1]
+		at := strings.LastIndexByte(last, '-')
+		if i, err := strconv.Atoi(last[at+1:]); err == nil {
+			name = fmt.Sprintf("%s-%03d", last[:at], i+1)
+		} else {
+			name = last + "-001"
+		}
+	}
+	to := filepath.Join(d.dir, name)
 	if err := os.Rename(d.live(), to); err != nil {
 		return fmt.Errorf("nsdb: move damaged database aside: %w", err)
 	}
 	d.aside = &Aside{Path: to, Reason: reason}
-	return syncDir(d.dir)
+	if err := syncDir(d.dir); err != nil {
+		return err
+	}
+	for len(old) > maxAside-1 {
+		if err := os.RemoveAll(filepath.Join(d.dir, old[0])); err != nil {
+			return fmt.Errorf("nsdb: %w", err)
+		}
+		old = old[1:]
+	}
+	return nil
 }
 
 // checkHeader checks the first bytes of the file, which SQLite documents. The
@@ -243,6 +300,11 @@ func checkHeader(path string) error {
 	if !bytes.HasPrefix(b, []byte("SQLite format 3\x00")) || b[18] != 2 || b[19] != 2 {
 		return damaged("%s is not an SQLite database in WAL mode", dbFile)
 	}
+	// This is what SQLite calls an error and not a damaged file, so Open would fail
+	// for ever.
+	if f := binary.BigEndian.Uint32(b[44:]); f < 1 || f > 4 {
+		return damaged("%s has schema format %d", dbFile, f)
+	}
 	if app, v := binary.BigEndian.Uint32(b[68:]), binary.BigEndian.Uint32(b[60:]); app != applicationID || v != schemaVersion {
 		return damaged("%s has application id %#x and version %d, want %#x and %d", dbFile, app, v, applicationID, schemaVersion)
 	}
@@ -262,7 +324,7 @@ func (c *conn) checkSchema() error {
 }
 
 // MovedAside returns the database that Open gave up, or nil. It is kept so that
-// someone can look into it; deleting it is up to the caller.
+// someone can look into it, until two newer ones exist.
 func (d *DB) MovedAside() *Aside { return d.aside }
 
 // Close waits for running calls and closes the database.
@@ -273,6 +335,10 @@ func (d *DB) Close() error {
 		return nil
 	}
 	d.closed = true
+	d.mu.Unlock()
+	d.stop()
+	<-d.watched
+	d.mu.Lock()
 	for d.active > 0 {
 		d.quiet.Wait()
 	}
@@ -282,11 +348,13 @@ func (d *DB) Close() error {
 	for _, c := range idle {
 		_ = c.close()
 	}
-	// The last connection writes the WAL into the database and removes it.
 	var err error
 	if c := <-d.writer; c != nil {
-		err = wrap(c.close())
+		err = d.note(d.closeWriter(c))
 	}
+	d.mu.Lock()
+	d.gone = true
+	d.mu.Unlock()
 	return errors.Join(err, d.lock.Close())
 }
 
@@ -318,10 +386,12 @@ func (d *DB) leave() {
 // Condemn makes the next Open move the database aside, and all calls until then
 // return ErrDamaged. The package does this itself for damage it finds. It is
 // also the way to drop a state that metalog refuses, as with ErrForked.
-func (d *DB) Condemn(reason error) error {
+func (d *DB) Condemn(reason error) error { return d.condemn(reason, metalog.Position{}) }
+
+func (d *DB) condemn(reason error, suspect metalog.Position) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed {
+	if d.gone {
 		return ErrClosed
 	}
 	if d.broken != nil {
@@ -332,16 +402,48 @@ func (d *DB) Condemn(reason error) error {
 	}
 	d.broken = reason
 	path := filepath.Join(d.live(), condemnedFile)
-	if err := os.WriteFile(path, []byte(reason.Error()), 0o600); err != nil {
+	if err := os.WriteFile(path, append(suspectLine(suspect), reason.Error()...), 0o600); err != nil {
 		return fmt.Errorf("nsdb: %w", err)
 	}
 	return syncDir(d.live())
 }
 
+// The reason in condemnedFile may follow a line that names the segment.
+const suspectFormat = "segment %d %s\n"
+
+func suspectLine(p metalog.Position) []byte {
+	if p.Seq == 0 {
+		return nil
+	}
+	return fmt.Appendf(nil, suspectFormat, p.Seq, p.Nonce)
+}
+
+func cutSuspect(b []byte) (p metalog.Position, reason []byte) {
+	line, rest, _ := bytes.Cut(b, []byte("\n"))
+	var nonce string
+	if n, _ := fmt.Sscanf(string(line)+"\n", suspectFormat, &p.Seq, &nonce); n != 2 || p.Nonce.UnmarshalText([]byte(nonce)) != nil {
+		return metalog.Position{}, b
+	}
+	return p, rest
+}
+
+// segmentError is damage that showed when a segment was applied.
+type segmentError struct {
+	at  metalog.Position
+	err error
+}
+
+func (e *segmentError) Error() string { return fmt.Sprintf("segment %d: %v", e.at.Seq, e.err) }
+func (e *segmentError) Unwrap() error { return e.err }
+
 // note condemns the database if err says that it is damaged.
 func (d *DB) note(err error) error {
 	if errors.Is(err, ErrDamaged) {
-		if cerr := d.Condemn(err); cerr != nil {
+		var s segmentError
+		if e := (*segmentError)(nil); errors.As(err, &e) {
+			s = *e
+		}
+		if cerr := d.condemn(err, s.at); cerr != nil {
 			return errors.Join(err, cerr)
 		}
 	}
@@ -396,14 +498,20 @@ func (d *DB) read(ctx context.Context, fn func(*view) error) (err error) {
 		_ = c.close()
 		return err
 	}
+	d.mu.Lock()
+	d.reads[c] = time.Now()
+	d.mu.Unlock()
 	defer func() { // also if fn panics
+		d.mu.Lock()
+		delete(d.reads, c)
+		d.mu.Unlock()
 		if c.finish(sCommit) != nil {
 			_ = c.close()
 			return
 		}
 		d.putReader(c)
 	}()
-	return fn(&view{conn: c})
+	return fn(&view{conn: c, confirm: true})
 }
 
 // point calls fn, which may run only one statement: there is no snapshot.
@@ -424,7 +532,7 @@ func (d *DB) point(ctx context.Context, fn func(*view) error) (err error) {
 		return err
 	}
 	defer d.putReader(c)
-	return fn(&view{conn: c})
+	return fn(&view{conn: c, quick: true})
 }
 
 // update runs fn in one write transaction. If it returns an error, nothing of fn
@@ -445,8 +553,7 @@ func (d *DB) update(ctx context.Context, fn func(*tx) error) (err error) {
 	defer func() {
 		// A connection whose transaction did not end cleanly is not used again.
 		if c != nil && !done && c.finish(sRollback) != nil {
-			_ = c.close()
-			c = nil
+			c = d.renewWriter(c)
 		}
 		if c != nil {
 			c.ctx = context.Background()
@@ -471,11 +578,28 @@ func (d *DB) update(ctx context.Context, fn func(*tx) error) (err error) {
 		return err
 	}
 	done = true
+	c.ctx = context.Background()
+	_ = d.note(d.checkpoint(c)) // the transaction is stored whatever happens here
 	return nil
 }
 
+// renewWriter closes c after it has opened another one. If c were the last
+// connection, SQLite would copy the WAL without a mark.
+func (d *DB) renewWriter(c *conn) *conn {
+	next, err := openConn(d.path(), writerPragmas...)
+	if err == nil {
+		if _, err = next.texts(context.Background(), "SELECT k FROM meta"); err != nil {
+			next.close()
+			next = nil
+		}
+	}
+	_ = c.close()
+	return next
+}
+
 // View implements metalog.State. A View that stays open for long keeps the WAL
-// from being reused, so it grows.
+// from being reused, so it grows, and from time to time a segment waits half a
+// second for the View to end. See Stats.
 func (d *DB) View(ctx context.Context, fn func(metalog.View) error) error {
 	return d.read(ctx, func(v *view) error { return fn(v) })
 }
@@ -491,11 +615,38 @@ func (d *DB) Init(ctx context.Context, logID metalog.ID) error {
 }
 
 // Apply implements metalog.State.
+//
+// A segment that does not fit means that this database went wrong, or the log.
+// The first is far more likely, so the database is condemned and the error is
+// ErrDamaged: close it, open it again and rebuild it. The new one knows which
+// segment it was. If that does not fit again, the error is ErrBadSegment and the
+// database stays.
 func (d *DB) Apply(ctx context.Context, s *metalog.Segment) error {
+	at := metalog.Position{Seq: s.Seq, Nonce: s.Nonce}
 	return d.update(ctx, func(t *tx) error {
-		if err := metalog.ApplySegment(t, s); err != nil {
+		suspect, err := t.metaPosition(metaSuspect)
+		if err != nil {
 			return err
 		}
-		return t.flush()
+		err = t.apply(s)
+		// Also a constraint of the tables that no check of metalog looks at.
+		if errors.Is(err, metalog.ErrDiverged) || isConstraint(err) {
+			// The other error is only text, so that nobody takes one for the other.
+			if suspect == at {
+				return fmt.Errorf("%w: %w: %v", ErrBadSegment, metalog.ErrDiverged, err)
+			}
+			return &segmentError{at, damaged("%v", err)}
+		}
+		if err == nil && suspect.Seq != 0 && s.Seq >= suspect.Seq {
+			err = t.setMeta(metaSuspect, nil)
+		}
+		return err
 	})
+}
+
+func (t *tx) apply(s *metalog.Segment) error {
+	if err := metalog.ApplySegment(t, s); err != nil {
+		return err
+	}
+	return t.flush()
 }

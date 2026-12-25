@@ -176,6 +176,7 @@ func TestReadersDuringApply(t *testing.T) {
 // TestWholeSegments lets readers look at files that each segment changes all at
 // once, and moves between two folders.
 func TestWholeSegments(t *testing.T) {
+	t.Parallel()
 	files, segments := size(200, 60), size(40, 15)
 	d, m := newMadeDB(t, t.TempDir())
 	first := []metalog.Record{mkdir(2, 1, "x"), mkdir(3, 1, "y")}
@@ -298,6 +299,7 @@ func TestStableCursor(t *testing.T) {
 
 // TestLongContent checks that only a new version rewrites a long chunk list.
 func TestLongContent(t *testing.T) {
+	t.Parallel()
 	d, m := newMadeDB(t, t.TempDir())
 	p := pack.NewID()
 	chunks := make([]metalog.Chunk, size(30_000, 5000))
@@ -349,49 +351,6 @@ func TestLongContent(t *testing.T) {
 	}
 	written(&metalog.RemoveRecord{Ino: 3})
 	check(t, d.Check(ctx)) // finds a content that was left
-}
-
-// TestNotLoaded uses the states that T6-11 will set.
-func TestNotLoaded(t *testing.T) {
-	d, m := newMadeDB(t, t.TempDir())
-	check(t, d.Apply(ctx, m.segment([][]metalog.Record{{mkdir(2, 1, "cold"), mkdir(3, 1, "empty"), mkfile(4, 1, "f")}})))
-	cold := func(state uint64) {
-		sum := newSum(tagDir).num(2).num(state).num(1).of()
-		raw(t, d, fmt.Sprintf(`UPDATE dirs SET state = %d, sum = %d WHERE ino = 2`, state, sum))
-	}
-	cold(dirUnloaded)
-	dir := func(err error, want uint64) {
-		t.Helper()
-		var e *NotLoadedError
-		if !errors.As(err, &e) || !errors.Is(err, ErrNotLoaded) || e.Dir != want {
-			t.Errorf("got %v, want folder %d", err, want)
-		}
-	}
-	dir(second(d.Lookup(ctx, 2, "x")), 2)
-	dir(second(d.ReadDir(ctx, 2, "", 1)), 2)
-	dir(second(d.Resolve(ctx, "cold/x")), 2)
-	dir(second(d.Stat(ctx, 99)), 0) // may be in there
-	check(t, d.View(ctx, func(v metalog.View) error {
-		dir(second(v.ChildCount(2)), 2)
-		dir(second(v.CopyOf(99, 1)), 0)
-		return nil
-	}))
-	must[Entry](t)(d.Stat(ctx, 2))
-	must[Entry](t)(d.Lookup(ctx, 1, "f"))
-	wantErr(t, second(d.Lookup(ctx, 3, "x")), ErrNotExist)
-	if es := must[[]Entry](t)(d.ReadDir(ctx, 3, "", 1)); len(es) != 0 {
-		t.Errorf("%+v", es)
-	}
-	// A change in there is not applied on top of what is not known.
-	before := m.pos
-	s := m.segment([][]metalog.Record{{&metalog.RemoveRecord{Ino: 2}}})
-	dir(d.Apply(ctx, s), 2)
-	if p := must[metalog.Position](t)(d.Position(ctx)); p != before {
-		t.Errorf("position %+v", p)
-	}
-	cold(dirLoaded)
-	check(t, d.Apply(ctx, s))
-	wantErr(t, second(d.Stat(ctx, 2)), ErrNotExist)
 }
 
 // TestChanged checks which folders a checkpoint would have to write.

@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -28,12 +29,20 @@ func liveRef(c *chunkRow, p *packRow) (*pack.Ref, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, damaged("chunk %s: %v", c.hash, err)
 	}
+	if !p.holds(ref) {
+		return nil, damaged("chunk %s is outside pack %s", c.hash, p.ID)
+	}
 	return &ref, nil
 }
 
 // usable reports whether new content may refer to p.
 func usable(p *packRow) bool {
 	return p != nil && p.State == metalog.PackLive && p.Kind == pack.KindData
+}
+
+// holds reports whether ref is a place within p.
+func (p *packRow) holds(ref pack.Ref) bool {
+	return ref.Off >= 0 && ref.StoredLen >= 0 && ref.Off <= p.Size && ref.StoredLen <= p.Size-ref.Off
 }
 
 // FindChunks returns where chunks are already stored, for those of the hashes it
@@ -86,7 +95,8 @@ func (d *DB) FindChunks(ctx context.Context, hashes []pack.Hash) (map[pack.Hash]
 
 // AddChunks tells the index about chunks that no segment lists: those in the
 // pages of a file too long for one record. Call it after the commit; a chunk is
-// left out if its pack is not live in the database.
+// left out if its pack is not live in the database. A place outside its pack is an
+// error.
 func (d *DB) AddChunks(ctx context.Context, refs []pack.Ref) error {
 	for _, ref := range refs {
 		if err := ref.Validate(); err != nil {
@@ -97,6 +107,11 @@ func (d *DB) AddChunks(ctx context.Context, refs []pack.Ref) error {
 		n := min(len(refs), reindexBatch)
 		if err := d.update(ctx, func(t *tx) error {
 			for _, ref := range refs[:n] {
+				if p, err := t.pack(ref.Pack); err != nil {
+					return err
+				} else if p != nil && !p.holds(ref) {
+					return fmt.Errorf("nsdb: chunk %s at %d is outside pack %s of %d bytes", ref.Hash, ref.Off, p.ID, p.Size)
+				}
 				if err := t.putChunk(ref); err != nil {
 					return err
 				}
@@ -114,7 +129,7 @@ func (d *DB) AddChunks(ctx context.Context, refs []pack.Ref) error {
 // the index in a transaction that adds to it, so the rows are kept for flush.
 func (t *tx) putChunk(ref pack.Ref) error {
 	p, err := t.pack(ref.Pack)
-	if err != nil || !usable(p) {
+	if err != nil || !usable(p) || !p.holds(ref) {
 		return err
 	}
 	t.chunks[chunkKey(ref.Hash)] = encodeChunk(p.n, ref)
@@ -141,7 +156,7 @@ const reindexBatch = 1000
 const (
 	reindexNone  = 0
 	reindexSweep = 1 // drops entries of packs that are not live, by key
-	reindexFill  = 2 // adds the chunks of all contents, by folder and name
+	reindexFill  = 2 // adds the chunks of all loaded contents, by folder and name
 )
 
 // cursor says after which row a phase goes on.
@@ -154,7 +169,7 @@ type cursor struct {
 var start = cursor{num: -1, name: []byte{0}}
 
 // Reindex rebuilds the dedup index: it drops the entries of dead packs and adds
-// the chunks of all files. The index stays usable, and segments can be applied
+// the chunks of all files, at the places they have now if they were moved. The index stays usable, and segments can be applied
 // meanwhile. If it is interrupted, also by a crash, the next call goes on where
 // it stopped. Run it in the background after packs were deleted, after folders
 // were loaded, and if Reindexing reports true after Open.
@@ -209,18 +224,14 @@ func (d *DB) Reindexing(ctx context.Context) (bool, error) {
 }
 
 func (v *view) reindex() (phase byte, at cursor, err error) {
-	r, err := v.row(sMetaGet, 1, int64(metaReindex))
-	if err != nil || r == nil {
+	body, err := v.meta(metaReindex)
+	if err != nil || body == nil {
 		return reindexNone, at, err
-	}
-	body, sum, err := unseal(r[0])
-	if err != nil {
-		return 0, at, err
 	}
 	d := reader{b: body}
 	phase, at.num = d.byte(), int64(d.fixed())
 	at.name = append([]byte{}, d.b...)
-	if d.bad || phase > reindexFill || sum != newSum(tagMeta).num(metaReindex).of(body) {
+	if d.bad || phase == reindexNone || phase > reindexFill {
 		return 0, at, damaged("reindex progress")
 	}
 	return phase, at, nil
@@ -228,11 +239,10 @@ func (v *view) reindex() (phase byte, at cursor, err error) {
 
 func (t *tx) setReindex(phase byte, at cursor) error {
 	if phase == reindexNone {
-		return t.exec(sMetaDel, int64(metaReindex))
+		return t.setMeta(metaReindex, nil)
 	}
 	v := binary.LittleEndian.AppendUint64([]byte{phase}, uint64(at.num))
-	v = append(v, at.name...)
-	return t.exec(sMetaPut, int64(metaReindex), seal(v, newSum(tagMeta).num(metaReindex).of(v)))
+	return t.setMeta(metaReindex, append(v, at.name...))
 }
 
 func (t *tx) sweep(at cursor) (next cursor, more bool, err error) {
@@ -288,16 +298,27 @@ func (t *tx) fill(at cursor) (next cursor, more bool, err error) {
 		}
 		next = cursor{int64(r.Parent), []byte(r.Name)}
 		n++
-		if r.Type != metalog.TypeFile {
+		var content *metalog.Content
+		if !r.known() {
+			p, err := t.patch(r)
+			if err != nil {
+				return err
+			}
+			content = p.Content
+		} else if r.Type == metalog.TypeFile {
+			if content, err = t.content(r); err != nil {
+				return err
+			}
+		}
+		if content == nil {
 			return nil
 		}
-		ino, err := t.inode(r)
-		if err != nil {
-			return err
-		}
-		for _, ch := range ino.Content.Chunks {
+		for _, ch := range content.Chunks {
 			if ref, ok := ch.Ref(); ok {
 				n++
+				if ref, err = metalog.ResolveRef(t, ref); err != nil {
+					return err
+				}
 				if err := t.putChunk(ref); err != nil {
 					return err
 				}

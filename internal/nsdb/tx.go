@@ -2,8 +2,8 @@ package nsdb
 
 import (
 	"encoding/binary"
+	"fmt"
 	"maps"
-	"math"
 	"slices"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -13,25 +13,56 @@ import (
 // tx implements metalog.Tx in one write transaction. Changes go to SQLite at
 // once, so reads see them. Only what nearly every record asks for again is kept
 // in memory: directories, packs and streams.
+//
+// Unlike a view it does not confirm that something is missing: whoever wrote the
+// segment has done so.
 type tx struct {
 	view
 	dirs    map[uint64]*metalog.Inode
 	packs   map[pack.ID]*packRow
-	streams map[metalog.ID]*stream
+	streams map[metalog.ID]*openStream
 	// last is the inode that was read last, as a change follows its read.
 	last struct {
 		ino uint64
 		row *row // nil if there is none
-		n   *metalog.Inode
 	}
-	touched map[uint64]struct{} // folders with changed entries
-	chunks  map[int64][]byte    // rows for the dedup index
+	touched map[uint64]touch // rows of dirs to write
+	chunks  map[int64][]byte // rows for the dedup index
+}
+
+// touch is what happened to a folder. The later of made and removed counts.
+type touch uint8
+
+const (
+	changed touch = iota // its entries
+	made
+	removed // also of files, while something is not loaded
+)
+
+// openStream is a stream with transactions that are not stored yet.
+type openStream struct {
+	stream
+	// highest is the highest number that has a transaction, once asked for. New
+	// ones are above it, which saves a search each.
+	highest       uint64
+	asked, hasAny bool
+	now           *run // the run that grows
 }
 
 func newTx(c *conn) *tx {
 	return &tx{
 		view: view{conn: c}, dirs: map[uint64]*metalog.Inode{}, packs: map[pack.ID]*packRow{},
-		streams: map[metalog.ID]*stream{}, touched: map[uint64]struct{}{}, chunks: map[int64][]byte{},
+		streams: map[metalog.ID]*openStream{}, touched: map[uint64]touch{}, chunks: map[int64][]byte{},
+	}
+}
+
+func diverged(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", metalog.ErrDiverged, fmt.Sprintf(format, args...))
+}
+
+func (t *tx) touch(ino uint64, what touch) {
+	if _, ok := t.touched[ino]; !ok || what != changed {
+		t.touched[ino] = what
 	}
 }
 
@@ -44,7 +75,7 @@ func (t *tx) stored(ino uint64) (*row, error) {
 	if err != nil {
 		return nil, err
 	}
-	t.last.ino, t.last.row, t.last.n = ino, r, nil
+	t.last.ino, t.last.row = ino, r
 	return r, nil
 }
 
@@ -53,123 +84,196 @@ func (t *tx) Inode(ino uint64) (*metalog.Inode, error) {
 		return n, nil
 	}
 	r, err := t.stored(ino)
-	if err != nil || r == nil {
+	if err != nil {
 		return nil, err
 	}
-	if t.last.n == nil {
-		n, err := t.inode(r)
-		if err != nil {
-			return nil, err
-		}
-		t.last.n = n
-		if n.Type == metalog.TypeDir {
-			t.dirs[ino] = n
-		}
+	if r == nil {
+		return nil, t.noInode(ino)
 	}
-	return t.last.n, nil
+	if !r.known() {
+		return nil, &metalog.NotLoadedError{Ino: ino}
+	}
+	n, err := t.inode(r)
+	if err == nil && n.Type == metalog.TypeDir {
+		t.dirs[ino] = n
+	}
+	return n, err
 }
 
-func (t *tx) SetPosition(p metalog.Position) error {
-	v := make([]byte, 0, 48)
+func (t *tx) setMeta(k uint64, body []byte) error {
+	if body == nil {
+		return t.exec(sMetaDel, int64(k))
+	}
+	return t.exec(sMetaPut, int64(k), seal(slices.Clip(body), newSum(tagMeta).num(k).of(body)))
+}
+
+func (t *tx) setPosition(k uint64, p metalog.Position) error {
+	v := make([]byte, 0, 40)
 	v = append(v, p.LogID[:]...)
 	v = binary.LittleEndian.AppendUint64(v, p.Seq)
-	v = append(v, p.Nonce[:]...)
-	return t.exec(sMetaPut, int64(metaPosition), seal(v, newSum(tagMeta).num(metaPosition).of(v)))
+	return t.setMeta(k, append(v, p.Nonce[:]...))
 }
+
+func (t *tx) setNumber(k, n uint64) error {
+	return t.setMeta(k, binary.LittleEndian.AppendUint64(nil, n))
+}
+
+func (t *tx) SetPosition(p metalog.Position) error { return t.setPosition(metaPosition, p) }
 
 func (t *tx) PutInode(n *metalog.Inode) error {
 	old, err := t.stored(n.Ino)
 	if err != nil {
 		return err
 	}
-	var was *metalog.Inode
-	if old != nil {
-		was = t.last.n
+	if old == nil || !old.known() {
+		// Whoever called has seen a *NotLoadedError and takes the number for new,
+		// as numbers are random. Here is a last chance to know better.
+		if used, err := t.isUsed(n.Ino, old); err != nil {
+			return err
+		} else if used {
+			return diverged("create: inode %d exists", n.Ino)
+		}
+		if n.Ino == n.Parent {
+			return diverged("create: inode %d in itself", n.Ino)
+		}
 	}
-	r := rowOf(n)
-	if old != nil && old.Type == n.Type && old.Ver == n.Ver && n.Type != metalog.TypeSymlink {
-		r.data, r.ext, r.Size = old.data, old.ext, old.Size
-	} else if err := t.putContent(&r, old, n, was); err != nil {
+	if err := t.put(n, old, changed); err != nil {
 		return err
 	}
+	if old == nil && n.Type == metalog.TypeDir {
+		t.touch(n.Ino, made)
+	}
+	return nil
+}
 
-	name := []byte(n.Name)
-	if old != nil && old.Parent == n.Parent && old.Name == n.Name {
-		err = t.exec(sEntrySet, r.encode(), int64(n.Parent), name)
+// isUsed reports whether an inode that is not loaded is known to exist. r is its
+// row, if it has one.
+func (t *tx) isUsed(ino uint64, r *row) (bool, error) {
+	if r != nil {
+		return true, nil
+	}
+	partial, err := t.isPartial()
+	if err != nil || !partial {
+		return false, err
+	}
+	if what, ok := t.touched[ino]; ok && what == changed { // something was put into it just now
+		return true, nil
+	}
+	used, err := t.row(sUsed, 1, int64(ino), int64(ino), int64(ino))
+	return used != nil, err
+}
+
+// loading in place of a touch means that nothing has changed.
+const loading touch = 0xff
+
+// put stores n in place of old, which may be nil. With loading, n is complete.
+func (t *tx) put(n *metalog.Inode, old *row, what touch) error {
+	r := rowOf(n)
+	if old != nil && old.Type == metalog.TypeFile && n.Type == old.Type && old.Ver == n.Ver {
+		r.data, r.ext, r.Size = old.data, old.ext, old.Size
 	} else {
-		if old != nil {
-			if err := t.exec(sEntryDel, int64(old.Parent), []byte(old.Name)); err != nil {
+		data := []byte(n.Target)
+		if n.Type == metalog.TypeFile {
+			var err error
+			if data, err = t.encodeContent(&n.Content, old); err != nil {
 				return err
 			}
-			t.touched[old.Parent] = struct{}{}
 		}
-		err = t.exec(sEntryAdd, int64(n.Parent), name, int64(n.Ino), r.encode())
+		if err := t.putData(&r, old, data); err != nil {
+			return err
+		}
 	}
-	if err != nil {
+	if err := t.putRow(&r, old, what); err != nil {
 		return err
 	}
-	t.touched[n.Parent] = struct{}{}
-
 	if old != nil && old.origin != 0 && (old.origin != n.Origin || old.Ver != n.Ver) {
 		if err := t.exec(sCopyDel, int64(old.origin), int64(old.Ver)); err != nil {
 			return err
 		}
 	}
-	if n.Origin != 0 && (old == nil || old.origin != n.Origin || old.Ver != n.Ver) {
-		sum := newSum(tagCopy).num(n.Origin).num(n.Ver).num(n.Ino).of()
-		if err := t.exec(sCopyPut, int64(n.Origin), int64(n.Ver), int64(n.Ino), int64(sum)); err != nil {
+	if n.Origin != 0 && what != loading && (old == nil || old.origin != n.Origin || old.Ver != n.Ver) {
+		if err := t.putCopy(n.Origin, n.Ver, n.Ino); err != nil {
 			return err
 		}
 	}
-	if old == nil && n.Type == metalog.TypeDir {
-		t.touched[n.Ino] = struct{}{} // makes its row in dirs
-	}
-	c := *n
-	t.last.ino, t.last.row, t.last.n = n.Ino, &r, &c
 	if n.Type == metalog.TypeDir {
+		c := *n
 		t.dirs[n.Ino] = &c
 	}
 	return nil
 }
 
-// putContent stores the content or target of n, in r if it is short. was is the
-// stored inode if it is at hand.
-func (t *tx) putContent(r, old *row, n, was *metalog.Inode) error {
-	switch n.Type {
-	case metalog.TypeFile:
-		data, err := metalog.AppendContent(nil, &n.Content)
-		if err != nil {
-			return err
+// putRow stores r in place of old and moves the entry if needed.
+func (t *tx) putRow(r, old *row, what touch) error {
+	var err error
+	if old != nil && old.place() == r.place() {
+		err = t.exec(sEntrySet, r.encode(), int64(r.Parent), []byte(r.Name))
+	} else {
+		if old != nil {
+			if err := t.exec(sEntryDel, int64(old.Parent), []byte(old.Name)); err != nil {
+				return err
+			}
+			t.touch(old.Parent, changed)
 		}
-		r.data = data
-		if err := t.indexContent(&n.Content, was); err != nil {
-			return err
-		}
-	case metalog.TypeSymlink:
-		r.data = []byte(n.Target)
+		err = t.exec(sEntryAdd, int64(r.Parent), []byte(r.Name), int64(r.Ino), r.encode())
 	}
-	if len(r.data) > maxInline {
-		r.ext = true
-		v := seal(r.data, contentSum(n.Ino, n.Ver, r.data))
+	if err != nil {
+		return err
+	}
+	if what != loading {
+		t.touch(r.Parent, changed)
+	}
+	t.last.ino, t.last.row = r.Ino, r
+	return nil
+}
+
+// putCopy adds a conflict copy. That two have the same origin and version is an
+// error of the segment, or of the checkpoint, and not of the database.
+func (t *tx) putCopy(origin, ver, ino uint64) error {
+	if other, err := t.copyOf(origin, ver); err != nil {
+		return err
+	} else if other != 0 {
+		return diverged("inode %d already holds version %d of %d", other, ver, origin)
+	}
+	sum := newSum(tagCopy).num(origin).num(ver).num(ino).of()
+	return t.exec(sCopyPut, int64(origin), int64(ver), int64(ino), int64(sum))
+}
+
+// putData stores the encoded content or target of r, in r if it is short.
+func (t *tx) putData(r, old *row, data []byte) error {
+	if r.ext = len(data) > maxInline; r.ext {
 		r.data = nil
-		return t.exec(sContentPut, int64(n.Ino), v)
+		return t.exec(sContentPut, int64(r.Ino), seal(data, contentSum(r.Ino, r.Ver, data)))
 	}
+	r.data = data
 	if old != nil && old.ext {
-		return t.exec(sContentDel, int64(n.Ino))
+		return t.exec(sContentDel, int64(r.Ino))
 	}
 	return nil
 }
 
-// indexContent adds the chunks of a new content to the dedup index, but for
-// those that were in the old one, which is most of them if a long file changes.
-func (t *tx) indexContent(c *metalog.Content, was *metalog.Inode) error {
-	var had map[pack.Hash]pack.ID
-	if was != nil && len(was.Content.Chunks) > 1 {
-		had = make(map[pack.Hash]pack.ID, len(was.Content.Chunks))
-		for i := range was.Content.Chunks {
-			had[was.Content.Chunks[i].Hash] = was.Content.Chunks[i].Pack
+// encodeContent also adds the chunks of a new content to the dedup index, but
+// for those that were in the old one at the same place, which is most of them if
+// a long file changes.
+func (t *tx) encodeContent(c *metalog.Content, old *row) ([]byte, error) {
+	data, err := metalog.AppendContent(nil, c)
+	if err != nil {
+		return nil, err
+	}
+	had := map[pack.Hash]pack.ID{}
+	if old != nil && old.ext && old.Type == metalog.TypeFile {
+		was, err := t.content(old)
+		if err != nil {
+			return nil, err
+		}
+		for i := range was.Chunks {
+			had[was.Chunks[i].Hash] = was.Chunks[i].Pack
 		}
 	}
+	return data, t.indexContent(c, had)
+}
+
+func (t *tx) indexContent(c *metalog.Content, had map[pack.Hash]pack.ID) error {
 	for _, ch := range c.Chunks {
 		ref, ok := ch.Ref()
 		if !ok || had[ref.Hash] == ref.Pack {
@@ -182,16 +286,53 @@ func (t *tx) indexContent(c *metalog.Content, was *metalog.Inode) error {
 	return nil
 }
 
+func (t *tx) MoveContent(ino uint64, c metalog.Content) error {
+	old, err := t.stored(ino)
+	if err != nil {
+		return err
+	}
+	if old == nil || old.Type != metalog.TypeFile {
+		return fmt.Errorf("nsdb: move the content of inode %d, which is no loaded file", ino)
+	}
+	data, err := t.encodeContent(&c, old)
+	if err != nil {
+		return err
+	}
+	r := *old
+	r.Size = c.Size
+	if err := t.putData(&r, old, data); err != nil {
+		return err
+	}
+	return t.putRow(&r, old, changed)
+}
+
 func (t *tx) DeleteInode(ino uint64) error {
 	old, err := t.stored(ino)
 	if err != nil || old == nil {
 		return err
 	}
+	if !old.known() {
+		return fmt.Errorf("nsdb: delete of inode %d, which is not loaded", ino)
+	}
+	return t.drop(old)
+}
+
+// drop removes an inode, or the name of one that is not loaded.
+func (t *tx) drop(old *row) error {
+	partial, err := t.isPartial()
+	if err != nil {
+		return err
+	}
+	if partial && (old.Type == metalog.TypeDir || !old.known()) {
+		if err := t.noEntries(old.Ino); err != nil {
+			return err
+		}
+	}
 	if err := t.exec(sEntryDel, int64(old.Parent), []byte(old.Name)); err != nil {
 		return err
 	}
 	if old.ext {
-		if err := t.exec(sContentDel, int64(ino)); err != nil {
+		if err := t.exec(sContentDel, int64(old.Ino)); err != nil {
 			return err
 		}
 	}
@@ -200,19 +341,48 @@ func (t *tx) DeleteInode(ino uint64) error {
 			return err
 		}
 	}
-	t.touched[old.Parent] = struct{}{}
-	if old.Type == metalog.TypeDir {
-		t.touched[ino] = struct{}{}
-		delete(t.dirs, ino)
+	t.touch(old.Parent, changed)
+	delete(t.dirs, old.Ino)
+	t.last.ino, t.last.row = old.Ino, nil
+	if partial {
+		return t.markGone(old.Ino)
 	}
-	t.last.ino, t.last.row, t.last.n = ino, nil, nil
+	if old.Type == metalog.TypeDir {
+		t.touch(old.Ino, removed)
+	}
 	return nil
+}
+
+// markGone notes that an inode is gone, as opposed to not loaded. The next records
+// have to see that, so it does not wait for flush, which adds the segment.
+func (t *tx) markGone(ino uint64) error {
+	t.touch(ino, removed)
+	return t.putDir(ino, dirRemoved, 0)
+}
+
+// noEntries refuses to remove a folder of which an entry is known, although it is
+// not loaded. metalog could not count them.
+func (t *tx) noEntries(dir uint64) error {
+	r, err := t.row(sCount, 1, int64(dir))
+	if err != nil {
+		return err
+	}
+	n, err := num(r[0])
+	if err == nil && n > 0 {
+		err = diverged("directory %d has %d known entries", dir, n)
+	}
+	return err
 }
 
 // flush writes what the transaction has collected. It must be called last.
 func (t *tx) flush() error {
 	if err := t.flushChunks(); err != nil {
 		return err
+	}
+	for _, s := range t.streams {
+		if err := t.flushRun(s); err != nil {
+			return err
+		}
 	}
 	pos, err := t.Position()
 	if err != nil {
@@ -222,35 +392,43 @@ func (t *tx) flush() error {
 		if ino == 0 { // the parent of the top folder
 			continue
 		}
-		state, _, err := t.dir(ino)
-		if err != nil {
-			return err
-		}
-		exists := t.dirs[ino] != nil
-		if !exists {
-			r, err := t.stored(ino)
-			if err != nil {
+		var state uint64
+		switch t.touched[ino] {
+		case made: // all that is in it is known
+			state = dirLoaded
+		case removed:
+			state = dirRemoved
+		default:
+			if state, _, err = t.dir(ino); err != nil {
 				return err
 			}
-			exists = r != nil
+			if state == dirNone {
+				if partial, err := t.isPartial(); err != nil {
+					return err
+				} else if !partial {
+					return damaged("directory %d has no row", ino)
+				}
+				state = dirUnloaded
+			}
 		}
-		switch {
-		case !exists:
-			state = dirRemoved
-		case state == dirRemoved: // it is new, and all that is in it is known
-			state = dirLoaded
-		}
-		sum := newSum(tagDir).num(ino).num(state).num(pos.Seq).of()
-		if err := t.exec(sDirPut, int64(ino), int64(state), int64(pos.Seq), int64(sum)); err != nil {
+		if err := t.putDir(ino, state, pos.Seq); err != nil {
 			return err
 		}
 	}
+	clear(t.touched)
 	return nil
+}
+
+func (t *tx) putDir(ino, state, seq uint64) error {
+	sum := newSum(tagDir).num(ino).num(state).num(seq).of()
+	return t.exec(sDirPut, int64(ino), int64(state), int64(seq), int64(sum))
 }
 
 func (t *tx) PutAlias(ino, to uint64) error {
 	return t.exec(sAliasPut, int64(ino), int64(to), int64(newSum(tagAlias).num(ino).num(to).of()))
 }
+
+func (t *tx) DeleteAlias(ino uint64) error { return t.exec(sAliasDel, int64(ino)) }
 
 func (t *tx) pack(id pack.ID) (*packRow, error) {
 	if p := t.packs[id]; p != nil {
@@ -296,6 +474,20 @@ func (t *tx) PutPack(info *metalog.PackInfo) error {
 	return nil
 }
 
+// DeletePack leaves the entries of the dedup index alone. They have the number of
+// the pack, which no other pack gets.
+func (t *tx) DeletePack(id pack.ID) error {
+	p, err := t.pack(id)
+	if err != nil || p == nil {
+		return err
+	}
+	delete(t.packs, id)
+	if err := t.exec(sRemapsDel, id[:]); err != nil {
+		return err
+	}
+	return t.exec(sPackDel, int64(p.n))
+}
+
 func (t *tx) PutRemap(from pack.ID, to pack.Ref) error {
 	v := appendPlace(append(make([]byte, 0, 48), to.Pack[:]...), to)
 	if err := t.exec(sRemapPut, from[:], to.Hash[:], seal(v, remapSum(from, to.Hash, v))); err != nil {
@@ -304,9 +496,22 @@ func (t *tx) PutRemap(from pack.ID, to pack.Ref) error {
 	return t.putChunk(to)
 }
 
-// openStream returns the row of a stream and adds it if it is new.
-func (t *tx) openStream(id metalog.ID) (*stream, error) {
-	s, err := t.stream(id)
+// open returns a stream, or nil if there is none.
+func (t *tx) open(id metalog.ID) (*openStream, error) {
+	if s := t.streams[id]; s != nil {
+		return s, nil
+	}
+	s, err := t.view.stream(id)
+	if err != nil || s == nil {
+		return nil, err
+	}
+	t.streams[id] = &openStream{stream: *s}
+	return t.streams[id], nil
+}
+
+// openNew returns a stream and adds it if there is none.
+func (t *tx) openNew(id metalog.ID) (*openStream, error) {
+	s, err := t.open(id)
 	if err != nil || s != nil {
 		return s, err
 	}
@@ -314,25 +519,31 @@ func (t *tx) openStream(id metalog.ID) (*stream, error) {
 	if err != nil {
 		return nil, err
 	}
-	n, err := num(r[0])
-	s = &stream{n: n}
+	s = &openStream{stream: stream{id: id}, asked: true}
+	if s.n, err = num(r[0]); err != nil {
+		return nil, err
+	}
 	t.streams[id] = s
-	return s, err
+	return s, nil
 }
 
-func (t *tx) stream(id metalog.ID) (*stream, error) {
-	if s := t.streams[id]; s != nil {
-		return s, nil
+// ask finds out the highest transaction of s.
+func (t *tx) ask(s *openStream) error {
+	if s.asked {
+		return nil
 	}
-	s, err := t.view.stream(id)
-	if err == nil && s != nil {
-		t.streams[id] = s
+	r, err := t.runAt(sTxnLast, &s.stream, int64(s.n))
+	if err != nil {
+		return err
 	}
-	return s, err
+	if s.asked = true; r != nil {
+		s.hasAny, s.highest = true, r.last
+	}
+	return nil
 }
 
 func (t *tx) Floor(id metalog.ID) (uint64, error) {
-	s, err := t.stream(id)
+	s, err := t.open(id)
 	if err != nil || s == nil {
 		return 0, err
 	}
@@ -340,51 +551,84 @@ func (t *tx) Floor(id metalog.ID) (uint64, error) {
 }
 
 func (t *tx) TxnSeq(id metalog.TxnID) (uint64, error) {
-	s, err := t.stream(id.Stream)
+	s, err := t.open(id.Stream)
 	if err != nil || s == nil {
 		return 0, err
 	}
-	if s.last == nil {
-		last := int64(math.MinInt64)
-		r, err := t.row(sTxnLast, 1, int64(s.n))
-		if err != nil {
-			return 0, err
-		}
-		if r != nil {
-			n, err := num(r[0])
-			if err != nil {
-				return 0, err
-			}
-			last = int64(n)
-		}
-		s.last = &last
+	if err := t.ask(s); err != nil || !s.hasAny || id.N > s.highest {
+		return 0, err
 	}
-	if int64(id.N) > *s.last {
-		return 0, nil
+	if s.now != nil && s.now.first <= id.N && id.N <= s.now.last {
+		return s.now.seq, nil
 	}
-	return t.txnSeq(s, id)
+	return t.txnSeq(&s.stream, id.N)
+}
+
+func (t *tx) HasTxn(id metalog.ID, from uint64) (bool, error) {
+	s, err := t.open(id)
+	if err != nil || s == nil {
+		return false, err
+	}
+	err = t.ask(s)
+	return s.hasAny && s.highest >= max(from, s.floor), err
 }
 
 func (t *tx) PutTxn(id metalog.TxnID, seq uint64) error {
-	s, err := t.openStream(id.Stream)
+	s, err := t.openNew(id.Stream)
 	if err != nil {
 		return err
 	}
-	if s.last != nil {
-		*s.last = max(*s.last, int64(id.N))
+	if err := t.ask(s); err != nil {
+		return err
 	}
-	return t.exec(sTxnPut, int64(s.n), int64(id.N), int64(seq), int64(txnSum(id).num(seq).of()))
+	if !s.hasAny || id.N > s.highest {
+		s.hasAny, s.highest = true, id.N
+	}
+	if s.now != nil && s.now.seq == seq && id.N > s.now.last && id.N-1 == s.now.last {
+		s.now.last = id.N
+		return nil
+	}
+	if err := t.flushRun(s); err != nil {
+		return err
+	}
+	s.now = &run{first: id.N, last: id.N, seq: seq}
+	return nil
 }
 
+func (t *tx) flushRun(s *openStream) error {
+	r := s.now
+	if r == nil {
+		return nil
+	}
+	s.now = nil
+	return t.exec(sTxnPut, int64(s.n), order(r.last), order(r.first), int64(r.seq), int64(runSum(s.id, *r)))
+}
+
+// SetFloor keeps a run that begins below the floor, as every reader looks at the
+// floor first.
 func (t *tx) SetFloor(id metalog.ID, n uint64) error {
-	s, err := t.openStream(id)
+	s, err := t.openNew(id)
 	if err != nil {
+		return err
+	}
+	if err := t.flushRun(s); err != nil {
 		return err
 	}
 	s.floor = n
 	if err := t.exec(sStreamSet, int64(n), int64(streamSum(id).num(n).of()), int64(s.n)); err != nil {
 		return err
 	}
-	stmt, args := trimTxns(s, n)
-	return t.exec(stmt, args...)
+	return t.exec(sTxnTrim, int64(s.n), order(n))
+}
+
+func (t *tx) DeleteStream(id metalog.ID) error {
+	s, err := t.open(id)
+	if err != nil || s == nil {
+		return err
+	}
+	delete(t.streams, id)
+	if err := t.exec(sTxnsDel, int64(s.n)); err != nil {
+		return err
+	}
+	return t.exec(sStreamDel, int64(s.n))
 }
