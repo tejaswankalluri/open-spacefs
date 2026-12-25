@@ -109,6 +109,23 @@ func (e *LandingError) Wait(ctx context.Context) error {
 	}
 }
 
+type withoutWait struct{}
+
+// WithoutWait returns a context with which Open and OpenBase do not give a LandingError, for
+// a change that cannot be made later. The copy can become two files then, so it is only for
+// that. Who waits for a copy is woken, and finds this one open.
+func WithoutWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutWait{}, true)
+}
+
+// wakeLanding ends the wait of all who got a LandingError. They ask again. g.mu is held.
+func (g *Ingest) wakeLanding() {
+	if g.landing != nil {
+		close(g.landing) // they have to wait for g.mu
+		g.landing = nil
+	}
+}
+
 // view runs fn with the committed state while the pending state stands still. ctx is
 // that of a call with inode numbers.
 func (g *Ingest) view(ctx context.Context, fn func(metalog.View) error) error {
@@ -523,7 +540,7 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 		if err != nil {
 			return err
 		}
-		if n.landing != nil {
+		if n.landing != nil && ctx.Value(withoutWait{}) == nil {
 			return n.landing
 		}
 		if !n.base.hasContent {
@@ -550,6 +567,10 @@ func (g *Ingest) openFile(ctx context.Context, ino, ver uint64, content *metalog
 			}
 			n.base.content, n.base.size, n.base.hasContent = *c, c.Size, true
 			n.refresh()
+		}
+		if n.landing != nil {
+			n.landing = nil // there are two now, so nobody has to wait any more
+			g.wakeLanding()
 		}
 		g.remember(n)
 		n.handles++

@@ -220,7 +220,8 @@
 // under the old one. If another program changed the copy then, it would get a second node
 // for the same file, and the first program could go on in that one later. So who wants to
 // change the copy gets a LandingError, waits for the outcome without any lock, and asks
-// again (Ingest.copyLanding). A write whose outcome is still open is recognized by its
+// again (Ingest.copyLanding). Only a page of a mapped file does not wait, see WithoutWait.
+// A write whose outcome is still open is recognized by its
 // version, which is random, together with the file it was meant for. If it landed where it
 // should, that is the same number, and nobody waits. A copy that a third machine has
 // changed already has another version and is not recognized. After a restart it only

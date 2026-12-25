@@ -552,21 +552,6 @@ func (f *file) openBase(ctx context.Context, e *engine, ino uint64, v *version, 
 	return e.ing.OpenBase(ctx, ino, v.ver, v.content)
 }
 
-// unchanged returns ErrStale if x has another content than what was read of f. A page of a
-// mapped file has more in it than what the program has written, and would undo a change that
-// was made through another ID.
-func (f *file) unchanged(x *ingest.File) error {
-	st := x.Stat()
-	_, below, _, err := x.ReadAt(nil, 0)
-	if err != nil {
-		return stale(err)
-	}
-	if s := f.seen.Load(); unsent(&st) || s == nil || s.local || !sameContent(&s.content, &below) {
-		return ErrStale
-	}
-	return nil
-}
-
 func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 	ctx = withWaited(ctx)
 	err := f.truncateOne(ctx, size, reader)
@@ -579,6 +564,11 @@ func (f *file) truncate(ctx context.Context, size int64, reader bool) error {
 				f.d.changed(&c)
 			}
 		}
+	}
+	if err == nil { // the callers of the heir have not heard of the size
+		f.d.mu.Lock()
+		f.n.told, f.n.olds = size, nil
+		f.d.mu.Unlock()
 	}
 	return err
 }
@@ -594,11 +584,6 @@ func (f *file) truncateOne(ctx context.Context, size int64, reader bool) error {
 			return err
 		})
 	})
-	if err == nil {
-		f.d.mu.Lock()
-		f.n.told, f.n.olds = size, nil
-		f.d.mu.Unlock()
-	}
 	if !errors.Is(err, errKept) {
 		return err
 	}
@@ -845,20 +830,16 @@ func (h *Handle) write(ctx context.Context, p []byte, off int64, page bool) (int
 	}
 	reader := !atEnd && (page || !h.flags.WriteOnly)
 	asked := off
-	ctx = withWaited(ctx)
-	write := func(f *file, may func(*ingest.File) error) error {
+	if page {
+		// The kernel does not send it again if this fails, and it can have more in it than
+		// what the program has changed. So it does not wait, nor go to another file.
+		ctx = ingest.WithoutWait(ctx)
+	} else {
+		ctx = withWaited(ctx)
+	}
+	write := func(f *file) error {
 		err := d.changeFile(ctx, f, func(ctx context.Context, e *engine) error {
-			if page && may == nil && hasWaited(ctx) {
-				if err := d.shared(ctx, e, f.n); err != nil { // before f knows of it, see unchanged
-					return err
-				}
-			}
-			return f.modify(ctx, e, atEnd || may != nil, reader, func(x *ingest.File) error {
-				if may != nil {
-					if err := may(x); err != nil {
-						return err
-					}
-				}
+			return f.modify(ctx, e, atEnd, reader, func(x *ingest.File) error {
 				if atEnd && !placed { // not again if a part was written and this is tried again
 					off, placed = x.Stat().Size, true
 				}
@@ -873,20 +854,13 @@ func (h *Handle) write(ctx context.Context, p []byte, off int64, page bool) (int
 		}
 		return err
 	}
-	err := write(f, nil)
+	err := write(f)
 	moved := false
 	if errors.Is(err, ErrStale) {
-		if page && hasWaited(ctx) {
-			d.come(info{ino: d.ino(n)}) // then n has an heir
-		}
 		if to := d.heir(ctx, n); to != nil {
-			var may func(*ingest.File) error
-			if page {
-				may = f.unchanged
-			}
-			err, moved = write(to, may), true
-			f = to
 			defer d.unhold(to, true)
+			f, moved = to, true
+			err = write(to)
 		}
 	}
 	if err != nil {

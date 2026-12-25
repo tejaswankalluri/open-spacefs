@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -325,11 +328,10 @@ func checkCopies(t *testing.T, m *machine, name, what, begin string) {
 }
 
 // TestNewCopyHeir: the ID with which a second program waits is given up, as the file of the
-// first one goes on there. Its change is done all the same, but a page of a mapped file does
-// not undo what the first one has written since.
+// first one goes on there. Its change is done all the same.
 func TestNewCopyHeir(t *testing.T) {
 	t.Parallel()
-	for _, what := range []string{"write", "append", "truncate", "truncate by name", "page"} {
+	for _, what := range []string{"write", "append", "truncate", "truncate by name"} {
 		for _, more := range []bool{false, true} { // the first program writes once more
 			for _, repair := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s, more %v, repair %v", what, more, repair), func(t *testing.T) {
@@ -339,7 +341,6 @@ func TestNewCopyHeir(t *testing.T) {
 					ok(t, err)
 					_, err = readAll(h)
 					ok(t, err)
-					page := []byte("AAAA........BBBB")
 					done := make(chan error, 1)
 					go func() {
 						var err error
@@ -353,8 +354,6 @@ func TestNewCopyHeir(t *testing.T) {
 						case "truncate by name":
 							size := int64(12)
 							_, err = m.SetAttr(bg, h.ID(), SetAttr{Size: &size})
-						case "page":
-							_, err = h.WriteBack(bg, page, 0)
 						}
 						done <- err
 					}()
@@ -377,20 +376,16 @@ func TestNewCopyHeir(t *testing.T) {
 					go goOn()
 					err = <-done
 					retired := h.Err() != nil
-					if what == "page" && more && errors.Is(err, ErrStale) {
-						// The program hears of it, and nothing is undone.
-					} else {
-						ok(t, err)
-						switch what {
-						case "write", "page":
-							want = want[:12] + "BBBB"
-						case "append":
-							want += "BBBB"
-						default:
-							want = want[:12]
-						}
+					ok(t, err)
+					switch what {
+					case "write":
+						want = want[:12] + "BBBB"
+					case "append":
+						want += "BBBB"
+					default:
+						want = want[:12]
 					}
-					t.Logf("retired %v, page %v", retired, err)
+					t.Logf("retired %v", retired)
 					_ = h.Close()
 					// Its file may follow to the copy a moment later.
 					var s string
@@ -413,6 +408,190 @@ func TestNewCopyHeir(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestNewCopyPages: the kernel sends the pages of a mapping in any order, and each once. So
+// they do not wait for the outcome, and all of them are in one file in the end. What the
+// first program has written is in one as well, but that can be another.
+func TestNewCopyPages(t *testing.T) {
+	t.Parallel()
+	const all = "BCDEFGHIJKLMNOPQRSTU"
+	orders := [][]int{{0, 1}, {1, 0}, {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+	for range 4 {
+		orders = append(orders, rand.Perm(8))
+	}
+	for _, order := range orders {
+		for _, size := range []int{16, 20} { // 20 is more than the file has
+			for _, more := range []bool{false, true} { // the first program writes in between
+				t.Run(fmt.Sprintf("%v, size %d, more %v", order, size, more), func(t *testing.T) {
+					t.Parallel()
+					m, a, name, goOn := newCopy(t)
+					h, err := m.open(name, Flags{Write: true})
+					ok(t, err)
+					_, err = readAll(h)
+					ok(t, err)
+					done := make(chan error, len(order))
+					for i, page := range order {
+						if more && i == len(order)/2 {
+							_, err = a.WriteAt(bg, []byte("aaaa"), 4)
+							ok(t, err)
+						}
+						go func() {
+							from := page * size / len(order)
+							_, err := h.WriteBack(bg, []byte(all[from:(page+1)*size/len(order)]), int64(from))
+							done <- err
+						}()
+					}
+					for range order { // before the outcome
+						select {
+						case err := <-done:
+							ok(t, err)
+						case <-time.After(10 * time.Second):
+							t.Fatal("a page waits")
+						}
+					}
+					goOn()
+					_ = h.Close()
+					_ = a.Close()
+					m.flush()
+					m.settled()
+					if more {
+						m.hasFiles("AAAAaaaa", all[:size])
+					} else { // the pages have what the first program had written before
+						m.hasFiles(all[:size])
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestNewCopyPageWakes: a write that waits goes on with a page of the same program, into
+// the same file. A byte that is set and set back is as it was.
+func TestNewCopyPageWakes(t *testing.T) {
+	t.Parallel()
+	for _, gone := range []bool{false, true} { // the first program has ended
+		t.Run(fmt.Sprintf("gone %v", gone), func(t *testing.T) {
+			t.Parallel()
+			m, a, name, goOn := newCopy(t)
+			m.landWait.Store(int64(time.Minute))
+			h, err := m.open(name, Flags{Write: true})
+			ok(t, err)
+			_, err = readAll(h)
+			ok(t, err)
+			if gone {
+				ok(t, a.Close())
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.WriteAt(bg, []byte("BBBB"), 4)
+				done <- err
+			}()
+			for m.landings.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			for _, s := range []string{"1", "."} {
+				_, err = h.WriteBack(bg, []byte(s), 12)
+				ok(t, err)
+			}
+			select {
+			case err := <-done:
+				ok(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the write waits on")
+			}
+			goOn()
+			_ = h.Close()
+			_ = a.Close()
+			m.flush()
+			m.settled()
+			m.hasFiles("AAAABBBB........")
+		})
+	}
+}
+
+// TestOldCopyIsFree: a copy whose outcome is known does not wait for a later change of the
+// file that it is a copy of.
+func TestOldCopyIsFree(t *testing.T) {
+	t.Parallel()
+	m, a, name, goOn := newCopy(t)
+	goOn()
+	ok(t, a.Close())
+	m.flush()
+	m.settled()
+	n := m.landings.Load()
+	down := m.cfg.Backend.(*noCommit)
+	down.down.Store(true)
+	ok(t, m.put("x", "mine"))
+	time.Sleep(300 * time.Millisecond) // it is sent
+	ok(t, m.put(name, "mine too"))
+	if k := m.landings.Load(); k != n {
+		t.Errorf("%d waits", k-n)
+	}
+	down.down.Store(false)
+	m.flush()
+	m.settled()
+	if got := noModes(m.treeAgain()); got["x"] != "mine" || got[name] != "mine too" || len(got) != 3 {
+		t.Errorf("%q", got)
+	}
+}
+
+// TestNewCopyAppend: a second program shortens the copy, and the ID with which it waited is
+// given up. The first one has not heard of the size, and its next append is at the end.
+func TestNewCopyAppend(t *testing.T) {
+	t.Parallel()
+	for i := range 6 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			m, a, name, goOn := newCopy(t)
+			h1, err := m.OpenFile(bg, a.ID(), Flags{Write: true, Append: true})
+			ok(t, err)
+			_, err = h1.WriteAt(bg, []byte("++"), 16)
+			ok(t, err)
+			h, err := m.open(name, Flags{Write: true})
+			ok(t, err)
+			_, err = readAll(h)
+			ok(t, err)
+			done := make(chan error, 1)
+			go func() { done <- h.Truncate(bg, 12) }()
+			for m.landings.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			goOn()
+			ok(t, <-done)
+			for range 100 { // it gives the ID up
+				if h.Err() != nil {
+					break
+				}
+				if a, err := m.Lookup(bg, RootID, name); err == nil {
+					m.Forget(a.ID, 1)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Logf("retired %v", h.Err() != nil)
+			_, err = h1.WriteAt(bg, []byte("BBBB"), 18)
+			ok(t, err)
+			ok(t, errors.Join(h.Close(), h1.Close(), a.Close()))
+			m.flush()
+			m.settled()
+			m.hasFiles("AAAA........BBBB")
+		})
+	}
+}
+
+// hasFiles checks that for each of begins a file begins so, and that x is as it was.
+func (m *machine) hasFiles(begins ...string) {
+	m.t.Helper()
+	got := noModes(m.treeAgain())
+	for _, b := range begins {
+		if !slices.ContainsFunc(slices.Collect(maps.Values(got)), func(s string) bool { return strings.HasPrefix(s, b) }) {
+			m.t.Errorf("%q is in none of %q", b, got)
+		}
+	}
+	if got["x"] != "THEIRS" {
+		m.t.Errorf("%q", got)
+	}
+	m.t.Logf("%q", got)
 }
 
 // treeAgain is tree, but an ID can be given up between a listing and the open, and the next

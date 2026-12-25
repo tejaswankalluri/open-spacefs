@@ -69,10 +69,7 @@ func (g *Ingest) settle() bool {
 		g.stream = metalog.ID{}
 	}
 	g.open = nil
-	if g.landing != nil {
-		close(g.landing) // they have to wait for g.mu
-		g.landing = nil
-	}
+	g.wakeLanding()
 	for n := range touched {
 		n.refresh()
 		if len(n.steps) > 0 {

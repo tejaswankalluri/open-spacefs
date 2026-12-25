@@ -104,9 +104,17 @@
 // contents of one file. This is awaited in engine.load, where only the engine is held:
 // other calls go on, for the same file as well. It mostly takes milliseconds. It ends after
 // landWait with ErrLanding (EBUSY), at an interrupt, a repair and Close. Then nothing was
-// done, and the same call works later. The limit is reached if the network goes away just
-// between two segments of one commit. A machine that is alone never waits, as it takes a
-// conflict: what lands without one has the number that the open file has.
+// done, and the same call works later. The limit is only reached offline, in two cases: the
+// network goes away just between two segments of one commit, or there is none after a
+// repair, and the first program still has the file open. A machine that is alone never
+// waits, as it takes a conflict: what lands without one has the number that the open file
+// has.
+//
+// A page of a mapped file does not wait, as the kernel does not send it again if it is
+// refused. Then the copy has two pending contents, and can become two files: one with what
+// the first program has written since, and one with the page. The page can have older bytes
+// around those that its program has changed. Calls that wait for the same copy go on with
+// the page (ingest.WithoutWait).
 //
 // # Numbers
 //
@@ -129,7 +137,7 @@
 // Then the ID that was looked up is retired: each call with it or its handles fails with
 // ErrStale, and the next Lookup finds the other one. What was written through it stays.
 // Only a call that waited for the outcome meanwhile, see "Locks", is still done, with the
-// file that is left (heir), but not a page of a mapped file that would undo another change.
+// file that is left (heir).
 // This needs a second machine, or a state folder that was copied.
 //
 // A folder can have two IDs for a while. Both work, and nothing about them may be cached

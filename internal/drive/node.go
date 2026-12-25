@@ -350,7 +350,11 @@ func (d *Drive) heir(ctx context.Context, n *node) *file {
 		n = n.heir
 	}
 	if d.ids[n.id] != n { // nobody knows it any more
-		n = d.know(n.ino, n.typ, n.place)
+		if o := d.inos[n.ino]; o != nil {
+			n = o // with the place where it was looked up
+		} else {
+			n = d.know(n.ino, n.typ, metalog.Place{})
+		}
 	}
 	return d.holdLocked(n, true)
 }
@@ -361,26 +365,6 @@ type waitedKey struct{}
 func hasWaited(ctx context.Context) bool {
 	w, _ := ctx.Value(waitedKey{}).(*atomic.Bool)
 	return w != nil && w.Load()
-}
-
-// shared returns ErrStale if the file of n, a conflict copy, has changes that were not made
-// through n, or another open file goes on with it, which could make some at any time.
-func (d *Drive) shared(ctx context.Context, e *engine, n *node) error {
-	d.mu.Lock()
-	ino := n.ino
-	others := len(d.copies[ino]) > 0
-	d.mu.Unlock()
-	if others {
-		return ErrStale
-	}
-	st, err := e.ing.Stat(ctx, ino)
-	if err != nil {
-		return stale(err)
-	}
-	if unsent(&st) {
-		return ErrStale
-	}
-	return nil
 }
 
 func withWaited(ctx context.Context) context.Context {
