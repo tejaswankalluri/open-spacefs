@@ -81,6 +81,10 @@
 // The checksums are in bytes that SQLite leaves free for such a use, so its shell can
 // read the database. If that writes to it, the pages it wrote count as damaged.
 //
+// This uses modernc.org/libc as modernc.org/sqlite does, which needs the version that it
+// was built with. So update both together only, and run TestPageSums, TestOverflowReads,
+// TestLargeTransaction and TestWALReads then.
+//
 // A segment that does not fit means that the database or the log is wrong. The
 // first is far more likely, so Apply condemns the database and returns ErrDamaged.
 // The next database is told which segment it was. If that one is refused again, the
