@@ -12,6 +12,7 @@ import (
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
 	"github.com/tejaswankalluri/open-spacefs/internal/chunkcache"
+	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/importer"
 	"github.com/tejaswankalluri/open-spacefs/internal/localstate"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -203,6 +204,19 @@ var table = []entry{
 		code: "data-damaged", errs: []error{readpath.ErrMissing, readpath.ErrInvalid, pack.ErrCorrupt, chunkcache.ErrIntegrity},
 		text: `Part of a file of "{drive}" is missing or damaged in the bucket. That part cannot be read.`,
 		next: "Do not delete anything. See which files can be read: ospacefs copy-out {drive} FOLDER",
+	}, {
+		// The caller shows the names of the files.
+		code: "data-missing", is: func(err error) bool { return errors.As(err, new(*collector.DamageError)) },
+		text: `Data that files of "{drive}" need is missing in the bucket. These files cannot be read completely.`,
+		next: "Do not delete anything. See which files can be read: ospacefs copy-out {drive} FOLDER",
+	}, {
+		code: "history-changed", errs: []error{collector.ErrAhead, collector.ErrHistory},
+		text: `The history of "{drive}" in the bucket is not the one that this computer has read before. Its end may be lost.`, pending: true,
+		next: "Do not delete anything, and keep this computer as it is. Look for the details in: ospacefs logs {drive}",
+	}, {
+		code: "wrong-list", errs: []error{collector.ErrWrongList},
+		text: `The data of a long file of "{drive}" does not agree with its list, so nobody can tell what in the bucket is still needed.`,
+		next: "Do not delete anything. Look for the details in: ospacefs logs {drive}",
 	}, {
 		code: "clock-unsure", errs: []error{metalog.ErrClock},
 		text: "The clock of this computer and that of the storage service do not agree. Old data is deleted only when they do.",

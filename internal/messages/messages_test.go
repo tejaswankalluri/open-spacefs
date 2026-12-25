@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/checkpoint"
+	"github.com/tejaswankalluri/open-spacefs/internal/collector"
 	"github.com/tejaswankalluri/open-spacefs/internal/importer"
 	"github.com/tejaswankalluri/open-spacefs/internal/maybe"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
@@ -58,6 +59,9 @@ var silent = map[string]string{
 	"checkpoint.ErrNone":        "the log is read from its start",
 	"checkpoint.ErrSuperseded":  "another computer has made one",
 	"checkpoint.ErrNothingNew":  "nothing to do",
+
+	"collector.ErrBehind":  "the next sweep comes by itself",
+	"collector.ErrForShow": "a mistake in the program",
 
 	"wal.ErrClosed":   "only at the end",
 	"wal.ErrReleased": "a mistake in the program",
@@ -252,6 +256,7 @@ func TestExplain(t *testing.T) {
 		{"gap after it", fmt.Errorf("%w: %w", importer.ErrStray, metalog.ErrGap), true, "history-damaged"},
 		{"gap in a new drive", metalog.ErrGap, false, "history-damaged"},
 		{"refused change", &metalog.RejectError{Op: 2, Err: metalog.ErrNotEmpty}, true, "change-refused"},
+		{"packs are missing", fmt.Errorf("x: %w", &collector.DamageError{}), true, "data-missing"},
 		{"needs a checkpoint", metalog.ErrNeedCheckpoint, true, "behind"},
 		{"move into a used drive", fmt.Errorf("%w: %w", importer.ErrInUse, metalog.ErrNeedCheckpoint), true, "in-use"},
 		{"debris", importer.ErrDebris, false, "move-debris"},
