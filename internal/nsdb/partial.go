@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/pack"
@@ -345,10 +346,15 @@ func (d *DB) Fill(ctx context.Context, seq uint64, part Part) ([]Missing, error)
 		if seq < base || seq > pos.Seq {
 			return fmt.Errorf("nsdb: checkpoint %d cannot be used between %d and %d", seq, base, pos.Seq)
 		}
-		for _, n := range part.Inodes {
-			if err := t.fillInode(n, seq); err != nil {
+		for rest := part.Inodes; len(rest) > 0; {
+			n := 1
+			for n < len(rest) && rest[n].Parent == rest[0].Parent {
+				n++
+			}
+			if err := t.fillInodes(rest[:n], seq); err != nil {
 				return err
 			}
+			rest = rest[n:]
 		}
 		for _, ino := range part.Absent {
 			if err := t.fillAbsent(ino); err != nil {
@@ -415,6 +421,109 @@ func (t *tx) isOpen(ino uint64, r *row) (open bool, state uint64, err error) {
 	}
 	state, _, err = t.dir(ino)
 	return state != dirRemoved, state, err
+}
+
+// fillInodes adds inodes that are in the same folder. Of most files in a large one
+// nothing is known, and to find that out for each takes longer than to add it. So it
+// asks for all of them at once, and leaves the others to fillInode.
+func (t *tx) fillInodes(ns []*metalog.Inode, seq uint64) error {
+	known, err := t.knownAmong(ns)
+	if err != nil {
+		return err
+	}
+	for _, n := range ns {
+		if known != nil && n.Type != metalog.TypeDir && n.Origin == 0 && !known.inos[n.Ino] && !known.names[n.Name] {
+			if added, err := t.addFile(n); err != nil {
+				return err
+			} else if added {
+				continue
+			}
+		}
+		if err := t.fillInode(n, seq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type known struct {
+	names map[string]bool
+	inos  map[uint64]bool // those in dirs, which also has removed files
+}
+
+// knownAmong returns what is known of inodes of the same folder, or nil if each is to
+// be looked at alone. It does not find inodes that are now in another folder.
+func (t *tx) knownAmong(ns []*metalog.Inode) (*known, error) {
+	if len(ns) < dirsAtOnce/5 {
+		return nil, nil
+	}
+	if missing, err := t.unloaded(ns[0].Parent); err != nil || !missing {
+		return nil, err
+	}
+	first, last := ns[0].Name, ns[0].Name
+	for _, n := range ns {
+		if n.Ino == n.Parent { // then the folder is known from there on
+			return nil, nil
+		}
+		first, last = min(first, n.Name), max(last, n.Name)
+	}
+	k := &known{names: map[string]bool{}, inos: map[uint64]bool{}}
+	// There can be many more than are asked for if these are not neighbours.
+	if err := t.each(sNames, 1, func(c []driver.Value) error {
+		name, _ := c[0].([]byte)
+		k.names[string(name)] = true
+		return nil
+	}, int64(ns[0].Parent), []byte(first), []byte(last), int64(len(ns)+1)); err != nil {
+		return nil, err
+	}
+	if len(k.names) > len(ns) {
+		return nil, nil
+	}
+	args := make([]driver.Value, dirsAtOnce)
+	for some := range slices.Chunk(ns, dirsAtOnce) {
+		for i := range args {
+			args[i] = int64(some[min(i, len(some)-1)].Ino)
+		}
+		if err := t.each(sDirsAmong, 1, func(c []driver.Value) error {
+			ino, err := num(c[0])
+			k.inos[ino] = true
+			return err
+		}, args...); err != nil {
+			return nil, err
+		}
+	}
+	return k, nil
+}
+
+// addFile adds a file or symlink of the checkpoint of which nothing is known. If that
+// is not so, the entry collides with another one. It is written first, so that nothing
+// has changed then.
+func (t *tx) addFile(n *metalog.Inode) (bool, error) {
+	r := rowOf(n)
+	data := []byte(n.Target)
+	if n.Type == metalog.TypeFile {
+		var err error
+		if data, err = metalog.AppendContent(nil, &n.Content); err != nil {
+			return false, err
+		}
+	}
+	if r.ext = len(data) > maxInline; !r.ext {
+		r.data = data
+	}
+	err := t.exec(sEntryAdd, int64(r.Parent), []byte(r.Name), int64(r.Ino), r.encode())
+	if isConstraint(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	t.last.ino, t.last.row = r.Ino, &r
+	if r.ext {
+		if err := t.putData(&r, nil, data); err != nil {
+			return false, err
+		}
+	}
+	return true, t.indexContent(&n.Content, nil)
 }
 
 func (t *tx) fillInode(n *metalog.Inode, seq uint64) error {
