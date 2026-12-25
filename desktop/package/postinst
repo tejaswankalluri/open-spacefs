@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+# Loads the profile, as the packages of Ubuntu do it. At the next start of the computer
+# AppArmor does that by itself.
+if [ "$1" = configure ] && aa-enabled --quiet 2>/dev/null; then
+	apparmor_parser -r -T -W /etc/apparmor.d/ospacefs-desktop || true
+fi

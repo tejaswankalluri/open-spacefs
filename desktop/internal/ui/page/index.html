@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Open-SpaceFS</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<!-- 16 x 16, drawn with lines in the colour of the text. -->
+<svg hidden>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.5L13 6M13 2.5V6H9.5"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 16 16"><path d="M2 5h6M12 5h2M2 11h2M8 11h6"/><circle cx="10" cy="5" r="2"/><circle cx="6" cy="11" r="2"/></symbol>
+  <symbol id="i-back" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></symbol>
+  <symbol id="i-unmounted" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/></symbol>
+  <symbol id="i-uploaded" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" class="fill"/><path d="m5 8.2 2.1 2.1L11 6.2" class="cut"/></symbol>
+  <symbol id="i-uploading" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="M8 11V5.2M5.6 7.4 8 5l2.4 2.4"/></symbol>
+  <symbol id="i-offline" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="m3.6 3.6 8.8 8.8"/></symbol>
+  <symbol id="i-attention" viewBox="0 0 16 16"><path d="M8 1.8 15 14H1z"/><path d="M8 6.2v3.6M8 11.8v.1"/></symbol>
+  <symbol id="i-unknown" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="M6.2 6.4a1.8 1.8 0 1 1 2.6 1.7c-.5.3-.8.6-.8 1.2M8 11.4v.1"/></symbol>
+  <symbol id="i-busy" viewBox="0 0 16 16"><path d="M8 1.5A6.5 6.5 0 1 1 1.5 8"/></symbol>
+</svg>
+
+<main id="start" class="center"><p>Looking for your spaces</p></main>
+
+<main id="problem" class="center" hidden>
+  <h1 id="problem-text"></h1>
+  <p id="problem-next"></p>
+</main>
+
+<main id="home" hidden>
+  <header class="bar">
+    <div>
+      <h1>Spaces</h1>
+      <p class="quiet" id="bucket"></p>
+    </div>
+    <div class="tools" role="toolbar" aria-label="Spaces">
+      <button type="button" class="icon" id="refresh" title="Refresh"><svg aria-hidden="true"><use href="#i-refresh"/></svg><span class="unseen">Refresh</span></button>
+      <button type="button" class="icon" id="open-settings" title="Settings"><svg aria-hidden="true"><use href="#i-settings"/></svg><span class="unseen">Settings</span></button>
+      <button type="button" class="main" id="new"><svg aria-hidden="true"><use href="#i-plus"/></svg>New space</button>
+    </div>
+  </header>
+
+  <div class="say" id="hint" hidden>
+    <p>Spaces stay mounted when you close this window, and also when you quit the app.</p>
+    <button type="button" id="hint-read">Got it</button>
+  </div>
+  <div class="say bad" id="list-error" hidden>
+    <p><span id="list-error-text"></span> <span id="list-error-next" class="quiet"></span></p>
+  </div>
+
+  <ul id="spaces" aria-label="Spaces"></ul>
+
+  <div id="empty" class="center" hidden>
+    <h2>No spaces yet</h2>
+    <p>A space is a folder on this computer whose files are kept in your bucket.</p>
+    <button type="button" class="main" id="new-first"><svg aria-hidden="true"><use href="#i-plus"/></svg>New space</button>
+  </div>
+  <!-- The switch for the cleanup of deleted files (T6-13) belongs into this line. -->
+  <footer class="quiet" id="sum"></footer>
+</main>
+
+<main id="settings" hidden>
+  <header class="bar">
+    <button type="button" class="icon" id="back" title="Back"><svg aria-hidden="true"><use href="#i-back"/></svg><span class="unseen">Back to the spaces</span></button>
+    <h1 id="settings-title">Settings</h1>
+  </header>
+
+  <form id="setup" novalidate aria-labelledby="setup-title">
+    <h2 id="setup-title">Your bucket</h2>
+    <p class="quiet" id="setup-about">Your files are kept there. The access key must be allowed to read and write objects.</p>
+
+    <fieldset>
+      <legend>Service</legend>
+      <div class="choice">
+        <label><input type="radio" name="service" value="r2" checked><span>Cloudflare R2</span></label>
+        <label><input type="radio" name="service" value="s3"><span>Amazon S3 or another</span></label>
+      </div>
+    </fieldset>
+
+    <div class="field" data-for="r2">
+      <label for="account">Account ID</label>
+      <input id="account" name="account" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="account-help">
+      <p class="help" id="account-help">It is on the R2 page of Cloudflare. The whole address works too.</p>
+    </div>
+    <div class="field" data-for="s3" hidden>
+      <label for="region">Region</label>
+      <input id="region" name="region" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="region-help">
+      <p class="help" id="region-help">For example eu-central-1. Other services than Amazon may not need it.</p>
+    </div>
+    <div class="field" data-for="s3" hidden>
+      <label for="endpoint">Endpoint</label>
+      <input id="endpoint" name="endpoint" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="endpoint-help">
+      <p class="help" id="endpoint-help">Only for other services than Amazon, for example https://s3.example.com</p>
+    </div>
+    <div class="field">
+      <label for="bucket-name">Bucket</label>
+      <input id="bucket-name" name="bucket" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="key">Access key ID</label>
+      <input id="key" name="accessKeyID" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <p class="help" id="key-help" hidden>One is saved. Leave this and the secret empty to keep both.</p>
+    </div>
+    <div class="field">
+      <label for="secret">Secret access key</label>
+      <div class="with-button">
+        <input id="secret" name="secret" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="button" id="show" aria-pressed="false" aria-controls="secret">Show</button>
+      </div>
+      <p class="help" id="secret-help" hidden>One is saved. Leave this empty to keep it.</p>
+    </div>
+    <div class="say bad" id="setup-error" hidden><p></p></div>
+    <div class="ends start">
+      <button type="submit" class="main" id="save">Check and save</button>
+      <button type="button" id="save-anyway" hidden>Save anyway</button>
+    </div>
+  </form>
+
+  <section aria-labelledby="look-title">
+    <h2 id="look-title">Look</h2>
+    <fieldset class="choice" id="theme" aria-labelledby="look-title">
+      <label><input type="radio" name="theme" value="system"><span>Like the system</span></label>
+      <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+      <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+    </fieldset>
+  </section>
+</main>
+
+<dialog id="create" aria-labelledby="create-title">
+  <form id="create-form" novalidate>
+    <h2 id="create-title">New space</h2>
+    <div class="field">
+      <label for="name">Name</label>
+      <input id="name" name="name" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="63" aria-describedby="name-help">
+      <p class="help" id="name-help">a to z, 0 to 9, and - between them.</p>
+    </div>
+    <div class="ends">
+      <button type="button" id="create-cancel">Cancel</button>
+      <button type="submit" class="main" id="create-go">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="said" class="unseen" aria-live="polite"></div>
+</body>
+</html>

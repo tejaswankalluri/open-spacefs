@@ -1,0 +1,343 @@
+// The page only shows what the app says, and passes on what is clicked. All texts are set as
+// text, never as HTML.
+
+const $ = (id) => document.getElementById(id);
+const svg = "http://www.w3.org/2000/svg";
+
+function icon(name) {
+  const s = document.createElementNS(svg, "svg");
+  s.setAttribute("aria-hidden", "true");
+  const u = document.createElementNS(svg, "use");
+  u.setAttribute("href", "#i-" + name);
+  s.append(u);
+  return s;
+}
+
+function make(tag, className, ...inside) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  e.append(...inside);
+  return e;
+}
+
+function setText(e, text) {
+  if (e.textContent !== text) e.textContent = text;
+}
+
+// call returns the error of the app, or null. Values are only ever in the body.
+async function call(what, values = {}) {
+  try {
+    const r = await fetch("/api/" + what, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values) });
+    if (r.ok) return null;
+    return (await r.json()).error;
+  } catch {
+    return { code: "failed", text: "The app does not answer.", next: "Quit it, and start it again. Your spaces stay mounted." };
+  }
+}
+
+function say(text) { $("said").textContent = text; }
+
+function bytes(n) {
+  if (n < 1000) return n + " B";
+  for (const unit of ["kB", "MB", "GB", "TB"]) {
+    n /= 1000;
+    if (n < 999.5 || unit === "TB") return (n < 9.95 ? n.toFixed(1) : Math.round(n)) + " " + unit;
+  }
+}
+
+// The views. The settings stay open until the user leaves them or has saved.
+
+let state = null;
+let inSettings = false;
+let asked = null; // how often the menu wanted a new space
+let leftWrong = null; // of a form that was closed before the answer came
+
+function show(view) {
+  for (const id of ["start", "problem", "home", "settings"]) $(id).hidden = id !== view;
+}
+
+function render() {
+  const s = state;
+  document.documentElement.dataset.theme = s.theme;
+  if (!s.ready) return show("start");
+  if (s.problem && !s.spaces.length) {
+    setText($("problem-text"), s.problem.text);
+    setText($("problem-next"), s.problem.next || "");
+    return show("problem");
+  }
+  if (s.setup && !inSettings) openSettings();
+  if (asked !== null && s.newAsked > asked && !s.setup) { // from the menu of the icon
+    leaveSettings();
+    if (!dialog.open) openCreate();
+  }
+  asked = Math.max(asked ?? 0, s.newAsked); // an older answer can come later
+  if (inSettings) {
+    $("back").hidden = s.setup;
+    return show("settings");
+  }
+  show("home");
+  setText($("bucket"), s.bucket ? "In the bucket " + s.bucket : "");
+  $("hint").hidden = !s.hint;
+  const wrong = leftWrong || s.listError || s.problem || s.warning;
+  $("list-error").hidden = !wrong;
+  if (!wrong) setText($("list-error-text"), "");
+  if (wrong) {
+    if ($("list-error-text").textContent !== wrong.text) say(wrong.text);
+    setText($("list-error-text"), wrong.text);
+    setText($("list-error-next"), wrong.next || "");
+  }
+  $("refresh").disabled = s.listing;
+  renderSpaces(s.spaces);
+  const known = Boolean(s.listed);
+  $("empty").hidden = s.spaces.length > 0 || !known;
+  $("new").hidden = !$("empty").hidden; // it has the same button
+  $("spaces").hidden = s.spaces.length === 0;
+  let sum = "";
+  if (s.listing && !known) sum = "Asking the bucket for your spaces";
+  else if (known && s.spaces.length) {
+    const at = new Date(s.listed).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    sum = `${s.spaces.length === 1 ? "1 space takes" : s.spaces.length + " spaces take"} ${bytes(s.bytes)} in the bucket, with what is left over from deleted files. As of ${at}.`;
+  }
+  if (s.creating) sum = "Creating " + s.creating;
+  setText($("sum"), sum);
+}
+
+// The list. Each space keeps its elements, so that the focus stays where it is.
+
+const rows = new Map();
+
+function renderSpaces(spaces) {
+  const names = new Set(spaces.map((s) => s.name));
+  for (const [name, row] of rows) {
+    if (!names.has(name)) { row.li.remove(); rows.delete(name); }
+  }
+  spaces.forEach((s, i) => {
+    let row = rows.get(s.name);
+    if (!row) { row = newRow(s.name); rows.set(s.name, row); }
+    const list = $("spaces");
+    if (list.children[i] !== row.li) list.insertBefore(row.li, list.children[i] || null);
+    fillRow(row, s);
+  });
+}
+
+function newRow(name) {
+  const row = { name, state: make("span", "state"), text: make("p", "quiet"), size: make("span", "size"), does: make("div", "does"), more: make("div", "more"), buttons: {}, was: null, shown: "" };
+  row.title = make("h2", "", name);
+  row.title.tabIndex = -1; // for the focus while there is no button
+  row.li = make("li", "space", row.state, make("div", "", row.title, row.text), row.size, row.does, row.more);
+  for (const [what, label] of [["open", "Open folder"], ["sync", "Sync now"], ["unmount", "Unmount"], ["mount", "Mount"]]) {
+    const b = make("button", "", label, make("span", "unseen", " " + name));
+    b.type = "button";
+    b.dataset.what = what;
+    b.addEventListener("click", async () => {
+      const wrong = await call(what, { name });
+      if (wrong) { row.wrong = wrong; say(name + ": " + wrong.text); } else row.wrong = null;
+      look();
+    });
+    row.buttons[what] = b;
+    row.does.append(b);
+  }
+  return row;
+}
+
+function fillRow(row, s) {
+  const text = s.busy || s.text;
+  const picture = s.busy ? "busy" : s.state;
+  if (row.picture !== picture) { row.picture = picture; row.state.replaceChildren(icon(picture)); }
+  row.li.dataset.state = s.state;
+  row.li.toggleAttribute("data-busy", Boolean(s.busy));
+  setText(row.text, text);
+  setText(row.size, !s.bytes ? "" : bytes(s.bytes));
+  const can = { open: s.canOpen, sync: s.canSync && s.state !== "uploaded", unmount: s.canUnmount, mount: s.canMount };
+  // The focus stays in the row when its button goes: first on the name, then on a new button.
+  const all = Object.values(row.buttons);
+  const focused = document.activeElement === row.title || all.includes(document.activeElement) && !can[document.activeElement.dataset.what];
+  for (const b of all) b.hidden = !can[b.dataset.what];
+  if (focused) (!s.busy && all.find((b) => !b.hidden) || row.title).focus();
+
+  const wrong = s.error || row.wrong;
+  const key = JSON.stringify([s.notes, wrong, s.about]);
+  if (row.shown !== key) {
+    row.shown = key;
+    row.more.replaceChildren();
+    const read = () => {
+      const b = make("button", "", "Got it");
+      b.type = "button";
+      b.addEventListener("click", async () => { row.wrong = null; await call("dismiss", { name: row.name }); await look(); (all.find((b) => !b.hidden) || row.title).focus(); });
+      return b;
+    };
+    if (wrong) row.more.append(make("div", "wrong", make("p", "", wrong.text, make("span", "quiet", wrong.next || "")), read()));
+    for (const n of s.notes || []) row.more.append(make("p", "", n.text, " ", make("span", "quiet", n.next || "")));
+    if (s.about) row.more.append(make("div", "about", make("p", "quiet", s.about), read()));
+  }
+  // What has ended is said aloud. What goes on by itself is not.
+  if (row.was && !s.busy) say(`${s.name}: ${s.error ? s.error.text : s.text}`);
+  row.was = s.busy;
+}
+
+// The settings.
+
+const form = $("setup");
+const fieldOf = { "bad-endpoint": "endpoint", "bad-region": "region", "bad-bucket": "bucket-name", "check-bucket": "bucket-name", "bad-access-key": "key", "check-key-id": "key", "bad-secret": "secret", "check-secret": "secret" };
+
+function chooseService() {
+  const service = form.elements.service.value;
+  for (const f of form.querySelectorAll("[data-for]")) f.hidden = f.dataset.for !== service;
+}
+
+function clearErrors(within) {
+  for (const p of within.querySelectorAll(".field .wrong")) p.remove();
+  for (const i of within.querySelectorAll("[aria-invalid]")) {
+    i.removeAttribute("aria-invalid");
+    i.setAttribute("aria-describedby", (i.getAttribute("aria-describedby") || "").split(" ").filter((id) => !id.endsWith("-wrong")).join(" "));
+  }
+}
+
+function mark(input, wrong) {
+  const p = make("p", "wrong", [wrong.text, wrong.next].filter(Boolean).join(" "));
+  p.id = input.id + "-wrong";
+  input.closest(".field").append(p);
+  input.setAttribute("aria-invalid", "true");
+  input.setAttribute("aria-describedby", [input.getAttribute("aria-describedby"), p.id].filter(Boolean).join(" "));
+  input.focus(); // which reads the error aloud
+}
+
+async function openSettings() {
+  inSettings = true;
+  leftWrong = null;
+  setText($("settings-title"), state.setup ? "Connect your bucket" : "Settings");
+  $("setup-title").classList.toggle("unseen", state.setup);
+  clearErrors(form);
+  $("setup-error").hidden = $("save-anyway").hidden = true;
+  for (const r of document.querySelectorAll('[name="theme"]')) r.checked = r.value === state.theme;
+  render();
+  let s = {};
+  try { s = await (await fetch("/api/settings")).json(); } catch { /* the form is empty then */ }
+  form.elements.service.value = s.service || "r2";
+  for (const [id, key] of [["account", "account"], ["region", "region"], ["endpoint", "endpoint"], ["bucket-name", "bucket"]]) $(id).value = s[key] || "";
+  $("key").value = $("secret").value = "";
+  for (const id of ["key", "secret"]) {
+    $(id + "-help").hidden = !s.hasKey;
+    $(id).setAttribute("aria-describedby", s.hasKey ? id + "-help" : "");
+  }
+  hideSecret();
+  chooseService();
+  (state.setup ? $("account") : form.querySelector('[name="service"]:checked')).focus();
+}
+
+function leaveSettings() {
+  inSettings = false;
+  $("secret").value = ""; // it stays nowhere, saved or not
+  hideSecret();
+}
+
+function closeSettings() {
+  leaveSettings();
+  render();
+  $("open-settings").focus();
+}
+
+function hideSecret() {
+  $("secret").type = "password";
+  $("show").setAttribute("aria-pressed", "false");
+  setText($("show"), "Show");
+}
+
+$("show").addEventListener("click", () => {
+  if ($("secret").type === "text") return hideSecret();
+  $("secret").type = "text";
+  $("show").setAttribute("aria-pressed", "true");
+  setText($("show"), "Hide");
+});
+
+form.addEventListener("change", (e) => { if (e.target.name === "service") chooseService(); });
+form.addEventListener("submit", (e) => { e.preventDefault(); save(false); });
+$("save-anyway").addEventListener("click", () => save(true));
+
+async function save(anyway) {
+  clearErrors(form);
+  $("setup-error").hidden = $("save-anyway").hidden = true;
+  const values = { ...Object.fromEntries(new FormData(form)), saveAnyway: anyway };
+  $("save").disabled = true;
+  setText($("save"), anyway ? "Saving" : "Checking the bucket");
+  const wrong = await call("setup", values);
+  $("save").disabled = false;
+  setText($("save"), "Check and save");
+  if (!wrong) {
+    const first = state.setup;
+    await look(); // before the form closes, or it would open again
+    if (inSettings) closeSettings();
+    if (first) ($("new").hidden ? $("new-first") : $("new")).focus();
+    return say(anyway ? "The settings are saved." : "The bucket can be used.");
+  }
+  if (!inSettings) { leftWrong = wrong; say(wrong.text); return render(); } // the list says it
+  $("save-anyway").hidden = !wrong.code.startsWith("check-");
+  let id = fieldOf[wrong.code];
+  if (id === "endpoint" && values.service === "r2") id = "account";
+  if (id) return mark($(id), wrong);
+  $("setup-error").hidden = false;
+  const text = [wrong.text, wrong.next].filter(Boolean).join(" ");
+  setText($("setup-error").firstElementChild, text);
+  say(text); // a box that only becomes visible is not read aloud
+}
+
+$("theme").addEventListener("change", async (e) => {
+  document.documentElement.dataset.theme = state.theme = e.target.value;
+  await call("theme", { name: e.target.value });
+});
+
+// A new space.
+
+const dialog = $("create");
+
+function openCreate() {
+  leftWrong = null;
+  clearErrors(dialog);
+  $("name").value = "";
+  dialog.showModal();
+  $("name").focus();
+}
+
+$("new").addEventListener("click", openCreate);
+$("new-first").addEventListener("click", openCreate);
+$("create-cancel").addEventListener("click", () => dialog.close());
+$("create-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  clearErrors(dialog);
+  const name = $("name").value.trim();
+  if (!name) return mark($("name"), { text: "The name is missing." });
+  $("create-go").disabled = true;
+  setText($("create-go"), "Creating");
+  const wrong = await call("create", { name });
+  $("create-go").disabled = false;
+  setText($("create-go"), "Create");
+  if (wrong && dialog.open) return mark($("name"), wrong);
+  if (wrong) { leftWrong = wrong; say(wrong.text); return render(); } // it was closed meanwhile
+  dialog.close();
+  await look();
+  say(name + " is ready.");
+  rows.get(name)?.buttons.mount.focus();
+});
+
+$("open-settings").addEventListener("click", openSettings);
+$("back").addEventListener("click", closeSettings);
+$("refresh").addEventListener("click", async () => { leftWrong = null; await call("refresh"); look(); });
+$("hint-read").addEventListener("click", async () => { await call("hint"); look(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && inSettings && !state.setup && !dialog.open) closeSettings();
+});
+
+// Looking costs nothing: the app has the state ready.
+
+let timer;
+async function look() {
+  clearTimeout(timer);
+  try {
+    state = await (await fetch("/api/state")).json();
+    render();
+  } catch { /* the next time */ }
+  if (!document.hidden) timer = setTimeout(look, 1000);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) look(); });
+window.addEventListener("focus", () => look());
+look();

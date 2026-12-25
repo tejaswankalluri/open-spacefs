@@ -6,7 +6,10 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 # file. The programs themselves read only a file that is named.
 ENV_FILE := $(or $(SPACEFS_ENV_FILE),$(if $(wildcard .env),$(CURDIR)/.env))
 
-.PHONY: help build release test test-integration lint check-storage clean tidy
+# The app is a module of its own.
+DESKTOP := cd desktop && CGO_ENABLED=0 GOWORK=off
+
+.PHONY: help build release desktop desktop-deb desktop-test test test-integration lint check-storage clean tidy
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -18,6 +21,15 @@ build: ## Build ospacefs into bin/, and ospacefsd for scripts
 
 release: ## Build the files of a release for Linux into dist/VERSION
 	$(GO) run ./deploy/release -version "$(VERSION)" -time "$$(git log -1 --format=%ct)" -out "dist/$(VERSION)"
+
+desktop: build ## Build the desktop app into bin/
+	$(DESKTOP) $(GO) build -tags purego,production -o ../$(BIN)/ospacefs-desktop .
+
+desktop-deb: ## Build the package of the desktop app into dist/
+	$(DESKTOP) $(GO) run ./package -version "$(VERSION)" -time "$$(git log -1 --format=%ct)" -out ../dist
+
+desktop-test: ## Run the tests of the desktop app
+	$(DESKTOP) $(GO) test -tags purego,production ./...
 
 test: ## Run unit tests (no credentials needed)
 	$(GO) test ./...

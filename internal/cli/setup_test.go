@@ -2,9 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/minio/minio-go/v7"
 )
 
 func TestEndpoint(t *testing.T) {
@@ -47,5 +51,22 @@ func TestConfigSetHidesSecret(t *testing.T) {
 	args := []string{"--config", filepath.Join(t.TempDir(), "c.yaml"), "--json", "config", "set", "storage.secret_access_key", "hush"}
 	if code := Run(args, &out, &errb); code != ExitOK || strings.Contains(out.String()+errb.String(), "hush") {
 		t.Errorf("code %d, %s%s", code, out.String(), errb.String())
+	}
+}
+
+// A program shows each at the value that it is about.
+func TestWhatIsWrong(t *testing.T) {
+	for code, want := range map[string]string{
+		"InvalidAccessKeyId": "check-key-id", "SignatureDoesNotMatch": "check-secret", "AccessDenied": "check-key", "Unauthorized": "check-key", "SlowDown": "check-connection",
+	} {
+		if got, text := whatIsWrong(fmt.Errorf("store: probe b: %w", minio.ErrorResponse{Code: code})); got != want || text == "" {
+			t.Errorf("%s: %s, %q", code, got, text)
+		}
+	}
+	if got, _ := whatIsWrong(errors.New("store: bucket b does not exist")); got != "check-bucket" {
+		t.Error(got)
+	}
+	if got, _ := whatIsWrong(errors.New("dial tcp: no such host")); got != "check-connection" {
+		t.Error(got)
 	}
 }
