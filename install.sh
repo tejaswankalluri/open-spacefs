@@ -59,7 +59,10 @@ main() {
 
 	case ":$PATH:" in
 	*":$bin:"*) ;;
-	*) echo "This folder is not in your PATH. Add it, and open a new terminal: echo 'export PATH=\"$bin:\$PATH\"' >> ~/.profile" ;;
+	*)
+		echo "This folder is not in your PATH, so the program is not found by its name yet."
+		echo "For bash, run this and open a new terminal: echo 'export PATH=\"$bin:\$PATH\"' >> ~/.bashrc"
+		;;
 	esac
 	command -v fusermount3 >/dev/null || echo "To mount drives, also install the package fuse3."
 	echo "Go on with: ospacefs setup"
