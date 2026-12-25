@@ -714,6 +714,34 @@ func TestLeaseBeforePut(t *testing.T) {
 	}
 }
 
+// TestLostEndOfCompaction: the server loses the transactions of a compaction, all of them
+// or only those that move the files. The old pack is still there, whatever is left.
+func TestLostEndOfCompaction(t *testing.T) {
+	for n := range uint64(3) {
+		w, m, _, id := halfEmpty(t, 77, 20, 4)
+		o := m.options(w.b)
+		o.Checkpoint = func(context.Context) error { return errWrite }
+		if rep := run(t, open(t, o), Order{Act: true}); rep.Moved != 4 {
+			t.Fatalf("%+v", rep)
+		}
+		w.h.catchUp(t, w.b, w.now())
+		end := uint64(len(w.h.segs))
+		for seq := end; seq > end-n; seq-- {
+			check(t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, seq)))
+		}
+		w.h = newHistory()
+		for _, m := range w.machines {
+			m.open()
+			m.state++
+		}
+		w.verify()
+		if k := w.packs()[id]; n == 0 && k != 0 || n > 0 && k != 4 || m.live(id) != (n == 2) {
+			t.Errorf("%d segments are lost, and %d files are in the old pack", n, k)
+		}
+		w.finish(m.options(w.b), id)
+	}
+}
+
 // killer stops everything at the nth request or transaction, before or after it.
 type killer struct {
 	store.Backend
