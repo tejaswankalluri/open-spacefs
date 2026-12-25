@@ -50,7 +50,16 @@ type Pack struct {
 	// Since is when it was first found to be garbage, and Due when the wait is over.
 	// Without a Due it waits for the next checkpoint, or for nothing.
 	Since, Due time.Time
-	Next       Action // may be done now
+	next       Action // may be done now, see Plan.Steps
+}
+
+// NextStep is what could be done now, for people to read. To do it, use Plan.Steps.
+func (x Pack) NextStep() string { return string(x.next) }
+
+// Step is something to do now with a pack.
+type Step struct {
+	Pack
+	Do Action
 }
 
 // Plan is the result of a sweep.
@@ -75,10 +84,25 @@ type Plan struct {
 	// WantCheckpoint: the log has gone on, but the checkpoint has been the same for a
 	// day. Some packs may only wait for a new one.
 	WantCheckpoint bool
-	// Alarm are packs that were dead and are in use now. No pack has a Next then.
+	// Alarm are packs that were dead and are in use now. There are no steps then.
 	Alarm []pack.ID
-	// ForShow: Config.Local was not set, so nothing may be done by this plan.
-	ForShow bool
+
+	checked bool // there was a Config.Local
+}
+
+// Steps is what may be done now, in the order of the ids. If nobody has compared the
+// log with a Log, it returns ErrForShow.
+func (p *Plan) Steps() ([]Step, error) {
+	if !p.checked {
+		return nil, ErrForShow
+	}
+	var out []Step
+	for _, x := range p.Packs {
+		if x.next != Keep {
+			out = append(out, Step{x, x.next})
+		}
+	}
+	return out, nil
 }
 
 // decide makes the plan and the memory for the next sweep. It does not change old.
@@ -147,19 +171,21 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 		case info.State == metalog.PackLive:
 			x.Reason = Unused
 			if waits(&x, apart, f.now); due(&x) {
-				x.Next = Retire
+				x.next = Retire
 			}
 		case info.State == metalog.PackRetiring:
 			x.Reason = Dead
 			if waits(&x, rules.Wait, f.now); due(&x) {
-				x.Next = GiveUp
+				x.next = GiveUp
 			}
 		case logged:
 			x.Reason = GivenUp
+			waits(&x, 0, f.now)
+			x.Due = time.Time{} // it does not wait for a time
 			// The end of the log may get lost. Then the pack would be live again, and
 			// others would use it. What is in the checkpoint of ROOT stays.
 			if f.base.Packs[id].State >= metalog.PackDeleted {
-				x.Next = Delete
+				x.next = Delete
 			}
 		case dropped[id]:
 			// This ROOT has a checkpoint without the pack, and has been there for a while.
@@ -169,15 +195,15 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 				first = w
 			}
 			if waits(&x, droppedWait, first); due(&x) {
-				x.Next = Delete
+				x.next = Delete
 			}
 		default:
 			x.Reason = Unnamed
 			if waits(&x, unnamedWait, f.now); due(&x) {
-				x.Next = Bar
+				x.next = Bar
 			}
 		}
-		if x.Next == Delete || x.Next == GiveUp || x.Reason == GivenUp {
+		if x.next == Delete || x.next == GiveUp || x.Reason == GivenUp {
 			coming += x.Size
 		}
 		p.Packs = append(p.Packs, x)
@@ -187,7 +213,7 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 	if over := p.Total - coming - rules.Full; over > 0 {
 		var dead []*Pack
 		for i := range p.Packs {
-			if x := &p.Packs[i]; x.Reason == Dead && x.Next == Keep {
+			if x := &p.Packs[i]; x.Reason == Dead && x.next == Keep {
 				dead = append(dead, x)
 			}
 		}
@@ -200,7 +226,7 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 			if !due(x) {
 				continue
 			}
-			x.Next = GiveUp
+			x.next = GiveUp
 			over -= x.Size
 		}
 	}
@@ -210,7 +236,7 @@ func decide(f *facts, rules Rules, old *Memory) (*Plan, *Memory) {
 	m.Alarm = p.Alarm
 	if len(p.Alarm) > 0 {
 		for i := range p.Packs {
-			p.Packs[i].Next = Keep
+			p.Packs[i].next = Keep
 		}
 	}
 	// A quiet drive may have no new checkpoint for any time.
@@ -239,7 +265,7 @@ func (p *Plan) Sums() map[Reason]Sum {
 		s.Packs++
 		if x.Object {
 			s.Bytes += x.Size
-			if x.Next != Keep {
+			if x.next != Keep {
 				s.Ready += x.Size
 			}
 		}

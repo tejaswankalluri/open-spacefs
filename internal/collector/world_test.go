@@ -44,12 +44,13 @@ type world struct {
 	stored   map[pack.ID]time.Time // when a job uploaded it
 	owned    []owned               // packs of checkpoints that were in ROOT
 	root     uint64                // checkpoint in ROOT
-	nested   bool                  // days pass while a machine is paused
+	nested   bool                  // days pass while a machine is paused or sweeps
 	noFaults bool
 
 	n struct {
 		sweeps, noPlan, retired, givenUp, barred, deleted, droppedDeleted, stuck, unusedLive int
 		slow, restarts, refused, parked, pausedWriter, lateWriter, crashed, moved, paged     int
+		during, changed, behind, lost, ahead, history                                        int
 	}
 }
 
@@ -90,16 +91,27 @@ func newWorld(t testing.TB, seed uint64, machines int) *world {
 }
 
 func (w *world) join(name string) *machine {
-	st := metalog.NewMemState()
-	m := &machine{w: w, name: name, st: st, stream: metalog.NewID()}
-	m.log = must[*metalog.Log](w.t)(metalog.Open(ctx, metalog.Config{Backend: w.b, Space: testSpace, Host: name, State: st}))
-	w.t.Cleanup(func() {
-		done, cancel := context.WithCancel(ctx)
-		cancel()
-		_ = m.log.Close(done)
-	})
+	m := &machine{w: w, name: name}
+	m.open()
+	w.t.Cleanup(m.close)
 	w.machines = append(w.machines, m)
 	return m
+}
+
+// open gives the machine a new state.
+func (m *machine) open() {
+	if m.log != nil {
+		m.close()
+	}
+	m.st, m.stream, m.n = metalog.NewMemState(), metalog.NewID(), 0
+	m.log = must[*metalog.Log](m.w.t)(metalog.Open(ctx, metalog.Config{Backend: m.w.b, Space: testSpace, Host: m.name, State: m.st}))
+	check(m.w.t, m.log.CatchUp(ctx))
+}
+
+func (m *machine) close() {
+	done, cancel := context.WithCancel(ctx)
+	cancel()
+	_ = m.log.Close(done)
 }
 
 func (w *world) now() time.Time { return time.Now().Add(w.ahead) }
@@ -374,7 +386,7 @@ func (j *job) step() bool {
 func (j *job) again() (done bool) {
 	w := j.m.w
 	w.n.restarts++
-	if age := w.now().Sub(j.begun); age < unnamedWait {
+	if age := w.now().Sub(j.begun); age < 14*day {
 		for _, p := range j.packs {
 			if w.h.states[p.id] == metalog.PackBarred {
 				w.t.Errorf("an upload that began %v ago has to start over", age)
@@ -554,6 +566,10 @@ type reader struct {
 	lies int // one in so many
 	mu   sync.Mutex
 	told int // lies
+
+	at   int          // so many requests before
+	do   func()       // this
+	busy sync.RWMutex // requests hold it for reading, do for writing
 }
 
 var errWrite = errors.New("test: a sweep must not write")
@@ -590,13 +606,37 @@ func (b *reader) inside(key string) {
 	}
 }
 
+// enter is called at the beginning of each request, and what it returns at the end.
+// In front of one of them other things happen, while no request is under way.
+func (b *reader) enter(key string) (leave func()) {
+	b.inside(key)
+	b.mu.Lock()
+	do := b.do
+	if b.at--; b.at >= 0 {
+		do = nil
+	}
+	if do != nil {
+		b.do = nil
+	}
+	b.mu.Unlock()
+	if do != nil {
+		func() {
+			b.busy.Lock()
+			defer b.busy.Unlock()
+			do()
+		}()
+	}
+	b.busy.RLock()
+	return b.busy.RUnlock
+}
+
 func (b *reader) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
 	rc, _, err := b.GetWithInfo(ctx, key, off, n)
 	return rc, err
 }
 
 func (b *reader) GetWithInfo(ctx context.Context, key string, off, n int64) (io.ReadCloser, store.ObjectInfo, error) {
-	b.inside(key)
+	defer b.enter(key)()
 	if key != metalog.RootKey(testSpace) && b.lie() {
 		return nil, store.ObjectInfo{}, fmt.Errorf("%w: %s", store.ErrNotFound, key)
 	}
@@ -604,7 +644,7 @@ func (b *reader) GetWithInfo(ctx context.Context, key string, off, n int64) (io.
 }
 
 func (b *reader) Stat(ctx context.Context, key string) (store.ObjectInfo, error) {
-	b.inside(key)
+	defer b.enter(key)()
 	if b.lie() {
 		return store.ObjectInfo{}, fmt.Errorf("%w: %s", store.ErrNotFound, key)
 	}
@@ -616,30 +656,117 @@ func (b *reader) List(ctx context.Context, prefix string) ([]store.ObjectInfo, e
 }
 
 func (b *reader) ListAfter(ctx context.Context, prefix, after string, limit int) ([]store.ObjectInfo, error) {
-	b.inside(prefix)
+	defer b.enter(prefix)()
 	objs, err := b.w.b.ListAfter(ctx, prefix, after, limit)
 	return slices.DeleteFunc(objs, func(store.ObjectInfo) bool { return b.lie() }), err
+}
+
+// meanwhile lets the others work while this machine is in the middle of a sweep. It
+// may sleep for weeks then.
+func (m *machine) meanwhile() {
+	w := m.w
+	until := m.until
+	w.nested, m.until = true, w.now().Add(1000*day)
+	defer func() { w.nested, m.until = false, until }()
+	w.n.during++
+	if w.r.IntN(2) == 0 {
+		w.days(1 + w.r.IntN(20))
+		return
+	}
+	for range 1 + w.r.IntN(5) {
+		if o := w.machines[w.r.IntN(len(w.machines))]; w.now().After(o.until) {
+			o.edit()
+		}
+	}
+}
+
+// loseEnd deletes the last segments of the log, but none that the checkpoint has. The
+// machines that have applied them must not get a plan, and start with a new state.
+func (w *world) loseEnd() {
+	w.t.Helper()
+	w.h.catchUp(w.t, w.b, w.now())
+	root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
+	end := uint64(len(w.h.segs))
+	n := uint64(1 + w.r.IntN(3))
+	if root.Checkpoint == nil || root.Checkpoint.Seq+n > end {
+		return
+	}
+	w.n.lost++
+	for seq := end; seq > end-n; seq-- {
+		check(w.t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, seq)))
+	}
+	// What was in a file until now has to stay readable for a while.
+	past, pages := w.h.past, w.h.pages
+	for _, c := range w.h.files {
+		past = append(past, replaced{w.h.refs(c), w.now()})
+	}
+	w.h = newHistory()
+	w.h.pages = pages
+	w.h.catchUp(w.t, w.b, w.now())
+	w.h.past = past
+
+	for i, m := range w.machines {
+		pos := must[metalog.Position](w.t)(m.log.Position(ctx))
+		if pos.Seq <= end-n {
+			continue
+		}
+		if i < 2 {
+			cfg := Config{Store: checkpoint.Store{Backend: &reader{w: w}, Space: testSpace}, Rules: w.rules, Local: m.log.Position, clock: w.now}
+			if _, _, err := Sweep(ctx, cfg, m.mem); !errors.Is(err, ErrAhead) && !errors.Is(err, ErrHistory) {
+				w.t.Fatalf("the local log is at %d, the other ends at %d: %v", pos.Seq, end-n, err)
+			}
+			w.n.ahead++
+		}
+		m.open()
+		// The memory belongs to the state that is gone. A machine that is awake keeps
+		// it here, so that a sweep has to find out by itself.
+		if w.now().Before(m.until) {
+			m.mem = nil
+		}
+	}
 }
 
 // sweep makes a plan, compares it with the reference and carries it out.
 func (m *machine) sweep() *Plan {
 	w := m.w
 	w.t.Helper()
-	check(w.t, m.log.CatchUp(ctx))
 	b := &reader{w: w}
-	if !w.noFaults && w.r.IntN(3) == 0 {
-		b.lies = 200
+	local := m.upToDate
+	if !w.noFaults {
+		if w.r.IntN(3) == 0 {
+			b.lies = 200
+		}
+		if w.r.IntN(10) == 0 {
+			local = m.log.Position // which may be behind
+		}
+		if !w.nested && w.r.IntN(4) == 0 {
+			b.at, b.do = w.r.IntN(20), m.meanwhile
+		}
 	}
 	m.swept = w.now()
 	w.n.sweeps++
-	cfg := Config{Store: checkpoint.Store{Backend: b, Space: testSpace}, Rules: w.rules, Local: m.log.Position, clock: w.now}
+	cfg := Config{Store: checkpoint.Store{Backend: b, Space: testSpace}, Rules: w.rules, Local: local, clock: w.now}
 	plan, mem, err := Sweep(ctx, cfg, m.mem)
 	if err != nil {
-		if b.told == 0 {
+		switch {
+		case b.told > 0:
+			w.n.noPlan++
+		case b.do == nil && errors.Is(err, metalog.ErrRootChanged):
+			w.n.changed++
+			m.swept = time.Time{} // begin again
+		case errors.Is(err, ErrBehind):
+			w.n.behind++
+		case w.n.lost > 0 && errors.Is(err, ErrHistory):
+			w.n.history++
+			m.mem = nil // by hand, as the design says
+		default:
 			w.t.Fatalf("no plan: %v", err)
 		}
-		w.n.noPlan++
 		return nil
+	}
+	root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
+	if root.Checkpoint != nil && root.Checkpoint.Seq != plan.Checkpoint {
+		w.t.Fatalf("a plan by checkpoint %d, but ROOT has %d", plan.Checkpoint, root.Checkpoint.Seq)
 	}
 	w.compare(plan)
 	m.mem = mem
@@ -679,7 +806,7 @@ func (w *world) compare(p *Plan) {
 		switch {
 		case x.Reason == Stuck:
 			w.n.stuck++
-		case x.Reason == Unused && x.Next == Keep:
+		case x.Reason == Unused && x.next == Keep:
 			w.n.unusedLive++
 		}
 	}
@@ -699,11 +826,12 @@ func (m *machine) carryOut(p *Plan) {
 			w.t.Fatal(err)
 		}
 	}
-	for _, x := range p.Packs {
-		if x.Next != Keep && !w.noFaults && w.r.IntN(25) == 0 {
+	for _, s := range must[[]Step](w.t)(p.Steps()) {
+		if !w.noFaults && w.r.IntN(25) == 0 {
 			return
 		}
-		switch x.Next {
+		x := s.Pack
+		switch s.Do {
 		case Retire:
 			state(x, metalog.PackRetiring)
 			w.n.retired++
@@ -766,7 +894,7 @@ func (w *world) delete(id pack.ID) {
 		w.t.Fatalf("delete %s, which has state %d in ROOT's checkpoint", id, st)
 	}
 	for _, o := range w.owned {
-		if (o.until.IsZero() || now.Sub(o.until) < droppedWait-time.Minute) && slices.Contains(o.packs, id) {
+		if (o.until.IsZero() || now.Sub(o.until) < 48*time.Hour-time.Minute) && slices.Contains(o.packs, id) {
 			w.t.Fatalf("delete %s, a pack of a checkpoint that was in use until %v", id, o.until)
 		}
 	}
@@ -799,6 +927,9 @@ func (w *world) days(n int) {
 			m.edit()
 		}
 		w.background()
+		if !w.nested && w.r.IntN(25) == 0 {
+			w.loseEnd()
+		}
 	}
 }
 
@@ -872,7 +1003,7 @@ func TestRandomWorlds(t *testing.T) {
 				w.rules = Rules{Full: 1} // always too full
 			}
 			if seed%8 == 2 {
-				w.rules = Rules{Wait: MinWait}
+				w.rules = Rules{Wait: 48 * time.Hour}
 			}
 			w.days(70)
 			t.Logf("seed %d: %d segments, %+v", seed, len(w.h.segs), w.n)
@@ -880,7 +1011,8 @@ func TestRandomWorlds(t *testing.T) {
 			add(&sum.sweeps, w.n.sweeps, &sum.noPlan, w.n.noPlan, &sum.retired, w.n.retired, &sum.givenUp, w.n.givenUp, &sum.barred, w.n.barred,
 				&sum.deleted, w.n.deleted, &sum.droppedDeleted, w.n.droppedDeleted, &sum.stuck, w.n.stuck, &sum.unusedLive, w.n.unusedLive,
 				&sum.slow, w.n.slow, &sum.restarts, w.n.restarts, &sum.refused, w.n.refused, &sum.parked, w.n.parked, &sum.pausedWriter, w.n.pausedWriter,
-				&sum.lateWriter, w.n.lateWriter, &sum.crashed, w.n.crashed, &sum.moved, w.n.moved, &sum.paged, w.n.paged)
+				&sum.lateWriter, w.n.lateWriter, &sum.crashed, w.n.crashed, &sum.moved, w.n.moved, &sum.paged, w.n.paged,
+				&sum.during, w.n.during, &sum.changed, w.n.changed, &sum.behind, w.n.behind, &sum.lost, w.n.lost, &sum.ahead, w.n.ahead, &sum.history, w.n.history)
 		})
 		if !ok {
 			return
@@ -892,7 +1024,8 @@ func TestRandomWorlds(t *testing.T) {
 	}
 	// refused are uploads that took longer than the wait and had to start over.
 	if sum.refused == 0 || sum.noPlan == 0 || sum.givenUp == 0 || sum.barred == 0 || sum.deleted == 0 || sum.droppedDeleted == 0 || sum.stuck == 0 || sum.unusedLive == 0 ||
-		sum.slow == 0 || sum.restarts == 0 || sum.lateWriter == 0 || sum.crashed == 0 || sum.moved == 0 || sum.paged == 0 {
+		sum.slow == 0 || sum.restarts == 0 || sum.lateWriter == 0 || sum.crashed == 0 || sum.moved == 0 || sum.paged == 0 ||
+		sum.during == 0 || sum.changed == 0 || sum.behind == 0 || sum.ahead == 0 {
 		t.Error("the test did not get to all it is for")
 	}
 }

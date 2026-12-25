@@ -48,6 +48,11 @@ var (
 	ErrWrongList = errors.New("collector: a long file has a wrong list of packs")
 	// ErrBehind means that the machine's own log is not as far as this sweep.
 	ErrBehind = errors.New("collector: the local state is behind the log")
+	// ErrAhead means that the machine's own log has segments that the log does not have
+	// any more, or has others in their place. So the end of the log is lost.
+	ErrAhead = errors.New("collector: the local state has segments that the log lacks")
+	// ErrForShow means that a plan or a memory comes from a sweep without Config.Local.
+	ErrForShow = errors.New("collector: this sweep was only for show")
 	// ErrHistory means that the log is not the one an earlier sweep has read, although
 	// it has the same id: its end is lost, or a listing lacked it this time.
 	ErrHistory = errors.New("collector: the log has changed behind an earlier sweep")
@@ -101,7 +106,8 @@ type Config struct {
 	Rules Rules
 	// Local returns the position of the machine's own Log, or an error if that has
 	// stopped. A Log checks more of each record than a sweep does, so a plan that is
-	// going to be carried out needs it. Without it the plan is only for show.
+	// going to be carried out needs it. It is called before and after the reading.
+	// Without it the plan is only for show: see ErrForShow.
 	Local func(context.Context) (metalog.Position, error)
 
 	clock func() time.Time // of this machine, for tests
@@ -109,7 +115,8 @@ type Config struct {
 
 // Sweep reads the drive and says for each pack whether it is needed, and if not, what
 // comes next. It changes nothing. old is what the last sweep of this machine
-// returned, or nil. After an error keep old.
+// returned, or nil. After an error keep old. metalog.ErrRootChanged only means that
+// there is a new checkpoint, so that the sweep has to start again.
 func Sweep(ctx context.Context, cfg Config, old *Memory) (*Plan, *Memory, error) {
 	rules, err := cfg.Rules.withDefaults()
 	if err != nil {
@@ -127,18 +134,38 @@ func Sweep(ctx context.Context, cfg Config, old *Memory) (*Plan, *Memory, error)
 	if f.begin, err = root.ServerTime(cfg.clock()); err != nil {
 		return nil, nil, err
 	}
+	if old != nil && old.show && cfg.Local != nil {
+		return nil, nil, fmt.Errorf("%w: it can't be the memory of this one", ErrForShow)
+	}
 	old = old.usable(st.Space, root.LogID, f.begin)
-	if err := f.read(ctx, st, old); err != nil {
-		return nil, nil, err
+	if cfg.Local != nil {
+		if f.local, err = cfg.Local(ctx); err != nil {
+			return nil, nil, fmt.Errorf("collector: the local log has stopped: %w", err)
+		}
+	}
+	readErr := f.read(ctx, st, old)
+	if readErr == nil {
+		readErr = f.check(ctx, st, old)
 	}
 
-	// Was that one drive all the time?
+	// Was that one checkpoint all the time? If not, a pack may belong to the new one,
+	// and what is missing may have been deleted by the rules, so that an error says
+	// nothing about the drive either. This has to be the last request.
 	now, err := metalog.LoadRoot(ctx, st.Backend, st.Space)
 	if err != nil {
+		if readErr != nil {
+			err = fmt.Errorf("%w (and before that: %v)", err, readErr)
+		}
 		return nil, nil, err
 	}
 	if now.LogID != root.LogID {
 		return nil, nil, fmt.Errorf("%w: the drive was made again during the sweep", metalog.ErrRootChanged)
+	}
+	if a, b := root.Checkpoint, now.Checkpoint; (a == nil) != (b == nil) || a != nil && *a != *b {
+		return nil, nil, fmt.Errorf("%w: there is a new checkpoint since the sweep began", metalog.ErrRootChanged)
+	}
+	if readErr != nil {
+		return nil, nil, readErr
 	}
 	if f.now, err = now.ServerTime(cfg.clock()); err != nil {
 		return nil, nil, err
@@ -151,15 +178,16 @@ func Sweep(ctx context.Context, cfg Config, old *Memory) (*Plan, *Memory, error)
 		if err != nil {
 			return nil, nil, fmt.Errorf("collector: the local log has stopped: %w", err)
 		}
-		if pos.LogID != f.end.LogID || pos.Seq < f.end.Seq || pos.Seq == f.end.Seq && pos != f.end {
+		if pos.LogID != f.end.LogID || pos.Seq < f.end.Seq {
 			return nil, nil, fmt.Errorf("%w: it is at %+v, the log at %+v", ErrBehind, pos, f.end)
 		}
-	}
-	if err := f.check(ctx, st, old); err != nil {
-		return nil, nil, err
+		if pos.Seq == f.end.Seq && pos != f.end {
+			return nil, nil, fmt.Errorf("%w: it is at %+v, the log at %+v", ErrAhead, pos, f.end)
+		}
 	}
 	plan, mem := decide(f, rules, old)
-	plan.ForShow = cfg.Local == nil
+	plan.checked = cfg.Local != nil
+	mem.show = cfg.Local == nil
 	return plan, mem, nil
 }
 
@@ -169,6 +197,7 @@ type facts struct {
 	root  *metalog.StoredRoot
 	// begin and now are the server's time before and after the reading.
 	begin, now time.Time
+	local      metalog.Position // of the machine's own log before the reading
 
 	base    *checkpoint.Lists // of the checkpoint; empty if there is none
 	seq     uint64            // of the checkpoint
@@ -213,6 +242,9 @@ func (f *facts) read(ctx context.Context, st checkpoint.Store, old *Memory) erro
 		if seq == old.End && nonce != old.EndNonce {
 			return fmt.Errorf("%w: segment %d is another one", ErrHistory, seq)
 		}
+		if f.local.LogID == f.root.LogID && seq == f.local.Seq && nonce != f.local.Nonce {
+			return fmt.Errorf("%w: segment %d is another one", ErrAhead, seq)
+		}
 		return nil
 	}
 	if f.seq > 0 {
@@ -238,6 +270,9 @@ func (f *facts) read(ctx context.Context, st checkpoint.Store, old *Memory) erro
 	}
 	if f.end.Seq < old.End {
 		return fmt.Errorf("%w: it ends at segment %d, but there was %d", ErrHistory, f.end.Seq, old.End)
+	}
+	if f.local.LogID == f.root.LogID && f.end.Seq < f.local.Seq {
+		return fmt.Errorf("%w: it is at segment %d, but the log ends at %d", ErrAhead, f.local.Seq, f.end.Seq)
 	}
 	if err := f.uses.readLists(ctx, st, old.Lists); err != nil {
 		return err
@@ -305,8 +340,9 @@ func (f *facts) check(ctx context.Context, st checkpoint.Store, old *Memory) err
 	// A state never goes back. If the log does not know the pack at all, another
 	// machine may have finished with it.
 	for id, e := range old.Packs {
-		if e.Reason == Dead && f.packs[id].State == metalog.PackLive {
-			return fmt.Errorf("%w: pack %s was retiring", ErrHistory, id)
+		p, ok := f.packs[id]
+		if ok && (e.Reason == Dead && p.State < metalog.PackRetiring || e.Reason == GivenUp && p.State < metalog.PackDeleted) {
+			return fmt.Errorf("%w: pack %s was %s, but has state %d now", ErrHistory, id, e.Reason, p.State)
 		}
 	}
 	// Files in the checkpoint need these. The listing may have missed one.

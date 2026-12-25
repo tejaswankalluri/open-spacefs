@@ -40,6 +40,8 @@ type Memory struct {
 	// package or the log is wrong, and nothing may be deleted until somebody has
 	// looked at it.
 	Alarm []pack.ID `json:"alarm,omitempty"`
+
+	show bool // from a sweep without Config.Local
 }
 
 // Entry says since when a pack is garbage, by the server's clock.
@@ -79,8 +81,12 @@ func Load(path, space string) (*Memory, error) {
 	return m, nil
 }
 
-// Save replaces the memory file.
+// Save replaces the memory file. The memory of a sweep that was only for show must not
+// take the place of a real one, so it returns ErrForShow for that.
 func (m *Memory) Save(path string) (err error) {
+	if m.show {
+		return ErrForShow
+	}
 	body, err := json.Marshal(m)
 	if err != nil {
 		return fmt.Errorf("collector: %w", err)

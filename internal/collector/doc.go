@@ -39,11 +39,20 @@
 // upload stores a pack before it commits it. So a pack that the listing has and the
 // log does not was not committed at the time of the listing.
 //
+// In the end, also after an error, ROOT once more: it has to have the same checkpoint.
+// Else the sweep starts again. It may have taken weeks if the machine slept, and a
+// writer that was paused may have published packs that were in no list until then.
+// This can also happen right after a sweep, so whoever bars a pack has to look again.
+//
 // # When there is no plan
 //
 // If anything cannot be read to its end, is damaged, does not fit or is of an unknown
 // format, or if the time is not certain, Sweep returns an error, and the memory of
 // earlier sweeps stays as it was. That only delays.
+//
+// A plan may only be carried out if the machine's own Log has confirmed the end of the
+// log that Sweep has read. Without it there is something to look at, but Plan.Steps and
+// Memory.Save return an error.
 //
 // # Memory
 //

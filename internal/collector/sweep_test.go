@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,8 +62,16 @@ func (w *world) write() {
 	check(w.t, err)
 }
 
+// config is for a sweep by the first machine, whose Log is up to date.
 func (w *world) config() Config {
-	return Config{Store: checkpoint.Store{Backend: &reader{w: w}, Space: testSpace}, Rules: w.rules, clock: w.now}
+	return Config{Store: checkpoint.Store{Backend: &reader{w: w}, Space: testSpace}, Rules: w.rules, Local: w.machines[0].upToDate, clock: w.now}
+}
+
+func (m *machine) upToDate(ctx context.Context) (metalog.Position, error) {
+	if err := m.log.CatchUp(ctx); err != nil {
+		return metalog.Position{}, err
+	}
+	return m.log.Position(ctx)
 }
 
 func (w *world) plan(old *Memory) (*Plan, *Memory) {
@@ -83,8 +92,8 @@ func (p *Plan) of(id pack.ID) Pack {
 
 func expect(t testing.TB, what string, x Pack, r Reason, next Action) {
 	t.Helper()
-	if x.Reason != r || x.Next != next {
-		t.Errorf("%s: pack is %q, next %q, want %q, %q", what, x.Reason, x.Next, r, next)
+	if x.Reason != r || x.next != next {
+		t.Errorf("%s: pack is %q, next %q, want %q, %q", what, x.Reason, x.next, r, next)
 	}
 }
 
@@ -109,7 +118,7 @@ func TestLifeOfAPack(t *testing.T) {
 	if p.WantCheckpoint {
 		t.Error("the checkpoint is new")
 	}
-	w.ahead += apart
+	w.ahead += 20 * time.Hour
 	if p, mem = w.plan(mem); !p.WantCheckpoint {
 		t.Error("the checkpoint is a day old")
 	}
@@ -117,7 +126,7 @@ func TestLifeOfAPack(t *testing.T) {
 
 	p, mem = w.plan(mem)
 	expect(t, "unused", p.of(id), Unused, Keep)
-	w.ahead += apart - time.Minute
+	w.ahead += 20*time.Hour - time.Minute
 	p, mem = w.plan(mem)
 	expect(t, "unused for less than a day", p.of(id), Unused, Keep)
 	w.ahead += time.Minute
@@ -134,7 +143,7 @@ func TestLifeOfAPack(t *testing.T) {
 	if x := p.of(id); x.Due.Sub(x.Since) != 14*day {
 		t.Errorf("due %v after %v", x.Due, x.Since)
 	}
-	if q, _ := w.plan(nil); q.of(id).Next != Keep {
+	if q, _ := w.plan(nil); q.of(id).next != Keep {
 		t.Error("without memory the wait has to begin again")
 	}
 	w.ahead += time.Minute
@@ -169,7 +178,7 @@ func TestOtherGarbage(t *testing.T) {
 	m.upload(&upload{id: id, body: []byte("no pack")})
 	check(t, w.b.Put(ctx, pack.KeyPrefix(testSpace)+"README", strings.NewReader("x"), 1))
 
-	w.rules = Rules{Full: 1, Wait: MinWait} // makes no difference to an unnamed one
+	w.rules = Rules{Full: 1, Wait: 48 * time.Hour} // makes no difference to an unnamed one
 	p, mem := w.plan(nil)
 	expect(t, "new", p.of(id), Unnamed, Keep)
 	if len(p.Foreign) != 1 || !strings.HasSuffix(p.Foreign[0], "README") {
@@ -186,7 +195,7 @@ func TestOtherGarbage(t *testing.T) {
 	m.file("b", 1)
 	w.write()
 	_, mem = w.plan(nil)
-	w.ahead += droppedWait - time.Minute
+	w.ahead += 48*time.Hour - time.Minute
 	p, mem = w.plan(mem)
 	expect(t, "just dropped", p.of(top), Dropped, Keep)
 	w.ahead += time.Minute
@@ -229,7 +238,7 @@ func TestFullDrive(t *testing.T) {
 			if p.of(id).Reason != Dead {
 				t.Fatalf("%+v", p.of(id))
 			}
-			s += map[Action]string{Keep: "-", GiveUp: "x"}[p.of(id).Next]
+			s += map[Action]string{Keep: "-", GiveUp: "x"}[p.of(id).next]
 		}
 		return s
 	}
@@ -258,7 +267,7 @@ func TestFullDrive(t *testing.T) {
 		all, _ := w.plan(mem)
 		w.rules.Full = all.Total - tt.over
 		for _, x := range all.Packs {
-			if x.Next != Keep {
+			if x.next != Keep {
 				w.rules.Full -= x.Size
 			}
 		}
@@ -268,11 +277,11 @@ func TestFullDrive(t *testing.T) {
 		}
 		w.ahead -= tt.later
 	}
-	w.rules = Rules{Wait: MinWait}
+	w.rules = Rules{Wait: 48 * time.Hour}
 	if p, _ := w.plan(mem); next(p) != "xxxx" {
 		t.Errorf("by command: %s", next(p))
 	}
-	for _, bad := range []Rules{{Wait: MinWait - 1}, {FullWait: MinWait - 1}, {Wait: -1}, {Full: -1}} {
+	for _, bad := range []Rules{{Wait: 48*time.Hour - 1}, {FullWait: 48*time.Hour - 1}, {Wait: -1}, {Full: -1}} {
 		cfg := w.config()
 		cfg.Rules = bad
 		if _, _, err := Sweep(ctx, cfg, mem); err == nil {
@@ -306,7 +315,7 @@ func TestAlarm(t *testing.T) {
 	m.remove(i)
 	w.write()
 	w.ahead += 20 * day
-	if p, _ = w.plan(next); !slices.Equal(p.Alarm, ids) || p.of(gone[0]).Next != Keep {
+	if p, _ = w.plan(next); !slices.Equal(p.Alarm, ids) || p.of(gone[0]).next != Keep {
 		t.Error("the alarm is over")
 	}
 }
@@ -479,7 +488,9 @@ func TestNoPlan(t *testing.T) {
 		m.file("b", 1)
 		_, mem := w.plan(nil)
 		m.file("c", 1)
-		return w, w.config(), mem
+		cfg := w.config()
+		cfg.Local = w.machines[0].log.Position // which does not see what happens to the bucket
+		return w, cfg, mem
 	}
 	segment := func(n int) string { return metalog.SegmentKey(testSpace, uint64(n)) }
 	put := func(w *world, key string, b []byte) {
@@ -524,6 +535,12 @@ func TestNoPlan(t *testing.T) {
 				return metalog.Position{LogID: mem.LogID, Seq: mem.End, Nonce: mem.EndNonce}, nil
 			}
 		}, ErrBehind},
+		{"a pack was given up once", func(w *world, _ *Config, mem *Memory) {
+			for id := range w.h.states {
+				must[metalog.Result](w.t)(w.machines[0].commit(&metalog.SetPackState{Pack: id, State: metalog.PackRetiring}))
+				mem.Packs[id] = Entry{GivenUp, 1}
+			}
+		}, ErrHistory},
 		{"the local log is another one", func(w *world, cfg *Config, mem *Memory) {
 			cfg.Local = func(context.Context) (metalog.Position, error) {
 				return metalog.Position{LogID: metalog.NewID(), Seq: 1000}, nil
@@ -533,7 +550,17 @@ func TestNoPlan(t *testing.T) {
 			cfg.Local = func(context.Context) (metalog.Position, error) {
 				return metalog.Position{LogID: mem.LogID, Seq: uint64(len(w.h.segs)), Nonce: metalog.NewID()}, nil
 			}
-		}, ErrBehind},
+		}, ErrAhead},
+		{"the local log gets another end during the sweep", func(w *world, cfg *Config, mem *Memory) {
+			seq := mem.End
+			cfg.Local = func(context.Context) (metalog.Position, error) {
+				pos := metalog.Position{LogID: mem.LogID, Seq: seq, Nonce: mem.EndNonce}
+				if seq = uint64(len(w.h.segs)); pos.Seq == seq {
+					pos.Nonce = metalog.NewID()
+				}
+				return pos, nil
+			}
+		}, ErrAhead},
 		{"a page of the checkpoint is gone", func(w *world, _ *Config, _ *Memory) {
 			root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
 			check(w.t, w.b.Delete(ctx, pack.Key(testSpace, root.Checkpoint.Root.Pack)))
@@ -551,15 +578,7 @@ func TestNoPlan(t *testing.T) {
 			if !errors.Is(err, tt.want) || (err != nil) != (p == nil) || (err != nil) != (next == nil) {
 				t.Errorf("%v, plan %v, memory %v", err, p, next)
 			}
-			if err == nil && !p.ForShow {
-				t.Error("nobody has checked the log, but the plan says it can be carried out")
-			}
 		})
-	}
-	w, cfg, mem := setup(t)
-	cfg.Local = w.machines[0].log.Position
-	if p, _, err := Sweep(ctx, cfg, mem); err != nil || p.ForShow {
-		t.Errorf("with the local log: %v", err)
 	}
 }
 
@@ -663,7 +682,7 @@ func TestMemory(t *testing.T) {
 
 	mem.Alarm = nil
 	w.ahead += 2 * day
-	since := func(m *Memory) bool { p, _ := w.plan(m); return p.of(ids[0]).Next == Retire }
+	since := func(m *Memory) bool { p, _ := w.plan(m); return p.of(ids[0]).next == Retire }
 	if !since(mem) {
 		t.Error("with the right memory it is time")
 	}
@@ -725,6 +744,9 @@ func TestUsesAfterCheckpoint(t *testing.T) {
 	for name, id := range map[string]pack.ID{"in the checkpoint": ids[0], "relocated": relocated.id, "written": written.id, "last": last.id} {
 		expect(t, name, p.of(id), Used, Keep)
 	}
+	must[metalog.Result](t)(m.commit(&metalog.SetPackState{Pack: written.id, State: metalog.PackRetiring}))
+	p, _ = w.plan(nil)
+	expect(t, "retiring", p.of(written.id), Stuck, Keep)
 
 	w = newWorld(t, 14, 1)
 	m = w.machines[0]
@@ -765,6 +787,325 @@ func TestEmptyListing(t *testing.T) {
 			t.Fatalf("%+v", x)
 		}
 	}
+}
+
+// TestForShow: nothing can be done by a plan that nobody has compared with a Log, and
+// its memory can't take the place of a real one.
+func TestForShow(t *testing.T) {
+	w := newWorld(t, 17, 1)
+	m := w.machines[0]
+	i, ids := m.file("a", 1)
+	m.remove(i)
+	w.write()
+	real, show := w.config(), w.config()
+	show.Local = nil
+	_, mem, err := Sweep(ctx, real, nil)
+	check(t, err)
+	path := filepath.Join(t.TempDir(), "gc")
+	check(t, mem.Save(path))
+	saved := must[[]byte](t)(os.ReadFile(path))
+	w.ahead += 2 * day
+
+	p, shown, err := Sweep(ctx, show, mem)
+	check(t, err)
+	if steps, err := p.Steps(); !errors.Is(err, ErrForShow) || steps != nil {
+		t.Errorf("steps for show: %v, %v", steps, err)
+	}
+	if got := p.of(ids[0]).NextStep(); got != "retire" {
+		t.Errorf("for show, the next step is %q", got)
+	}
+	if err := shown.Save(path); !errors.Is(err, ErrForShow) {
+		t.Errorf("save for show: %v", err)
+	}
+	if !bytes.Equal(saved, must[[]byte](t)(os.ReadFile(path))) {
+		t.Error("the real memory has changed")
+	}
+	if _, _, err := Sweep(ctx, real, shown); !errors.Is(err, ErrForShow) {
+		t.Errorf("a real sweep with memory for show: %v", err)
+	}
+	if _, err := (&Plan{}).Steps(); !errors.Is(err, ErrForShow) {
+		t.Errorf("an empty plan: %v", err)
+	}
+
+	p, mem, err = Sweep(ctx, real, mem)
+	check(t, err)
+	steps, err := p.Steps()
+	if err != nil || len(steps) != 1 || steps[0].ID != ids[0] || steps[0].Do != Retire {
+		t.Errorf("steps: %+v, %v", steps, err)
+	}
+	check(t, mem.Save(path))
+}
+
+// after calls do right before a request for a key with this prefix, the nth of them.
+func (w *world) after(cfg *Config, prefix string, nth int, do func()) {
+	cfg.Store.Backend = &before{&reader{w: w}, func(key string) {
+		if strings.HasPrefix(key, prefix) {
+			if nth--; nth == 0 {
+				do()
+			}
+		}
+	}}
+}
+
+// before calls hit before each request that has to do with ROOT, a listing or a HEAD.
+// These come one after the other in these tests.
+type before struct {
+	*reader
+	hit func(key string)
+}
+
+func (b *before) GetWithInfo(ctx context.Context, key string, off, n int64) (readCloser, store.ObjectInfo, error) {
+	if key == metalog.RootKey(testSpace) {
+		b.hit(key)
+	}
+	return b.reader.GetWithInfo(ctx, key, off, n)
+}
+
+func (b *before) ListAfter(ctx context.Context, prefix, after string, limit int) ([]store.ObjectInfo, error) {
+	b.hit(prefix)
+	return b.reader.ListAfter(ctx, prefix, after, limit)
+}
+
+// TestSwapDuringSweep: a writer was paused for two weeks right before its swap, and
+// goes on while the second sweep reads. ROOT names its packs then.
+func TestSwapDuringSweep(t *testing.T) {
+	w := newWorld(t, 18, 1)
+	m := w.machines[0]
+	m.file("a", 1)
+	w.write()
+	m.file("b", 1)
+	atSwap, goOn, done := make(chan bool), make(chan bool), make(chan error)
+	var once sync.Once
+	b := &hooked{Backend: w.b, before: func(key string) error {
+		if key == metalog.RootKey(testSpace) {
+			once.Do(func() {
+				atSwap <- true
+				<-goOn
+			})
+		}
+		return nil
+	}}
+	go func() {
+		_, _, err := checkpoint.Write(ctx, checkpoint.Store{Backend: b, Space: testSpace}, checkpoint.WriteOptions{})
+		done <- err
+	}()
+	<-atSwap
+	p, mem := w.plan(nil)
+	if w.count(p, Unnamed) == 0 {
+		t.Fatal("the writer has stored nothing yet")
+	}
+	w.ahead += 15 * day
+	cfg := w.config()
+	w.after(&cfg, metalog.RootKey(testSpace), 2, func() {
+		goOn <- true
+		check(t, <-done)
+	})
+	if p, next, err := Sweep(ctx, cfg, mem); !errors.Is(err, metalog.ErrRootChanged) || p != nil || next != nil {
+		t.Errorf("a new checkpoint during the sweep: %v, plan %v", err, p)
+	}
+	if p, _ = w.plan(mem); w.count(p, Unnamed) != 0 { // begin again
+		t.Errorf("%s", p)
+	}
+}
+
+// TestFirstCheckpointDuringSweep: there was none when the sweep began.
+func TestFirstCheckpointDuringSweep(t *testing.T) {
+	w := newWorld(t, 24, 1)
+	w.machines[0].file("a", 1)
+	cfg := w.config()
+	w.after(&cfg, metalog.RootKey(testSpace), 2, w.write)
+	if p, _, err := Sweep(ctx, cfg, nil); !errors.Is(err, metalog.ErrRootChanged) {
+		t.Errorf("%v, plan %v", err, p)
+	}
+}
+
+// TestGivenUpThenLive: the end of the log is lost, in which a pack was given up. When
+// this machine sweeps again, the checkpoint is past all it has seen, so that only the
+// pack itself tells.
+func TestGivenUpThenLive(t *testing.T) {
+	w := newWorld(t, 25, 1)
+	m := w.machines[0]
+	i, ids := m.file("a", 1)
+	m.remove(i)
+	w.write()
+	seq := uint64(len(w.h.segs))
+	for s := metalog.PackRetiring; s <= metalog.PackDeleted; s++ {
+		must[metalog.Result](t)(m.commit(&metalog.SetPackState{Pack: ids[0], State: s}))
+	}
+	p, mem := w.plan(nil)
+	expect(t, "deleted in the log", p.of(ids[0]), GivenUp, Keep)
+	if x := p.of(ids[0]); x.Since.IsZero() || !x.Due.IsZero() {
+		t.Errorf("given up since %v, due %v", x.Since, x.Due)
+	}
+	for n := seq + 1; n <= mem.End; n++ {
+		check(t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, n)))
+	}
+	w.h = newHistory()
+	o := w.join("o")
+	for n := range 5 {
+		o.file(fmt.Sprint("o", n), 1)
+	}
+	w.write()
+	cfg := w.config()
+	cfg.Local = o.upToDate
+	if p, _, err := Sweep(ctx, cfg, mem); !errors.Is(err, ErrHistory) {
+		t.Errorf("%v, plan %v", err, p)
+	}
+}
+
+// TestSleepInSweep: a machine sleeps in the middle of a sweep while another one works,
+// collects and truncates by the rules. The drive is healthy, and no error may say
+// something else.
+func TestSleepInSweep(t *testing.T) {
+	for _, tt := range []struct {
+		name, at string
+		truncate bool
+	}{
+		{"before the packs are listed", pack.KeyPrefix(testSpace), false},
+		{"and then there are fewer segments", pack.KeyPrefix(testSpace), true},
+		{"before the log is read", metalog.Prefix(testSpace) + "log/", false},
+		{"so that segments are missing", metalog.Prefix(testSpace) + "log/", true},
+		{"after all", metalog.RootKey(testSpace), true},
+	} {
+		w := newWorld(t, 19, 1)
+		m := w.machines[0]
+		i, ids := m.file("a", 1)
+		m.file("keep", 1)
+		w.write()
+		slept := false
+		sleep := func() {
+			slept = true
+			m.remove(i)
+			w.write()
+			for s := metalog.PackRetiring; s <= metalog.PackDeleted; s++ {
+				must[metalog.Result](t)(m.commit(&metalog.SetPackState{Pack: ids[0], State: s}))
+				w.ahead += 10 * day
+			}
+			w.write()
+			w.delete(ids[0])
+			if tt.truncate {
+				root := must[*metalog.StoredRoot](t)(metalog.LoadRoot(ctx, w.b, testSpace))
+				for n := uint64(1); n < root.Checkpoint.Seq; n++ {
+					check(t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, n)))
+				}
+			}
+		}
+		cfg := w.config()
+		nth := 1
+		if tt.at == metalog.RootKey(testSpace) {
+			nth = 2
+		}
+		w.after(&cfg, tt.at, nth, sleep)
+		_, _, err := Sweep(ctx, cfg, nil)
+		var dam *DamageError
+		if !slept || !errors.Is(err, metalog.ErrRootChanged) || errors.As(err, &dam) || checkpoint.Recovery(err) != checkpoint.Retry {
+			t.Errorf("%s: %v, slept %v", tt.name, err, slept)
+		}
+	}
+
+	// It sleeps between the listing and the HEAD for a pack that the listing lacks.
+	w := newWorld(t, 20, 1)
+	m := w.machines[0]
+	i, ids := m.file("a", 1)
+	w.write()
+	cfg := w.config()
+	cfg.Store.Backend = &sleepyHead{noList{&reader{w: w}}, func() {
+		m.remove(i)
+		w.write()
+		check(t, w.b.Delete(ctx, pack.Key(testSpace, ids[0])))
+	}}
+	if _, _, err := Sweep(ctx, cfg, nil); !errors.Is(err, metalog.ErrRootChanged) {
+		t.Errorf("before a HEAD: %v", err)
+	}
+}
+
+type sleepyHead struct {
+	noList
+	do func()
+}
+
+func (s *sleepyHead) Stat(ctx context.Context, key string) (store.ObjectInfo, error) {
+	if do := s.do; do != nil && strings.HasPrefix(key, pack.KeyPrefix(testSpace)) {
+		s.do = nil
+		do()
+	}
+	return s.reader.Stat(ctx, key)
+}
+
+// TestCommitDuringSweep: a pack is stored and committed right before the packs are
+// listed, or right after. It is never one that nobody names.
+func TestCommitDuringSweep(t *testing.T) {
+	for name, at := range map[string]string{"before": pack.KeyPrefix(testSpace), "after": metalog.Prefix(testSpace) + "log/"} {
+		w := newWorld(t, 21, 1)
+		m := w.machines[0]
+		m.file("a", 1)
+		w.write()
+		var ids []pack.ID
+		cfg := w.config()
+		w.after(&cfg, at, 1, func() { _, ids = m.file("b", 1) })
+		p, _, err := Sweep(ctx, cfg, nil)
+		check(t, err)
+		if x := p.of(ids[0]); x.Reason != Used || x.Object != (name == "before") {
+			t.Errorf("committed %s the listing: %+v", name, x)
+		}
+	}
+}
+
+// TestLocalAhead: the machine's own log has applied segments that are lost.
+func TestLocalAhead(t *testing.T) {
+	for _, others := range []bool{false, true} {
+		w := newWorld(t, 22, 1)
+		m := w.machines[0]
+		i, _ := m.file("a", 1)
+		m.remove(i)
+		w.write()
+		_, mem := w.plan(nil)
+		w.ahead += 2 * day
+		m.file("b", 1)
+		for n := uint64(len(w.h.segs)); n > mem.End; n-- {
+			check(t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, n)))
+		}
+		if others { // and somebody else has written new ones
+			w.h = newHistory()
+			o := w.join("o")
+			for n := range 5 {
+				o.file(fmt.Sprint("o", n), 1)
+			}
+		}
+		cfg := w.config()
+		cfg.Local = m.log.Position
+		if p, _, err := Sweep(ctx, cfg, mem); !errors.Is(err, ErrAhead) {
+			t.Errorf("others %v: %v, plan %v", others, err, p)
+		}
+	}
+}
+
+// TestUsedAfterDeletion: a record after the checkpoint uses a pack that is deleted. A
+// Log does not write that. If it is there all the same, the pack stays.
+func TestUsedAfterDeletion(t *testing.T) {
+	w := newWorld(t, 23, 1)
+	m := w.machines[0]
+	i, ids := m.file("a", 1)
+	m.remove(i)
+	for s := metalog.PackRetiring; s <= metalog.PackDeleted; s++ {
+		must[metalog.Result](t)(m.commit(&metalog.SetPackState{Pack: ids[0], State: s}))
+	}
+	w.write()
+	cfg := w.config()
+	cfg.Local = nil // it would refuse the segment
+	p, _, err := Sweep(ctx, cfg, nil)
+	check(t, err)
+	expect(t, "not used", p.of(ids[0]), GivenUp, Delete)
+
+	s := *w.h.segs[len(w.h.segs)-1]
+	s.Seq, s.Prev, s.Nonce = s.Seq+1, s.Nonce, metalog.NewID()
+	i.Ino, i.Name = metalog.NewIno(), "b"
+	s.Txns = []metalog.Txn{{ID: metalog.TxnID{Stream: metalog.NewID(), N: 1}, Records: []metalog.Record{&metalog.CreateRecord{Inode: i}}}}
+	b := must[[]byte](t)(s.Encode())
+	check(t, w.b.Put(ctx, metalog.SegmentKey(testSpace, s.Seq), bytes.NewReader(b), int64(len(b))))
+	p, _, err = Sweep(ctx, cfg, nil)
+	check(t, err)
+	expect(t, "used", p.of(ids[0]), Used, Keep)
 }
 
 // TestLongListing: there are more packs than one LIST returns.
