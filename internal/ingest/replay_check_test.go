@@ -315,6 +315,16 @@ func touch(g *Ingest, a, b *step) string {
 	return ""
 }
 
+// ends reports whether a removes or replaces the folder that b has an entry in.
+func ends(g *Ingest, a, b *step) bool {
+	n := a.other
+	if a.kind == stepRemove {
+		n = a.node
+	}
+	return n != nil && n.base.typ == metalog.TypeDir &&
+		slices.ContainsFunc(b.places(), func(p metalog.Place) bool { return g.logIno(p.Parent) == n.base.logIno })
+}
+
 // checkTouch panics if two changes that have something in common can go in any order.
 // What is in a commit on its way goes before all that is not: nothing else is sent until
 // that has its outcome. A folder of which a record was ever set aside is left out: while it
@@ -353,9 +363,9 @@ func checkTouch(g *Ingest) {
 		mem.mu.Unlock()
 	}
 	wasAside := func(s *step) bool { return late[s.node.base.id] || s.other != nil && late[s.other.base.id] }
-	// wentOn: a ends a folder, and b was made in it by an earlier process after that.
+	// wentOn: a ends a folder, and b was done in that by an earlier process after it.
 	wentOn := func(a, b *step) bool {
-		return (a.kind == stepRemove || a.other != nil) && slices.ContainsFunc(a.seqs, func(seq uint64) bool { return begun[seq] }) &&
+		return ends(g, a, b) && slices.ContainsFunc(a.seqs, func(seq uint64) bool { return begun[seq] }) &&
 			slices.Max(a.seqs) < slices.Max(b.seqs) && slices.Max(b.seqs) <= g.opened
 	}
 	var steps []*step

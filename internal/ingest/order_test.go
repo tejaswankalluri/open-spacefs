@@ -526,23 +526,28 @@ func touched(g *Ingest) (what string) {
 }
 
 // TestCheckTouch: checkTouch fails if a folder can be removed or replaced before the file
-// in it is gone, also if a commit was begun for that and the process has started since.
+// in it is gone, also if a commit was begun for both and the process has started since.
 func TestCheckTouch(t *testing.T) {
-	for _, how := range []string{"removed", "replaced"} {
+	for _, how := range []string{"removed", "replaced", "removed after a move"} {
 		for _, sent := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, sent %v", how, sent), func(t *testing.T) {
 				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
 					m.save(m.mkdir(root, "p"), "f", nil)
 					m.mkdir(root, "q")
+					m.save(root, "g", nil)
 					m.flush()
 					b.down.Store(true)
-					check(t, m.in.Remove(bg, m.lookup(root, "p").Ino, "f", false))
-					kind := stepRemove
-					if how == "removed" {
-						check(t, m.in.Remove(bg, root, "p", true))
+					if p := m.lookup(root, "p").Ino; how == "removed after a move" {
+						check(t, m.in.Rename(bg, p, "f", root, "g"))
 					} else {
+						check(t, m.in.Remove(bg, p, "f", false))
+					}
+					kind := stepRemove
+					if how == "replaced" {
 						kind = stepRename
 						check(t, m.in.Rename(bg, root, "q", root, "p"))
+					} else {
+						check(t, m.in.Remove(bg, root, "p", true))
 					}
 					if sent {
 						m.crash()
@@ -551,12 +556,17 @@ func TestCheckTouch(t *testing.T) {
 					m.in.mu.Lock()
 					defer m.in.mu.Unlock()
 					i := slices.IndexFunc(m.in.steps, func(s *step) bool {
-						return s.kind == kind && s.state != stepSettled && (s.other != nil || s.node.base.typ == metalog.TypeDir)
+						return s.kind == kind && s.state != stepSettled && s.node.base.typ == metalog.TypeDir
 					})
 					s := m.in.steps[i]
 					if sent {
 						m.mem.mu.Lock()
-						m.mem.begun = map[uint64]bool{s.seqs[0]: true}
+						m.mem.begun = map[uint64]bool{}
+						for _, x := range m.in.steps { // all of them in one commit
+							for _, seq := range x.seqs {
+								m.mem.begun[seq] = true
+							}
+						}
 						m.mem.mu.Unlock()
 					}
 					if what := touched(m.in); what != "" {
