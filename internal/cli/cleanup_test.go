@@ -335,7 +335,7 @@ func TestCleanupNowText(t *testing.T) {
 		freed, waiting int64
 		want, not      string
 	}{
-		{0, 8e6, "Nothing was freed now.\n8.0 MB are left over and will be deleted within about 16 days, or after about 4 days", "Nothing else"},
+		{0, 8e6, "Nothing was freed now.\n8.0 MB are left over and will be deleted within about 16 days. Most of it can go after about 4 days", "Nothing else"},
 		{3e6, 8e6, "Freed: 3.0 MB\n8.0 MB are left over", "Nothing"},
 		{3e6, 0, "Freed: 3.0 MB\nNothing else is waiting to be deleted", "left over"},
 		{0, 0, "Nothing was freed now.\nNothing else is waiting to be deleted", "left over"},

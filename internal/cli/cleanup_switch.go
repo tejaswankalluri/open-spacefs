@@ -138,9 +138,9 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 			ctx.println("Nothing was freed now.")
 		}
 		if now.Waiting > 0 {
-			ctx.println("%s are left over and will be deleted within about 16 days, or after about 4 days if you run this\nagain then. It takes longer if the space is not mounted every day.", bytesText(now.Waiting))
+			ctx.println("%s are left over and will be deleted within about 16 days. Most of it can go after about 4 days,\nif you run this again then. It takes longer if the space is not mounted every day.", bytesText(now.Waiting))
 		} else {
-			ctx.println("Nothing else is waiting to be deleted. What you have deleted in the last day may not count yet.")
+			ctx.println("Nothing else is waiting to be deleted. What you have deleted in the last two days may not count yet.")
 		}
 		ctx.println("To see all that is in the bucket: ospacefs cleanup %s", c.Drive)
 	case c.Take:
