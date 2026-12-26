@@ -4,7 +4,7 @@ You need Linux on an amd64 or arm64 computer, and a bucket with an access key th
 
 ## As a package
 
-From the version after v0.1.0 on. Take the file for your system from the [releases](https://github.com/tejaswankalluri/open-spacefs/releases). `open-spacefs` is only the command, `open-spacefs-desktop` is the app with a window and has the command too. Take one of them, not both. In the folder with the file:
+Version 0.2.0 is the first one with packages. Take the file for your system from the [releases](https://github.com/tejaswankalluri/open-spacefs/releases). `open-spacefs` is only the command, `open-spacefs-desktop` is the app with a window and has the command too. Take one of them, not both. In the folder with the file:
 
 | System | Command |
 |---|---|

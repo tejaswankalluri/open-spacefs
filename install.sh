@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs ospacefs for Linux into ~/.local/bin, or updates it there. It needs no root.
 #
-#   VERSION=v0.1.0   a certain version instead of the newest one
+#   VERSION=v0.2.0   a certain version instead of the newest one
 #   BIN_DIR=/a/path  another folder
 set -eu
 

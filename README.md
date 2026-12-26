@@ -71,7 +71,7 @@ After a restart of the computer nothing mounts a space by itself. On a second co
 | Any, with the script | `curl -fsSL https://github.com/tejaswankalluri/open-spacefs/releases/latest/download/install.sh \| sh` |
 | Any, with Go | `go install github.com/tejaswankalluri/open-spacefs/cmd/ospacefs@latest` |
 
-The packages come with the version after v0.1.0. There are two of each: `open-spacefs` is the command, and `open-spacefs-desktop` is the app and has the command too. Take one of them. On AlmaLinux and Rocky the app needs `sudo dnf install epel-release` first. [More on installing](docs/install.md): arm64, checksums, updates, and how to remove everything.
+There are two packages for each system: `open-spacefs` is the command, and `open-spacefs-desktop` is the app and has the command too. Take one of them. On AlmaLinux and Rocky the app needs `sudo dnf install epel-release` first. [More on installing](docs/install.md): arm64, checksums, updates, and how to remove everything.
 
 ## The app
 
