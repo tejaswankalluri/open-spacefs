@@ -532,6 +532,13 @@ func TestWorld(t *testing.T) {
 			if j := strings.LastIndex(path, "/") + 1; strings.Contains(path[j:], "(conflict") && !reported[path[j:]] && !settledTrick {
 				by := path[strings.LastIndex(path, "(conflict"):]
 				aside := strings.HasPrefix(by, "(conflict set aside ") && len(resent) > 0 // it does not say by whom
+				for _, l := range strings.Split(string(data), "\n") {
+					there := l == "" || seen[l]
+					for other, x := range files {
+						there = there || other != path && strings.Contains(string(x), l+"\n")
+					}
+					aside = aside && there // else it has not landed twice
+				}
 				if !aside && !resent[by[:len("(conflict ann")]] {
 					fail("HIDDEN: nobody was told of %s", path)
 				}

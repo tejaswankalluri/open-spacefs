@@ -182,7 +182,7 @@ func checkReplay(g *Ingest) {
 		if loose[id] || a == nil && b.brief {
 			continue
 		}
-		if a == nil || b == nil || !a.same(b) || a.hidden && !b.hidden && !twins[b.ino] || !a.waits(b, g) || a.content != b.content && a.content != "" && b.content != "" {
+		if a == nil || b == nil || !a.same(b) || a.hidden && !b.hidden && !(twins[b.ino] && have.older(id)) || !a.waits(b, g) || a.content != b.content && a.content != "" && b.content != "" {
 			ties := ""
 			for _, p := range []*pendingState{want, have} {
 				for _, x := range []*pendingNode{a, b} {
@@ -241,6 +241,24 @@ type pendingState struct {
 	nodes map[uint64]*pendingNode
 	sent  uint64
 	txns  string
+}
+
+// older reports whether another node of the same file has a later change, and is not hidden.
+func (p *pendingState) older(id uint64) bool {
+	last := func(id uint64) (seq uint64) {
+		for _, s := range p.nodes[id].steps {
+			if s.node.base.id == id {
+				seq = max(seq, s.seqs[0])
+			}
+		}
+		return seq
+	}
+	for other, n := range p.nodes {
+		if other != id && n.ino == p.nodes[id].ino && !n.hidden && last(other) > last(id) {
+			return true
+		}
+	}
+	return false
 }
 
 type pendingNode struct {
