@@ -914,10 +914,11 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   no difference. For one that a program keeps open, changes of others were seen late, and a write
   in that time became a needless conflict copy. Nothing was lost.
   And a1d0561: `sync` and `unmount` no longer say "upload stopped" just after ROOT is right again.
-- [ ] T6-D46 After a mount with unsent changes whose old pack is gone, the upload may wait for 30 s before it
-  begins: `Drive.Open` sets the engine without the lock and before `ready` exists. Also in v0.1.0;
-  compaction makes it more common. Nothing is lost. Being fixed on t6-d46, with better texts for
-  `cleanup --now` and for spaces above 8 GB.
+- [x] T6-D46 After a mount with unsent changes whose old pack is gone, the upload could wait for 30 s before it
+  began: `Drive.Open` set the engine without the lock and before `ready` existed. Also in v0.1.0.
+  Nothing was lost. **Done 2026-12-26** (d37a62b), reviewed, the whole of `drive` with -race: 123 of 123
+  (in parts; in one process it needs more than 4 GB). `cleanup --now` says what is left over and
+  when it goes, and the texts say that it can take months above 8 GB.
 - [ ] T6-D47 Two pending nodes can have the same file number after a restart: a change became a conflict copy,
   the process ended before it knew that, and then both the file and the copy were written. Also in
   v0.1.0. Found by `checkReplay` in `TestWorld` ("hidden false" against "hidden true"). The upload loses
