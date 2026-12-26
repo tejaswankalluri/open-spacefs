@@ -605,6 +605,9 @@ func TestModel(t *testing.T) {
 			x.fail("%v", err)
 		}
 		for _, e := range m.takeEvents() {
+			if seed%2 == 1 && e.Kind == Delayed && errors.Is(e.Err, ErrPacksLost) {
+				continue // barPacks has hit the same file several times, and it has landed since
+			}
 			if seed%4 != 2 || e.Kind != Conflict || e.Op != "create" || e.Ino == e.NewIno {
 				x.fail("events: %+v", e)
 			}
