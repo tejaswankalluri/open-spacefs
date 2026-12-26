@@ -14,12 +14,13 @@ You need Linux on an amd64 or arm64 computer, and a bucket with an access key th
 |---|---|
 | Debian, Ubuntu, Mint | `sudo apt install ./open-spacefs*_amd64.deb` |
 | Fedora | `sudo dnf install ./open-spacefs*_amd64.rpm` |
-| RHEL 10, AlmaLinux, Rocky | the same; for the app first `sudo dnf install epel-release` |
+| AlmaLinux 10, Rocky 10 | the same; for the app first `sudo dnf install epel-release` |
+| RHEL 10 | the same; for the app first [switch EPEL on](https://docs.fedoraproject.org/en-US/epel/getting-started/) |
 | openSUSE | `sudo zypper install --allow-unsigned-rpm ./open-spacefs*_amd64.rpm` |
 | Arch, Manjaro | `sudo pacman -U ./open-spacefs*_amd64.pkg.tar.zst` |
 | Alpine (only the command) | `sudo apk add --allow-untrusted ./open-spacefs*_amd64.apk` |
 
-On an arm64 computer the files end in `_arm64`. The packages are not signed. `sha256sum -c --ignore-missing checksums.txt` checks them against the checksums of the release. They do not update themselves: install the newer file in the same way.
+On an arm64 computer the files end in `_arm64`. The packages are not signed. `sha256sum -c --ignore-missing checksums.txt` checks them against the checksums of the release. They do not update themselves: install the newer file in the same way. The app takes the place of the command by itself (on Arch, answer yes). For the other way round, remove `open-spacefs-desktop` first.
 
 The other ways need the package `fuse3` of your system (`sudo apt install fuse3` on Debian and Ubuntu).
 
@@ -83,7 +84,7 @@ Before version 0.1.0 there was a second program, `ospacefsd`. It is not needed a
 
 1. Run `ospacefs status`. If changes wait to be uploaded, mount that space and run `ospacefs sync NAME`. If it names a folder with files that did not get into the bucket, copy them first.
 2. Unmount all spaces: `ospacefs unmount NAME`.
-3. Delete the program: `~/.local/bin/ospacefs` or `~/go/bin/ospacefs`.
+3. Delete the program: `~/.local/bin/ospacefs` or `~/go/bin/ospacefs`, or remove the package, for example with `sudo apt purge open-spacefs` or `sudo dnf remove open-spacefs`. That of the app is `open-spacefs-desktop`.
 4. Delete what it has kept on this computer: `~/.config/open-spacefs` (the settings, with the access key), `~/.local/state/open-spacefs`, `~/.cache/open-spacefs`, and the empty folder `~/OpenSpaceFS`.
 
 Your files stay in the bucket. To delete them too, delete the folder `spaces/NAME` on the page of your storage service.

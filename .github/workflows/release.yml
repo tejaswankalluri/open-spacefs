@@ -1,8 +1,9 @@
 # A pushed tag like v0.1.0 becomes a release, if all tests pass. Started by hand it runs the
 # tests and builds the files, and publishes nothing: do that before a tag.
 #
-# It uses no actions of others, so there is nothing to pin: gh and git are on the runner, and
-# go fetches the version that go.mod names and checks it.
+# gh and git are on the runner, and go fetches the version that go.mod names and checks it.
+# The only action is one of GitHub, pinned. It hands the files from the job that builds them,
+# which runs programs of others and may change nothing, to the one that publishes them.
 name: release
 
 on:
@@ -44,12 +45,12 @@ jobs:
       - name: Test
         run: go test -timeout 40m ./...
 
-  release:
+  build:
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write # only to publish
+      contents: read
     steps:
       - name: Get the source
         env:
@@ -58,8 +59,10 @@ jobs:
           gh repo clone "$GITHUB_REPOSITORY" . -- --quiet --depth 1 --branch "$GITHUB_REF_NAME"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
       - name: Build the files
+        id: files
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=v0.0.0-try; fi
+          echo "folder=dist/$version" >> "$GITHUB_OUTPUT"
           make packages VERSION="$version"
           cd "dist/$version"
           sha256sum -c checksums.txt
@@ -73,11 +76,31 @@ jobs:
             pids+=($!)
           done
           for pid in "${pids[@]}"; do wait "$pid"; done
+      - name: Keep the files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ steps.files.outputs.folder }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # for the files
+      contents: write
+    steps:
       - name: Publish
-        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          gh repo clone "$GITHUB_REPOSITORY" . -- --quiet --depth 1 --branch "$GITHUB_REF_NAME"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          gh run download "$GITHUB_RUN_ID" --name release --dir "dist/$GITHUB_REF_NAME"
+          (cd "dist/$GITHUB_REF_NAME" && sha256sum -c checksums.txt)
           kind=()
           case $GITHUB_REF_NAME in *-*) kind=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${kind[@]}" \

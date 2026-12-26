@@ -125,6 +125,9 @@ func TestPackages(t *testing.T) {
 	if _, err := exec.LookPath("dpkg-deb"); err != nil || testing.Short() {
 		t.Skip("needs dpkg-deb and builds the app")
 	}
+	if out, err := exec.Command("go", "run", nfpm, "--version").CombinedOutput(); err != nil {
+		t.Skipf("needs nfpm, and Go looks for it in the network: %s", out)
+	}
 	t.Chdir("../..") // main runs there
 	const version = "v1.2.3"
 	at := time.Unix(1_790_000_000, 0).UTC()
@@ -203,7 +206,7 @@ func TestPackages(t *testing.T) {
 			for _, f := range []string{"etc/apparmor.d/ospacefs-desktop", "usr/share/applications/" + appID + ".desktop", "usr/share/icons/hicolor/scalable/apps/" + appID + ".svg", doc + "app-licenses/github.com/wailsapp/wails/v3/LICENSE"} {
 				want[f] = "-rw-r--r--"
 			}
-			control = "conffiles control md5sums postinst postrm"
+			control = "conffiles control md5sums postinst postrm triggers"
 		}
 		right := regexp.MustCompile(`^\./(` + allowed + `)$`)
 		mode := regexp.MustCompile(`^(drwxr-xr-x|-rwxr-xr-x|-rw-r--r--)$`)
@@ -270,6 +273,28 @@ func TestProfile(t *testing.T) {
 	}
 }
 
+// A file of somebody at the place of the link is no reason to fail.
+func TestScriptLeavesFile(t *testing.T) {
+	data, err := os.ReadFile("postinst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for _, sub := range []string{"abi", "disable"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(dir, "disable/ospacefs-desktop")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("sh", "-c", strings.ReplaceAll(string(data), "/etc/apparmor.d", dir), "postinst", "configure").CombinedOutput()
+	if got, _ := os.ReadFile(file); err != nil || string(got) != "x" {
+		t.Errorf("%v: %s, %q", err, out, got)
+	}
+}
+
 // The scripts run as root at each installation: they touch the profile and nothing else.
 func TestScripts(t *testing.T) {
 	for _, tt := range []struct {
@@ -283,6 +308,8 @@ func TestScripts(t *testing.T) {
 		{"old AppArmor again", "postinst", "configure", "3.0", "../ospacefs-desktop", "../ospacefs-desktop", false},
 		{"after an update of the system", "postinst", "configure", "4.0", "../ospacefs-desktop", "", true},
 		{"switched off by somebody", "postinst", "configure", "4.0", "/etc/apparmor.d/ospacefs-desktop", "/etc/apparmor.d/ospacefs-desktop", true},
+		{"AppArmor gets newer", "postinst", "triggered", "4.0", "../ospacefs-desktop", "", true},
+		{"old AppArmor comes later", "postinst", "triggered", "3.0", "", "../ospacefs-desktop", false},
 		{"no AppArmor", "postinst", "configure", "", "", "", false},
 		{"not configure", "postinst", "abort-upgrade", "3.0", "", "", false},
 		{"remove", "postrm", "remove", "3.0", "../ospacefs-desktop", "../ospacefs-desktop", false},

@@ -258,6 +258,7 @@ command ospacefs for the terminal is in this package too.`
 			content = append(slices.Clone(content), entry("/etc/apparmor.d/ospacefs-desktop", filepath.Join(tmp, "ospacefs-desktop.apparmor"), 0o644, at))
 			content[len(content)-1].Type = "config"
 			config["scripts"] = map[string]string{"postinstall": filepath.Join(tmp, "postinst"), "postremove": filepath.Join(tmp, "postrm")}
+			config["deb"].(map[string]any)["triggers"] = map[string]any{"interest_noawait": []string{"/etc/apparmor.d/abi"}}
 		}
 		content = append(slices.Clone(content), entry("/usr/share/applications/"+appID+".desktop", filepath.Join(tmp, appID+".desktop"), 0o644, at))
 	}

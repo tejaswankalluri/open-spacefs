@@ -29,6 +29,7 @@ if command -v apt-get >/dev/null; then
 	export DEBIAN_FRONTEND=noninteractive
 	ext=deb
 	quiet apt-get update
+	quiet apt-get install -y apparmor
 	install() { quiet apt-get install -y "$1"; }
 	remove() { quiet apt-get purge -y "$1"; }
 elif command -v zypper >/dev/null; then
@@ -98,6 +99,11 @@ if $app; then
 	for lib in libgtk-4.so.1 libwebkitgtk-6.0.so.4; do
 		ldconfig -p | grep -q "$lib" || fail "there is no $lib"
 	done
+	if [ $ext = deb ]; then # each AppArmor can read the profile, or passes over it
+		apparmor_parser -Q -K /etc/apparmor.d/ospacefs-desktop >/tmp/log 2>&1 || fail "the profile: $(cat /tmp/log)"
+		[ -e /etc/apparmor.d/abi/4.0 ] || [ -L /etc/apparmor.d/disable/ospacefs-desktop ] || fail "the profile is not off"
+		[ ! -e /etc/apparmor.d/abi/4.0 ] || [ ! -L /etc/apparmor.d/disable/ospacefs-desktop ] || fail "the profile is off"
+	fi
 	last=open-spacefs-desktop
 fi
 remove $last
