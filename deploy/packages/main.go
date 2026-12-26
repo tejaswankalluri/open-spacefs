@@ -151,7 +151,7 @@ func build(version string, at time.Time, dir, only string) ([]string, error) {
 	var files []string
 	for _, arch := range []string{"amd64", "arm64"} {
 		staged := sync.OnceValues(func() ([]file, error) { return stageCommand(filepath.Join(tmp, command, arch), version, arch, at, dir) })
-		stagedApp := sync.OnceValues(func() ([]file, error) { return stageApp(filepath.Join(tmp, desktop, arch), arch, at) })
+		stagedApp := sync.OnceValues(func() ([]file, error) { return stageApp(filepath.Join(tmp, desktop, arch), version, arch, at) })
 		for _, k := range kinds {
 			for _, name := range []string{command, desktop} {
 				out := fmt.Sprintf("%s_%s_linux_%s%s", name, version, arch, k.ext)
@@ -361,11 +361,11 @@ func stageCommand(root, version, arch string, at time.Time, dir string) (files [
 }
 
 // stageApp builds the app, and finds the licences of all modules in it.
-func stageApp(root, arch string, at time.Time) (files []file, err error) {
+func stageApp(root, version, arch string, at time.Time) (files []file, err error) {
 	const module = "desktop"
 	env := []string{"GOOS=linux", "GOARCH=" + arch, "CGO_ENABLED=0", "GOFLAGS=-mod=readonly", "GOWORK=off", "GOAMD64=v1", "GOARM64=v8.0", "GOEXPERIMENT=", "GOFIPS140=off"}
 	exe := filepath.Join(root, "ospacefs-desktop")
-	if err := run(module, env, "go", "build", "-trimpath", "-buildvcs=false", "-tags", appTags, "-ldflags", "-s -w", "-o", exe, "."); err != nil {
+	if err := run(module, env, "go", "build", "-trimpath", "-buildvcs=false", "-tags", appTags, "-ldflags", "-s -w -X main.version="+version, "-o", exe, "."); err != nil {
 		return nil, err
 	}
 	files = append(files, entry("/usr/bin/ospacefs-desktop", exe, 0o755, at))

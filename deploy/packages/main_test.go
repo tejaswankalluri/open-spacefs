@@ -248,6 +248,9 @@ func TestPackages(t *testing.T) {
 		if err != nil || bin.Main.Path != "github.com/tejaswankalluri/open-spacefs/desktop" {
 			t.Errorf("%v, %v", bin, err)
 		}
+		if data, err := os.ReadFile(root + "/usr/bin/ospacefs-desktop"); !bytes.Contains(data, []byte("v1.2.3")) {
+			t.Error("the app does not know its version", err)
+		}
 		if parser, err := exec.LookPath("apparmor_parser"); err == nil { // only reads it
 			if out, err := exec.Command(parser, "-Q", "-K", root+"/etc/apparmor.d/ospacefs-desktop").CombinedOutput(); err != nil {
 				t.Errorf("%v: %s", err, out)

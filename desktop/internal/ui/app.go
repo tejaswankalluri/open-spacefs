@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,12 +50,17 @@ type State struct {
 
 	NewAsked int `json:"newAsked"` // goes up when the menu of the icon wants the form for a new space
 
+	Version string `json:"version"`           // of the app
+	Command string `json:"command,omitempty"` // which ospacefs it uses, if that is of another version
+
 	Theme string `json:"theme"`
 	Hint  bool   `json:"hint"` // say once that spaces stay mounted without the app
 }
 
 // App knows how all spaces are.
 type App struct {
+	Version string // of the app itself. Set it before Run.
+
 	places []string
 	dir    string // for what the app itself remembers
 	// open shows a folder in the file manager.
@@ -105,7 +111,8 @@ var themes = []string{"system", "light", "dark"}
 // New returns an App that keeps its few settings in dir.
 func New(places []string, dir string) *App {
 	a := &App{
-		places: places, dir: dir, open: openFolder,
+		Version: "dev",
+		places:  places, dir: dir, open: openFolder,
 		wake: make(chan struct{}, 1), relist: make(chan struct{}, 1),
 		sizes: map[string]int64{}, acts: map[string]*action{}, changed: func() {},
 	}
@@ -306,7 +313,10 @@ func (a *App) State() State {
 		Ready:   a.ready && (a.problem != nil || a.setup || a.settings.Endpoint+a.settings.Account != "" || a.listErr != nil || !a.listed.IsZero()),
 		Problem: a.problem, Setup: a.setup, Bucket: a.settings.Bucket,
 		Spaces: merge(a.names, a.sizes, a.status, command), Listing: a.listing, Listed: a.listed, ListError: a.listErr, Creating: a.creating, Warning: a.warning, NewAsked: a.newAsked,
-		Theme: a.prefs.Theme,
+		Version: a.Version, Theme: a.prefs.Theme,
+	}
+	if a.program != nil && a.program.Version != a.Version {
+		s.Command = fmt.Sprintf("It uses ospacefs %s, which is at %s", a.program.Version, a.program.Path)
 	}
 	var sum int64
 	for i := range s.Spaces {

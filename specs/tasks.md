@@ -461,6 +461,9 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   themselves.
 - [x] T6-51 README as a front page: logo, picture, quick start; details in docs/. **Wanted by the
   owner 2026-12-26.** The picture comes from `DESKTOP_PICTURES=docs/images` and TestPageReadme.
+- [x] T6-52 The app shows its version, at the end of the settings. **Wanted by the owner 2026-12-26.**
+  It is set at the build, as for the command. If the app uses an ospacefs of another version, it
+  says which one and where it is.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → Done 2026-12-25 and removed again the same day (T6-17): the owner decided that old drives
   are not migrated. The code is in the history, last in 99ef54b (`internal/importer/`).

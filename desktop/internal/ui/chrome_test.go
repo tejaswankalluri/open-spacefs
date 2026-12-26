@@ -260,6 +260,7 @@ func (p *tab) picture(name string) {
 func serve(t *testing.T, f *fake) (*App, string) {
 	t.Helper()
 	a := New([]string{f.program()}, t.TempDir())
+	a.Version = "v9" // like the fake
 	a.open = func(folder string) error { f.t.Logf("open %s", folder); return nil }
 	run(t, a)
 	s := httptest.NewServer(a.Handler())

@@ -73,6 +73,9 @@ function render() {
   asked = Math.max(asked ?? 0, s.newAsked); // an older answer can come later
   if (inSettings) {
     $("back").hidden = s.setup;
+    setText($("version"), "Open-SpaceFS " + s.version);
+    setText($("command"), s.command || "");
+    $("command").hidden = !s.command;
     return show("settings");
   }
   show("home");
