@@ -49,11 +49,27 @@ function bytes(n) {
 
 let state = null;
 let inSettings = false;
+let spaceView = null; // name of the space whose settings page is open
 let asked = null; // how often the menu wanted a new space
 let leftWrong = null; // of a form that was closed before the answer came
 
+let navDir = "";
+
 function show(view) {
-  for (const id of ["start", "problem", "home", "settings"]) $(id).hidden = id !== view;
+  for (const id of ["start", "problem", "home", "settings", "space"]) {
+    const el = $(id);
+    if (id === view && navDir) el.dataset.dir = navDir;
+    el.hidden = id !== view;
+  }
+}
+
+// navigate switches the view in the direction of travel: the new view slides in from
+// that side (see the starting styles in the page styles). View transitions were tried
+// and dropped: their snapshot sits over the page and swallows clicks while it runs.
+function navigate(direction, update) {
+  navDir = direction;
+  update();
+  navDir = "";
 }
 
 function render() {
@@ -77,6 +93,14 @@ function render() {
     setText($("command"), s.command || "");
     $("command").hidden = !s.command;
     return show("settings");
+  }
+  if (spaceView !== null) {
+    const sp = s.spaces.find((x) => x.name === spaceView);
+    if (sp) {
+      renderSpacePage(sp);
+      return show("space");
+    }
+    spaceView = null; // the space is not there any more
   }
   show("home");
   setText($("bucket"), s.bucket ? "In the bucket " + s.bucket : "");
@@ -113,6 +137,7 @@ const gauges = {};
 for (const id of ["g-bucket", "g-mounted", "g-synced", "g-freed"]) {
   const root = $(id);
   gauges[id] = { root, val: root.querySelector(".val"), text: root.querySelector("text"), sub: root.querySelector(".sub"), svg: root.querySelector("svg"), key: "" };
+  gauges[id].svg.setAttribute("aria-label", root.querySelector(".label").textContent);
 }
 
 function setGauge(id, fraction, center, sub, label, warn) {
@@ -125,7 +150,8 @@ function setGauge(id, fraction, center, sub, label, warn) {
   setText(g.text, center);
   g.text.classList.toggle("small", center.length > 4);
   setText(g.sub, sub);
-  g.svg.setAttribute("aria-label", label);
+  g.svg.setAttribute("aria-valuenow", String(Math.round(f * 100)));
+  g.svg.setAttribute("aria-valuetext", label);
   g.root.classList.toggle("warn", Boolean(warn));
 }
 
@@ -190,6 +216,12 @@ function newRow(name) {
     row.buttons[what] = b;
     row.does.append(b);
   }
+  // The gear opens the settings of this space; the list itself stays clean.
+  row.gear = make("button", "icon", icon("settings"), make("span", "unseen", " Settings for " + name));
+  row.gear.type = "button";
+  row.gear.title = "Settings for " + name;
+  row.gear.addEventListener("click", () => navigate("forward", () => { spaceView = name; render(); $("space-title").focus(); }));
+  row.does.append(row.gear);
   return row;
 }
 
@@ -220,12 +252,79 @@ function fillRow(row, s) {
       return b;
     };
     if (wrong) row.more.append(make("div", "wrong", make("p", "", wrong.text, make("span", "quiet", wrong.next || "")), read()));
-    for (const n of s.notes || []) row.more.append(make("p", "", n.text, " ", make("span", "quiet", n.next || "")));
+    for (const n of s.notes || []) {
+      const p = make("p", "", n.text, " ", make("span", "quiet", n.next || ""));
+      if (n.id) { // a message of the cleanup, that can be marked seen
+        const b = make("button", "", "Seen");
+        b.type = "button";
+        b.addEventListener("click", async () => {
+          const wrong = await call("cleanup-seen", { name: s.name, id: n.id });
+          if (wrong) { row.wrong = wrong; say(s.name + ": " + wrong.text); } else row.wrong = null;
+          look();
+        });
+        p.append(" ", b);
+      }
+      row.more.append(p);
+    }
     if (s.about) row.more.append(make("div", "about", make("p", "quiet", s.about), read()));
   }
   // What has ended is said aloud. What goes on by itself is not.
   if (row.was && !s.busy) say(`${s.name}: ${s.error ? s.error.text : s.text}`);
   row.was = s.busy;
+}
+
+// The settings page of one space, from its gear button in the list.
+function renderSpacePage(sp) {
+  setText($("space-title"), sp.name);
+  setText($("space-state"), sp.busy || sp.text);
+  setText($("space-folder"), sp.folder ? "Folder: " + sp.folder : "");
+  $("space-folder").hidden = !sp.folder;
+  setText($("space-size"), sp.bytes ? `In the bucket: ${bytes(sp.bytes)}` : "");
+  renderSpaceCleanup(sp);
+}
+
+function closeSpace() {
+  const row = spaceView && rows.get(spaceView);
+  navigate("backward", () => { spaceView = null; render(); (row?.gear || $("space-title")).focus(); });
+}
+
+// The cleanup of the space: a line with what stands, and the buttons for it. Only for a
+// mounted space of the new format, whose daemon says how its cleanup stands.
+function renderSpaceCleanup(s) {
+  const box = $("space-cleanup");
+  const key = JSON.stringify([s.name, s.cleanupOn, s.cleanupWaiting, s.alarm, s.leaseElsewhere, s.busy]);
+  if (box.dataset.key === key) return;
+  const hadFocus = box.contains(document.activeElement);
+  box.dataset.key = key;
+  box.replaceChildren();
+  if (s.cleanupOn === undefined || s.cleanupOn === null) {
+    box.append(make("p", "quiet", "Cleanup is for spaces of the new format, while they are mounted here."));
+    return;
+  }
+  const btn = (label, what, extra = {}) => {
+    const b = make("button", "", label);
+    b.type = "button";
+    b.disabled = Boolean(s.busy);
+    b.addEventListener("click", async () => {
+      const wrong = await call(what, { name: s.name, ...extra });
+      const row = rows.get(s.name);
+      if (wrong) { if (row) row.wrong = wrong; say(s.name + ": " + wrong.text); } else if (row) row.wrong = null;
+      look();
+    });
+    return b;
+  };
+  let text = s.cleanupOn ? "Cleanup is on" : "Cleanup is off";
+  if (s.cleanupOn && s.leaseElsewhere) text += ", but another computer does it";
+  text += ".";
+  if (s.cleanupWaiting) text += ` ${bytes(s.cleanupWaiting)} can be freed.`;
+  if (s.alarm) text += " It is stopped, as something was wrong.";
+  const line = make("div", "cleanbtns");
+  if (s.cleanupOn) line.append(btn("Free now", "cleanup-now"));
+  line.append(btn(s.cleanupOn ? "Turn cleanup off" : "Turn cleanup on", s.cleanupOn ? "cleanup-off" : "cleanup-on"));
+  if (s.leaseElsewhere) line.append(btn("Take over cleanup", "cleanup-take"));
+  if (s.alarm) line.append(btn("Clear alarm", "cleanup-clear-alarm", { id: s.alarm }));
+  box.append(make("p", "", text), line);
+  if (hadFocus) $("space-title").focus();
 }
 
 // The settings.
@@ -263,7 +362,7 @@ async function openSettings() {
   clearErrors(form);
   $("setup-error").hidden = $("save-anyway").hidden = true;
   for (const r of document.querySelectorAll('[name="theme"]')) r.checked = r.value === state.theme;
-  render();
+  navigate("forward", render);
   let s = {};
   try { s = await (await fetch("/api/settings")).json(); } catch { /* the form is empty then */ }
   form.elements.service.value = s.service || "r2";
@@ -285,9 +384,7 @@ function leaveSettings() {
 }
 
 function closeSettings() {
-  leaveSettings();
-  render();
-  $("open-settings").focus();
+  navigate("backward", () => { leaveSettings(); render(); $("open-settings").focus(); });
 }
 
 function hideSecret() {
@@ -374,10 +471,13 @@ $("create-form").addEventListener("submit", async (e) => {
 
 $("open-settings").addEventListener("click", openSettings);
 $("back").addEventListener("click", closeSettings);
+$("space-back").addEventListener("click", closeSpace);
 $("refresh").addEventListener("click", async () => { leftWrong = null; await call("refresh"); look(); });
 $("hint-read").addEventListener("click", async () => { await call("hint"); look(); });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && inSettings && !state.setup && !dialog.open) closeSettings();
+  if (e.key !== "Escape" || dialog.open) return;
+  if (inSettings && !state.setup) closeSettings();
+  else if (spaceView !== null) closeSpace();
 });
 
 // Looking costs nothing: the app has the state ready.

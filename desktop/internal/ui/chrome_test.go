@@ -199,6 +199,9 @@ func (p *tab) click(selector string) {
 	data, _ := json.Marshal(selector)
 	find := "document.querySelector(" + string(data) + ")"
 	p.until(find + "?.checkVisibility()")
+	// A view or row that is still sliding in would move the target out from under the
+	// mouse. (A busy spinner elsewhere does not hold the click up.)
+	p.until("(() => { const e = " + find + "; return !e || document.getAnimations().every((a) => a.playState !== 'running' || !a.effect?.target || !(a.effect.target === e || a.effect.target.contains?.(e))); })()")
 	var at struct{ X, Y float64 }
 	if err := json.Unmarshal([]byte(p.js("(()=>{const e="+find+";e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect();return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2})})()")), &at); err != nil {
 		p.t.Fatal(err)

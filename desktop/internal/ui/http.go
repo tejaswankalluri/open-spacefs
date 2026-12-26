@@ -42,11 +42,25 @@ func (a *App) Handler() http.Handler {
 	named := func(f func(name string) error) http.HandlerFunc {
 		return post(func(in struct{ Name string }) error { return f(in.Name) })
 	}
+	namedID := func(f func(name, id string) error) http.HandlerFunc {
+		return post(func(in struct {
+			Name string
+			ID   string
+		}) error {
+			return f(in.Name, in.ID)
+		})
+	}
 	mux.HandleFunc("POST /api/mount", named(a.Mount))
 	mux.HandleFunc("POST /api/unmount", named(a.Unmount))
 	mux.HandleFunc("POST /api/sync", named(a.Sync))
 	mux.HandleFunc("POST /api/open", named(a.Open))
 	mux.HandleFunc("POST /api/create", named(a.Create))
+	mux.HandleFunc("POST /api/cleanup-on", named(a.CleanupOn))
+	mux.HandleFunc("POST /api/cleanup-off", named(a.CleanupOff))
+	mux.HandleFunc("POST /api/cleanup-now", named(a.CleanupNow))
+	mux.HandleFunc("POST /api/cleanup-take", named(a.CleanupTake))
+	mux.HandleFunc("POST /api/cleanup-clear-alarm", namedID(a.CleanupClearAlarm))
+	mux.HandleFunc("POST /api/cleanup-seen", namedID(a.CleanupSeen))
 	mux.HandleFunc("POST /api/dismiss", named(func(name string) error { a.Dismiss(name); return nil }))
 	mux.HandleFunc("POST /api/theme", named(a.SetTheme))
 	mux.HandleFunc("POST /api/hint", named(func(string) error { return a.HintRead() }))

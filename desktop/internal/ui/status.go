@@ -27,8 +27,10 @@ type statusAnswer struct {
 
 // cleanupRow is the cleanup part of a mount's status, as far as the app uses it.
 type cleanupRow struct {
-	On      bool  `json:"on"`
-	Waiting int64 `json:"waiting_bytes"`
+	On        bool      `json:"on"`
+	Waiting   int64     `json:"waiting_bytes"`
+	Alarm     string    `json:"alarm,omitempty"`
+	Elsewhere time.Time `json:"elsewhere_until,omitzero"` // until when another computer does it
 }
 
 type mountRow struct {
@@ -76,6 +78,8 @@ type Space struct {
 	// whose daemon says how its cleanup stands.
 	CleanupWaiting *int64 `json:"cleanupWaiting,omitempty"` // bytes that can be freed
 	CleanupOn      *bool  `json:"cleanupOn,omitempty"`      // whether the cleanup is switched on
+	Alarm          string `json:"alarm,omitempty"`          // of the cleanup, if it is stopped
+	LeaseElsewhere bool   `json:"leaseElsewhere,omitempty"` // another computer does the cleanup
 	Notes          []Note `json:"notes,omitempty"`
 
 	Busy  string           `json:"busy,omitempty"`  // what is being done with it
@@ -92,6 +96,7 @@ type Space struct {
 type Note struct {
 	Text string `json:"text"`
 	Next string `json:"next,omitempty"`
+	ID   string `json:"id,omitempty"` // of a cleanup message that can be marked seen
 }
 
 // States of a Space.
@@ -103,6 +108,34 @@ const (
 	Attention = "attention" // needs the user
 	Unknown   = "unknown"
 )
+
+// seenID takes the ID out of an advice to mark a cleanup message seen
+// ("... --seen <id>"), if the advice has one in that form.
+func seenID(next string) string {
+	f := strings.Fields(next)
+	if len(f) >= 2 && f[len(f)-2] == "--seen" {
+		return f[len(f)-1]
+	}
+	return ""
+}
+
+// bytesText says a number of bytes as the page does.
+func bytesText(n int64) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d B", n)
+	}
+	f := float64(n)
+	for _, unit := range []string{"kB", "MB", "GB", "TB"} {
+		f /= 1000
+		if f < 999.5 || unit == "TB" {
+			if f < 9.95 {
+				return fmt.Sprintf("%.1f %s", f, unit)
+			}
+			return fmt.Sprintf("%.0f %s", f, unit)
+		}
+	}
+	return fmt.Sprintf("%d B", n)
+}
 
 func changes(n int64) string {
 	if n == 1 {
@@ -143,6 +176,8 @@ func describe(r mountRow, ospacefs string) Space {
 	if st.Cleanup != nil {
 		waiting, on := st.Cleanup.Waiting, st.Cleanup.On
 		s.CleanupWaiting, s.CleanupOn = &waiting, &on
+		s.Alarm = st.Cleanup.Alarm
+		s.LeaseElsewhere = st.Cleanup.Elsewhere.After(time.Now())
 	}
 	switch {
 	case st.Pending == nil:
@@ -164,7 +199,7 @@ func describe(r mountRow, ospacefs string) Space {
 		if last := len(s.Notes) - 1; last >= 0 && s.Notes[last].Next == next {
 			s.Notes[last].Next = "" // once is enough
 		}
-		s.Notes = append(s.Notes, Note{m.Text, next})
+		s.Notes = append(s.Notes, Note{Text: m.Text, Next: next, ID: seenID(next)})
 	}
 	if s.State == Attention {
 		s.Text = "Needs you" // the notes say why; "uploading" would contradict them

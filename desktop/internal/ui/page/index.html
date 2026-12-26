@@ -50,19 +50,19 @@
        mounted space of the new format says how its cleanup stands. -->
   <section class="usage" id="usage" aria-label="Usage" hidden>
     <div class="gauge" id="g-bucket">
-      <svg viewBox="0 0 64 64" role="img" aria-label=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle"></text></svg>
+      <svg viewBox="0 0 64 64" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle" aria-hidden="true"></text></svg>
       <div class="label">In bucket</div><div class="sub"></div>
     </div>
     <div class="gauge" id="g-mounted">
-      <svg viewBox="0 0 64 64" role="img" aria-label=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle"></text></svg>
+      <svg viewBox="0 0 64 64" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle" aria-hidden="true"></text></svg>
       <div class="label">Mounted</div><div class="sub"></div>
     </div>
     <div class="gauge" id="g-synced">
-      <svg viewBox="0 0 64 64" role="img" aria-label=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle"></text></svg>
+      <svg viewBox="0 0 64 64" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle" aria-hidden="true"></text></svg>
       <div class="label">Synced</div><div class="sub"></div>
     </div>
     <div class="gauge" id="g-freed" hidden>
-      <svg viewBox="0 0 64 64" role="img" aria-label=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle"></text></svg>
+      <svg viewBox="0 0 64 64" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext=""><circle class="track" cx="32" cy="32" r="26"/><circle class="val" cx="32" cy="32" r="26" stroke-dasharray="0 163.4"/><text class="center" x="32" y="36" text-anchor="middle" aria-hidden="true"></text></svg>
       <div class="label">Can be freed</div><div class="sub"></div>
     </div>
   </section>
@@ -82,7 +82,6 @@
     <p>A space is a folder on this computer whose files are kept in your bucket.</p>
     <button type="button" class="main" id="new-first"><svg aria-hidden="true"><use href="#i-plus"/></svg>New space</button>
   </div>
-  <!-- The switch for the cleanup of deleted files (T6-13) belongs into this line. -->
   <footer class="quiet" id="sum"></footer>
 </main>
 
@@ -156,6 +155,25 @@
     <h2 id="version-title">Version</h2>
     <p id="version"></p>
     <p class="quiet" id="command" hidden></p>
+  </section>
+</main>
+
+<main id="space" hidden>
+  <header class="bar">
+    <button type="button" class="icon" id="space-back" title="Back"><svg aria-hidden="true"><use href="#i-back"/></svg><span class="unseen">Back to the spaces</span></button>
+    <h1 id="space-title" tabindex="-1"></h1>
+  </header>
+
+  <section aria-labelledby="space-status-title">
+    <h2 id="space-status-title">Status</h2>
+    <p id="space-state"></p>
+    <p class="quiet" id="space-folder" hidden></p>
+    <p class="quiet" id="space-size"></p>
+  </section>
+
+  <section aria-labelledby="space-cleanup-title">
+    <h2 id="space-cleanup-title">Cleanup</h2>
+    <div id="space-cleanup"></div>
   </section>
 </main>
 
