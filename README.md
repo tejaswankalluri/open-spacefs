@@ -6,7 +6,22 @@ Open-SpaceFS shows a bucket of Cloudflare R2, AWS S3 or a similar service as a f
 
 ## Install
 
-You need Linux on an amd64 or arm64 computer, the package `fuse3` (`sudo apt install fuse3` on Debian and Ubuntu), and a bucket with an access key that may read and write objects. Then choose one way. Each gives you one program, `ospacefs`.
+You need Linux on an amd64 or arm64 computer, and a bucket with an access key that may read and write objects. Then choose one way. Each gives you the program `ospacefs`.
+
+**As a package** (from the version after v0.1.0 on). Take the file for your system from the [releases](https://github.com/tejaswankalluri/open-spacefs/releases). `open-spacefs` is only the command, `open-spacefs-desktop` is the app with a window and has the command too. Take one of them, not both. In the folder with the file:
+
+| System | Command |
+|---|---|
+| Debian, Ubuntu, Mint | `sudo apt install ./open-spacefs*_amd64.deb` |
+| Fedora | `sudo dnf install ./open-spacefs*_amd64.rpm` |
+| RHEL 10, AlmaLinux, Rocky | the same; for the app first `sudo dnf install epel-release` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./open-spacefs*_amd64.rpm` |
+| Arch, Manjaro | `sudo pacman -U ./open-spacefs*_amd64.pkg.tar.zst` |
+| Alpine (only the command) | `sudo apk add --allow-untrusted ./open-spacefs*_amd64.apk` |
+
+On an arm64 computer the files end in `_arm64`. The packages are not signed. `sha256sum -c --ignore-missing checksums.txt` checks them against the checksums of the release. They do not update themselves: install the newer file in the same way.
+
+The other ways need the package `fuse3` of your system (`sudo apt install fuse3` on Debian and Ubuntu).
 
 **With Go** (1.21 or newer; it downloads the newer version of itself that it needs, unless you have set `GOTOOLCHAIN=local`):
 

@@ -60,11 +60,19 @@ jobs:
       - name: Build the files
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then version=$GITHUB_REF_NAME; else version=v0.0.0-try; fi
-          make release VERSION="$version"
+          make packages VERSION="$version"
           cd "dist/$version"
           sha256sum -c checksums.txt
           tar -xzf "open-spacefs_${version}_linux_amd64.tar.gz" -C "$RUNNER_TEMP"
           test "$("$RUNNER_TEMP/open-spacefs_${version}_linux_amd64/ospacefs" --version)" = "ospacefs $version"
+      - name: Install the packages in other systems
+        run: |
+          pids=()
+          for image in debian:12 ubuntu:22.04 ubuntu:24.04 fedora:latest almalinux:10 opensuse/tumbleweed archlinux:latest alpine:latest; do
+            deploy/packages/try.sh dist/* "$image" &
+            pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid"; done
       - name: Publish
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:

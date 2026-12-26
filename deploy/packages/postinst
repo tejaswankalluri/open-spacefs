@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+# Loads the profile, as the packages of Ubuntu do it. At the next start of the computer
+# AppArmor does that by itself. AppArmor before 4.0 cannot read the profile and does not need
+# it. It would complain at each start, so the profile is switched off there.
+if [ "$1" = configure ] && [ -d /etc/apparmor.d/abi ]; then
+	off=/etc/apparmor.d/disable/ospacefs-desktop
+	if [ ! -e /etc/apparmor.d/abi/4.0 ]; then
+		mkdir -p /etc/apparmor.d/disable
+		[ -L "$off" ] || ln -s ../ospacefs-desktop "$off"
+	else
+		# Only the link from here, not one that somebody has made.
+		if [ "$(readlink "$off")" = ../ospacefs-desktop ]; then rm -f "$off"; fi
+		if aa-enabled --quiet 2>/dev/null; then
+			apparmor_parser -r -T -W /etc/apparmor.d/ospacefs-desktop || true
+		fi
+	fi
+fi

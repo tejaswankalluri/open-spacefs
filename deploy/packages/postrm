@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+if [ "$1" = purge ] && [ "$(readlink /etc/apparmor.d/disable/ospacefs-desktop)" = ../ospacefs-desktop ]; then
+	rm -f /etc/apparmor.d/disable/ospacefs-desktop
+fi

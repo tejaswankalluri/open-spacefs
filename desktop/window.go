@@ -43,7 +43,7 @@ func sandboxWorks() bool {
 const (
 	noWindow     = "Open-SpaceFS cannot open its window"
 	noWindowText = "This computer does not let the app start the sandbox that its window needs.\n\n" +
-		"Install the app with its package, the file that ends in .deb. It brings the permission for that. " +
+		"Install the app with the package for your system, on Ubuntu the file that ends in .deb. It brings what is needed for that. " +
 		"If you have done that already, restart the computer.\n\n" +
 		"Your spaces are not affected, and the command ospacefs works without the window."
 )
