@@ -26,7 +26,7 @@ packages: release ## Build also the .deb, .rpm, .pkg.tar.zst and .apk, with and 
 	$(GO) run ./deploy/packages -version "$(VERSION)" -time "$$(git log -1 --format=%ct)" -dir "dist/$(VERSION)"
 
 desktop: build ## Build the desktop app into bin/
-	$(DESKTOP) $(GO) build -tags purego,production -o ../$(BIN)/ospacefs-desktop .
+	$(DESKTOP) $(GO) build -tags purego,production -ldflags "-X main.version=$(VERSION)" -o ../$(BIN)/ospacefs-desktop .
 
 desktop-test: ## Run the tests of the desktop app
 	$(DESKTOP) $(GO) test -tags purego,production ./...

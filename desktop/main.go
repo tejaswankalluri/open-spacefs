@@ -23,6 +23,9 @@ import (
 // window belongs to them.
 const id = "io.github.tejaswankalluri.OpenSpaceFS"
 
+// version is set when it is built.
+var version = "dev"
+
 //go:embed icon.png
 var icon []byte
 
@@ -37,6 +40,7 @@ func main() {
 		os.Exit(1)
 	}
 	spaces := ui.New(program.Places(), filepath.Join(dir, "open-spacefs"))
+	spaces.Version = version
 	handler := spaces.Handler()
 	var shown atomic.Pointer[application.WebviewWindow]
 	show := func() {

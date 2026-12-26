@@ -137,6 +137,10 @@ func TestPageContrast(t *testing.T) {
 	// The switch goes before the system, and is remembered.
 	p.click("#open-settings")
 	p.has("Like the system")
+	p.has("Open-SpaceFS v9")
+	if p.js(`document.getElementById("command").hidden`) != "true" { // it is of the same version
+		t.Error("the version of ospacefs is shown")
+	}
 	p.picture("settings")
 	p.dark(true)
 	p.click(`#theme input[value="light"]`)
@@ -263,6 +267,24 @@ func TestPageSetup(t *testing.T) {
 	}
 	p.key("Escape", 27)
 	p.has("No spaces yet")
+	p.quiet()
+}
+
+// An app that uses an ospacefs of another version says so.
+func TestPageOtherVersion(t *testing.T) {
+	f := newFake(t)
+	f.says("version", `{"version":"v8<b>","interface":1}`)
+	_, url := serve(t, f)
+	p := newBrowser(t).tab(url, 420, 700)
+	p.has("No spaces yet")
+	p.click("#open-settings")
+	p.has("Open-SpaceFS v9")
+	p.has("It uses ospacefs v8<b>, which is at " + f.program())
+	if p.js(`document.documentElement.scrollWidth > innerWidth`) != "false" {
+		t.Error("something is outside")
+	}
+	p.js(`document.getElementById("version").scrollIntoView()`)
+	p.picture("other-version")
 	p.quiet()
 }
 
