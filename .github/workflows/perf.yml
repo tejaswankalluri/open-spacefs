@@ -63,9 +63,13 @@ jobs:
             benches >> "$RUNNER_TEMP/old.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/old.txt"; exit 1; }
           done
           grep -c "^Benchmark" "$RUNNER_TEMP/new.txt" "$RUNNER_TEMP/old.txt"
+      # The checker runs from the base tree: a change cannot weaken its own gate, and
+      # branches made before the checker existed still compare. Only the change that
+      # introduces the checker itself has no base copy to run.
       - name: Compare
         run: |
-          git checkout --detach "$HEAD_SHA"
+          git checkout --detach "$BASE_SHA"
+          if [ ! -d deploy/perfcheck ]; then git checkout --detach "$HEAD_SHA"; fi
           go run ./deploy/perfcheck "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt"
       - name: Keep the results
         if: always()
