@@ -17,7 +17,7 @@ import (
 
 // The part of cleanup that changes something. The daemon does it, as only that deletes.
 
-// notFreed is what goes later or not at all. README.md says the same.
+// notFreed is what goes later or not at all. docs/limits.md says the same.
 const notFreed = `Files that were uploaded together are stored together. As long as more than half of that is needed, all
 of it stays, however much it is. This is often so for small files, and for the old parts of a large file
 of which you changed only a part. Once at most half is needed, the rest goes too, if that is enough to be

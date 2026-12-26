@@ -23,7 +23,7 @@ import (
 // neither there nor here, and the drive need not be mounted. If it is, its daemon makes a
 // checkpoint first, as until then all that was deleted counts as used.
 type CleanupCmd struct {
-	Drive string `arg:"" help:"Space name"`
+	Drive string `arg:"" name:"space" help:"Space name"`
 
 	On         bool   `name:"on" xor:"do" help:"From now on, delete files from the bucket about 16 days after you delete them, while the space is mounted here"`
 	Off        bool   `name:"off" xor:"do" help:"Delete nothing any more. This is how each space begins"`

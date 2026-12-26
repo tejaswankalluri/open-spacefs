@@ -10,7 +10,7 @@ import (
 
 // SyncCmd waits until everything that was saved so far is uploaded.
 type SyncCmd struct {
-	Drive string        `arg:"" help:"Space name or mountpoint directory"`
+	Drive string        `arg:"" name:"space" help:"Space name or mountpoint directory"`
 	Wait  time.Duration `name:"wait" default:"5m" help:"How long to wait at most"`
 }
 

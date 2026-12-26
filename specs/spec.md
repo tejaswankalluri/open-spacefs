@@ -12,6 +12,7 @@
 | File | What it owns | When it changes |
 |---|---|---|
 | `README.md` | Public-facing overview, quick start, repo layout | Rarely; only when product shape or dev workflow changes |
+| `docs/` | For users: install, commands, configuration, limits, old format | When what users see or have to know changes |
 | `specs/spec.md` (this file) | Meta-rules: doc ownership, task lifecycle, session protocol | Only by deliberate amendment (note it in the changelog line at bottom) |
 | `specs/architecture.md` | **How the system works**: components, data model, flows, platform notes | Whenever code behavior/design changes |
 | `specs/roadmap.md` | Milestones, scope boundaries, acceptance criteria | When a milestone starts/finishes, or scope changes |

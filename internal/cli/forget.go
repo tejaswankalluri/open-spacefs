@@ -16,7 +16,7 @@ import (
 // ForgetCmd removes what this computer knows about a drive. The drive itself stays. It
 // deletes nothing that may be only here.
 type ForgetCmd struct {
-	Drive    string `arg:"" help:"Space name"`
+	Drive    string `arg:"" name:"space" help:"Space name"`
 	KeepCopy bool   `name:"keep-copy" help:"Delete nothing, but put it aside. Also with changes that are not uploaded"`
 	Folder   string `name:"folder" help:"Which one, if there are spaces of this name in several buckets"`
 }
