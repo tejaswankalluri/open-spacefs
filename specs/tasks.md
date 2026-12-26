@@ -448,6 +448,19 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   that still name a command; a screen for changes that cannot be uploaded; after a change of the
   bucket the old names stay for a moment; one hanging daemon slows actions on other spaces.
   Users read "space" instead of "drive" everywhere since 2026-12-26; in the code it stays a drive.
+- [x] T6-50 Packages for the major Linux systems. **Wanted by the owner 2026-12-26.** .deb, .rpm,
+  .pkg.tar.zst and .apk of the command, and all but .apk of the app; amd64 and arm64; `make packages`
+  (deploy/packages, with nfpm). The release workflow builds them in a job without rights to write,
+  tries them in eight systems (try.sh) and publishes them from another job.
+  → **Done 2026-12-26**, reviewed. Tried in containers: command with a mounted space on Debian 12/13,
+  Ubuntu 22.04/24.04, Fedora 45, AlmaLinux 10, openSUSE Leap 16/Tumbleweed, Arch, Alpine; the window
+  of the app on all but AlmaLinux (no Xvfb there) and Alpine (no glibc). The .deb switches its
+  AppArmor profile off for AppArmor before 4.0, and on again when that gets newer.
+  Open: the workflow has not run in this form; arm64 was never run; SELinux of a real Fedora; no
+  signatures and no package repository (COPR, AUR, PPA need accounts of the owner), so no updates by
+  themselves.
+- [x] T6-51 README as a front page: logo, picture, quick start; details in docs/. **Wanted by the
+  owner 2026-12-26.** The picture comes from `DESKTOP_PICTURES=docs/images` and TestPageReadme.
 - [x] T6-14 Import of v1/v2 manifests. Needs T6-07.
   → Done 2026-12-25 and removed again the same day (T6-17): the owner decided that old drives
   are not migrated. The code is in the history, last in 99ef54b (`internal/importer/`).
