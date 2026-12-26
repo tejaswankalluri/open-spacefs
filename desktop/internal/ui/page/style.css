@@ -123,6 +123,10 @@ button.icon { border-color: transparent; padding: 5px; width: 34px; justify-cont
 .space .does { display: flex; gap: 6px; justify-content: flex-end; }
 .space .more { grid-column: 2 / -1; }
 .space .more > * { margin-top: 8px; }
+.space .cleanup { grid-column: 2 / -1; }
+.space .cleanup > * { margin-top: 8px; }
+.cleanbtns { display: flex; flex-wrap: wrap; gap: 6px; }
+.cleanbtns button { min-height: 30px; }
 .space .about { display: flex; gap: 16px; align-items: end; justify-content: space-between; }
 .space .about p, .space .wrong p { white-space: pre-line; }
 .space .wrong { display: flex; gap: 16px; align-items: center; justify-content: space-between; color: var(--bad); }

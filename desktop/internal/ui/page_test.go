@@ -35,6 +35,14 @@ func TestPageList(t *testing.T) {
 	if got := p.js(`document.getElementById("g-freed").hidden + " " + document.getElementById("g-freed").querySelector(".sub").textContent + " " + document.getElementById("g-freed").className`); got != "false cleanup is off gauge warn" {
 		t.Errorf("freed ring: %q", got)
 	}
+	// The cleanup of a space can be switched on from its row.
+	f.says("cleanup documents --on", `{"on":true,"waiting_bytes":1200000000}`)
+	f.says("status", strings.Replace(manySpaces, `"on":false`, `"on":true`, 1))
+	p.js(`[...document.querySelectorAll(".cleanup button")].find((b) => b.textContent === "Turn cleanup on").click()`)
+	p.until(`[...document.querySelectorAll(".cleanup")].some((d) => d.textContent.includes("Cleanup is on"))`)
+	if got := f.calls("cleanup", "documents", "--on"); len(got) != 1 {
+		t.Errorf("cleanup calls: %+v", got)
+	}
 	p.click("#hint-read")
 	p.until(`document.getElementById("hint").hidden`)
 

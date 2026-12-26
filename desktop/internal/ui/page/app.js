@@ -174,10 +174,10 @@ function renderSpaces(spaces) {
 }
 
 function newRow(name) {
-  const row = { name, state: make("span", "state"), text: make("p", "quiet"), size: make("span", "size"), does: make("div", "does"), more: make("div", "more"), buttons: {}, was: null, shown: "" };
+  const row = { name, state: make("span", "state"), text: make("p", "quiet"), size: make("span", "size"), does: make("div", "does"), cleanup: make("div", "cleanup"), more: make("div", "more"), buttons: {}, was: null, shown: "", cshown: "" };
   row.title = make("h2", "", name);
   row.title.tabIndex = -1; // for the focus while there is no button
-  row.li = make("li", "space", row.state, make("div", "", row.title, row.text), row.size, row.does, row.more);
+  row.li = make("li", "space", row.state, make("div", "", row.title, row.text), row.size, row.does, row.cleanup, row.more);
   for (const [what, label] of [["open", "Open folder"], ["sync", "Sync now"], ["unmount", "Unmount"], ["mount", "Mount"]]) {
     const b = make("button", "", label, make("span", "unseen", " " + name));
     b.type = "button";
@@ -220,12 +220,60 @@ function fillRow(row, s) {
       return b;
     };
     if (wrong) row.more.append(make("div", "wrong", make("p", "", wrong.text, make("span", "quiet", wrong.next || "")), read()));
-    for (const n of s.notes || []) row.more.append(make("p", "", n.text, " ", make("span", "quiet", n.next || "")));
+    for (const n of s.notes || []) {
+      const p = make("p", "", n.text, " ", make("span", "quiet", n.next || ""));
+      if (n.id) { // a message of the cleanup, that can be marked seen
+        const b = make("button", "", "Seen");
+        b.type = "button";
+        b.addEventListener("click", async () => {
+          const wrong = await call("cleanup-seen", { name: s.name, id: n.id });
+          if (wrong) { row.wrong = wrong; say(s.name + ": " + wrong.text); } else row.wrong = null;
+          look();
+        });
+        p.append(" ", b);
+      }
+      row.more.append(p);
+    }
     if (s.about) row.more.append(make("div", "about", make("p", "quiet", s.about), read()));
   }
+  renderCleanup(row, s);
   // What has ended is said aloud. What goes on by itself is not.
   if (row.was && !s.busy) say(`${s.name}: ${s.error ? s.error.text : s.text}`);
   row.was = s.busy;
+}
+
+// The cleanup of a space: a line with what stands, and the buttons for it. Only for a
+// mounted space of the new format, whose daemon says how its cleanup stands.
+function renderCleanup(row, s) {
+  const key = JSON.stringify([s.cleanupOn, s.cleanupWaiting, s.alarm, s.leaseElsewhere, s.busy]);
+  if (row.cshown === key) return;
+  const hadFocus = row.cleanup.contains(document.activeElement);
+  row.cshown = key;
+  row.cleanup.replaceChildren();
+  if (s.cleanupOn === undefined || s.cleanupOn === null) return;
+  const btn = (label, what, extra = {}) => {
+    const b = make("button", "", label);
+    b.type = "button";
+    b.disabled = Boolean(s.busy);
+    b.addEventListener("click", async () => {
+      const wrong = await call(what, { name: s.name, ...extra });
+      if (wrong) { row.wrong = wrong; say(s.name + ": " + wrong.text); } else row.wrong = null;
+      look();
+    });
+    return b;
+  };
+  let text = s.cleanupOn ? "Cleanup is on" : "Cleanup is off";
+  if (s.cleanupOn && s.leaseElsewhere) text += ", but another computer does it";
+  text += ".";
+  if (s.cleanupWaiting) text += ` ${bytes(s.cleanupWaiting)} can be freed.`;
+  if (s.alarm) text += " It is stopped, as something was wrong.";
+  const line = make("div", "cleanbtns");
+  if (s.cleanupOn) line.append(btn("Free now", "cleanup-now"));
+  line.append(btn(s.cleanupOn ? "Turn cleanup off" : "Turn cleanup on", s.cleanupOn ? "cleanup-off" : "cleanup-on"));
+  if (s.leaseElsewhere) line.append(btn("Take over cleanup", "cleanup-take"));
+  if (s.alarm) line.append(btn("Clear alarm", "cleanup-clear-alarm", { id: s.alarm }));
+  row.cleanup.append(make("p", "", text), line);
+  if (hadFocus) row.title.focus();
 }
 
 // The settings.

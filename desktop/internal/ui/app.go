@@ -472,6 +472,66 @@ func (a *App) SyncAll() {
 	}
 }
 
+// cleanup runs one cleanup command of ospacefs for a space, without waiting for its end.
+func (a *App) cleanup(name, busy string, args ...string) error {
+	if _, err := a.space(name); err != nil {
+		return err
+	}
+	return a.start(name, busy, func(ctx context.Context, p *program.Program) (string, error) {
+		var out struct {
+			FreedNow int64 `json:"freed_now_bytes,omitempty"`
+		}
+		err := p.Run(ctx, nil, &out, append([]string{"cleanup", name}, args...)...)
+		if err != nil {
+			return "", err
+		}
+		if out.FreedNow > 0 {
+			return fmt.Sprintf("Freed now: %s.", bytesText(out.FreedNow)), nil
+		}
+		return "", nil
+	})
+}
+
+// CleanupOn switches the cleanup of a space on, on this computer.
+func (a *App) CleanupOn(name string) error {
+	return a.cleanup(name, "Turning the cleanup on", "--on")
+}
+
+// CleanupOff switches the cleanup of a space off.
+func (a *App) CleanupOff(name string) error {
+	return a.cleanup(name, "Turning the cleanup off", "--off")
+}
+
+// CleanupNow frees now what has waited long enough. The click is the yes that the command wants.
+func (a *App) CleanupNow(name string) error {
+	return a.cleanup(name, "Freeing now", "--now", "--yes")
+}
+
+// CleanupTake takes the cleanup of a space over from another computer.
+func (a *App) CleanupTake(name string) error {
+	return a.cleanup(name, "Taking over the cleanup", "--take")
+}
+
+// CleanupClearAlarm allows the cleanup again after the alarm with this ID.
+func (a *App) CleanupClearAlarm(name, id string) error {
+	s, err := a.space(name)
+	if err != nil {
+		return err
+	}
+	if id == "" || s.Alarm != id {
+		return &program.Message{Code: "other-alarm", Text: "This alarm is not there any more."}
+	}
+	return a.cleanup(name, "Clearing the alarm", "--clear-alarm", id)
+}
+
+// CleanupSeen marks a message of the cleanup of a space as seen.
+func (a *App) CleanupSeen(name, id string) error {
+	if id == "" {
+		return &program.Message{Code: "other-news", Text: "This message is not there any more."}
+	}
+	return a.cleanup(name, "Noting the message", "--seen", id)
+}
+
 // Open shows the folder of a mounted space. The path comes from its daemon.
 func (a *App) Open(name string) error {
 	s, err := a.space(name)

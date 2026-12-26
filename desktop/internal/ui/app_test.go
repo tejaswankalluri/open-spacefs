@@ -262,11 +262,11 @@ func TestDescribe(t *testing.T) {
 	 {"space":"dead","alive":false},
 	 {"space":"unknown","alive":null,"error":"no answer"},
 	 {"space":"ending","alive":true,"finishing":true,"status":{"online":true,"pending":2}},
-	 {"space":"fine","alive":true,"mountpoint":"/m","status":{"online":true,"pending":0,"cleanup":{"on":false,"waiting_bytes":1234}}},
+	 {"space":"fine","alive":true,"mountpoint":"/m","status":{"online":true,"pending":0,"cleanup":{"on":false,"waiting_bytes":1234,"alarm":"alarm42","elsewhere_until":"2099-01-01T00:00:00Z"}}},
 	 {"space":"busy","alive":true,"mountpoint":"/m","status":{"online":true,"pending":1}},
 	 {"space":"counting","alive":true,"mountpoint":"/m","status":{"online":true}},
 	 {"space":"away","alive":true,"mountpoint":"/m","status":{"online":false,"pending":0}},
-	 {"space":"stuck","alive":true,"mountpoint":"/m","status":{"online":true,"pending":3,"needs_you":[{"text":"Do it.","next":"Now."}]}},
+	 {"space":"stuck","alive":true,"mountpoint":"/m","status":{"online":true,"pending":3,"needs_you":[{"text":"Do it.","next":"Now."},{"code":"log-end-lost","text":"A change was lost.","next":"When you have read this: ospacefs cleanup stuck --seen abc123"}]}},
 	 {"space":"old","alive":true,"mountpoint":"/m","daemon":{"pending":{"files":3}}},
 	 {"space":"mute","alive":true,"mountpoint":"/m","error":"no answer"}],
 	 "waiting":[{"space":"left","text":"2 changes wait."}],
@@ -306,8 +306,20 @@ func TestDescribe(t *testing.T) {
 			if s.CleanupWaiting == nil || *s.CleanupWaiting != 1234 || s.CleanupOn == nil || *s.CleanupOn {
 				t.Errorf("fine: cleanup waiting/on = %v/%v, want 1234/false", s.CleanupWaiting, s.CleanupOn)
 			}
+			if s.Alarm != "alarm42" || !s.LeaseElsewhere {
+				t.Errorf("fine: alarm/elsewhere = %q/%v, want alarm42/true", s.Alarm, s.LeaseElsewhere)
+			}
 		} else if s.CleanupWaiting != nil || s.CleanupOn != nil {
 			t.Errorf("%s: cleanup is there, want nothing", s.Name)
+		}
+		if s.Name == "stuck" {
+			seen := false
+			for _, n := range s.Notes {
+				seen = seen || n.ID == "abc123"
+			}
+			if !seen {
+				t.Errorf("stuck: seen id was not taken from %v", s.Notes)
+			}
 		}
 	}
 }
@@ -376,6 +388,7 @@ func TestHandler(t *testing.T) {
 		{"GET", "/", "", 200}, {"GET", "/app.js", "", 200}, {"GET", "/api/state", "", 200},
 		{"POST", "/wails/runtime", "{}", 405}, {"GET", "/wails/runtime.js", "", 404}, {"GET", "/api/mount?name=a", "", 404}, {"GET", "/nothing", "", 404},
 		{"POST", "/api/mount", "", 400}, {"POST", "/api/mount", `{"name":"../x"}`, 409}, {"POST", "/api/open", `{"name":"/etc"}`, 409}, {"POST", "/api/theme", `{"name":"\"><x"}`, 409},
+		{"POST", "/api/cleanup-on", `{"name":"../x"}`, 409}, {"POST", "/api/cleanup-clear-alarm", `{"name":"x","id":""}`, 409}, {"POST", "/api/cleanup-seen", `{"name":"x","id":""}`, 409},
 	} {
 		if w := ask(c.method, c.path, c.body); w.Code != c.code {
 			t.Errorf("%s %s %s: %d %s", c.method, c.path, c.body, w.Code, w.Body)
