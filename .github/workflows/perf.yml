@@ -40,7 +40,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh repo clone "$GITHUB_REPOSITORY" . --quiet
+          gh repo clone "$GITHUB_REPOSITORY" . -- --quiet
           if [ -n "$PR_NUMBER" ]; then git fetch origin "refs/pull/$PR_NUMBER/head"; fi
           git fetch origin "$HEAD_SHA" || true
           test "$(git rev-parse "$HEAD_SHA^{commit}")" = "$HEAD_SHA"
