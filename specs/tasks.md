@@ -946,6 +946,22 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   Confirmed by a test (`.git/review-artifacts/t6-d47/review09_look_test.go`). To decide: keep what a
   delete or a replacing rename hits, if it came from elsewhere a short time ago, as a conflict copy or
   in a list that can be brought back. Needs a design (settling and replay).
+- [ ] T6-D50 **A read fails with EIO if the program gets a signal and the bucket needs more than a second.**
+  Measured with v0.2.1 on 2026-12-26. The kernel sends an interrupt for any signal, also a harmless one:
+  Go programs send themselves SIGURG all the time. `interruptGrace` in fusefs ends the request 1 s later,
+  and the program sees EIO. On R2 in 2 of 5 cold reads of 3,000 files with 256 threads; on a slow local
+  bucket once SIGURG was sent, never without. The files are right, the next read works. Only a program
+  that is being killed should end a read early.
+- [ ] T6-D51 **Opening files gets slower with many threads.** v0.2.1 on a laptop (i5-1135G7), hot files of 4 KiB:
+  27,500/s with 8 threads, 6,100-6,900/s with 256. `nsdb.read` keeps 8 connections (`maxIdle`) and opens
+  a new one for each reader above that: about 60% of the CPU. Tried with at most 8 readers at once:
+  32,700/s with 256 threads, and 12,900 instead of 4,200-5,000/s after a new mount (one run each). It
+  needs a check that no read waits for another one inside it. After that: do not ask SQLite for each open.
+- [ ] T6-D52 With 30,000 files of 4 KiB in 100 folders, 256 threads and 40 ms to the bucket, a new computer sent
+  22,800 GETs (1,035 files/s); without the delay about 1,000. So the sweeps of T6-D33 did not help
+  there. With 3,000 files and 150 ms they did (about 250 GETs). Find out why. It costs free requests.
+  On R2, 3,000 files took 23 s, and the mount before that up to 16 s.
+  Tools for all three: `.git/review-artifacts/bench-v021`.
 - [ ] T6-D49 `TestWorld/80054` once: `checkTouch` says that two new files "have a name in common and no order". They have
   one name in two folders that became one in the log. Not again in 150 runs. By reading, the second one gets
   a conflict name and is reported. Dump: `.git/review-artifacts/t6-d47/name-in-common-80054.txt`.
