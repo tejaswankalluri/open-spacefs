@@ -918,6 +918,14 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   begins: `Drive.Open` sets the engine without the lock and before `ready` exists. Also in v0.1.0;
   compaction makes it more common. Nothing is lost. Being fixed on t6-d46, with better texts for
   `cleanup --now` and for spaces above 8 GB.
+- [ ] T6-D47 Two pending nodes can have the same file number after a restart: a change became a conflict copy,
+  the process ended before it knew that, and then both the file and the copy were written. Also in
+  v0.1.0. Found by `checkReplay` in `TestWorld` ("hidden false" against "hidden true"). The upload loses
+  nothing (4,000 runs of a directed test). But the name of the copy shows one text first and the
+  other one once the outcome is known, so who deletes or replaces it without looking again can lose
+  a text of their own. To do before v3 is for important files, with a full review.
+  Small gaps of tests: `TestModel` seed 5781 with `-model.check` has to accept Delayed with
+  `ErrPacksLost`; `TestWorld/5061` once said "nobody was told of d".
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
