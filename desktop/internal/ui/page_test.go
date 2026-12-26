@@ -9,7 +9,7 @@ import (
 
 const manySpaces = `{"mounts":[
  {"space":"photos","alive":true,"mountpoint":"/home/me/OpenSpaceFS/photos","status":{"online":true,"pending":0}},
- {"space":"documents","alive":true,"mountpoint":"/home/me/OpenSpaceFS/documents","status":{"online":true,"pending":14}},
+ {"space":"documents","alive":true,"mountpoint":"/home/me/OpenSpaceFS/documents","status":{"online":true,"pending":14,"cleanup":{"on":false,"waiting_bytes":1200000000}}},
  {"space":"notes","alive":true,"mountpoint":"/home/me/OpenSpaceFS/notes","status":{"online":true,"pending":1,"needs_you":[{"code":"cannot-upload","text":"A change of \"Plan.odt\" cannot be uploaded. It is kept on this computer.","next":"To save a copy or to give it up, see: ospacefs changes list notes"}]}},
  {"space":"videos","alive":true,"mountpoint":"/home/me/OpenSpaceFS/videos","status":{"online":false,"pending":3}}]}`
 
@@ -25,6 +25,16 @@ func TestPageList(t *testing.T) {
 	a, url := serve(t, f)
 	p := newBrowser(t).tab(url, 1000, 700)
 	p.has("6 spaces take 74 GB in the bucket")
+	// The usage rings over the list say the same, as shares.
+	p.until(`document.getElementById("g-mounted").querySelector("text").textContent === "4/6"`)
+	for id, want := range map[string]string{"g-bucket": "74 GB", "g-synced": "1/4", "g-freed": "1.2 GB"} {
+		if got := p.js(`document.getElementById("` + id + `").querySelector("text").textContent`); got != want {
+			t.Errorf("%s: %q, want %q", id, got, want)
+		}
+	}
+	if got := p.js(`document.getElementById("g-freed").hidden + " " + document.getElementById("g-freed").querySelector(".sub").textContent + " " + document.getElementById("g-freed").className`); got != "false cleanup is off gauge warn" {
+		t.Errorf("freed ring: %q", got)
+	}
 	p.click("#hint-read")
 	p.until(`document.getElementById("hint").hidden`)
 
