@@ -514,6 +514,147 @@ func TestLateFolderRemove(t *testing.T) {
 	})
 }
 
+// touched returns what checkTouch panics with.
+func touched(g *Ingest) (what string) {
+	defer func() {
+		if r := recover(); r != nil {
+			what = fmt.Sprint(r)
+		}
+	}()
+	checkTouch(g)
+	return ""
+}
+
+// TestCheckTouch: checkTouch fails if a folder can be removed or replaced before the file
+// in it is gone, also if a commit was begun for that and the process has started since.
+func TestCheckTouch(t *testing.T) {
+	for _, how := range []string{"removed", "replaced"} {
+		for _, sent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, sent %v", how, sent), func(t *testing.T) {
+				bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+					m.save(m.mkdir(root, "p"), "f", nil)
+					m.mkdir(root, "q")
+					m.flush()
+					b.down.Store(true)
+					check(t, m.in.Remove(bg, m.lookup(root, "p").Ino, "f", false))
+					kind := stepRemove
+					if how == "removed" {
+						check(t, m.in.Remove(bg, root, "p", true))
+					} else {
+						kind = stepRename
+						check(t, m.in.Rename(bg, root, "q", root, "p"))
+					}
+					if sent {
+						m.crash()
+						check(t, m.start(&gate{}))
+					}
+					m.in.mu.Lock()
+					defer m.in.mu.Unlock()
+					i := slices.IndexFunc(m.in.steps, func(s *step) bool {
+						return s.kind == kind && s.state != stepSettled && (s.other != nil || s.node.base.typ == metalog.TypeDir)
+					})
+					s := m.in.steps[i]
+					if sent {
+						m.mem.mu.Lock()
+						m.mem.begun = map[uint64]bool{s.seqs[0]: true}
+						m.mem.mu.Unlock()
+					}
+					if what := touched(m.in); what != "" {
+						t.Fatal(what)
+					}
+					deps := s.deps
+					s.deps = nil
+					if what := touched(m.in); !strings.Contains(what, "a folder in common and no order") {
+						t.Errorf("without the order: %q", what)
+					}
+					m.gate.kill()
+					if what := touched(m.in); what != "" {
+						t.Errorf("a killed process was checked: %s", what)
+					}
+					s.deps = deps
+				})
+			})
+		}
+	}
+}
+
+// TestRefusedThenLost: a folder is removed, or replaced by another one. The log does not do
+// that, as another machine has put something in it. So the folder is back, and the user
+// saves a file there. The power fails before the outcome is stored, another record cannot
+// be read, so that no commit is sent again as it was, and what the other machine had there
+// is gone. Now the log would end the folder, and nothing says that the file comes first.
+// The file must get into the log all the same, and the user be told where.
+func TestRefusedThenLost(t *testing.T) {
+	for _, how := range []string{"removed", "replaced"} {
+		t.Run(how, func(t *testing.T) {
+			bubble(t, nil, func(t *testing.T, b *netStore, m *machine) {
+				m.mkdir(root, "p")
+				m.mkdir(root, "q")
+				m.flush()
+				o := newOther(t, &netStore{Backend: b.Backend})
+				defer o.log.Close(bg)
+				x := metalog.NewIno()
+				o.do(&metalog.Create{Inode: metalog.Inode{Ino: x, Parent: m.lookup(root, "p").LogIno, Name: "x", Type: metalog.TypeSymlink, Target: "x", Mode: 0o777}})
+				var disk map[uint64]*memRec // as the power loss leaves it
+				m.onSubmit = func(r *metalog.Request) {
+					if disk == nil {
+						m.mem.set(func() { disk = maps.Clone(m.mem.recs) })
+					}
+				}
+				if how == "removed" {
+					check(t, m.in.Remove(bg, root, "p", true))
+				} else {
+					check(t, m.in.Rename(bg, root, "q", root, "p"))
+				}
+				time.Sleep(time.Minute)
+				b.down.Store(true)
+				kind := map[string]EventKind{"removed": Refused, "replaced": Conflict}[how]
+				if !slices.ContainsFunc(m.takeEvents(), func(e Event) bool { return e.Kind == kind }) {
+					t.Fatal("the folder was ended")
+				}
+				from := m.lastSeq()
+				m.save(m.lookup(root, "p").Ino, "work", []byte("work"))
+				to := m.lastSeq()
+				m.save(root, "bad", nil)
+				m.crash()
+				for seq, r := range m.mem.recs {
+					if seq > from {
+						disk[seq] = r
+					}
+				}
+				m.mem.recs = disk
+				spoil(t, m, func(r *memRec) bool { return r.Type == recCreate && r.Seq > to })
+				o.do(&metalog.Remove{Ino: x})
+				check(t, m.start(&gate{}))
+				m.in.mu.Lock()
+				if what := touched(m.in); what != "" {
+					t.Error(what)
+				}
+				opened := m.in.opened
+				m.in.opened = from // then this process would have made the file
+				if touched(m.in) == "" {
+					t.Error("a file in a folder that is removed here was not found")
+				}
+				m.in.opened = opened
+				m.in.mu.Unlock()
+				b.down.Store(false)
+				time.Sleep(5 * time.Minute)
+				check(t, m.log.CatchUp(bg))
+				all := logTree(t, b)
+				if all["p (conflict me 2000-01-01)/work"] == "" {
+					t.Errorf("the log has %v", all)
+				}
+				if s := diff(m.seen(), all); s != "" {
+					t.Error(s)
+				}
+				if !slices.ContainsFunc(m.takeEvents(), func(e Event) bool { return e.Kind == Conflict && e.Name == "work" }) {
+					t.Error("the user was not told")
+				}
+			})
+		})
+	}
+}
+
 // TestLateNewFile: a new file cannot be read for a while. Meanwhile the user makes another
 // one of its name. Then it is renamed and written to, cannot be read again, and the other
 // one is removed. Whether a process creates it under its first or its last name, it

@@ -321,9 +321,21 @@ func touch(g *Ingest, a, b *step) string {
 // was, the user could go on in a folder that a late rename wants to replace. The log only
 // does that if the folder is empty and has the very name that the rename is about, and the
 // late one has a conflict name, see TestLateFolderReplaces.
+//
+// The same goes for a removal that an earlier process has sent, or a rename that was to
+// replace the folder, if the log did not do it. Then the user could go on in the folder.
+// If the outcome was lost, the change is pending again, and does not wait for what was
+// done after it, see TestRefusedThenLost.
+//
+// Which these are is only known from the write log. A process that has been killed does
+// not get to see that any more, and nothing it still does counts, so it is not checked.
 func checkTouch(g *Ingest) {
-	late := map[uint64]bool{}
-	if mem := memOf(g.cfg.WAL); mem != nil {
+	late, begun := map[uint64]bool{}, map[uint64]bool{}
+	mem, dead := memOrDead(g.cfg.WAL)
+	if dead {
+		return
+	}
+	if mem != nil {
 		mem.mu.Lock()
 		if mem.late == nil {
 			mem.late = map[uint64]bool{}
@@ -337,9 +349,15 @@ func checkTouch(g *Ingest) {
 				late[id] = true
 			}
 		}
+		maps.Copy(begun, mem.begun)
 		mem.mu.Unlock()
 	}
 	wasAside := func(s *step) bool { return late[s.node.base.id] || s.other != nil && late[s.other.base.id] }
+	// wentOn: a ends a folder, and b was made in it by an earlier process after that.
+	wentOn := func(a, b *step) bool {
+		return (a.kind == stepRemove || a.other != nil) && slices.ContainsFunc(a.seqs, func(seq uint64) bool { return begun[seq] }) &&
+			slices.Max(a.seqs) < slices.Max(b.seqs) && slices.Max(b.seqs) <= g.opened
+	}
 	var steps []*step
 	for _, s := range g.steps {
 		if s.state != stepSettled && s.held == nil {
@@ -364,7 +382,7 @@ func checkTouch(g *Ingest) {
 			if after[b][a] || after[a][b] || sent[a] > 0 && (sent[b] == 0 || sent[b] > sent[a]) {
 				continue
 			}
-			if what := touch(g, a, b); what != "" && !(what == "a folder" && (wasAside(a) || wasAside(b))) {
+			if what := touch(g, a, b); what != "" && !(what == "a folder" && (wasAside(a) || wasAside(b) || wentOn(a, b) || wentOn(b, a))) {
 				text := fmt.Sprintf("checkTouch: %v %v of %d, state %v, and %v %v of %d, state %v, have %s in common and no order", a.kind, a.seqs, a.node.base.id, a.state, b.kind, b.seqs, b.node.base.id, b.state, what)
 				for _, s := range g.steps {
 					if s.state != stepSettled {
