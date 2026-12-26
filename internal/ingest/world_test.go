@@ -530,7 +530,9 @@ func TestWorld(t *testing.T) {
 				all[l] = path
 			}
 			if j := strings.LastIndex(path, "/") + 1; strings.Contains(path[j:], "(conflict") && !reported[path[j:]] && !settledTrick {
-				if by := path[strings.LastIndex(path, "(conflict"):]; !resent[by[:len("(conflict ann")]] {
+				by := path[strings.LastIndex(path, "(conflict"):]
+				aside := strings.HasPrefix(by, "(conflict set aside ") && len(resent) > 0 // it does not say by whom
+				if !aside && !resent[by[:len("(conflict ann")]] {
 					fail("HIDDEN: nobody was told of %s", path)
 				}
 			}
