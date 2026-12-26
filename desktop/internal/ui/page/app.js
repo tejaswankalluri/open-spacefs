@@ -53,8 +53,23 @@ let spaceView = null; // name of the space whose settings page is open
 let asked = null; // how often the menu wanted a new space
 let leftWrong = null; // of a form that was closed before the answer came
 
+let navDir = "";
+
 function show(view) {
-  for (const id of ["start", "problem", "home", "settings", "space"]) $(id).hidden = id !== view;
+  for (const id of ["start", "problem", "home", "settings", "space"]) {
+    const el = $(id);
+    if (id === view && navDir) el.dataset.dir = navDir;
+    el.hidden = id !== view;
+  }
+}
+
+// navigate switches the view in the direction of travel: the new view slides in from
+// that side (see the starting styles in the page styles). View transitions were tried
+// and dropped: their snapshot sits over the page and swallows clicks while it runs.
+function navigate(direction, update) {
+  navDir = direction;
+  update();
+  navDir = "";
 }
 
 function render() {
@@ -122,6 +137,7 @@ const gauges = {};
 for (const id of ["g-bucket", "g-mounted", "g-synced", "g-freed"]) {
   const root = $(id);
   gauges[id] = { root, val: root.querySelector(".val"), text: root.querySelector("text"), sub: root.querySelector(".sub"), svg: root.querySelector("svg"), key: "" };
+  gauges[id].svg.setAttribute("aria-label", root.querySelector(".label").textContent);
 }
 
 function setGauge(id, fraction, center, sub, label, warn) {
@@ -134,7 +150,8 @@ function setGauge(id, fraction, center, sub, label, warn) {
   setText(g.text, center);
   g.text.classList.toggle("small", center.length > 4);
   setText(g.sub, sub);
-  g.svg.setAttribute("aria-label", label);
+  g.svg.setAttribute("aria-valuenow", String(Math.round(f * 100)));
+  g.svg.setAttribute("aria-valuetext", label);
   g.root.classList.toggle("warn", Boolean(warn));
 }
 
@@ -203,7 +220,7 @@ function newRow(name) {
   row.gear = make("button", "icon", icon("settings"), make("span", "unseen", " Settings for " + name));
   row.gear.type = "button";
   row.gear.title = "Settings for " + name;
-  row.gear.addEventListener("click", () => { spaceView = name; render(); $("space-title").focus(); });
+  row.gear.addEventListener("click", () => navigate("forward", () => { spaceView = name; render(); $("space-title").focus(); }));
   row.does.append(row.gear);
   return row;
 }
@@ -268,9 +285,7 @@ function renderSpacePage(sp) {
 
 function closeSpace() {
   const row = spaceView && rows.get(spaceView);
-  spaceView = null;
-  render();
-  (row?.gear || $("space-title")).focus();
+  navigate("backward", () => { spaceView = null; render(); (row?.gear || $("space-title")).focus(); });
 }
 
 // The cleanup of the space: a line with what stands, and the buttons for it. Only for a
@@ -347,7 +362,7 @@ async function openSettings() {
   clearErrors(form);
   $("setup-error").hidden = $("save-anyway").hidden = true;
   for (const r of document.querySelectorAll('[name="theme"]')) r.checked = r.value === state.theme;
-  render();
+  navigate("forward", render);
   let s = {};
   try { s = await (await fetch("/api/settings")).json(); } catch { /* the form is empty then */ }
   form.elements.service.value = s.service || "r2";
@@ -369,9 +384,7 @@ function leaveSettings() {
 }
 
 function closeSettings() {
-  leaveSettings();
-  render();
-  $("open-settings").focus();
+  navigate("backward", () => { leaveSettings(); render(); $("open-settings").focus(); });
 }
 
 function hideSecret() {
