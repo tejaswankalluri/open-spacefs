@@ -92,6 +92,9 @@ type Report struct {
 	Emptied int   // packs that compaction has made retiring
 	Copied  int64 // bytes that it has copied out of them
 	Moved   int   // files that have other places now
+	// Waits are the bytes of the packs that the last sweep has emptied. Status counts them
+	// as waiting only from the next sweep on.
+	Waits int64
 
 	more bool // the next sweep can go on with something at once
 }
@@ -313,6 +316,7 @@ func (c *Collector) round(ctx context.Context, o Order, rep *Report) error {
 	if o.AtOnce {
 		rules.Wait, rules.FullWait = MinWait, MinWait
 	}
+	rep.Waits = 0
 	// Who only looks can do so while there is an alarm.
 	alarm := error(nil)
 	if err := c.begin(ctx, o); err != nil {

@@ -376,7 +376,12 @@ const maxLoads = 20
 // empty stores what is in b and makes the sources retiring. If another machine has
 // changed one of them, nothing happens.
 func (c *Collector) empty(ctx context.Context, p *permit, b *pack.Builder, group []*moving, rep *Report) error {
+	size := int64(0)
+	for _, m := range group {
+		size += m.source.size
+	}
 	if b.Count() == 0 { // all of it was copied by an earlier sweep
+		rep.Waits += size
 		return nil
 	}
 	to := map[pack.Hash]pack.Ref{}
@@ -437,6 +442,7 @@ func (c *Collector) empty(ctx context.Context, p *permit, b *pack.Builder, group
 	if n > 0 {
 		rep.Emptied += emptied
 		rep.Copied += copied
+		rep.Waits += size
 	}
 	return err
 }

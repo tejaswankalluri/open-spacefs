@@ -248,7 +248,7 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 		cfg: cfg, wake: make(chan struct{}, 1), keep: make(chan struct{}, 1), wanted: make(chan wanted),
 		ids: map[uint64]*node{}, inos: map[uint64]*node{},
 		dirty: map[uint64]uint64{}, busy: map[uint64]int{}, under: map[uint64]map[*node]bool{}, unsure: true,
-		streams: map[metalog.ID]bool{}, copies: map[uint64][]*file{}, twins: map[uint64][]*node{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}),
+		streams: map[metalog.ID]bool{}, copies: map[uint64][]*file{}, twins: map[uint64][]*node{}, renamed: map[uint64]uint64{}, times: map[uint64]int64{}, flow: make(chan struct{}), ready: make(chan struct{}),
 	}
 	close(d.flow)
 	d.landWait.Store(int64(landWait))
@@ -290,32 +290,54 @@ func Open(ctx context.Context, cfg Config) (_ *Drive, err error) {
 	if d.fetch, err = readpath.New(r); err != nil {
 		return nil, err
 	}
-	if d.eng, err = d.openEngine(ctx, cfg.StartWait); err != nil {
+	e, err := d.openEngine(ctx, cfg.StartWait)
+	if err != nil {
 		if notOurs(err) {
 			err = &StartError{d.problem(err, -1), err}
 		}
 		return nil, err
 	}
-	why := d.eng.bare
+	// The upload has begun already, and may wait for the engine to ask where a chunk is. It
+	// can also find that a repair is needed, which then waits until Open has done with e.
+	d.mu.Lock()
+	d.eng, e.refs = e, 1
+	close(d.ready)
+	d.mu.Unlock()
+	why := e.bare
 	if h := d.halted(); errors.Is(h, ErrNotAdmitted) {
 		why = h
 	}
-	if cfg.Admit != nil && !d.eng.caught.Load() && !errors.Is(why, ErrOtherDrive) && !errors.Is(why, ErrNotAdmitted) {
-		if err := d.offline(ctx, d.eng); err != nil {
+	if cfg.Admit != nil && !e.caught.Load() && !errors.Is(why, ErrOtherDrive) && !errors.Is(why, ErrNotAdmitted) {
+		if err := d.offline(ctx, e); err != nil {
 			why = err
 		}
 	}
 	if errors.Is(why, ErrOtherDrive) || errors.Is(why, ErrNotAdmitted) {
-		n := d.eng.ing.Stats().Pending
-		d.eng.cancel()
-		d.shut(d.eng, nil)
+		n := e.ing.Stats().Pending
+		d.refuse(e)
 		return nil, &StartError{d.problem(why, n), why}
 	}
+	d.release(e)
 	d.lastUse.Store(time.Now().UnixNano())
 	d.wg.Go(d.poll)
 	d.wg.Go(d.keeper)
 	d.wg.Go(d.maintain)
 	return d, nil
+}
+
+// refuse closes e, which Open holds, if the space must not be used after all.
+func (d *Drive) refuse(e *engine) {
+	d.mu.Lock()
+	mine := d.eng == e // else a repair closes it
+	d.closed, d.eng = true, nil
+	d.mu.Unlock()
+	d.release(e)
+	d.cancel()
+	if mine {
+		d.drain(e)
+		d.shut(e, nil)
+	}
+	d.wg.Wait()
 }
 
 // newMark is a file that is there until a new namespace has caught up for the

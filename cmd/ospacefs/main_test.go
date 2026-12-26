@@ -524,7 +524,7 @@ func TestCleanup(t *testing.T) {
 		x.expect("Nothing was deleted.")
 		x.end(code)
 	}
-	c.run(0, []string{"cleanup", "photos", "--now", "--yes"}, "Nothing was freed.")
+	c.run(0, []string{"cleanup", "photos", "--now", "--yes"}, "Nothing was freed now.", " MB are left over and will be deleted within about 16 days.")
 	c.run(0, []string{"cleanup", "photos", "--off"}, "is off")
 	c.run(1, []string{"cleanup", "photos", "--take"}, "is switched off")
 	c.run(0, []string{"unmount", "photos"})
