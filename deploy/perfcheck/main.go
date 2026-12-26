@@ -4,7 +4,8 @@
 //   - allocs/op and B/op are near-deterministic counts: the median must not grow
 //     by more than 1%. (An any-increase rule false-fires on bytes: map growth
 //     varies by a few bytes between runs, and an even sample count makes the
-//     median land on a half byte.)
+//     median land on a half byte.) B/op also needs an absolute step of more than
+//     64 bytes, so a median moving from 2 to 3 bytes is not a regression.
 //   - ns/op is noisy, especially on shared CI runners: the median must grow by
 //     more than 10% to fail.
 //
@@ -177,21 +178,24 @@ func compare(old, new map[string]*bench) []verdict {
 		}
 		// ns/op gets a 10% margin plus sample separation (the clock is noisy);
 		// the allocation metrics get a 1% margin for run-to-run count jitter.
-		out = append(out, metricVerdict(name, "ns/op", o.ns, n.ns, 0.10, true)...)
-		out = append(out, metricVerdict(name, "B/op", o.bytes, n.bytes, 0.01, false)...)
-		out = append(out, metricVerdict(name, "allocs/op", o.allocs, n.allocs, 0.01, false)...)
+		out = append(out, metricVerdict(name, "ns/op", o.ns, n.ns, 0.10, 0, true)...)
+		out = append(out, metricVerdict(name, "B/op", o.bytes, n.bytes, 0.01, 64, false)...)
+		out = append(out, metricVerdict(name, "allocs/op", o.allocs, n.allocs, 0.01, 0, false)...)
 	}
 	return out
 }
 
-func metricVerdict(name, metric string, ov, nv []float64, margin float64, separate bool) []verdict {
+// metricVerdict judges one metric: regressed when the median grows past the
+// relative margin and by more than floor in absolute terms. With separate, the
+// new samples must also sit above the old median (the clock is noisy).
+func metricVerdict(name, metric string, ov, nv []float64, margin, floor float64, separate bool) []verdict {
 	if len(ov) == 0 || len(nv) == 0 {
 		return nil
 	}
 	o, n := median(ov), median(nv)
-	regressed := n > o*(1+margin)
-	if o == 0 && n > 0 {
-		regressed = true
+	regressed := n > o*(1+margin) && n-o > floor
+	if o == 0 {
+		regressed = n > floor
 	}
 	if separate && regressed {
 		// The clock is noisy: a median up by the margin is only a regression when

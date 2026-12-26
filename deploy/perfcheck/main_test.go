@@ -107,6 +107,14 @@ func TestAllocJitterPasses(t *testing.T) {
 			t.Errorf("jitter regressed: %+v", v)
 		}
 	}
+	// Near-zero byte counts: a median moving 2 -> 3 bytes is quantization noise.
+	smallOld := map[string]*bench{"BenchmarkTiny": {bytes: []float64{2, 2, 3}}}
+	smallNew := map[string]*bench{"BenchmarkTiny": {bytes: []float64{3, 3, 3}}}
+	for _, v := range compare(smallOld, smallNew) {
+		if v.regressed {
+			t.Errorf("tiny B/op regressed: %+v", v)
+		}
+	}
 	// But a real step up still fails.
 	big := map[string]*bench{"BenchmarkBig": {bytes: []float64{1200000}, allocs: []float64{130000}}}
 	for _, want := range []string{"B/op", "allocs/op"} {
