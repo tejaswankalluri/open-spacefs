@@ -9,7 +9,7 @@ ENV_FILE := $(or $(SPACEFS_ENV_FILE),$(if $(wildcard .env),$(CURDIR)/.env))
 # The app is a module of its own.
 DESKTOP := cd desktop && CGO_ENABLED=0 GOWORK=off
 
-.PHONY: help build release packages desktop desktop-test test test-integration lint check-storage clean tidy
+.PHONY: help build release packages desktop desktop-test test bench test-integration lint check-storage clean tidy
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -33,6 +33,9 @@ desktop-test: ## Run the tests of the desktop app
 
 test: ## Run unit tests (no credentials needed)
 	$(GO) test ./...
+
+bench: ## Run the benchmarks the perf workflow gates on (deploy/perfcheck compares two such runs)
+	$(GO) test -run=NONE -bench=. -benchmem -count=6 ./internal/pack/ ./internal/metalog/ ./internal/chunkcache/ ./internal/cache/
 
 test-integration: ## Run storage integration tests against real R2 (.env required)
 	SPACEFS_ENV_FILE="$(ENV_FILE)" $(GO) test -tags=integration ./internal/store/... -v
