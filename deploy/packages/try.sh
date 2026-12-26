@@ -51,7 +51,8 @@ elif command -v pacman >/dev/null; then
 	before vercmp 1.0.0 1.0.0+5+gabc
 	before vercmp 1.0.0+5+gabc 1.0.1
 	quiet pacman -Syu --noconfirm
-	install() { yes | quiet pacman -U "$1"; }
+	# 4 is the question whether the app may take the place of the command: yes to that too.
+	install() { quiet pacman -U --noconfirm --ask 4 "$1"; }
 	remove() { quiet pacman -R --noconfirm "$1"; }
 elif command -v apk >/dev/null; then
 	ext=apk app=false less='<'
