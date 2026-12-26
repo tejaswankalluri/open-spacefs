@@ -1,0 +1,79 @@
+# Performance guardrail: the curated benchmarks run at the base and at the head of a
+# change, on the same runner, and deploy/perfcheck fails the run when the head allocates
+# more or is slower by more than its margin. The request counts of internal/scaletest are
+# the other half of the guardrail; they already run inside go test ./... (release.yml).
+#
+# gh and git are on the runner, and go fetches the version that go.mod names. The only
+# action is one of GitHub, pinned, for keeping the two result files.
+name: perf
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: # by hand: compares the chosen ref with its parent
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+env:
+  GOTOOLCHAIN: auto
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  # The packages whose benchmarks gate. The WAL stays out: its sync benchmarks measure
+  # fsync latency, which shared runners cannot judge. Add a package here, with its
+  # benchmarks, when it gets a hot path worth guarding.
+  BENCH_PACKAGES: ./internal/pack/ ./internal/metalog/ ./internal/chunkcache/ ./internal/cache/
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Get the source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh repo clone "$GITHUB_REPOSITORY" . -- --quiet
+          if [ -n "$PR_NUMBER" ]; then git fetch origin "refs/pull/$PR_NUMBER/head"; fi
+          git fetch origin "$HEAD_SHA" || true
+          test "$(git rev-parse "$HEAD_SHA^{commit}")" = "$HEAD_SHA"
+          case "$BASE_SHA" in
+            "" | 0000000000000000000000000000000000000000)
+              echo "BASE_SHA=$(git rev-parse "$HEAD_SHA^")" >> "$GITHUB_ENV" ;;
+          esac
+          git fetch origin "$BASE_SHA" || true
+      # Alternating runs, not all of one side then all of the other: the machine drifts
+      # (heat, neighbours), and a straight sequence reads that drift as a regression of
+      # whichever side ran second. Twelve single runs, six per side.
+      - name: Bench base and head, alternately
+        run: |
+          benches() { for p in $BENCH_PACKAGES; do echo "== $p"; go test -run=NONE -bench=. -benchmem -count=1 -timeout=20m "$p"; done; }
+          : > "$RUNNER_TEMP/old.txt"; : > "$RUNNER_TEMP/new.txt"
+          for i in 1 2 3 4 5 6; do
+            git checkout --detach "$HEAD_SHA"
+            benches >> "$RUNNER_TEMP/new.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/new.txt"; exit 1; }
+            git checkout --detach "$BASE_SHA"
+            benches >> "$RUNNER_TEMP/old.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/old.txt"; exit 1; }
+          done
+          grep -c "^Benchmark" "$RUNNER_TEMP/new.txt" "$RUNNER_TEMP/old.txt"
+      - name: Compare
+        run: |
+          git checkout --detach "$HEAD_SHA"
+          go run ./deploy/perfcheck "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmarks
+          path: |
+            ${{ runner.temp }}/old.txt
+            ${{ runner.temp }}/new.txt
+          if-no-files-found: ignore
+          retention-days: 30
