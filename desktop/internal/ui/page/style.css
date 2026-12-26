@@ -120,12 +120,10 @@ button.icon { border-color: transparent; padding: 5px; width: 34px; justify-cont
 .space[data-busy] .state svg { animation: turn 1.1s linear infinite; }
 @keyframes turn { to { transform: rotate(1turn); } }
 .space .size { color: var(--quiet); font-variant-numeric: tabular-nums; text-align: right; }
-.space .does { display: flex; gap: 6px; justify-content: flex-end; }
+.space .does { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
 .space .more { grid-column: 2 / -1; }
 .space .more > * { margin-top: 8px; }
-.space .cleanup { grid-column: 2 / -1; }
-.space .cleanup > * { margin-top: 8px; }
-.cleanbtns { display: flex; flex-wrap: wrap; gap: 6px; }
+.cleanbtns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .cleanbtns button { min-height: 30px; }
 .space .about { display: flex; gap: 16px; align-items: end; justify-content: space-between; }
 .space .about p, .space .wrong p { white-space: pre-line; }
@@ -133,11 +131,12 @@ button.icon { border-color: transparent; padding: 5px; width: 34px; justify-cont
 .space .wrong .quiet { display: block; }
 footer { margin-top: 14px; min-height: 1.5em; }
 
-#settings { max-width: 560px; }
-#settings .bar { margin-bottom: 12px; }
-#back { margin-left: -46px; }
-#settings section { margin-top: 40px; padding-top: 28px; border-top: 1px solid var(--line); }
-#setup > * + *, #settings section > * + * { margin-top: 15px; }
+#settings, #space { max-width: 560px; }
+#settings .bar, #space .bar { margin-bottom: 12px; }
+#back, #space-back { margin-left: -46px; }
+#settings section, #space section { margin-top: 40px; padding-top: 28px; border-top: 1px solid var(--line); }
+#setup > * + *, #settings section > * + *, #space section > * + * { margin-top: 15px; }
+#space-cleanup > * + * { margin-top: 10px; }
 #setup > h2 + p { margin-top: 4px; }
 #setup .say { margin-bottom: 0; }
 .field label, legend { display: block; font-weight: 560; margin-bottom: 5px; padding: 0; }
@@ -166,7 +165,7 @@ dialog .field { margin-top: 14px; }
 
 @media (max-width: 700px) {
   main { padding: 24px 20px; }
-  #back { margin-left: 0; }
+  #back, #space-back { margin-left: 0; }
   .space { grid-template-columns: 16px minmax(0, 1fr) auto; }
   .space .does { grid-column: 2 / -1; justify-content: flex-start; margin-top: 8px; }
 }

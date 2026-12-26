@@ -35,11 +35,18 @@ func TestPageList(t *testing.T) {
 	if got := p.js(`document.getElementById("g-freed").hidden + " " + document.getElementById("g-freed").querySelector(".sub").textContent + " " + document.getElementById("g-freed").className`); got != "false cleanup is off gauge warn" {
 		t.Errorf("freed ring: %q", got)
 	}
-	// The cleanup of a space can be switched on from its row.
+	// The cleanup of a space is switched on from its settings page, not from the list.
+	if got := p.js(`document.querySelector(".space .cleanbtns") === null`); got != "true" {
+		t.Errorf("cleanup buttons are in the list: %q", got)
+	}
 	f.says("cleanup documents --on", `{"on":true,"waiting_bytes":1200000000}`)
 	f.says("status", strings.Replace(manySpaces, `"on":false`, `"on":true`, 1))
-	p.js(`[...document.querySelectorAll(".cleanup button")].find((b) => b.textContent === "Turn cleanup on").click()`)
-	p.until(`[...document.querySelectorAll(".cleanup")].some((d) => d.textContent.includes("Cleanup is on"))`)
+	p.js(`document.querySelector('button[title="Settings for documents"]').click()`)
+	p.until(`!document.getElementById("space").hidden`)
+	p.js(`[...document.querySelectorAll("#space-cleanup button")].find((b) => b.textContent === "Turn cleanup on").click()`)
+	p.until(`document.getElementById("space-cleanup").textContent.includes("Cleanup is on")`)
+	p.click("#space-back")
+	p.until(`!document.getElementById("home").hidden && document.getElementById("space").hidden`)
 	if got := f.calls("cleanup", "documents", "--on"); len(got) != 1 {
 		t.Errorf("cleanup calls: %+v", got)
 	}

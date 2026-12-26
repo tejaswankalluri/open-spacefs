@@ -158,6 +158,25 @@
   </section>
 </main>
 
+<main id="space" hidden>
+  <header class="bar">
+    <button type="button" class="icon" id="space-back" title="Back"><svg aria-hidden="true"><use href="#i-back"/></svg><span class="unseen">Back to the spaces</span></button>
+    <h1 id="space-title" tabindex="-1"></h1>
+  </header>
+
+  <section aria-labelledby="space-status-title">
+    <h2 id="space-status-title">Status</h2>
+    <p id="space-state"></p>
+    <p class="quiet" id="space-folder" hidden></p>
+    <p class="quiet" id="space-size"></p>
+  </section>
+
+  <section aria-labelledby="space-cleanup-title">
+    <h2 id="space-cleanup-title">Cleanup</h2>
+    <div id="space-cleanup"></div>
+  </section>
+</main>
+
 <dialog id="create" aria-labelledby="create-title">
   <form id="create-form" novalidate>
     <h2 id="create-title">New space</h2>

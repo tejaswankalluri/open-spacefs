@@ -49,11 +49,12 @@ function bytes(n) {
 
 let state = null;
 let inSettings = false;
+let spaceView = null; // name of the space whose settings page is open
 let asked = null; // how often the menu wanted a new space
 let leftWrong = null; // of a form that was closed before the answer came
 
 function show(view) {
-  for (const id of ["start", "problem", "home", "settings"]) $(id).hidden = id !== view;
+  for (const id of ["start", "problem", "home", "settings", "space"]) $(id).hidden = id !== view;
 }
 
 function render() {
@@ -77,6 +78,14 @@ function render() {
     setText($("command"), s.command || "");
     $("command").hidden = !s.command;
     return show("settings");
+  }
+  if (spaceView !== null) {
+    const sp = s.spaces.find((x) => x.name === spaceView);
+    if (sp) {
+      renderSpacePage(sp);
+      return show("space");
+    }
+    spaceView = null; // the space is not there any more
   }
   show("home");
   setText($("bucket"), s.bucket ? "In the bucket " + s.bucket : "");
@@ -174,10 +183,10 @@ function renderSpaces(spaces) {
 }
 
 function newRow(name) {
-  const row = { name, state: make("span", "state"), text: make("p", "quiet"), size: make("span", "size"), does: make("div", "does"), cleanup: make("div", "cleanup"), more: make("div", "more"), buttons: {}, was: null, shown: "", cshown: "" };
+  const row = { name, state: make("span", "state"), text: make("p", "quiet"), size: make("span", "size"), does: make("div", "does"), more: make("div", "more"), buttons: {}, was: null, shown: "" };
   row.title = make("h2", "", name);
   row.title.tabIndex = -1; // for the focus while there is no button
-  row.li = make("li", "space", row.state, make("div", "", row.title, row.text), row.size, row.does, row.cleanup, row.more);
+  row.li = make("li", "space", row.state, make("div", "", row.title, row.text), row.size, row.does, row.more);
   for (const [what, label] of [["open", "Open folder"], ["sync", "Sync now"], ["unmount", "Unmount"], ["mount", "Mount"]]) {
     const b = make("button", "", label, make("span", "unseen", " " + name));
     b.type = "button";
@@ -190,6 +199,12 @@ function newRow(name) {
     row.buttons[what] = b;
     row.does.append(b);
   }
+  // The gear opens the settings of this space; the list itself stays clean.
+  row.gear = make("button", "icon", icon("settings"), make("span", "unseen", " Settings for " + name));
+  row.gear.type = "button";
+  row.gear.title = "Settings for " + name;
+  row.gear.addEventListener("click", () => { spaceView = name; render(); $("space-title").focus(); });
+  row.does.append(row.gear);
   return row;
 }
 
@@ -236,28 +251,49 @@ function fillRow(row, s) {
     }
     if (s.about) row.more.append(make("div", "about", make("p", "quiet", s.about), read()));
   }
-  renderCleanup(row, s);
   // What has ended is said aloud. What goes on by itself is not.
   if (row.was && !s.busy) say(`${s.name}: ${s.error ? s.error.text : s.text}`);
   row.was = s.busy;
 }
 
-// The cleanup of a space: a line with what stands, and the buttons for it. Only for a
+// The settings page of one space, from its gear button in the list.
+function renderSpacePage(sp) {
+  setText($("space-title"), sp.name);
+  setText($("space-state"), sp.busy || sp.text);
+  setText($("space-folder"), sp.folder ? "Folder: " + sp.folder : "");
+  $("space-folder").hidden = !sp.folder;
+  setText($("space-size"), sp.bytes ? `In the bucket: ${bytes(sp.bytes)}` : "");
+  renderSpaceCleanup(sp);
+}
+
+function closeSpace() {
+  const row = spaceView && rows.get(spaceView);
+  spaceView = null;
+  render();
+  (row?.gear || $("space-title")).focus();
+}
+
+// The cleanup of the space: a line with what stands, and the buttons for it. Only for a
 // mounted space of the new format, whose daemon says how its cleanup stands.
-function renderCleanup(row, s) {
-  const key = JSON.stringify([s.cleanupOn, s.cleanupWaiting, s.alarm, s.leaseElsewhere, s.busy]);
-  if (row.cshown === key) return;
-  const hadFocus = row.cleanup.contains(document.activeElement);
-  row.cshown = key;
-  row.cleanup.replaceChildren();
-  if (s.cleanupOn === undefined || s.cleanupOn === null) return;
+function renderSpaceCleanup(s) {
+  const box = $("space-cleanup");
+  const key = JSON.stringify([s.name, s.cleanupOn, s.cleanupWaiting, s.alarm, s.leaseElsewhere, s.busy]);
+  if (box.dataset.key === key) return;
+  const hadFocus = box.contains(document.activeElement);
+  box.dataset.key = key;
+  box.replaceChildren();
+  if (s.cleanupOn === undefined || s.cleanupOn === null) {
+    box.append(make("p", "quiet", "Cleanup is for spaces of the new format, while they are mounted here."));
+    return;
+  }
   const btn = (label, what, extra = {}) => {
     const b = make("button", "", label);
     b.type = "button";
     b.disabled = Boolean(s.busy);
     b.addEventListener("click", async () => {
       const wrong = await call(what, { name: s.name, ...extra });
-      if (wrong) { row.wrong = wrong; say(s.name + ": " + wrong.text); } else row.wrong = null;
+      const row = rows.get(s.name);
+      if (wrong) { if (row) row.wrong = wrong; say(s.name + ": " + wrong.text); } else if (row) row.wrong = null;
       look();
     });
     return b;
@@ -272,8 +308,8 @@ function renderCleanup(row, s) {
   line.append(btn(s.cleanupOn ? "Turn cleanup off" : "Turn cleanup on", s.cleanupOn ? "cleanup-off" : "cleanup-on"));
   if (s.leaseElsewhere) line.append(btn("Take over cleanup", "cleanup-take"));
   if (s.alarm) line.append(btn("Clear alarm", "cleanup-clear-alarm", { id: s.alarm }));
-  row.cleanup.append(make("p", "", text), line);
-  if (hadFocus) row.title.focus();
+  box.append(make("p", "", text), line);
+  if (hadFocus) $("space-title").focus();
 }
 
 // The settings.
@@ -422,10 +458,13 @@ $("create-form").addEventListener("submit", async (e) => {
 
 $("open-settings").addEventListener("click", openSettings);
 $("back").addEventListener("click", closeSettings);
+$("space-back").addEventListener("click", closeSpace);
 $("refresh").addEventListener("click", async () => { leftWrong = null; await call("refresh"); look(); });
 $("hint-read").addEventListener("click", async () => { await call("hint"); look(); });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && inSettings && !state.setup && !dialog.open) closeSettings();
+  if (e.key !== "Escape" || dialog.open) return;
+  if (inSettings && !state.setup) closeSettings();
+  else if (spaceView !== null) closeSpace();
 });
 
 // Looking costs nothing: the app has the state ready.
