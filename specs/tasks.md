@@ -921,12 +921,18 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
   when it goes, and the texts say that it can take months above 8 GB.
 - [ ] T6-D47 Two pending nodes can have the same file number after a restart: a change became a conflict copy,
   the process ended before it knew that, and then both the file and the copy were written. Also in
-  v0.1.0. Found by `checkReplay` in `TestWorld` ("hidden false" against "hidden true"). The upload loses
-  nothing (4,000 runs of a directed test). But the name of the copy shows one text first and the
-  other one once the outcome is known, so who deletes or replaces it without looking again can lose
-  a text of their own. To do before v3 is for important files, with a full review.
-  Small gaps of tests: `TestModel` seed 5781 with `-model.check` has to accept Delayed with
-  `ErrPacksLost`; `TestWorld/5061` once said "nobody was told of d".
+  v0.1.0. Found by `checkReplay` in `TestWorld`. **Tests done 2026-12-26** (0aa3268, narrower in d5563a2):
+  `TestTwoNodes` shows that the upload loses nothing. What is left is T6-D48. Using the rule of the replay
+  in the running process as well did not help (tried).
+- [ ] T6-D48 A file can change under its name between a look and a delete, and then the delete hits a text that the
+  user has not seen: after a conflict the text of the other computer, after T6-D47 one of their own.
+  There is no copy and no message. Also in v0.1.0, and like in other synced folders. In README.md.
+  Confirmed by a test (`.git/review-artifacts/t6-d47/review09_look_test.go`). To decide: keep what a
+  delete or a replacing rename hits, if it came from elsewhere a short time ago, as a conflict copy or
+  in a list that can be brought back. Needs a design (settling and replay).
+- [ ] T6-D49 `TestWorld/80054` once: `checkTouch` says that two new files "have a name in common and no order". They have
+  one name in two folders that became one in the log. Not again in 150 runs. By reading, the second one gets
+  a conflict name and is reported. Dump: `.git/review-artifacts/t6-d47/name-in-common-80054.txt`.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
