@@ -416,8 +416,17 @@ writes/lists, 10M reads). Only the coordinator runs live tests, each under 500 M
   hidden content and about 8 MiB in half-used packs can stay.
   Later (P1 of the review): with dozens of files of 10 GB and more the rule writes more than needed
   (71 MiB in 100 checkpoints, 481 at 70 GB each); a tested patch is in `.git/review-artifacts/t6-13`.
-  Next: compaction of packs that are at most half in use (t6-13-compact, approved), also for the old
-  parts of a large file that was changed in part.
+  Step 5, done 2026-12-26 (131f77c), reviewed twice, 480 random histories, and on R2 in turns with
+  v0.1.0 (the copy and the reading after it; not the deletion, which comes days later): packs of
+  which at most half is in use are emptied, so files that share one with others can go, and old
+  parts of a large file that was changed in part. Only with `cleanup --on`. It begins after the next
+  checkpoint, in a quiet space up to a day later. Meanwhile the copies take up room as well.
+  What stays: packs of which more than half is in use; everything if the gain is under 1 MiB or a
+  twentieth of the space (64 MiB at most); packs of files with more than 32,768 chunks.
+  Known limits: above 8 GB it copies only 64 MiB until the packs from before are deleted, so that can
+  take months. A computer that changed part of a file offline while the end of the log was lost
+  may have to park that change (from reading, not tested). The random histories do not notice a
+  wait that is one day too short; TestUnnamed, TestAtOnce and TestFullDrive do.
   Known limit: two computers that take turns every two to three weeks may wait for months. Remaps
   of moved chunks stay for ever; from about 1 million on that matters (90 MB for a new machine),
   then ForgetPack has to be built.
@@ -894,14 +903,21 @@ macOS code must keep compiling. v3 stays off by default there until tested on a 
 - [ ] T6-D43 `TestFolderOfSmallFiles` (`internal/readpath`) wants exactly 10 GETs and sees 11 or 12 in about
   one run of four on a busy machine. Not from a change of the code (the same program byte for
   byte). Is it only the test, or do readers get more requests than needed if they are slow?
+  `TestNoSweep` has the same: 3 GETs instead of 2 in 7 of 200 runs. The content is always right.
 - [x] T6-D44 A file that is written once and then stays open was not uploaded after 30 s, only when it was
   closed or something else changed in the space. Also in v0.1.0; there `ospacefs sync` helps.
   **Done 2026-12-26** (4a38232). A program that writes less often than every 30 s can cost up to twice
   as many requests now, at most about 260,000 a month and space.
-- [ ] T6-D45 `keeper` (`internal/drive/poll.go`) sleeps for 20 times as long as its last check took. If one
-  was slow (busy machine, bad network), that is up to 10 minutes, in which an uploaded file still
-  counts as changed. Also in v0.1.0. Found through `TestUnseenModel/3`. Being fixed on t6-d45, with
-  the question whether it can make needless conflict copies.
+- [x] T6-D45 `keeper` (`internal/drive/poll.go`) slept for 20 times as long as its last check took. If one
+  was slow (busy machine, bad network), that was up to 10 minutes, in which an uploaded file still
+  counted as changed. Also in v0.1.0. **Done 2026-12-26** (d5fa704): 5 s at most. For a closed file it made
+  no difference. For one that a program keeps open, changes of others were seen late, and a write
+  in that time became a needless conflict copy. Nothing was lost.
+  And a1d0561: `sync` and `unmount` no longer say "upload stopped" just after ROOT is right again.
+- [ ] T6-D46 After a mount with unsent changes whose old pack is gone, the upload may wait for 30 s before it
+  begins: `Drive.Open` sets the engine without the lock and before `ready` exists. Also in v0.1.0;
+  compaction makes it more common. Nothing is lost. Being fixed on t6-d46, with better texts for
+  `cleanup --now` and for spaces above 8 GB.
 - [ ] T6-D25 Today's version, found while fixing T6-D19:
   1. A file that was stored and then grew with a gap behind its end (sparse files: disk images,
      some databases and downloads) was stored too short, with bytes in the wrong place. T6-D19
