@@ -17,12 +17,12 @@ import (
 
 // The part of cleanup that changes something. The daemon does it, as only that deletes.
 
-// notFreed is what goes later or not at all. README.md says the same. A pack stays while
-// more than half of it is used, and small files share one. So do the parts of a large file.
-const notFreed = `Files that were uploaded together with others that you keep, as small files often are, stay until at
-most half of what is stored together is still needed. The same goes for the old parts of a large file
-of which you changed only a part. If all of this is little, it stays: less than 1 MB, or in a larger
-space less than a twentieth of it, but never more than 70 MB.
+// notFreed is what goes later or not at all. README.md says the same.
+const notFreed = `Files that were uploaded together are stored together. As long as more than half of that is needed, all
+of it stays, however much it is. This is often so for small files, and for the old parts of a large file
+of which you changed only a part. Once at most half is needed, the rest goes too, if that is enough to be
+worth it: 1 MB, or in larger spaces a twentieth of the space, but not more than 70 MB. If the space takes
+more than 8 GB, this goes in small steps and can take months.
 `
 
 const cleanupOn = `The cleanup of %[1]s is on, on this computer, while the space is mounted.
@@ -131,10 +131,18 @@ func (c *CleanupCmd) changed(ctx *Context, now *control.Cleanup) error {
 		ctx.println(cleanupOn, c.Drive)
 	case c.Off:
 		ctx.println("The cleanup of %s is off. This computer deletes nothing from the bucket.", c.Drive)
-	case c.Now && now.FreedNow > 0:
-		ctx.println("Freed: %s", bytesText(now.FreedNow))
 	case c.Now:
-		ctx.println("Nothing was freed. What was deleted less than about 4 days ago stays for now,\nand for longer if the space is not mounted every day.\nTo see what is left over: ospacefs cleanup %s", c.Drive)
+		if now.FreedNow > 0 {
+			ctx.println("Freed: %s", bytesText(now.FreedNow))
+		} else {
+			ctx.println("Nothing was freed now.")
+		}
+		if now.Waiting > 0 {
+			ctx.println("%s are left over and will be deleted within about 16 days, or after about 4 days if you run this\nagain then. It takes longer if the space is not mounted every day.", bytesText(now.Waiting))
+		} else {
+			ctx.println("Nothing else is waiting to be deleted. What you have deleted in the last day may not count yet.")
+		}
+		ctx.println("To see all that is in the bucket: ospacefs cleanup %s", c.Drive)
 	case c.Take:
 		ctx.println("This computer cleans up %s from now on. What is left over may have to wait again.", c.Drive)
 	case c.Seen != "":

@@ -105,7 +105,7 @@ func TestOldLists(t *testing.T) {
 			t.Errorf("%+v", r)
 		}
 		var out bytes.Buffer
-		r.print(&Context{Stdout: &out})
+		r.print(&Context{Globals: &Globals{}, Stdout: &out})
 		_, text, _ := strings.Cut(out.String(), "in the bucket:")
 		if !strings.Contains(text, c.want) || strings.Contains(text, c.none) {
 			t.Errorf("%d in use: %s", c.live, text)
@@ -326,6 +326,28 @@ func TestCleanupSwitch(t *testing.T) {
 	w.run(ExitRuntime, []string{"cleanup", "photos", "--now", "--yes"}, "is mounted from another bucket")
 	if n := w.noted(); slices.Contains(n, "call "+control.CallCleanupNow+" 0s") {
 		t.Errorf("the daemon got %q", n)
+	}
+}
+
+// TestCleanupNowText: --now never sounds as if all is done while something is left.
+func TestCleanupNowText(t *testing.T) {
+	for _, x := range []struct {
+		freed, waiting int64
+		want, not      string
+	}{
+		{0, 8e6, "Nothing was freed now.\n8.0 MB are left over and will be deleted within about 16 days, or after about 4 days", "Nothing else"},
+		{3e6, 8e6, "Freed: 3.0 MB\n8.0 MB are left over", "Nothing"},
+		{3e6, 0, "Freed: 3.0 MB\nNothing else is waiting to be deleted", "left over"},
+		{0, 0, "Nothing was freed now.\nNothing else is waiting to be deleted", "left over"},
+	} {
+		var out bytes.Buffer
+		c := &CleanupCmd{Drive: "photos", Now: true}
+		if err := c.changed(&Context{Globals: &Globals{}, Stdout: &out}, &control.Cleanup{On: true, FreedNow: x.freed, Waiting: x.waiting}); err != nil {
+			t.Fatal(err)
+		}
+		if got := out.String(); !strings.Contains(got, x.want) || strings.Contains(got, x.not) {
+			t.Errorf("freed %d, %d waiting: %s", x.freed, x.waiting, got)
+		}
 	}
 }
 

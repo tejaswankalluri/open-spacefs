@@ -193,14 +193,14 @@ func TestDeletedFileGoesNow(t *testing.T) {
 	a.flush()
 	now := func() (freed int64) {
 		t.Helper()
-		freed, err := a.collect(t.Context(), collector.Order{Act: true, AtOnce: true})
+		rep, err := a.collect(t.Context(), collector.Order{Act: true, AtOnce: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if c := a.status().Cleanup; !c.Next.IsZero() {
 			t.Errorf("it promises something for %v", c.Next)
 		}
-		return freed
+		return rep.Freed
 	}
 	if n := now(); n > 100_000 || a.stored() < 4_000_000 {
 		t.Fatalf("freed at once: %d", n)

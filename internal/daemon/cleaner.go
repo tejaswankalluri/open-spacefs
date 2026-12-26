@@ -136,11 +136,11 @@ func (d *daemon) cleanUp(ctx context.Context) {
 }
 
 // collect makes a sweep now.
-func (d *daemon) collect(ctx context.Context, o collector.Order) (freed int64, err error) {
+func (d *daemon) collect(ctx context.Context, o collector.Order) (rep *collector.Report, err error) {
 	start := time.Now()
-	err = d.clean.run(ctx, func(ctx context.Context) error {
-		rep, err := d.drive.Collect(ctx, o)
-		freed = rep.Freed
+	rep = &collector.Report{}
+	err = d.clean.run(ctx, func(ctx context.Context) (err error) {
+		rep, err = d.drive.Collect(ctx, o)
 		return err
 	})
 	switch lease := (*collector.LeaseError)(nil); {
@@ -148,11 +148,11 @@ func (d *daemon) collect(ctx context.Context, o collector.Order) (freed int64, e
 	case errors.As(err, &lease):
 		d.Log.Debug("cleanup", "err", err)
 	case err != nil:
-		d.Log.Warn("cleanup", "err", err, "freed", freed)
+		d.Log.Warn("cleanup", "err", err, "freed", rep.Freed)
 	default:
-		d.Log.Info("cleanup", "freed", freed, "took", time.Since(start).Round(time.Millisecond))
+		d.Log.Info("cleanup", "freed", rep.Freed, "took", time.Since(start).Round(time.Millisecond))
 	}
-	return freed, err
+	return rep, err
 }
 
 // cleanup says how the cleanup is, and what of it needs the user.
@@ -197,7 +197,7 @@ func alarmID(a *collector.Alarm) string {
 // cleaning answers the calls that change something about the cleanup.
 func (d *daemon) cleaning(ctx context.Context, r *replies, req control.Request) {
 	var do func() error
-	var freed int64
+	rep := &collector.Report{}
 	switch req.Call {
 	case control.CallCleanupOn:
 		do = func() error { return d.switchCleanup(true) }
@@ -205,7 +205,7 @@ func (d *daemon) cleaning(ctx context.Context, r *replies, req control.Request) 
 		do = func() error { return d.switchCleanup(false) }
 	case control.CallCleanupNow:
 		do = func() (err error) {
-			freed, err = d.collect(ctx, collector.Order{Act: true, AtOnce: true})
+			rep, err = d.collect(ctx, collector.Order{Act: true, AtOnce: true})
 			return err
 		}
 	case control.CallCleanupTake:
@@ -248,7 +248,8 @@ func (d *daemon) cleaning(ctx context.Context, r *replies, req control.Request) 
 				return
 			}
 			st := d.status()
-			st.Cleanup.FreedNow = freed
+			st.Cleanup.FreedNow = rep.Freed
+			st.Cleanup.Waiting += rep.Waits
 			r.end(st)
 			return
 		case <-t.C:
