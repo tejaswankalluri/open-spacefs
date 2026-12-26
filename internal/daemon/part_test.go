@@ -80,3 +80,23 @@ func TestOldPartGoes(t *testing.T) {
 		})
 	}
 }
+
+// TestNowEmpties: --now can empty a pack, which then waits as well. It says so at once, as
+// status counts it only after the next look.
+func TestNowEmpties(t *testing.T) {
+	a := half(t)
+	if _, err := a.drive.Checkpoint(t.Context(), 0); err != nil { // else the old part still counts
+		t.Fatal(err)
+	}
+	rep, err := a.collect(t.Context(), collector.Order{Act: true, AtOnce: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if was := a.status().Cleanup.Waiting; rep.Emptied != 1 || rep.Freed != 0 || rep.Waits < 6_000_000 || rep.Waits > 6_100_000 || was > 100_000 {
+		t.Errorf("%+v, %d were waiting", rep, was)
+	}
+	a.pass(day)
+	if now := a.status().Cleanup.Waiting; now < rep.Waits || now > rep.Waits+100_000 {
+		t.Errorf("%d are waiting, not %d", now, rep.Waits)
+	}
+}
