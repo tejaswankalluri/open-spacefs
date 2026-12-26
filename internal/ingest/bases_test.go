@@ -170,15 +170,21 @@ func baseAfterRestart(mem *memWAL, id uint64) (last uint64, ok bool) {
 // memOf returns the memWAL inside of w, or nil if it is a real one or its process has
 // been killed.
 func memOf(w WAL) *memWAL {
+	mem, _ := memOrDead(w)
+	return mem
+}
+
+// memOrDead is memOf, and says which of the two it is if that is nil.
+func memOrDead(w WAL) (mem *memWAL, dead bool) {
 	for {
 		switch x := w.(type) {
 		case *memWAL:
-			return x
+			return x, false
 		case *wal.Log:
-			return nil
+			return nil, false
 		case gatedWAL:
 			if w = x.WAL; x.g.isDead() {
-				return nil
+				return nil, true
 			}
 			continue
 		}

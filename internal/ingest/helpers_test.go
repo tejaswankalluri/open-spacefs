@@ -143,6 +143,7 @@ type memWAL struct {
 	maxPayload int64
 	zombies    map[uint64]*memRec // released, but a power loss may bring them back
 	late       map[uint64]bool    // records that were late at some time, for checkTouch
+	begun      map[uint64]bool    // records that some commit was for, for checkTouch
 	syncErr    error
 	done       []savedDone              // the last few
 	intents    map[metalog.TxnID]uint64 // all there ever were
@@ -204,6 +205,12 @@ func (w *memWAL) Append(ctx context.Context, h wal.Header, parts ...[]byte) (wal
 	case recIntent:
 		if i, err := decodeIntent(data); err == nil {
 			w.intents[i.id] = w.last
+			if w.begun == nil {
+				w.begun = map[uint64]bool{}
+			}
+			for _, seq := range i.covers {
+				w.begun[seq] = true
+			}
 		}
 	}
 	if w.onAppend != nil {
