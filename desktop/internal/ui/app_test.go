@@ -262,7 +262,7 @@ func TestDescribe(t *testing.T) {
 	 {"space":"dead","alive":false},
 	 {"space":"unknown","alive":null,"error":"no answer"},
 	 {"space":"ending","alive":true,"finishing":true,"status":{"online":true,"pending":2}},
-	 {"space":"fine","alive":true,"mountpoint":"/m","status":{"online":true,"pending":0}},
+	 {"space":"fine","alive":true,"mountpoint":"/m","status":{"online":true,"pending":0,"cleanup":{"on":false,"waiting_bytes":1234}}},
 	 {"space":"busy","alive":true,"mountpoint":"/m","status":{"online":true,"pending":1}},
 	 {"space":"counting","alive":true,"mountpoint":"/m","status":{"online":true}},
 	 {"space":"away","alive":true,"mountpoint":"/m","status":{"online":false,"pending":0}},
@@ -301,6 +301,13 @@ func TestDescribe(t *testing.T) {
 		}
 		if s.State == Attention && s.Name != "dead" && len(s.Notes) == 0 {
 			t.Errorf("%s does not say why", s.Name)
+		}
+		if s.Name == "fine" {
+			if s.CleanupWaiting == nil || *s.CleanupWaiting != 1234 || s.CleanupOn == nil || *s.CleanupOn {
+				t.Errorf("fine: cleanup waiting/on = %v/%v, want 1234/false", s.CleanupWaiting, s.CleanupOn)
+			}
+		} else if s.CleanupWaiting != nil || s.CleanupOn != nil {
+			t.Errorf("%s: cleanup is there, want nothing", s.Name)
 		}
 	}
 }

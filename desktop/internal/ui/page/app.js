@@ -91,6 +91,7 @@ function render() {
   }
   $("refresh").disabled = s.listing;
   renderSpaces(s.spaces);
+  renderUsage(s);
   const known = Boolean(s.listed);
   $("empty").hidden = s.spaces.length > 0 || !known;
   $("new").hidden = !$("empty").hidden; // it has the same button
@@ -103,6 +104,55 @@ function render() {
   }
   if (s.creating) sum = "Creating " + s.creating;
   setText($("sum"), sum);
+}
+
+// The usage rings. A ring shows a share of what its middle counts. The freed ring is only
+// there while a mounted space of the new format says how its cleanup stands.
+const ringCirc = 2 * Math.PI * 26;
+const gauges = {};
+for (const id of ["g-bucket", "g-mounted", "g-synced", "g-freed"]) {
+  const root = $(id);
+  gauges[id] = { root, val: root.querySelector(".val"), text: root.querySelector("text"), sub: root.querySelector(".sub"), svg: root.querySelector("svg"), key: "" };
+}
+
+function setGauge(id, fraction, center, sub, label, warn) {
+  const g = gauges[id];
+  const f = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+  const key = [f.toFixed(3), center, sub, label, warn].join("|");
+  if (g.key === key) return;
+  g.key = key;
+  g.val.setAttribute("stroke-dasharray", `${(f * ringCirc).toFixed(1)} ${ringCirc.toFixed(1)}`);
+  setText(g.text, center);
+  g.text.classList.toggle("small", center.length > 4);
+  setText(g.sub, sub);
+  g.svg.setAttribute("aria-label", label);
+  g.root.classList.toggle("warn", Boolean(warn));
+}
+
+function renderUsage(s) {
+  const spaces = s.spaces || [];
+  $("usage").hidden = !s.listed || spaces.length === 0;
+  if ($("usage").hidden) return;
+  const total = s.bytes ?? spaces.reduce((a, sp) => a + (sp.bytes || 0), 0);
+  const mounted = spaces.filter((sp) => sp.folder || sp.canUnmount || sp.canSync);
+  const synced = mounted.filter((sp) => sp.state === "uploaded").length;
+  const mountedBytes = mounted.reduce((a, sp) => a + (sp.bytes || 0), 0);
+  const share = total > 0 ? mountedBytes / total : 0;
+  setGauge("g-bucket", share, bytes(total), mounted.length === spaces.length ? "all mounted here" : `${Math.round(100 * share)}% mounted here`,
+    `In bucket: ${bytes(total)} in ${spaces.length} spaces, ${Math.round(100 * share)} percent in mounted spaces`, false);
+  setGauge("g-mounted", spaces.length ? mounted.length / spaces.length : 0, `${mounted.length}/${spaces.length}`, "spaces",
+    `Mounted: ${mounted.length} of ${spaces.length} spaces`, false);
+  const notSynced = mounted.length - synced;
+  setGauge("g-synced", mounted.length ? synced / mounted.length : 0, `${synced}/${mounted.length}`, notSynced ? "not uploaded" : "all uploaded",
+    `Synced: ${synced} of ${mounted.length} mounted spaces are fully uploaded`, notSynced > 0);
+  const withCleanup = spaces.filter((sp) => sp.cleanupWaiting !== undefined && sp.cleanupWaiting !== null);
+  gauges["g-freed"].root.hidden = withCleanup.length === 0;
+  if (withCleanup.length) {
+    const waiting = withCleanup.reduce((a, sp) => a + sp.cleanupWaiting, 0);
+    const off = withCleanup.some((sp) => sp.cleanupOn === false);
+    setGauge("g-freed", total > 0 ? waiting / total : 0, bytes(waiting), off ? "cleanup is off" : "cleanup is on",
+      `Can be freed: ${bytes(waiting)} waits for the cleanup, which is ${off ? "off" : "on"}`, off && waiting > 0);
+  }
 }
 
 // The list. Each space keeps its elements, so that the focus stays where it is.

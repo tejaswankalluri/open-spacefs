@@ -25,6 +25,12 @@ type statusAnswer struct {
 	} `json:"unsaved"`
 }
 
+// cleanupRow is the cleanup part of a mount's status, as far as the app uses it.
+type cleanupRow struct {
+	On      bool  `json:"on"`
+	Waiting int64 `json:"waiting_bytes"`
+}
+
 type mountRow struct {
 	Space      string `json:"space"`
 	Alive      *bool  `json:"alive"` // null if nobody knows
@@ -35,6 +41,7 @@ type mountRow struct {
 	Status *struct {
 		Online   bool              `json:"online"`
 		Pending  *int64            `json:"pending"`
+		Cleanup  *cleanupRow       `json:"cleanup,omitempty"`
 		NeedsYou []program.Message `json:"needs_you"`
 		Events   []struct {
 			At      time.Time       `json:"at"`
@@ -65,7 +72,11 @@ type Space struct {
 	Text   string `json:"text"`             // the same in words
 	Left   *int64 `json:"left,omitempty"`   // changes that are not uploaded, if that is known
 	Bytes  *int64 `json:"bytes,omitempty"`  // in the bucket, as of the last listing
-	Notes  []Note `json:"notes,omitempty"`
+	// CleanupWaiting and CleanupOn are only there for a mounted space of the new format
+	// whose daemon says how its cleanup stands.
+	CleanupWaiting *int64 `json:"cleanupWaiting,omitempty"` // bytes that can be freed
+	CleanupOn      *bool  `json:"cleanupOn,omitempty"`      // whether the cleanup is switched on
+	Notes          []Note `json:"notes,omitempty"`
 
 	Busy  string           `json:"busy,omitempty"`  // what is being done with it
 	Error *program.Message `json:"error,omitempty"` // of the last action
@@ -129,6 +140,10 @@ func describe(r mountRow, ospacefs string) Space {
 	}
 	st := r.Status
 	s.CanSync, s.Left = true, st.Pending
+	if st.Cleanup != nil {
+		waiting, on := st.Cleanup.Waiting, st.Cleanup.On
+		s.CleanupWaiting, s.CleanupOn = &waiting, &on
+	}
 	switch {
 	case st.Pending == nil:
 		s.State, s.Text = Uploading, "Uploading"
