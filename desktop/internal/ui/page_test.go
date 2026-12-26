@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -263,4 +264,25 @@ func TestPageSetup(t *testing.T) {
 	p.key("Escape", 27)
 	p.has("No spaces yet")
 	p.quiet()
+}
+
+// The picture for the README. It goes to docs/images, as app-light.png and app-dark.png.
+func TestPageReadme(t *testing.T) {
+	if os.Getenv("DESKTOP_PICTURES") == "" {
+		t.Skip("only makes a picture")
+	}
+	f := newFake(t)
+	f.says("status", `{"mounts":[
+ {"space":"photos","alive":true,"mountpoint":"/home/me/OpenSpaceFS/photos","status":{"online":true,"pending":0}},
+ {"space":"projects","alive":true,"mountpoint":"/home/me/OpenSpaceFS/projects","status":{"online":true,"pending":14}}]}`)
+	f.says("spaces list", `{"spaces":["archive-2024","music","photos","projects"],"sizes":{
+ "archive-2024":{"bytes":3120000000,"objects":900},"music":{"bytes":6240000000,"objects":800},
+ "photos":{"bytes":18400000000,"objects":5000},"projects":{"bytes":412000000,"objects":100}}}`)
+	_, url := serve(t, f)
+	p := newBrowser(t).tab(url, 860, 480)
+	p.do("Emulation.setDeviceMetricsOverride", map[string]any{"width": 860, "height": 480, "deviceScaleFactor": 2, "mobile": false}, nil)
+	p.has("4 spaces take")
+	p.click("#hint-read")
+	p.until(`document.getElementById("hint").hidden`)
+	p.picture("app")
 }

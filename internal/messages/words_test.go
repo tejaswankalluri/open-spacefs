@@ -47,8 +47,12 @@ func TestNoDrives(t *testing.T) {
 	if n < 500 {
 		t.Errorf("only %d texts", n)
 	}
-	for _, name := range []string{"README.md", "install.sh"} {
-		b, err := os.ReadFile(filepath.Join("..", "..", name))
+	files, err := filepath.Glob("../../docs/*.md")
+	if err != nil || len(files) < 5 {
+		t.Fatal(files, err)
+	}
+	for _, name := range append(files, "../../README.md", "../../install.sh") {
+		b, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}

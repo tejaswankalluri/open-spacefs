@@ -6,7 +6,7 @@ This is a Go module of its own, so that nothing of it gets into `ospacefs`. A te
 
 ## Install
 
-There are packages for Debian 12, Ubuntu 22.04, Fedora, openSUSE, Arch and what is newer than these or made from them. The [main README](../README.md#install) has the command for each. For example on Ubuntu:
+There are packages for Debian 12, Ubuntu 22.04, Fedora, openSUSE, Arch and what is newer than these or made from them. [Install](../docs/install.md) has the command for each. For example on Ubuntu:
 
 ```bash
 sudo apt install ./open-spacefs-desktop_VERSION_linux_amd64.deb
