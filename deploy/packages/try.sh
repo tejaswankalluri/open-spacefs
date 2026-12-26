@@ -35,6 +35,7 @@ if command -v apt-get >/dev/null; then
 elif command -v zypper >/dev/null; then
 	ext=rpm
 	quiet zypper -n --gpg-auto-import-keys refresh
+	quiet zypper -n install findutils
 	install() { quiet zypper -n install --allow-unsigned-rpm "$1"; }
 	remove() { quiet zypper -n remove "$1"; }
 elif command -v dnf >/dev/null; then
