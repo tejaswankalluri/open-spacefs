@@ -96,6 +96,32 @@ func TestTimeMargin(t *testing.T) {
 	}
 }
 
+func TestAllocJitterPasses(t *testing.T) {
+	// A few bytes (or one alloc in a hundred thousand) more between runs is jitter,
+	// from map growth and even-count medians landing on a half. Seen on CI: B/op
+	// 1054744 -> 1054748 and allocs/op 126892 -> 126893, code unchanged.
+	old := map[string]*bench{"BenchmarkBig": {bytes: []float64{1054744, 1054745}, allocs: []float64{126892, 126893}}}
+	newB := map[string]*bench{"BenchmarkBig": {bytes: []float64{1054748, 1054749}, allocs: []float64{126893, 126894}}}
+	for _, v := range compare(old, newB) {
+		if v.regressed {
+			t.Errorf("jitter regressed: %+v", v)
+		}
+	}
+	// But a real step up still fails.
+	big := map[string]*bench{"BenchmarkBig": {bytes: []float64{1200000}, allocs: []float64{130000}}}
+	for _, want := range []string{"B/op", "allocs/op"} {
+		found := false
+		for _, v := range compare(old, big) {
+			if v.metric == want && v.regressed {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s step-up was not a regression", want)
+		}
+	}
+}
+
 func TestParseLineShapes(t *testing.T) {
 	for line, wantName := range map[string]string{
 		"BenchmarkBuild/15x1048576/hash-8  100  12157981 ns/op  1293.69 MB/s  0 B/op  0 allocs/op":       "BenchmarkBuild/15x1048576/hash",

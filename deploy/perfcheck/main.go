@@ -1,8 +1,10 @@
 // Command perfcheck compares two runs of the curated benchmarks and fails if the
 // new one is slower or allocates more than the old one, per benchmark:
 //
-//   - allocs/op and B/op are deterministic: any increase of the median is a
-//     regression.
+//   - allocs/op and B/op are near-deterministic counts: the median must not grow
+//     by more than 1%. (An any-increase rule false-fires on bytes: map growth
+//     varies by a few bytes between runs, and an even sample count makes the
+//     median land on a half byte.)
 //   - ns/op is noisy, especially on shared CI runners: the median must grow by
 //     more than 10% to fail.
 //
@@ -173,22 +175,25 @@ func compare(old, new map[string]*bench) []verdict {
 			out = append(out, verdict{key: name, note: "removed benchmark"})
 			continue
 		}
-		// ns/op gets a 10% margin (the clock is noisy); the allocation metrics
-		// are exact counts and get none.
-		out = append(out, metricVerdict(name, "ns/op", o.ns, n.ns, 0.10)...)
-		out = append(out, metricVerdict(name, "B/op", o.bytes, n.bytes, 0)...)
-		out = append(out, metricVerdict(name, "allocs/op", o.allocs, n.allocs, 0)...)
+		// ns/op gets a 10% margin plus sample separation (the clock is noisy);
+		// the allocation metrics get a 1% margin for run-to-run count jitter.
+		out = append(out, metricVerdict(name, "ns/op", o.ns, n.ns, 0.10, true)...)
+		out = append(out, metricVerdict(name, "B/op", o.bytes, n.bytes, 0.01, false)...)
+		out = append(out, metricVerdict(name, "allocs/op", o.allocs, n.allocs, 0.01, false)...)
 	}
 	return out
 }
 
-func metricVerdict(name, metric string, ov, nv []float64, margin float64) []verdict {
+func metricVerdict(name, metric string, ov, nv []float64, margin float64, separate bool) []verdict {
 	if len(ov) == 0 || len(nv) == 0 {
 		return nil
 	}
 	o, n := median(ov), median(nv)
 	regressed := n > o*(1+margin)
-	if margin > 0 {
+	if o == 0 && n > 0 {
+		regressed = true
+	}
+	if separate && regressed {
 		// The clock is noisy: a median up by the margin is only a regression when
 		// the new samples also sit above the old median, not straddling it.
 		mn := nv[0]
@@ -260,7 +265,7 @@ func main() {
 		var b strings.Builder
 		b.WriteString("## Benchmarks: base vs head\n\n")
 		if regressed > 0 {
-			fmt.Fprintf(&b, "**%d regression(s).** Allocations and bytes must not grow; time must not grow by more than 10%%.\n\n", regressed)
+			fmt.Fprintf(&b, "**%d regression(s).** Allocations and bytes must not grow by more than 1%%; time must not grow by more than 10%%.\n\n", regressed)
 		} else {
 			b.WriteString("No regressions.\n\n")
 		}
