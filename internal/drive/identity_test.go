@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tejaswankalluri/open-spacefs/internal/ingest"
 	"github.com/tejaswankalluri/open-spacefs/internal/metalog"
 	"github.com/tejaswankalluri/open-spacefs/internal/store"
 )
@@ -113,6 +114,46 @@ func TestNotOurs(t *testing.T) {
 				testNotOurs(t, what == "newer", when)
 			})
 		}
+	}
+}
+
+// TestFlushAfterStop: the upload has stopped because of ROOT, which is right again, and
+// nobody has asked for changes since. Flush and Close must not end with the old error.
+func TestFlushAfterStop(t *testing.T) {
+	for _, closes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("close %v", closes), func(t *testing.T) {
+			t.Parallel()
+			b := newStore()
+			f := &late{flaky: &flaky{Backend: b}}
+			c := testConfig(f, t.TempDir())
+			c.Poll, c.PollIdle = time.Hour, time.Hour
+			m := boot(t, c)
+			ok(t, m.put("a", "a"))
+			m.flush()
+			key := metalog.RootKey("s")
+			set := func(root []byte) {
+				ok(t, b.Delete(bg, key))
+				_, err := b.PutIfAbsent(bg, key, root)
+				ok(t, err)
+			}
+			good := objects(t, b)[key]
+			set(raise(t, good))
+			f.by.Store(int64(2 * time.Hour)) // so that the next commit reads ROOT again
+			ok(t, m.put("b", "b"))
+			if err := m.Flush(bg); !errors.Is(err, ingest.ErrStopped) {
+				t.Fatalf("with a wrong ROOT: %v", err)
+			}
+			set(good)
+			if closes {
+				ok(t, m.Close(bg))
+			} else {
+				ok(t, m.Flush(bg))
+			}
+			o := boot(t, testConfig(b, t.TempDir()))
+			if d := diffTrees(o.tree(), map[string]string{"a": "644 a", "b": "644 b"}); d != "" {
+				t.Error(d)
+			}
+		})
 	}
 }
 
