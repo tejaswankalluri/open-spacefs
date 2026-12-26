@@ -54,7 +54,7 @@ func (d *Drive) openCollector(e *engine) {
 	g, err := ns.Generation()
 	if err == nil {
 		o := collector.Options{
-			Store: checkpoint.Store{Backend: d.cfg.Backend, Space: d.cfg.Space}, Log: engineLog{d, e},
+			Store: checkpoint.Store{Backend: d.cfg.Backend, Space: d.cfg.Space}, Log: engineLog{d, e}, State: e.ns,
 			File: filepath.Join(d.cfg.Dir, localstate.CollectorFile), Generation: g, Logger: d.cfg.Logger,
 			Checkpoint: func(ctx context.Context) error { return d.checkpointNow(ctx, e) },
 		}

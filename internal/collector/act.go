@@ -99,9 +99,11 @@ func (c *Collector) act(ctx context.Context, plan *Plan, rules Rules, rep *Repor
 		return errors.Join(derr, err)
 	}
 	berr := c.bar(ctx, p, plan, steps, rep)
-	made := (want || rep.GivenUp+rep.Barred > 0) && c.checkpoint(ctx)
+	cerr := c.compact(ctx, p, plan, rep)
+	// Packs that were emptied are in use until there is a checkpoint.
+	made := (want || rep.GivenUp+rep.Barred+rep.Moved > 0) && ctx.Err() == nil && c.checkpoint(ctx)
 	rep.more = made || rep.Retired > 0
-	return errors.Join(derr, berr, c.truncate(ctx, plan, rules, rep), ctx.Err())
+	return errors.Join(derr, berr, cerr, c.truncate(ctx, plan, rules, rep), ctx.Err())
 }
 
 // delete deletes objects, one after the other. Those that are given up are deleted in
@@ -181,12 +183,25 @@ func (c *Collector) states(ctx context.Context, p *permit, plan *Plan, steps []S
 // large drive takes minutes. Without this a pack that has just come into use would
 // become retiring. That does no harm, but nobody could share its chunks any more.
 func (c *Collector) usedSince(ctx context.Context, pos metalog.Position) (map[pack.ID]bool, error) {
-	u, used := newUses(), map[pack.ID]bool{}
+	u, used, err := c.usesSince(ctx, pos)
+	if err != nil {
+		return nil, err
+	}
+	// The packs of chunk lists are in Content.PagePacks too, so nobody has to read them.
+	for id := range u.packs {
+		used[id] = true
+	}
+	return used, nil
+}
+
+// usesSince returns the uses in the log after pos, and the packs that remaps lead to.
+func (c *Collector) usesSince(ctx context.Context, pos metalog.Position) (*uses, map[pack.ID]bool, error) {
+	u, remapped := newUses(), map[pack.ID]bool{}
 	if _, err := c.o.Store.Follow(ctx, pos, func(s *metalog.Segment) error {
 		for i := range s.Txns {
 			for _, r := range s.Txns[i].Records {
 				if r, ok := r.(*metalog.RemapRecord); ok {
-					used[r.To.Pack] = true
+					remapped[r.To.Pack] = true
 				}
 				u.record(r)
 			}
@@ -197,13 +212,9 @@ func (c *Collector) usedSince(ctx context.Context, pos metalog.Position) (map[pa
 		if r, rerr := c.root(ctx); rerr == nil && r.LogFloor > pos.Seq+1 {
 			err = fmt.Errorf("%w: the log was truncated after the sweep", metalog.ErrRootChanged)
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	// The packs of chunk lists are in Content.PagePacks too, so nobody has to read them.
-	for id := range u.packs {
-		used[id] = true
-	}
-	return used, nil
+	return u, remapped, nil
 }
 
 // commit writes ops in one transaction. Each pack has as many of them in a row as each

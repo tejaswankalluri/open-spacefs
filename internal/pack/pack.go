@@ -322,3 +322,7 @@ func KeyPrefix(space string) string { return "spaces/" + space + "/v3/packs/" }
 
 // Key returns the object key of a pack.
 func Key(space string, id ID) string { return KeyPrefix(space) + id.String() }
+
+// ObjectSize returns the size of a pack with so many chunks, which have so many bytes
+// together as they are stored.
+func ObjectSize(chunks int, stored int64) int64 { return overhead + int64(chunks)*entrySize + stored }

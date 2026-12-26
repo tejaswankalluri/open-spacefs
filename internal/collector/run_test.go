@@ -18,7 +18,7 @@ import (
 // options are for a Collector on this machine that works with b.
 func (m *machine) options(b store.Backend) Options {
 	return Options{
-		Store: checkpoint.Store{Backend: b, Space: testSpace}, Log: m.log, File: m.path(), Generation: fmt.Sprint("n", m.state), Rules: m.w.rules, Clock: m.w.now,
+		Store: checkpoint.Store{Backend: b, Space: testSpace}, Log: m.log, State: m.st, File: m.path(), Generation: fmt.Sprint("n", m.state), Rules: m.w.rules, Clock: m.w.now,
 		Checkpoint: func(ctx context.Context) error {
 			_, _, err := checkpoint.Write(ctx, checkpoint.Store{Backend: b, Space: testSpace}, checkpoint.WriteOptions{})
 			if errors.Is(err, checkpoint.ErrNothingNew) || errors.Is(err, checkpoint.ErrSuperseded) {

@@ -238,6 +238,7 @@ func alarmed(t *testing.T, seed uint64) (*world, Options, metalog.Inode) {
 	w.write()
 	must[metalog.Result](t)(m.commit(&metalog.SetPackState{Pack: ids[0], State: metalog.PackRetiring}))
 	o := m.options(w.b)
+	o.State = nil // compaction would take the file out of the pack
 	c := open(t, o)
 	run(t, c, Order{Act: true})
 	check(t, c.update(func(f *file) { f.Memory.Packs[ids[0]] = Entry{Dead, w.now().UnixMilli()} }))

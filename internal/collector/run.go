@@ -43,6 +43,8 @@ type Log interface {
 type Options struct {
 	Store checkpoint.Store
 	Log   Log
+	// State is that of Log. Without it nothing is compacted.
+	State metalog.State
 	File  string // where it keeps what it knows
 	// Generation names the local namespace. It has to be another one each time that is
 	// built anew. All waits begin again then: the log may have lost its end, and what
@@ -86,6 +88,10 @@ type Report struct {
 	// Segments of the log that a checkpoint has replaced.
 	Segments int
 	Freed    int64 // bytes of both
+
+	Emptied int   // packs that compaction has made retiring
+	Copied  int64 // bytes that it has copied out of them
+	Moved   int   // files that have other places now
 
 	more bool // the next sweep can go on with something at once
 }

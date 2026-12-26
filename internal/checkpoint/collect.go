@@ -72,10 +72,16 @@ func (r *Reader) own() []OwnPack {
 	return own
 }
 
-// Pages reads chunks of meta packs, such as the chunk lists of long files, and
+// Pages reads chunks, such as the chunk lists of long files or those of a file, and
 // checks them against their hashes. If a pack does not exist the error is ErrGone.
 func (s Store) Pages(ctx context.Context, refs []pack.Ref) ([][]byte, error) {
 	return newClient(s.Backend, s.Space, 1).fetch(ctx, refs)
+}
+
+// PutPack stores a pack and reads all of it back. The body must stay as it is until this
+// returns.
+func (s Store) PutPack(ctx context.Context, id pack.ID, body []byte) error {
+	return newClient(s.Backend, s.Space, 1).put(ctx, id, body)
 }
 
 // Follow calls fn for all segments after from, up to the end of the log, and

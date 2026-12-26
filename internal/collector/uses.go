@@ -38,6 +38,9 @@ type use struct {
 	packed int
 	listed int64 // bytes that chunk lists use, at most
 	remap  bool  // a remap leads here from a pack in use
+
+	inos  []uint64 // of the contents, with repeats
+	paged bool     // in Content.PagePacks: a chunk list is in it, or refers to it
 }
 
 // long is a file whose chunk list is in pages.
@@ -53,7 +56,7 @@ func newUses() *uses {
 	return &uses{packs: map[pack.ID]*use{}, blocks: map[pack.Hash]int64{}, lists: map[pack.Hash]List{}}
 }
 
-func (u *uses) of(id pack.ID, n int, base bool) *use {
+func (u *uses) of(id pack.ID, ino uint64, n int, base bool) *use {
 	x := u.packs[id]
 	if x == nil {
 		x = &use{}
@@ -62,6 +65,7 @@ func (u *uses) of(id pack.ID, n int, base bool) *use {
 	if x.last != n {
 		x.last = n
 		x.files++
+		x.inos = append(x.inos, ino)
 	}
 	x.base = x.base || base
 	return x
@@ -98,7 +102,7 @@ func (u *uses) content(ino uint64, c *metalog.Content) {
 		ch := &c.Chunks[i]
 		switch ch.Kind {
 		case metalog.ChunkPacked:
-			u.of(ch.Pack, u.n, u.base).add(ch.Off, ch.StoredLen)
+			u.of(ch.Pack, ino, u.n, u.base).add(ch.Off, ch.StoredLen)
 		case metalog.ChunkLegacy:
 			u.blocks[ch.Hash] = ch.Len
 		}
@@ -107,10 +111,10 @@ func (u *uses) content(ino uint64, c *metalog.Content) {
 		return
 	}
 	for _, p := range c.Pages {
-		u.of(p.Ref.Pack, u.n, u.base).add(p.Ref.Off, p.Ref.StoredLen)
+		u.of(p.Ref.Pack, ino, u.n, u.base).add(p.Ref.Off, p.Ref.StoredLen)
 	}
 	for _, id := range c.PagePacks {
-		u.of(id, u.n, u.base)
+		u.of(id, ino, u.n, u.base).paged = true
 	}
 	u.long = append(u.long, long{ino, u.base, u.n, slices.Clone(c.Pages), slices.Clone(c.PagePacks)})
 }
@@ -168,7 +172,7 @@ func (u *uses) readLists(ctx context.Context, st checkpoint.Store, known map[pac
 			}
 			for id := range l.Packs {
 				seen[id] = true
-				u.of(id, f.n, f.base) // also those that PagePacks lacks
+				u.of(id, f.ino, f.n, f.base) // also those that PagePacks lacks
 			}
 		}
 		for _, id := range f.packs {

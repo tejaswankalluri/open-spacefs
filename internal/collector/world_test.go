@@ -42,10 +42,11 @@ type world struct {
 	refs     []pack.Ref // of data chunks that were committed, wherever they are now
 	inos     []uint64
 	stored   map[pack.ID]time.Time // when a job uploaded it
+	unnamed  map[pack.ID]time.Time // when the end of the log was lost that had its name
 	owned    []owned               // packs of checkpoints that were in ROOT
 	root     uint64                // checkpoint in ROOT
-	floors   map[uint64]time.Time  // when each log floor was first in ROOT
-	nested   bool                  // days pass while a machine is paused or sweeps
+	floors   map[uint64]raising
+	nested   bool // days pass while a machine is paused or sweeps
 	noFaults bool
 	late     []event
 
@@ -55,6 +56,7 @@ type world struct {
 		during, changed, behind, lost, ahead, history                                        int
 		gone, off, leased, lateDelete, latePut                                               int
 		segments, below                                                                      int
+		emptied, relocated, lostNames, lateFloors                                            int
 	}
 }
 
@@ -83,7 +85,7 @@ func newWorld(t testing.TB, seed uint64, machines int) *world {
 	t.Helper()
 	w := &world{
 		t: t, r: rand.New(rand.NewPCG(seed, 13)), b: store.NewMemory(), h: newHistory(), inos: []uint64{metalog.RootIno},
-		builder: map[pack.Kind]*pack.Builder{}, data: map[pack.Hash][]byte{}, stored: map[pack.ID]time.Time{}, floors: map[uint64]time.Time{},
+		builder: map[pack.Kind]*pack.Builder{}, data: map[pack.Hash][]byte{}, stored: map[pack.ID]time.Time{}, unnamed: map[pack.ID]time.Time{}, floors: map[uint64]raising{},
 	}
 	w.b.SetClock(w.now)
 	for _, k := range []pack.Kind{pack.KindData, pack.KindMeta} {
@@ -471,8 +473,8 @@ func (m *machine) edit() {
 	}
 }
 
-// compact moves the chunks that are in use out of a pack, but not in all files. The
-// collector does not do that yet, but has to understand it.
+// compact moves the chunks that are in use out of a pack, but not in all files, and in
+// another order than Collector.compact.
 func (w *world) compact(m *machine) {
 	m.catchUp()
 	used, _ := w.h.inUse(uint64(len(w.h.segs)), uint64(len(w.h.segs)))
@@ -734,17 +736,23 @@ func (w *world) loseEnd() {
 	w.t.Helper()
 	w.h.catchUp(w.t, w.b, w.now())
 	root := must[*metalog.StoredRoot](w.t)(metalog.LoadRoot(ctx, w.b, testSpace))
-	end := uint64(len(w.h.segs))
 	n := uint64(1 + w.r.IntN(3))
-	if root.Checkpoint == nil || root.Checkpoint.Seq+n > end {
+	if root.Checkpoint == nil || root.Checkpoint.Seq+n > uint64(len(w.h.segs)) {
 		return
 	}
+	w.lose(n)
+}
+
+// lose takes away the last n segments.
+func (w *world) lose(n uint64) {
+	w.t.Helper()
+	end := uint64(len(w.h.segs))
 	w.n.lost++
 	for seq := end; seq > end-n; seq-- {
 		check(w.t, w.b.Delete(ctx, metalog.SegmentKey(testSpace, seq)))
 	}
 	// What was in a file until now has to stay readable for a while.
-	past, pages, old := w.h.past, w.h.pages, w.h.old
+	past, pages, old, states := w.h.past, w.h.pages, w.h.old, w.h.states
 	for _, c := range w.h.files {
 		past = append(past, replaced{w.h.refs(c), w.now()})
 	}
@@ -752,6 +760,11 @@ func (w *world) loseEnd() {
 	w.h.pages, w.h.old = pages, old
 	w.h.catchUp(w.t, w.b, w.now())
 	w.h.past = past
+	for id := range states {
+		if _, ok := w.h.states[id]; !ok {
+			w.unnamed[id] = w.now()
+		}
+	}
 
 	for i, m := range w.machines {
 		pos := must[metalog.Position](w.t)(m.log.Position(ctx))
@@ -812,10 +825,36 @@ func (a *actor) PutIfMatch(ctx context.Context, key string, data []byte, tag str
 		return "", err
 	}
 	tag, err := a.w.b.PutIfMatch(ctx, key, data, tag)
-	if f := a.w.storedRoot().LogFloor; a.w.floors[f].IsZero() {
-		a.w.floors[f] = a.w.now()
-	}
+	a.w.seeFloor()
 	return tag, err
+}
+
+// raising is when a log floor was raised, as ROOT says, and when it was first in ROOT. If the
+// machine sleeps before it sends the update, that is later.
+type raising struct{ raised, seen time.Time }
+
+// seeFloor is called after each change of the floor.
+func (w *world) seeFloor() {
+	root := w.storedRoot()
+	if _, ok := w.floors[root.LogFloor]; !ok {
+		w.floors[root.LogFloor] = raising{time.UnixMilli(root.LogFloorAt), w.now()}
+	}
+}
+
+// Put is for the packs of a compaction.
+func (a *actor) Put(ctx context.Context, key string, r io.Reader, n int64) error {
+	defer a.enter(key)()
+	id, err := pack.ParseID(strings.TrimPrefix(key, pack.KeyPrefix(testSpace)))
+	if err != nil || a.w.exists(id) {
+		return a.no(key)
+	}
+	if err := a.step(); err != nil {
+		return err
+	}
+	if err := a.w.b.Put(ctx, key, r, n); err != nil {
+		return err
+	}
+	return a.step()
 }
 
 func (a *actor) Delete(_ context.Context, key string) error {
@@ -930,6 +969,11 @@ func (m *machine) sweep() *Plan {
 	w.n.deleted += rep.Deleted
 	w.n.retired += rep.Retired
 	w.n.givenUp += rep.GivenUp
+	w.n.emptied += rep.Emptied
+	w.n.relocated += rep.Moved
+	if rep.Emptied+rep.Moved > 0 {
+		w.verify()
+	}
 	w.n.barred += rep.Barred
 	var lease *LeaseError
 	switch {
@@ -1021,7 +1065,8 @@ func (w *world) delete(id pack.ID) {
 			w.t.Fatalf("delete %s, a pack of a checkpoint that was in use until %v", id, o.until)
 		}
 	}
-	existed := w.exists(id)
+	info, serr := w.b.Stat(ctx, pack.Key(testSpace, id))
+	existed := serr == nil
 	check(w.t, w.b.Delete(ctx, pack.Key(testSpace, id)))
 	switch st, logged := w.h.states[id]; {
 	case existed && logged && st >= metalog.PackDeleted:
@@ -1029,16 +1074,29 @@ func (w *world) delete(id pack.ID) {
 	case existed && !logged:
 		w.n.droppedDeleted++
 	}
-	// Who is no further behind than the least wait can still read all it knows.
+	// Who is no further behind than the least wait can still read all it knows. But a pack
+	// whose name was lost with the end of the log is one that nobody has named, and its 14
+	// days are over that long after the upload. The file is lost with the name. A computer
+	// that knew it, and has changed a part of it offline, may have to park that change. This
+	// is a known limit.
+	stored := w.stored[id]
+	if stored.IsZero() {
+		stored = info.ModTime
+	}
 	least := must[Rules](w.t)(w.rules.withDefaults()).FullWait - time.Minute
 	for _, p := range w.h.past {
 		if now.Sub(p.until) >= least {
 			continue
 		}
 		for _, ref := range p.refs {
-			if ref.Pack == id && !w.readable(ref) {
-				w.t.Fatalf("delete %s, which a file used until %v ago", id, now.Sub(p.until))
+			if ref.Pack != id || w.readable(ref) {
+				continue
 			}
+			if at, ok := w.unnamed[id]; ok && w.h.states[id] == metalog.PackBarred && !p.until.After(at) && now.Sub(stored) >= unnamedWait-time.Minute {
+				w.n.lostNames++
+				continue
+			}
+			w.t.Fatalf("delete %s, which a file used until %v ago. It has state %d, was stored %v ago, and its name was lost at %v", id, now.Sub(p.until), w.h.states[id], now.Sub(stored), w.unnamed[id])
 		}
 	}
 }
@@ -1053,14 +1111,18 @@ func (w *world) deleteSegment(key string) {
 	if seq >= root.LogFloor || root.LogFloor > root.Checkpoint.Seq {
 		w.t.Fatalf("delete segment %d, but the floor is %d and the checkpoint %d", seq, root.LogFloor, root.Checkpoint.Seq)
 	}
-	below := time.Duration(0) // for how long it has been below a floor
+	// The 48 hours count from when it was raised. That can have come into ROOT later, but
+	// everybody has to know it, which takes two hours. See checkpoint.Truncator.
+	ok, late := false, true
 	for f, at := range w.floors {
-		if f > seq {
-			below = max(below, w.now().Sub(at))
-		}
+		ok = ok || f > seq && w.now().Sub(at.raised) >= 48*time.Hour-time.Minute && w.now().Sub(at.seen) >= 2*time.Hour-time.Minute
+		late = late && (f <= seq || w.now().Sub(at.seen) < 48*time.Hour-time.Minute)
 	}
-	if below < 48*time.Hour-time.Minute {
-		w.t.Fatalf("delete segment %d, which has been below the floor for %v", seq, below)
+	if !ok {
+		w.t.Fatalf("delete segment %d at %v, too early for the floors %v", seq, w.now(), w.floors)
+	}
+	if late {
+		w.n.lateFloors++
 	}
 	if info, err := w.b.Stat(ctx, key); err == nil && w.h.old[seq] == nil { // else it is a stray of a sleeper
 		rules := must[Rules](w.t)(w.rules.withDefaults())
@@ -1086,6 +1148,30 @@ func (w *world) days(n int) {
 		w.background()
 		if !w.nested && w.r.IntN(25) == 0 {
 			w.loseEnd()
+		}
+	}
+}
+
+// verify reads all files and compares them with what was saved.
+func (w *world) verify() {
+	w.t.Helper()
+	w.h.catchUp(w.t, w.b, w.now())
+	for ino, c := range w.h.files {
+		for _, ref := range w.h.refs(c) {
+			for !w.exists(ref.Pack) {
+				i := slices.IndexFunc(w.h.remaps, func(r *metalog.RemapRecord) bool { return r.From == ref.Pack && r.To.Hash == ref.Hash })
+				if i < 0 {
+					w.t.Fatalf("inode %d needs pack %s, which is gone", ino, ref.Pack)
+				}
+				ref = w.h.remaps[i].To
+			}
+			got, err := pack.ReadChunk(ctx, object{w.b, pack.Key(testSpace, ref.Pack)}, ref)
+			if err != nil {
+				w.t.Fatalf("inode %d: %v", ino, err)
+			}
+			if want, ok := w.data[ref.Hash]; ok && !bytes.Equal(got, want) {
+				w.t.Fatalf("inode %d has other bytes", ino)
+			}
 		}
 	}
 }
@@ -1150,8 +1236,14 @@ func (w *world) settle() {
 			w.t.Fatalf("%s has %d jobs left", m.name, len(m.jobs))
 		}
 	}
+	w.verify()
 	last, _, err := Sweep(ctx, w.config(), nil)
 	check(w.t, err)
+	for _, s := range last.sources {
+		if !s.begun { // of these, more than half may be missing
+			w.t.Errorf("pack %s could still be emptied: %d of %d", s.id, s.need, s.size)
+		}
+	}
 	for _, x := range last.Packs {
 		if x.Reason != Used && x.Reason != Own && x.Reason != Stuck {
 			w.t.Errorf("pack %s is still there: %+v", x.ID, x)
@@ -1180,6 +1272,7 @@ func TestRandomWorlds(t *testing.T) {
 			if seed%8 == 2 {
 				w.rules = Rules{Wait: 48 * time.Hour}
 			}
+			w.rules.minGain = 1
 			w.days(70)
 			t.Logf("seed %d: %d segments, %+v", seed, len(w.h.segs), w.n)
 			w.settle()
@@ -1188,7 +1281,8 @@ func TestRandomWorlds(t *testing.T) {
 				&sum.slow, w.n.slow, &sum.restarts, w.n.restarts, &sum.refused, w.n.refused, &sum.parked, w.n.parked, &sum.pausedWriter, w.n.pausedWriter,
 				&sum.lateWriter, w.n.lateWriter, &sum.crashed, w.n.crashed, &sum.moved, w.n.moved, &sum.paged, w.n.paged,
 				&sum.during, w.n.during, &sum.changed, w.n.changed, &sum.behind, w.n.behind, &sum.lost, w.n.lost, &sum.ahead, w.n.ahead, &sum.history, w.n.history,
-				&sum.gone, w.n.gone, &sum.off, w.n.off, &sum.leased, w.n.leased, &sum.lateDelete, w.n.lateDelete, &sum.latePut, w.n.latePut, &sum.segments, w.n.segments, &sum.below, w.n.below)
+				&sum.gone, w.n.gone, &sum.off, w.n.off, &sum.leased, w.n.leased, &sum.lateDelete, w.n.lateDelete, &sum.latePut, w.n.latePut, &sum.segments, w.n.segments, &sum.below, w.n.below,
+				&sum.emptied, w.n.emptied, &sum.relocated, w.n.relocated, &sum.lostNames, w.n.lostNames, &sum.lateFloors, w.n.lateFloors)
 		})
 		if !ok {
 			return
@@ -1202,7 +1296,7 @@ func TestRandomWorlds(t *testing.T) {
 	if sum.refused == 0 || sum.noPlan == 0 || sum.givenUp == 0 || sum.barred == 0 || sum.deleted == 0 || sum.droppedDeleted == 0 || sum.stuck == 0 || sum.unusedLive == 0 ||
 		sum.slow == 0 || sum.restarts == 0 || sum.lateWriter == 0 || sum.crashed == 0 || sum.moved == 0 || sum.paged == 0 ||
 		sum.during == 0 || sum.behind == 0 || sum.ahead == 0 ||
-		sum.gone == 0 || sum.off == 0 || sum.leased == 0 || sum.lateDelete == 0 || sum.latePut == 0 || sum.segments == 0 || sum.below == 0 {
+		sum.gone == 0 || sum.off == 0 || sum.leased == 0 || sum.lateDelete == 0 || sum.latePut == 0 || sum.segments == 0 || sum.below == 0 || sum.emptied == 0 || sum.relocated == 0 {
 		t.Error("the test did not get to all it is for")
 	}
 }
