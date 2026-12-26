@@ -85,6 +85,10 @@ import (
 //     at again, and by then the newer one can be gone. So can the State. A commit has
 //     the name in it, so nothing depends on this. The same goes if it was renamed since:
 //     then only the name differs under which it is created before the rename (beside).
+//   - Two nodes can have one number: after a restart the user changes both a file and the
+//     conflict copy that it has become, before the outcome is known. Here the change that is
+//     sent first gets into the file, and the other goes beside it. After a restart the one
+//     whose node is older goes beside it. Both are kept either way, see TestTwoNodes (twins).
 func checkReplay(g *Ingest) {
 	checkOrder(g)
 	checkTouch(g)
@@ -158,6 +162,10 @@ func checkReplay(g *Ingest) {
 			}
 		}
 	}
+	twins, inos := map[uint64]bool{}, map[uint64]bool{}
+	for _, n := range want.nodes {
+		twins[n.ino], inos[n.ino] = inos[n.ino], true
+	}
 	replayChecked.Add(1)
 	replayNodes.Add(int64(len(want.nodes)))
 	replayLoose.Add(int64(len(loose)))
@@ -174,7 +182,7 @@ func checkReplay(g *Ingest) {
 		if loose[id] || a == nil && b.brief {
 			continue
 		}
-		if a == nil || b == nil || !a.same(b) || a.hidden && !b.hidden || !a.waits(b, g) || a.content != b.content && a.content != "" && b.content != "" {
+		if a == nil || b == nil || !a.same(b) || a.hidden && !b.hidden && !twins[b.ino] || !a.waits(b, g) || a.content != b.content && a.content != "" && b.content != "" {
 			ties := ""
 			for _, p := range []*pendingState{want, have} {
 				for _, x := range []*pendingNode{a, b} {
